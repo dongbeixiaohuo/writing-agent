@@ -1958,11 +1958,15 @@ export function createWritingWorkflowTools(options: {
         const briefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
         const confirmedDirection = Boolean(confirmedWritingDirection(storage, projectId, briefVersion));
         const { content: prepared, ...adjustment } = prepareResearchEvidence(content, { requirePlan: options.requireEditorialPlan === true, confirmedDirection });
+        if (adjustment.damagedPayload) {
+          throw new ToolExecutionFault('RESEARCH_CONTENT_INVALID',
+            'submit_writing_stage.content 的研究台账不是完整 JSON 对象。请保留原证据编号和条目，修正格式后重新提交。', true);
+        }
         if (options.requireEditorialPlan && !confirmedDirection && adjustment.planStatus === 'skipped') {
           throw new ToolExecutionFault('EDITORIAL_PLAN_INVALID', 'There is no confirmed writing direction and no usable editorial plan.', true);
         }
         content = prepared;
-        if (adjustment.omittedClaims || adjustment.omittedCounterclaims || adjustment.normalizedClaimIds || adjustment.damagedPayload || adjustment.planStatus || adjustment.discardedLegacyMetadata) {
+        if (adjustment.omittedClaims || adjustment.omittedCounterclaims || adjustment.normalizedClaimIds || adjustment.planStatus || adjustment.discardedLegacyMetadata) {
           researchAdjustment = adjustment;
         }
       }
@@ -2168,8 +2172,8 @@ export function createWritingWorkflowTools(options: {
       }
       const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
       const claims = preparation?.flowVersion === 1
-        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims).map(claim => ({
-          ...claim, risk: claim.risk === 'red' && !(claim.status === 'CONTRADICTED' &&
+        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding).map(claim => ({
+          ...claim, risk: claim.risk === 'red' && claim.priorBlocker?.status !== 'unresolved' && !(claim.status === 'CONTRADICTED' &&
             (claim.matchedEvidenceId || claim.verificationRecordIds?.length)) ? 'yellow' as const : claim.risk,
         }))
         : normalizeFactVerification(runEvents, preparation, typedClaims);

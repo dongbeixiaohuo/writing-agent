@@ -90,7 +90,11 @@ function readResearch(content: string): Record<string, unknown> | null {
   const text = content.trim();
   const unwrapped = /^\x60{3}(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\x60{3}$/iu.exec(text)?.[1] ?? text;
   try {
-    return object(JSON.parse(unwrapped));
+    // Some providers append their tool argument's closing tag to an otherwise
+    // complete object. JSON.parse must still consume the entire ledger.
+    const body = unwrapped.trim();
+    const json = body.startsWith('{') ? body.replace(/<\/content>$/u, '') : body;
+    return object(JSON.parse(json));
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     // Legacy free-text research is a note, never admitted as evidence. A
@@ -169,7 +173,9 @@ export function prepareResearchEvidence(content: string, options: { requirePlan:
   }
   const ledger = { claims, notes, ...(editorialPlan ? { editorialPlan } : {}),
     ...(Array.isArray(submittedCounterclaims) ? { counterclaims } : {}) };
-  const adjustments = { omittedClaims, omittedCounterclaims, normalizedClaimIds, planStatus, damagedPayload: !submitted };
+  const damagedPayload = !submitted || !Array.isArray(submitted.claims) ||
+    (Object.hasOwn(submitted, 'sources') && !Array.isArray(submitted.sources));
+  const adjustments = { omittedClaims, omittedCounterclaims, normalizedClaimIds, planStatus, damagedPayload };
   // Older flat ledgers optionally record search attempts. Retain only valid metadata.
   const researchRequirement = expanded?.research_requirement;
   const researchAttempts = expanded?.research_attempts;

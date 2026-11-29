@@ -172,9 +172,24 @@ export const FactRiskSchema = z.enum(["red", "yellow", "green"]);
 export const FactSupportScopeSchema = z.enum(["full", "partial", "none"]);
 export const FactCheckReasonSchema = z.enum(["key_fact", "suspected_error"]);
 export const FactVerificationMethodSchema = z.enum(["external_source", "material_comparison", "model_review"]);
+const PriorFactBlockerSchema = z.object({
+  snapshotId: NonEmptyIdSchema,
+  claimId: NonEmptyIdSchema,
+  previousFinding: NonEmptyIdSchema,
+  reason: NonEmptyIdSchema,
+  status: z.enum(['unresolved', 'resolved_by_evidence']),
+  evidence: z.object({
+    quote: NonEmptyIdSchema,
+    sourceReference: NonEmptyIdSchema.optional(),
+    recordId: NonEmptyIdSchema.optional(),
+    ledgerId: NonEmptyIdSchema.optional(),
+  }).optional(),
+});
 export const FactClaimSchema = z.object({
   claimId: z.string().regex(/^C\d{3,}$/u),
   claimText: z.string().trim().min(1),
+  articleQuote: z.string().min(1).optional(),
+  priorBlocker: PriorFactBlockerSchema.optional(),
   claimType: FactClaimTypeSchema,
   location: z.string().trim().min(1),
   status: FactClaimStatusSchema,
@@ -874,6 +889,7 @@ export interface CreateFactCheckInputSnapshotInput extends FactCheckInputContent
 }
 
 export type FactClaim = z.infer<typeof FactClaimSchema>;
+export type PriorFactBlocker = z.infer<typeof PriorFactBlockerSchema>;
 export type FactCheckCoverage = z.infer<typeof FactCheckCoverageSchema>;
 export type FactCheckClaimsPayload = z.infer<
   typeof FactCheckClaimsPayloadSchema
@@ -1291,11 +1307,17 @@ export function evaluateFactCheck(
   for (const claim of parsedClaims.data) {
     reportLines.push(
       `## ${claim.claimId} · ${claim.status} · ${claim.supportScope}`,
-      `- 原文：${claim.claimText}`,
+      ...(claim.articleQuote ? [`- 原文：${claim.articleQuote}`, `- 待核断言：${claim.claimText}`] : [`- 待核断言：${claim.claimText}`]),
       `- 位置：${claim.location}`,
       `- 依据：${claim.evidenceSummary}`,
       `- 建议：${claim.recommendedAction}`,
       ...(claim.verificationMethod ? [`- 核查方式：${claim.verificationMethod}`] : []),
+      ...(claim.priorBlocker ? [
+        `- 此前阻断（${claim.priorBlocker.claimId} · ${claim.priorBlocker.snapshotId}）：${claim.priorBlocker.previousFinding}`,
+        `- 复核处理：${claim.priorBlocker.status === 'resolved_by_evidence' ? '新依据化解' : '仍未解决'}。${claim.priorBlocker.reason}`,
+        ...(claim.priorBlocker.evidence ? [`- 新依据：${claim.priorBlocker.evidence.quote}`,
+          `- 来源记录：${[claim.priorBlocker.evidence.sourceReference, claim.priorBlocker.evidence.ledgerId, claim.priorBlocker.evidence.recordId].filter(Boolean).join(' · ')}`] : []),
+      ] : []),
       "",
     );
   }

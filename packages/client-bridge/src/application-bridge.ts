@@ -2615,6 +2615,8 @@ export class ApplicationClientBridge implements ClientBridge {
                   (claim) => ({
                     claimId: claim.claimId,
                     claimText: claim.claimText,
+                    ...(claim.articleQuote ? { articleQuote: claim.articleQuote } : {}),
+                    ...(claim.priorBlocker ? { priorBlocker: claim.priorBlocker } : {}),
                     location: claim.location,
                     status: claim.status,
                     risk: claim.risk,

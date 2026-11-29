@@ -3684,7 +3684,7 @@ it("reconstructs a legacy run baseline from pre-start history, not the resumed c
   }
 });
 
-for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-json'] as const) {
+for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'redundant-closing-tag'] as const) {
   it(`continues from research without a repeated model submission (${scenario})`, async () => {
     const ledger = compactResearch();
     const originalClaims = ledger.claims.slice(0, 12).map((claim, index) => ({ ...claim, evidence_id: `E${String(index + 1).padStart(3, '0')}` }));
@@ -3694,7 +3694,7 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
     const submitted = scenario === 'fde-alias' ? JSON.stringify({ ...ledger, claims: originalClaims, editorialPlan: fdePlan })
       : scenario === 'mixed-invalid' ? { ...ledger, claims: [invalidClaim, ...originalClaims.slice(1)], editorialPlan: fdePlan }
         : scenario === 'all-unusable' ? { sources: ledger.sources, claims: [invalidClaim], notes: '', editorialPlan: { malformed: true } }
-          : '{"sources":[],"claims":[{"claim_text":"这条残缺断言不能入账"';
+          : JSON.stringify({ ...ledger, claims: originalClaims, editorialPlan: plan }) + '</content>';
     const provider = new CompactResearchProvider(submitted);
     const f = setup(provider, 'co_creation');
     try {
@@ -3704,7 +3704,7 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
       assert.ok(evidenceId, 'research must save its usable subset before stepping into outline');
       const saved = f.storage.getArtifactVersion(evidenceId)!;
       const payload = JSON.parse(saved.content);
-      const survivingIds = scenario === 'fde-alias' ? originalClaims.map(claim => claim.evidence_id)
+      const survivingIds = scenario === 'fde-alias' || scenario === 'redundant-closing-tag' ? originalClaims.map(claim => claim.evidence_id)
         : scenario === 'mixed-invalid' ? originalClaims.slice(1).map(claim => claim.evidence_id) : [];
       assert.deepEqual([...parseEvidenceLedger(saved.content).evidenceIds], survivingIds);
       if (survivingIds.length) {
@@ -3726,3 +3726,16 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
     } finally { f.close(); }
   });
 }
+
+it('keeps a truncated research submission out of both the ledger and the stage-complete marker', async () => {
+  const provider = new CompactResearchProvider('{"sources":[],"claims":[{"claim_text":"这条残缺断言不能入账"');
+  const f = setup(provider, 'co_creation');
+  try {
+    const result = await f.app.runDraft(f.input);
+    const events = f.storage.listRunEvents(result.runId);
+    assert.ok(events.some(e => e.type === 'tool.failed' && (e.payload.result as any)?.error?.code === 'RESEARCH_CONTENT_INVALID'));
+    assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, null);
+    assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${result.runId}:research`), []);
+    assert.ok(!provider.requests.some(r => collaborationState(r)?.actor === 'outline'));
+  } finally { f.close(); }
+});

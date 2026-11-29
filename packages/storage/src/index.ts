@@ -1579,6 +1579,25 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             recorded?.payload.assessmentId === assessment.id && recorded.actor.kind === 'agent' && recorded.actor.runId === assessmentRunId &&
             (!blockedRun || blockedRun.id === assessmentRunId) &&
             (input.mode !== 'resume' || assessmentRunId === requestedRun?.id || matchedPointer)) {
+          if (input.mode === 'recheck' && !matchedPointer && !sourceRunId && assessmentRun.status === 'completed') {
+            const independent = events.find(event => event.runId === assessmentRunId && event.type === 'run.started' &&
+              event.payload.purpose === 'writing-pack:fact-check' && !event.payload.factCheckHandoffKey);
+            const receipt = independent && events.some(event => {
+              const execution = event.payload.result as { ok?: boolean; toolName?: string; result?: { assessmentId?: string; snapshotId?: string } } | undefined;
+              return event.runId === assessmentRunId && event.type === 'tool.completed' && event.projectSeq > assessment.createdEventSeq &&
+                execution?.ok && execution.toolName === 'submit_fact_check' && execution.result?.assessmentId === assessment.id &&
+                execution.result.snapshotId === snapshot.snapshotId;
+            });
+            // A new click can revisit a fully settled independent check. Continue and an open
+            // handoff still adopt the existing result and recover its receipt when needed.
+            if (receipt && independent.operationId !== operationId) {
+              const prior = events.findLast(event => event.type === 'run.started' && event.operationId === operationId &&
+                event.payload.purpose === 'writing-pack:fact-check' && event.payload.sessionId === sessionId &&
+                event.runId && matchesCurrent(event.payload.factCheckBinding, event.runId));
+              const priorRun = prior?.runId ? runs.find(run => run.id === prior.runId) : undefined;
+              return priorRun ? { kind: 'target', run: priorRun, created: false } : { kind: 'unrelated' };
+            }
+          }
           if (metadata && assessmentRun.id !== sourceRunId && !matches.some(pointer => pointer.sourceRunId === sourceRunId && pointer.runId === assessmentRunId)) {
             this.insertEvent(projectId, this.nextProjectSeq(projectId), 'fact.handoff_linked', { kind: 'runtime', id: 'fact-check-handoff' },
               operationId, { ...metadata, sessionId, targetRunId: assessmentRunId, assessmentId: assessment.id,

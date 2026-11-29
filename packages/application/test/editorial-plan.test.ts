@@ -92,6 +92,14 @@ it('only allows one angle with the caller’s author-fixed permission', () => {
   assert.throws(() => parseEditorialPlan({ ...input, allowSingleAngle: true }, evidenceIds), /Unrecognized key/);
 });
 
+it('distinguishes malformed research containers from a deliberately empty ledger or legacy prose note', () => {
+  const prepare = (content: string) => prepareResearchEvidence(content, { requirePlan: false, confirmedDirection: true });
+  assert.equal(prepare('{"claims":{"E042":"待核事实"}}').damagedPayload, true);
+  assert.equal(prepare('{"sources":{},"claims":[]}').damagedPayload, true);
+  assert.equal(prepare('{"claims":[],"notes":"只有作者的个人感受。"}').damagedPayload, false);
+  assert.equal(prepare('只有作者的个人感受。').damagedPayload, false);
+});
+
 it('requires a single decision per ledger claim and valid references across candidates', () => {
   const missing = plan();
   missing.materialDecisions.pop();

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { it } from 'node:test';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
@@ -12,6 +13,11 @@ import { savePublicationCandidates, choosePublicationCandidate, publicationSelec
 import { withIntentFixture } from './intent-fixture.js';
 import { getApprovedAuthorPreferences } from '../src/author-preferences.js';
 import { authorConversationHistory } from '../src/author-conversation.js';
+import { pendingWorkflowHandoffs } from '../src/workflow-handoff.js';
+import { verifyAuthorFactRevision } from '../src/author-fact-revision.js';
+import { ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
+import { prepareResearchEvidence } from '../src/research-evidence.js';
+import { parseBodyDocument } from '../../writing-core/src/index.js';
 
 class AuthorProvider extends ModelProviderBase {
   requests: ModelRequest[] = [];
@@ -748,7 +754,204 @@ it('creates a model patch proposal without applying it and retains untouched par
     const content = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content;
     assert.match(content, /第一段保留。/u);
     assert.match(content, /第二段简洁。/u);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
   } finally { f.close(); }
+});
+
+function seedBlockedAuthorReport(storage: ReturnType<typeof setup>['storage']) {
+  const actor = { kind: 'user', id: 'tester' } as const;
+  const articleQuote = '工程师写，他亲眼看见诊断系统几分钟完成了自己跑了数周的验证工作。';
+  const sourceQuote = '我亲眼看见诊断系统几分钟完成了自己跑了数周的验证工作。';
+  const commit = (kind: 'body' | 'title' | 'evidence', content: string) => {
+    const project = storage.inspectProject('p')!;
+    const result = storage.commitArtifactVersion({ operationId: `blocked-${kind}`, projectId: project.id, expectedProjectRevision: project.revision,
+      kind, logicalKey: 'main', baseVersionId: kind === 'body' ? project.latestBodyVersionId : null, content,
+      reason: kind === 'title' ? 'author-publication-selection' : 'fixture', actor });
+    assert.ok(result.ok);
+    return result.result.versionId;
+  };
+  const bodyVersionId = commit('body', `# 安静\n\n${articleQuote}\n\n保留旁边的段落。`);
+  const titleVersionId = commit('title', '- 选择状态：已锁定\n- 最终标题：「安静」\n');
+  const evidenceVersionId = commit('evidence', JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: articleQuote,
+    claim_type: 'author_observation', source_title: '工程师日记', source_publisher: '工程师', source_quote: sourceQuote,
+    accessed_at: '2026-11-29', reliability: 'high', verification_status: 'source_verified',
+    use_boundary: '只可归为工程师的现场记录', source_url: 'https://example.org/engineer' }] }));
+  const snapshot = storage.createFactCheckSnapshot({ operationId: 'blocked-snapshot', projectId: 'p',
+    expectedProjectRevision: storage.inspectProject('p')!.revision, bodyVersionId, titleVersionId, evidenceVersionId, actor });
+  assert.ok(snapshot.ok, JSON.stringify(snapshot));
+  const assessment = storage.evaluateFactCheckSnapshot({ operationId: 'blocked-assessment', projectId: 'p', expectedProjectRevision: snapshot.projectRevision,
+    snapshotId: snapshot.result.snapshotId, actor, payload: { schemaVersion: 'fact-check-v2', snapshotId: snapshot.result.snapshotId,
+      bodyVersionId, titleVersionId, coverage: { body: true, title: true, distributionCopy: true }, noFactualClaimsReason: '', claims: [{
+        claimId: 'C007', claimText: articleQuote, claimType: 'other', location: 'body', status: 'CONTRADICTED', risk: 'red', supportScope: 'none',
+        recommendedAction: '建议修改归因和时长。', evidenceSummary: '需核对工程师的实际说法。', matchedEvidenceId: null, sourceReference: null,
+      }] } });
+  assert.ok(assessment.ok, JSON.stringify(assessment));
+  assert.equal(storage.getFactCheckStatus('p').status, 'blocked');
+  const blockId = storage.getBodyDocument(bodyVersionId)!.blocks.find(block => block.content === articleQuote)!.id;
+  return { articleQuote, sourceQuote, bodyVersionId, titleVersionId, evidenceVersionId, blockId, snapshotId: snapshot.result.snapshotId };
+}
+
+async function eventually(check: () => boolean) {
+  const deadline = Date.now() + 5000;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, 'expected writing command to complete');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+for (const instruction of ['ok，改吧', '按照你的建议改吧']) it(`proposes a source-bound repair before rechecking: ${instruction}`, async () => {
+  const provider = new AuthorProvider([]);
+  const f = setup(provider, ['fact_check', null]);
+  const bridge = createApplicationBridge({ service: f.service, workspaceId: 'fact-repair', initialProjectId: 'p',
+    model: { model: 'mock', parameters: {}, providerLabel: 'mock', credentialReference: 'test' } });
+  try {
+    const before = seedBlockedAuthorReport(f.storage);
+    f.storage.createSession({ projectId: 'p', sessionId: 'conversation', purpose: 'writing-pack:author-conversation' });
+    await bridge.selectSession('p', 'conversation');
+    provider.calls.push({ name: 'propose_author_revision', args: { edits: [{ blockId: before.blockId,
+      content: '工程师写，他亲眼看见诊断系统几个小时完成了自己跑了数周的验证工作。' }] } },
+    { name: 'propose_author_revision', args: { edits: [{ blockId: before.blockId, content: '最后只耗费了几个小时。' }] } },
+    { name: 'propose_author_revision', args: { edits: [{ blockId: before.blockId,
+      content: instruction.startsWith('ok') ? '据工程师回忆，诊断系统几分钟完成了他此前跑了数周的验证工作。' : null }] } });
+    const { runId } = await bridge.sendMessage(instruction);
+    await eventually(() => f.storage.getRun(runId)?.status !== 'running');
+    assert.equal(f.storage.getRun(runId)?.status, 'completed');
+    const request = provider.requests[0]!;
+    assert.deepEqual(request.tools?.map(tool => tool.name), ['propose_author_revision']);
+    const requestState = JSON.parse(request.messages.find(message => message.role === 'user')!.content);
+    assert.equal(requestState.factRevision.findings[0].articleQuote, before.articleQuote);
+    assert.equal(requestState.factRevision.findings[0].evidence[0].ledgerId, 'E042');
+    assert.equal(requestState.factRevision.findings[0].evidence[0].source_quote, before.sourceQuote);
+    const retryFeedback = provider.requests[1]!.messages.find(message => message.role === 'tool');
+    assert.match(retryFeedback!.content, /FACT_REVISION_SOURCE_MISMATCH.*几个小时.*E042.*几分钟/u);
+    const rewriteFeedback = provider.requests[2]!.messages.filter(message => message.role === 'tool').at(-1);
+    assert.match(rewriteFeedback!.content, /FACT_REVISION_SOURCE_MISMATCH.*几个小时.*E042.*几分钟/u);
+    const intent = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-intent:${runId}`)[0]!.content);
+    assert.equal(intent.intent, 'revise_fact_check');
+    assert.equal(intent.modelIntent, 'fact_check');
+    const receipt = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${runId}`)[0]!.content);
+    assert.equal(receipt.requestedAction, 'fact_check_after_revision');
+    assert.equal(receipt.proposalIds.length, 1);
+    assert.equal(f.storage.listRevisionProposals('p').length, 1);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, before.bodyVersionId);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+    const accepted = await bridge.acceptRevision(receipt.proposalIds[0]);
+    assert.notEqual(accepted.versionId, before.bodyVersionId);
+    const after = f.storage.getArtifactVersion(accepted.versionId)!.content;
+    assert.match(after, /保留旁边的段落/u);
+    assert.doesNotMatch(after, /几个小时/u);
+    assert.equal(after.includes('几分钟'), instruction.startsWith('ok'));
+    assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, before.titleVersionId);
+    assert.ok(f.storage.listEvents('p').some(event => event.type === 'fact.invalidated' &&
+      event.payload.snapshotId === before.snapshotId && event.payload.changedVersionId === accepted.versionId));
+    const checkStart = () => f.storage.listEvents('p').find(event => event.type === 'run.started' &&
+      event.operationId.startsWith('workflow-handoff:') && event.payload.purpose === 'writing-pack:fact-check');
+    await eventually(() => !!checkStart());
+    assert.match(JSON.stringify(checkStart()!.payload), new RegExp(accepted.versionId, 'u'));
+    await eventually(() => !['running', 'queued'].includes(f.storage.getRun(checkStart()!.runId!)!.status));
+    await bridge.refresh();
+    assert.equal(f.storage.listEvents('p').filter(event => event.type === 'run.started' && event.operationId === checkStart()!.operationId).length, 1);
+  } finally { bridge.dispose(); f.close(); }
+});
+
+it('allows equivalent duration units or removing a duration when revising a traceable quotation', () => {
+  const articleQuote = '工程师的日志记载，测试机器运行一小时。';
+  const body = parseBodyDocument('before', articleQuote);
+  const blockId = body.blocks[0]!.id;
+  const findings = [{ claimId: 'C021', articleQuote, claimText: articleQuote, recommendedAction: '确认试运行时长。',
+    evidenceSummary: '工程师日志记录的时长。', blockIds: [blockId], evidence: [{ ledgerId: 'E042', claim_text: articleQuote,
+      source_quote: '测试机器运行一小时。', use_boundary: '仅对应这次试运行。', url: '' }] }];
+  assert.deepEqual(verifyAuthorFactRevision(body, findings, [{ blockId, content: '据日志，测试机器运行六十分钟。' }], []), []);
+  assert.deepEqual(verifyAuthorFactRevision(body, findings, [{ blockId, content: '工程师在日志里记下了那次运行。' }], []), []);
+});
+
+for (const instruction of ['正文别动，只重新做一次事实核查', '不用改，只复核']) it(`keeps explicit same-manuscript recheck on the formal path: ${instruction}`, async () => {
+  const provider = new AuthorProvider([{ name: 'request_author_fact_check', args: {} }]);
+  const f = setup(provider, ['revise_fact_check', null]);
+  try {
+    const before = seedBlockedAuthorReport(f.storage);
+    const result = await f.service.startAuthorTurn(input(instruction)).result;
+    assert.ok(result.ok);
+    assert.deepEqual(provider.requests[0]!.tools?.map(tool => tool.name), ['request_author_fact_check']);
+    assert.equal(f.storage.listRevisionProposals('p').length, 0);
+    assert.equal(pendingWorkflowHandoffs(f.storage, 'p')[0]!.bodyVersionId, before.bodyVersionId);
+  } finally { f.close(); }
+});
+
+for (const instruction of ['照你的建议改吗？', '“改吧”', '先别改正文']) it(`does not turn a question, quotation or refusal into authorization: ${instruction}`, async () => {
+  const provider = new AuthorProvider([{ name: 'respond_author', args: { reply: '可以先比较几种改法。' } }]);
+  const f = setup(provider, ['revise_fact_check', null]);
+  try {
+    seedBlockedAuthorReport(f.storage);
+    const result = await f.service.startAuthorTurn(input(instruction)).result;
+    assert.ok(result.ok);
+    assert.notEqual(provider.requests[0]!.tools?.length, 1);
+    assert.equal(f.storage.listRevisionProposals('p').length, 0);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+  } finally { f.close(); }
+});
+
+it('routes a short compound command to revision before recheck', async () => {
+  const provider = new AuthorProvider([]);
+  const f = setup(provider, ['fact_check', null]);
+  try {
+    const before = seedBlockedAuthorReport(f.storage);
+    provider.calls.push({ name: 'propose_author_revision', args: { edits: [{ blockId: before.blockId, content: null }] } });
+    const result = await f.service.startAuthorTurn(input('改完再核')).result;
+    assert.ok(result.ok);
+    assert.deepEqual(provider.requests[0]!.tools?.map(tool => tool.name), ['propose_author_revision']);
+    const [proposal] = f.storage.listRevisionProposals('p');
+    assert.ok(proposal);
+    const rejected = f.service.rejectRevisionProposal({ projectId: 'p', operationId: 'keep-current', proposalId: proposal.id,
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision, reason: '用户选择保留原稿', actor: { kind: 'user', id: 'tester' } });
+    assert.ok(rejected.ok);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, before.bodyVersionId);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+  } finally { f.close(); }
+});
+
+it('shows the exact sentence and reason when no fact revision can safely be prepared', async () => {
+  const provider = new AuthorProvider([{ name: 'propose_author_revision', args: { edits: [], unresolved: [{ claimId: 'C007', reason: '缺少发布时的确认信息。' }] } }]);
+  const f = setup(provider, ['revise_fact_check', null]);
+  try {
+    const before = seedBlockedAuthorReport(f.storage);
+    const result = await f.service.startAuthorTurn(input('请先根据已保存的核查报告修订正文')).result;
+    assert.ok(result.ok);
+    assert.ok(result.content.includes(before.articleQuote));
+    assert.match(result.content, /缺少发布时的确认信息/u);
+    assert.equal(f.storage.listRevisionProposals('p').length, 0);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+  } finally { f.close(); }
+});
+
+const humanValueReplayPath = process.env.WRITING_AGENT_HUMAN_VALUE_REPLAY_DB;
+it('rejects the actual proposal from the human-value audit against the restored source quotation', { skip: !humanValueReplayPath }, () => {
+  const original = new DatabaseSync(humanValueReplayPath!, { readOnly: true });
+  try {
+    const project = original.prepare("SELECT id FROM projects WHERE name LIKE '%后AI%'").get()!;
+    const events = original.prepare('SELECT payload_json FROM events WHERE project_id=? AND project_seq=?');
+    const event = (sequence: number) => JSON.parse(String(events.get(String(project.id), sequence)?.payload_json));
+    const assessed = original.prepare('SELECT payload_json FROM fact_assessments WHERE id=?').get(event(698).assessmentId)!;
+    const report = JSON.parse(String(assessed.payload_json));
+    const body = original.prepare('SELECT document_json FROM body_documents WHERE artifact_version_id=?').get(report.bodyVersionId)!;
+    const document = JSON.parse(String(body.document_json));
+    const restored = prepareResearchEvidence(event(443).arguments.content, { requirePlan: true, confirmedDirection: true });
+    assert.equal(restored.damagedPayload, false);
+    const rows = ledgerEntries(restored.content);
+    const blocker = report.claims.find((claim: { claimId: string }) => claim.claimId === 'C002');
+    const exactQuote = event(644).result.result.claims.find((claim: { claimId: string }) => claim.claimId === blocker.claimId).articleQuote;
+    const matched = verifyLedgerCandidates(exactQuote, blocker.claimText, rows.map(row => row.ledgerId), rows);
+    const evidence = rows.filter(row => matched.some(match => match.ledgerId === row.ledgerId));
+    assert.ok(evidence.some(row => row.ledgerId === 'E005' && row.source_quote.includes('几分钟')));
+    const proposal = original.prepare('SELECT diff_json FROM revision_proposals WHERE id=?').get(event(720).proposalId)!;
+    const diff = JSON.parse(String(proposal.diff_json)) as { before: string; after: string; targetBlockId: string }[];
+    const originalBlock = diff.find(row => row.before.includes(exactQuote));
+    assert.ok(originalBlock);
+    const findings = [{ ...blocker, articleQuote: exactQuote, blockIds: [originalBlock.targetBlockId], evidence }];
+    assert.throws(() => verifyAuthorFactRevision(document, findings, diff.map(row => ({ blockId: row.targetBlockId, content: row.after })), []),
+      { code: 'FACT_REVISION_SOURCE_MISMATCH', message: /几个小时.*E005.*几分钟/u });
+    assert.deepEqual(verifyAuthorFactRevision(document, findings, [{ blockId: originalBlock.targetBlockId, content: null }], []), []);
+  } finally { original.close(); }
 });
 
 it('persists title alternatives, then binds an explicit user choice without changing body paragraphs', async () => {

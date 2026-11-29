@@ -305,6 +305,20 @@ export type FactGateViewStatus = 'not_checked' | 'checking' | 'passed' | 'blocke
 export interface FactClaimView {
     claimId: string;
     claimText: string;
+    articleQuote?: string;
+    priorBlocker?: {
+        snapshotId: string;
+        claimId: string;
+        previousFinding: string;
+        reason: string;
+        status: 'unresolved' | 'resolved_by_evidence';
+        evidence?: {
+            quote: string;
+            sourceReference?: string | undefined;
+            recordId?: string | undefined;
+            ledgerId?: string | undefined;
+        } | undefined;
+    };
     location: string;
     status: 'SUPPORTED' | 'UNSUPPORTED' | 'CONTRADICTED' | 'BROKEN_LINK' | 'NEEDS_USER_SOURCE';
     risk: 'red' | 'yellow' | 'green';

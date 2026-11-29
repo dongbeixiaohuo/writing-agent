@@ -108,7 +108,9 @@ const units = {
   '个人': 'people', '人': 'people', '名': 'people', '位': 'people',
   '个月': 'months', 'months': 'months', 'month': 'months',
   '年': 'years', 'years': 'years', 'year': 'years', '天': 'days', 'days': 'days', 'day': 'days',
-  '小时': 'hours', '小时内': 'hours', 'hours': 'hours', 'hour': 'hours',
+  '周': 'weeks', '星期': 'weeks', '个星期': 'weeks', 'weeks': 'weeks', 'week': 'weeks',
+  '分钟': 'minutes', 'minutes': 'minutes', 'minute': 'minutes',
+  '小时': 'hours', '个小时': 'hours', '小时内': 'hours', 'hours': 'hours', 'hour': 'hours',
   '公斤': 'kg', '千克': 'kg', 'kg': 'kg', '克': 'g', 'g': 'g',
   '米': 'm', 'km': 'km', '公里': 'km', '厘米': 'cm', 'cm': 'cm',
   '个': 'count', '组': 'groups', '份': 'documents', '条': 'items', '项': 'items', '次': 'times', '倍': 'ratio',
@@ -147,6 +149,11 @@ function quantities(text: string): Signal[] {
     add(`USD:${numericValue(m[1]!) * scale}`, m);
   }
   for (const m of source.matchAll(quantifier)) add(`${units[m[2] as keyof typeof units]}:${numericValue(m[1]!)}`, m);
+  // Keep an approximate duration distinct from a specific measurement.
+  for (const m of source.matchAll(/(?:数|几)(?:个)?(分钟|小时|星期|周|天|月|年)/gu)) {
+    const unit = m[1] === '月' ? 'months' : units[m[1] as keyof typeof units];
+    add(`approx:${unit}`, m);
+  }
   return signals;
 }
 
@@ -161,15 +168,23 @@ function contextWords(text: string): Set<string> {
   return new Set(Array.from(segmenter.segment(normalized(text)), s => s.segment)
     .filter(word => /\p{Script=Han}{2}|[a-z]{4}/u.test(word) && !generic.has(word)));
 }
-function sharesContext(left: string, right: string): boolean {
+export function sharesFactContext(left: string, right: string): boolean {
   const terms = contextWords(right);
   return [...contextWords(left)].some(word => terms.has(word));
 }
 
+export function listFactDurations(text: string) {
+  return quantities(text).filter(({ key }) => /^(?:approx:|(?:minutes|hours|days|weeks|months|years):)/u.test(key))
+    .sort((left, right) => left.start - right.start);
+}
+
 function equivalent(left: Signal, right: Signal): boolean {
   if (left.key !== right.key || left.year && right.year && left.year !== right.year) return false;
-  return !/^(percent|count|years|months|days|times|items|documents|groups):/u.test(left.key) ||
-    sharesContext(left.context, right.context);
+  if (left.key.startsWith('approx:')) {
+    return sharesFactContext(left.context.replace(normalized(left.text), ''), right.context.replace(normalized(right.text), ''));
+  }
+  return !/^(percent|count|years|months|weeks|days|minutes|times|items|documents|groups):/u.test(left.key) ||
+    sharesFactContext(left.context, right.context);
 }
 
 function phrasePattern(text: string): RegExp {
@@ -237,7 +252,7 @@ export function verifyLedgerCandidates(articleQuote: string, claimText: string, 
         const draft = findPhrase(articleQuote, pattern)!;
         const draftContext = draft.context.replace(new RegExp(pattern.source, 'giu'), '');
         anchor = sources.map(source => findPhrase(source, pattern))
-          .find(hit => hit && sharesContext(draftContext, hit.context.replace(new RegExp(pattern.source, 'giu'), '')))?.text;
+          .find(hit => hit && sharesFactContext(draftContext, hit.context.replace(new RegExp(pattern.source, 'giu'), '')))?.text;
         if (anchor) break;
       }
     }
