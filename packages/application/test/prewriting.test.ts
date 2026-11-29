@@ -9,12 +9,35 @@ import { createWritingWorkflowTools, stageArtifact, stageMarker, isReadingFirstR
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { stageArtifactContext } from '../src/agent-context.js';
+import { assertSourceArticleOutline } from '../src/source-article-writing.js';
 
 const ledger = { claims: [{ evidence_id: 'E001', claim_type: 'other', claim_text: '报道提出家庭住所安排。',
   source_title: '公开报道', source_publisher: '报刊', source_quote: '希望安排家人居住在附近。', accessed_at: '本次运行',
   reliability: 'medium', use_boundary: '只说明住所设想，不证明事业布局。', verification_status: 'user_provided' }],
   notes: '研究备注：动机未明。', editorialPlan: editorialPlanFixture(['E001']) };
 const outline = '# 家庭安排\n\n## 居住安排\n讨论报道中的住所设想。';
+
+it('keeps an independent opening that cites the original as an example and rejects the old source-led opening', () => {
+  const source = { url: 'https://mp.weixin.qq.com/s/example', title: '当智力离开肉身' };
+  const direction = '过去换报酬的努力还值钱吗？';
+  const base = { decision: 'ready', promise: direction, readerPayoff: '比较两类工时。', reason: '沿已确认方向写。', queries: [], questions: [] } as const;
+  const plan = (openingSituation: string, moments: NonNullable<PrewritingAssessment['readingRoute']>['moments'] = []) =>
+    parsePrewriting({ ...base, readingRoute: { question: direction, moments }, narrativePlan: {
+      questionToAnswer: direction, openingSituation, ending: { focus: '收回到努力值钱的条件。' },
+    } }, JSON.stringify(ledger), '', true);
+  const original = plan('从作者写到的几位朋友切入：他们看着最新模型几分钟跑完自己熬了数周的活。', [
+    { sourceUrl: source.url, quote: '苦练多年，好像忽然没用了。', interest: '回应对努力的疑惑。' },
+  ]);
+  assert.throws(() => assertSourceArticleOutline(original, 'inspiration', [source], true), /改为从作者选题/u);
+  assert.doesNotThrow(() => assertSourceArticleOutline(original, 'response', [source], true));
+  const independent = plan('先写工程师被压价的场面，用《当智力离开肉身》里原文作者提到的一例说明；接着比较两类工时。');
+  assert.doesNotThrow(() => assertSourceArticleOutline(independent, 'inspiration', [source], true));
+  assert.throws(() => assertSourceArticleOutline(independent, 'response', [source], true), /原文的准确书签/u);
+  const { readingRoute, ...withoutRoute } = independent;
+  assert.throws(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], true), /原文书签列表/u);
+  assert.doesNotThrow(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], false));
+  validateReadingRoute(independent, [{ url: source.url, text: '这是没有用在独立文章里的原文。' }], true);
+});
 
 it('selects source bookmarks without requiring an essay, chapter obligations or a conclusion', () => {
   const selection = { decision: 'ready', promise: '看具体安排。', readerPayoff: '理解人的选择。', reason: '有可展开的行动。', queries: [], questions: [],

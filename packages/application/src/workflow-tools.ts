@@ -39,6 +39,7 @@ import { validateFixedFactSubmission } from './fixed-fact-check.js';
 import { ledgerEntries, matchesLedgerEntry, type LedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
+import { assertSourceArticleOutline, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedWritingDirection } from './conversation-intake.js';
 import { researchReadings } from './research-readings.js';
 import { usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
@@ -1971,11 +1972,16 @@ export function createWritingWorkflowTools(options: {
         }
       }
       if (args.prewriting !== undefined && args.stage !== 'outline') throw new ToolExecutionFault('PREWRITING_UNEXPECTED', 'Only the outline editor submits prewriting.');
+      const outlineBriefId = args.stage === 'outline' ? storage.inspectProject(projectId)?.currentBriefVersionId : undefined;
+      const outlineBrief = outlineBriefId ? storage.getWritingBriefVersion(outlineBriefId) : null;
+      const sourceArticleUse = outlineBrief?.brief.sourceArticleUse;
+      const sourceArticleMaterials = sourceArticleUse ? wechatArticleMaterials(storage.listMaterials(projectId)
+        .filter(material => outlineBrief!.brief.materialIds.includes(material.id))) : [];
+      const sourceArticles = sourceArticleReferences(sourceArticleMaterials);
       let prewriting: PrewritingAssessment | undefined;
       if (args.stage === 'outline' && prewritingRequired(context.runId)) {
         const research = stageArtifact(storage, projectId, context.runId, 'research')!;
-        const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
-        const briefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
+        const briefVersion = outlineBrief;
         const readingSelection = readerValueRequired(context.runId);
         const confirmedDirection = readingSelection ? confirmedWritingDirection(storage, projectId, briefVersion) : undefined;
         const materials = storage.listMaterials(projectId).filter(material => !confirmedDirection || briefVersion!.brief.materialIds.includes(material.id));
@@ -1984,11 +1990,14 @@ export function createWritingWorkflowTools(options: {
         const focus = confirmedDirection ? confirmedWritingFocus(confirmedDirection, authorWords) : undefined;
         const practicalGuide = Boolean(confirmedDirection) && isPracticalGuide(briefVersion?.brief);
         const sources = withResearchSupplement(storage, context.runId, research,
-          researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide));
+          researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide,
+            sourceArticleUse === 'response' ? sourceArticleMaterials : []));
         try {
           prewriting = parsePrewriting(args.prewriting, research.content, content, readingSelection,
-            confirmedDirection ? { direction: confirmedDirection, sources, authorWords, practicalGuide, ...(focus ? { focus } : {}) } : undefined);
-          if (!confirmedDirection) validateReadingRoute(prewriting, sources);
+            confirmedDirection ? { direction: confirmedDirection, sources, authorWords, practicalGuide, ...(focus ? { focus } : {}),
+              ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
+          if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
+          if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }
         if (confirmedDirection && usesPublicSources(briefVersion?.brief)) {
@@ -2004,6 +2013,7 @@ export function createWritingWorkflowTools(options: {
             message: '提纲 Agent 发现文章的关键问题还没有讲清，正在安排补查或与你确认切口。' };
         }
       }
+      if (args.stage === 'outline' && sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
       if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
         throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');
       }

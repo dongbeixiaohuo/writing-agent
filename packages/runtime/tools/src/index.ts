@@ -15,6 +15,7 @@ export {
 } from "./network-policy.js";
 export {
   extractUntrustedWebText,
+  isWechatUrl,
   type UntrustedWebText,
 } from "./untrusted-content.js";
 export {

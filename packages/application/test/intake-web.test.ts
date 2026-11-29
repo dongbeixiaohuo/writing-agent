@@ -8,9 +8,32 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
 import { intentFixtureEvents } from './intent-fixture.js';
 import { SecureWebFetchError } from '../../runtime/tools/src/index.js';
+import { fitsSourceArticleUse, resolveSourceArticleUse } from '../src/source-article-use.js';
 
 const url = 'https://93.184.216.34/article';
 const article = '公众号测试正文。这里只是第三方观察，不是作者亲历。';
+
+it('binds response writing to an author request or the selected direction, including later corrections', () => {
+  const url = 'https://mp.weixin.qq.com/s/Cx4glqRTxpIbUv6MiAA-9w';
+  const topic = '如果智力真的脱离了肉身，那“努力”这件事的意义是不是也跟着变了？';
+  const response = '回应原文｜作者说努力越来越便宜，我为什么只同意一半？';
+  const direct = '针对这篇微信文章写一篇读后感，回应作者对努力回报的判断。';
+  const resolve = (currentMessage: string, selectedDirection?: string, responseRequestQuote?: string,
+    authorMessages: string[] = [url, '智力终于脱离肉身了', currentMessage]) =>
+    resolveSourceArticleUse({ authorMessages, currentMessage, selectedDirection, responseRequestQuote });
+  assert.equal(resolve('5', topic, response), 'inspiration', 'unselected response option cannot authorize the form');
+  assert.equal(resolve('5', topic, topic), 'inspiration', 'even the exact selected topic is not an instruction to respond');
+  assert.equal(resolve('5', response), 'response');
+  assert.equal(resolve('5', '直接回应原文的判断：努力真的都贬值了吗？'), 'response');
+  assert.equal(resolve(direct), 'response');
+  const freeform = '我想同文中有关收入的说法商榷一番，谈谈我的理由。';
+  assert.equal(resolve('按刚才的思路', undefined, freeform, [url, freeform, '按刚才的思路']), 'response');
+  assert.equal(resolve('不要写读后感，围绕努力的回报独立写。', undefined, '写读后感', [url, direct]), 'inspiration');
+  assert.equal(resolve('能写读后感吗？', undefined, '能写读后感吗？'), 'inspiration');
+  assert.equal(fitsSourceArticleUse('以这篇微信文章为对话对象', 'inspiration'), false);
+  assert.equal(fitsSourceArticleUse('写一篇读后感', 'inspiration'), false);
+  assert.equal(fitsSourceArticleUse('引用文中的例子时写明出处', 'inspiration'), true);
+});
 
 it('a turn with more than three URLs completes with an explicit unread-range disclosure, not an impossible proposal gate', async () => {
   const urls = [1, 2, 3, 4].map(n => `${url}/${n}`);

@@ -89,6 +89,7 @@ export const WritingBriefSchema = z
     schemaVersion: z.literal(1),
     topic: z.string().trim().min(1),
     genre: WritingGenreSchema,
+    sourceArticleUse: z.enum(["inspiration", "response"]).optional(),
     audience: z.string().trim().min(1),
     lengthTarget: z
       .object({

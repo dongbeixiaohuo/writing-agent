@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import {
   NetworkAccessPolicy,
+  isWechatUrl,
   SecureWebFetcher,
   ToolExecutionFault,
   type SecureWebFetchResult,
@@ -38,6 +39,10 @@ const permissions = [
 
 export function authorizedAuthorWebUrls(userMessage: string): string[] {
   if (/(?:不要|暂不|不允许|禁止).{0,6}(?:联网|读取|访问|打开)/u.test(userMessage)) return [];
+  return suppliedAuthorWebUrls(userMessage);
+}
+
+export function suppliedAuthorWebUrls(userMessage: string): string[] {
   return [...new Set(userMessage.match(/https?:\/\/[^\s<>"'，。！？；）)\]》」]+/gu) ?? [])];
 }
 
@@ -196,12 +201,14 @@ export function createAuthorWebTool(
       assertNotAborted(context);
       if (existing === null) {
         if (fetched === null) throw new ToolExecutionFault("AUTHOR_WEB_FETCH_FAILED", "The webpage was not fetched");
+        const pageTitle = isWechatUrl(fetched.finalUrl)
+          ? fetched.content.title : fetched.content.text.split(/\r?\n/u)[0]?.replace(/^#+\s*/u, '');
         value(options.storage.importMaterial({
           operationId: `${context.operationId}:import`,
           projectId: options.projectId,
           expectedProjectRevision: project.revision,
           materialId,
-          displayName: fetched.content.text.split(/\r?\n/u)[0]?.replace(/^#+\s*/u, '').trim().slice(0, 180) || `Web source: ${new URL(fetched.finalUrl).hostname}`,
+          displayName: pageTitle?.trim().slice(0, 180) || `Web source: ${new URL(fetched.finalUrl).hostname}`,
           sourceKind: "web_snapshot",
           sourceReference: fetched.finalUrl,
           role: "source_verified",

@@ -132,9 +132,9 @@ function hasSourceMoment(moment: z.infer<typeof ReadingRouteSchema>['moments'][n
 }
 
 /** Source bookmarks, not a prewritten article or a list of conclusions to prove. */
-export function validateReadingRoute(plan: PrewritingAssessment, sources: readonly SourceReading[]) {
+export function validateReadingRoute(plan: PrewritingAssessment, sources: readonly SourceReading[], allowEmpty = false) {
   if (!plan.readingRoute) return;
-  if (plan.decision === 'ready' && sources.length && !plan.readingRoute.moments.length) throw new Error('readingRoute: select an actual moment before drafting');
+  if (!allowEmpty && plan.decision === 'ready' && sources.length && !plan.readingRoute.moments.length) throw new Error('readingRoute: select an actual moment before drafting');
   for (const moment of plan.readingRoute.moments) {
     // A bookmark may omit a source's line wrapping or paragraph space. This
     // locates a passage; it is not a byte-for-byte quotation publishing gate.
@@ -234,14 +234,16 @@ type ConfirmedSelection = {
   focus?: ConfirmedWritingFocus;
   authorWords?: readonly string[];
   practicalGuide?: boolean;
+  responseSourceUrls?: readonly string[];
 };
 
 /** The confirmed question owns the handoff even when reopening a saved outline. */
-export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide }: ConfirmedSelection): PrewritingAssessment {
+export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide, responseSourceUrls }: ConfirmedSelection): PrewritingAssessment {
   const originalMoments = result.readingRoute?.moments ?? [];
   const acceptsAuthorQuestion = result.readingRoute?.question === direction;
   const moments = originalMoments.filter(moment => {
     if (!hasSourceMoment(moment, sources)) return false;
+    if (acceptsAuthorQuestion && responseSourceUrls?.includes(moment.sourceUrl)) return true;
     if (!focus?.workplacePay) return acceptsAuthorQuestion;
     if (isWorkplacePayMoment(moment.quote)) return true;
     const kind = sources.find(source => source.url === moment.sourceUrl)?.supplementEvidence?.kind;

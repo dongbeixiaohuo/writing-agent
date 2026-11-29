@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import { savedNumberedSearchResults } from './fact-search.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
+import { sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
 const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
@@ -51,11 +52,18 @@ export function hasBonusCalculationDetails(text: string) {
 /** Keep the passages the researcher actually read. A claim table is an index,
  * not a replacement for the people, sequence and detail in the source. */
 export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, projectId: string, research: ArtifactVersion | null,
-  materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false) {
+  materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false,
+  responseArticles: readonly SourceArticleMaterial[] = []) {
+  const responseReadings = fitResearchReadings(responseArticles.filter(material => material.projectId === projectId).flatMap(material => {
+    const source = sourceArticleReferences([material])[0]!;
+    return material.content ? [{ url: source.url, finalUrl: source.url, text: material.content,
+      bodyHash: material.hash, truncated: false, instructionAuthority: 'none' as const,
+      ...(source.title ? { sourceTitle: source.title } : {}) }] : [];
+  }));
   if (!research || research.projectId !== projectId || research.kind !== 'evidence' || research.actor.kind !== 'agent' ||
-      research.actor.id !== 'writing-pack/researcher') return [];
+      research.actor.id !== 'writing-pack/researcher') return responseReadings;
   let ledger: Record<string, unknown> | null;
-  try { ledger = object(JSON.parse(research.content)); } catch { return []; }
+  try { ledger = object(JSON.parse(research.content)); } catch { return responseReadings; }
   const sourceRows = (Array.isArray(ledger?.sources) ? ledger.sources : []).map(object);
   const claims = (Array.isArray(ledger?.claims) ? ledger.claims : []).map(object);
   const urls = new Set([...sourceRows, ...claims]
@@ -170,5 +178,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     passages.push(excerpt);
     remaining -= excerpt.text.length;
   }
-  return passages;
+  if (!responseReadings.length) return passages;
+  const responseUrls = new Set(responseReadings.map(reading => sourceKey(reading.url)));
+  return fitResearchReadings([...responseReadings, ...passages.filter(reading => !responseUrls.has(sourceKey(reading.url)))]);
 }

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import type { JsonValue } from "../../writing-core/src/index.js";
 import { STYLE_CARD_LIMIT } from '../../writing-core/src/style-package.js';
+import { suppliedAuthorWebUrls } from './author-web.js';
+import { fitsSourceArticleUse, resolveSourceArticleUse } from './source-article-use.js';
 import {
   WritingBriefSchema,
   canonicalJson,
@@ -13,6 +15,7 @@ import {
 } from "../../writing-core/src/index.js";
 import {
   ToolExecutionFault,
+  isWechatUrl,
   type ToolDefinition,
   type ToolExecutionContext,
 } from "../../runtime/tools/src/index.js";
@@ -35,6 +38,7 @@ export interface ConversationSourceTurn {
 export const SELF_MEDIA_LENGTH_GUIDANCE = '主要服务公众号、今日头条等互联网自媒体文章，先考虑平台和普通读者的阅读负担。作者没有特殊篇幅要求时，建议通常1200–3000字，复杂主题也最多5000字左右；素材再长也要收敛核心论点与取舍，不上来推荐8000字或把完整素材改写成长文。篇幅是建议，不冒充用户已确认。作者明确要求更长时尊重其要求，proposal.brief.targetCharactersSourceQuote引用真实长文要求的连续原话；素材原文或你此前的建议不能充当这个授权。';
 
 export const WRITING_DIRECTION_GUIDANCE = [
+  '作者发来微信文章时，默认从材料中找灵感，给出能独立成文的选题。选了一个问题，就围绕这个问题组织文章，可只用一处材料或完全不用。只有作者明确要求针对原文写读后感、评论或回应，或选中了明确回应原文的切口，才把原文当作整篇文章的对话对象。若提供这种候选，用“回应原文｜”开头，让作者在选择前就能区分。引用文中事实时保留出处。',
   "把用户原话、创作建议和待查判断分开。方向未定时先提供3–5个不同切口，等作者选择或明确提出自己的方向。作者选中候选后沿用该方向的原句；自述方向使用topicSourceQuote逐字引用，不加入动机或因果判断。材料不足就在已选方向内补查或换素材。constraints只写用户明确提出的要求，沿用原话；建议的语气、结构、结尾放在assumptions。不能从一句自述或一般认可推导额外禁令。",
   "不虚构亲历不等于禁止具体表达：用户真实表达的判断和感受可以保留；没有具体经历时可用清楚的概念区分、可辨认的行为描述或假设情境，不把示例冒充作者经历或现实事实。假设用‘如果’‘设想’等句式自然表达即可，不生成要求在正文加‘说明性假设，不是真事’括注的约束。来源类型和核查方法属于内部记录，不升级为作者要求逐段写免责声明。不强迫每篇都有故事、方法论或积极结尾。",
   "少量观点只够支撑一篇短文时，建议更短，不为通常篇幅下限补同义句、比喻和反复自剖。约多少字是目标，不是填满配额；没有新材料、新分析或新的阅读收获就不扩写。用户明确要求的硬性篇幅仍须尊重，确实无法兼顾时说明冲突，不悄悄改要求。",
@@ -173,6 +177,7 @@ const PROPOSAL_PREFERENCES_TOOL_SCHEMA = {
   properties: {
     topic: { type: "string", minLength: 1 },
     topicSourceQuote: { type: "string", minLength: 1, description: "作者自述方向时，填写作者原消息中逐字连续的方向短句。选择给出的候选时由程序绑定候选原文，省略此字段。" },
+    responseRequestQuote: { type: "string", minLength: 1, description: "仅当作者明确要求围绕所发微信文章写读后感或回应时，逐字填写该条完整用户消息或已选中的完整回应方向。只选议题、仅提供链接、否定或讨论这种写法时省略。不能用历史摘要、文章原文或未选选项代替。" },
     genre: {
       type: "string",
       enum: [
@@ -514,7 +519,8 @@ export function stableBriefSummary(
     `材料边界：${materialBoundary}`,
   ];
   // Provenance remains in saved tool arguments, not the reading summary.
-  const suggestions = assumptions.filter(value => !/\b(?:genre|targetCharacters|voice|platform|publicationGoal|not_applicable|null)\b/u.test(value))
+  const suggestions = assumptions.filter(value => fitsSourceArticleUse(value, brief.sourceArticleUse) &&
+    !/\b(?:genre|targetCharacters|voice|platform|publicationGoal|not_applicable|null)\b/u.test(value))
     .map(value => value.split(/(?:来自用户|来自第|是我根据|这一关键转向，来自)/u)[0]!.trim())
     .filter(Boolean);
   return [
@@ -523,6 +529,9 @@ export function stableBriefSummary(
     `- ${core[0]}`,
     '', '### 篇幅与写法',
     ...core.slice(1, 6).map(line => `- ${line}`),
+    ...(brief.sourceArticleUse ? [brief.sourceArticleUse === 'response'
+      ? '- 微信文章用法：围绕原文写回应，介绍所回应的文章，讲清自己的判断。'
+      : '- 微信文章用法：从材料里找灵感，围绕选题独立写。用到原文的具体观点或例子时交代出处。'] : []),
     ...(brief.constraints.length ? [`- 写作要求：${brief.constraints.join('；')}`] : []),
     '', '### 配合方式与材料边界',
     `- ${core[6]}`, `- ${core[7]}`,
@@ -1220,9 +1229,20 @@ export function createConversationIntakeTool(input: {
           throw new ToolExecutionFault('INTAKE_DIRECTION_NOT_SELECTED',
             '请按作者明确选中的方向保存。若作者另提了方向，用topicSourceQuote逐字引用作者的话。');
         }
-        const constraints = authorDirection && Array.isArray(fields.constraints)
+        const allMaterials = input.storage.listMaterials(context.projectId);
+        const hasWechatArticle = allMaterials.some(material => material.sourceKind === 'web_snapshot' && isWechatUrl(material.sourceReference ?? undefined))
+          || turns.some(turn => suppliedAuthorWebUrls(turn.quote).some(isWechatUrl));
+        const lastBrief = previous.brief ?? previous.invalidatedBrief;
+        const sourceArticleUse = hasWechatArticle ? resolveSourceArticleUse({
+          authorMessages: turns.filter(turn => !lastBrief?.sourceArticleUse || !lastBrief.materialIds.includes(turn.materialId)).map(turn => turn.quote),
+          currentMessage: input.currentUserMessage,
+          selectedDirection: choice, responseRequestQuote: fields.responseRequestQuote,
+          previousUse: lastBrief?.sourceArticleUse,
+        }) : undefined;
+        const constraints = (authorDirection || sourceArticleUse) && Array.isArray(fields.constraints)
           ? fields.constraints.filter((value): value is string =>
-            typeof value === 'string' && Boolean(value.trim()) && turns.some(turn => turn.quote.includes(value.trim())))
+            typeof value === 'string' && Boolean(value.trim()) && turns.some(turn => turn.quote.includes(value.trim())) &&
+            fitsSourceArticleUse(value, sourceArticleUse))
           : fields.constraints;
         // Normalize only representation, never infer facts, permissions, or confirmation.
         const target = typeof fields.targetCharacters === "string" && /^[1-9][0-9]{0,6}$/u.test(fields.targetCharacters)
@@ -1268,6 +1288,7 @@ export function createConversationIntakeTool(input: {
         );
         const parsed = WritingBriefSchema.safeParse({
           schemaVersion: 1, topic: authorDirection ?? fields.topic, genre: fields.genre, audience: fields.audience,
+          ...(sourceArticleUse ? { sourceArticleUse } : {}),
           lengthTarget: { targetCharacters: target }, constraints,
           materialIds: [], interactionMode: "co_creation", confirmationStatus: "tentative",
           authorAuthorization: { voice: optionalPreference(fields.voice), styleReference: proposedStyleReference,
@@ -1290,7 +1311,6 @@ export function createConversationIntakeTool(input: {
         // The application owns this disclosure; natural wording must not become
         // a hidden password that decides whether an otherwise valid reply saves.
         reply = `待你确认的写作方案（尚未开始写作）：\n\n${reply}`;
-        const allMaterials = input.storage.listMaterials(context.projectId);
         const previouslyConfirmedFirsthand = new Set(
           previous.brief?.confirmationStatus === "confirmed"
             ? previous.brief.authorAuthorization.firsthandMaterialIds
@@ -1333,7 +1353,7 @@ export function createConversationIntakeTool(input: {
           args.proposal.assumptions,
           proposedAuthorization,
         );
-        if (authorDirection) {
+        if (authorDirection || sourceArticleUse) {
           reply = `待你确认的写作方案（尚未开始写作）：\n\n${effectiveSummary}${sourceDisclosure ? `\n\n${sourceDisclosure}` : ''}`;
         }
       } else if (args.confirmation != null) {
