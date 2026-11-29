@@ -188,6 +188,14 @@ export const FactClaimSchema = z.object({
   checkReason: FactCheckReasonSchema.optional(),
   verificationMethod: FactVerificationMethodSchema.optional(),
   verificationRecordIds: z.array(z.string().trim().min(1)).max(12).optional(),
+  ledgerComparison: z.object({
+    verificationMethod: z.literal('material_comparison'), evidenceIds: z.array(NonEmptyIdSchema),
+    status: FactClaimStatusSchema, summary: NonEmptyIdSchema, uncoveredPoint: NonEmptyIdSchema.optional(),
+  }).optional(),
+  externalGap: z.object({
+    articleQuote: NonEmptyIdSchema, point: NonEmptyIdSchema, status: FactClaimStatusSchema,
+    summary: NonEmptyIdSchema, verificationRecordIds: z.array(NonEmptyIdSchema),
+  }).optional(),
 });
 export const FactCheckCoverageSchema = z.object({
   body: z.literal(true),

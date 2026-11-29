@@ -41,14 +41,14 @@ export class CollaborationProvider extends ModelProviderBase {
       const facts = JSON.parse(user);
       if (facts.factPhase === 'extract' && facts.body.includes(contradictedArticleQuote)) {
         yield { type: 'text_delta', delta: JSON.stringify({ claims: [{ articleQuote: contradictedArticleQuote,
-          claimText: '公告写的是增长99%', location: 'body', suggestedQuery: '发布公告 增长99% 增长9% 录入错误' }],
+          claimText: '公告写的是增长99%', matchedEvidenceIds: ['E042'], location: 'body', suggestedQuery: '发布公告 增长99% 增长9% 录入错误' }],
           noFactualClaimsReason: '' }) };
         yield { type: 'completed', finishReason: 'stop' }; return;
       }
       if (facts.factPhase === 'verify' && facts.claims.length) {
         const claim = facts.claims[0];
-        const evidence = claim.evidence.find((item: { ledgerId?: string; text: string }) =>
-          item.ledgerId === 'E042' && item.text.includes('增长9%'));
+        const evidence = claim.evidence.find((item: { ledgerId?: string; source_quote: string }) =>
+          item.ledgerId === 'E042' && item.source_quote.includes('增长9%'));
         assert.ok(evidence);
         yield { type: 'text_delta', delta: JSON.stringify({ judgments: [{ claimId: claim.claimId, status: 'CONTRADICTED',
           important: true, summary: '发布公告澄清增长率为9%。', action: '按公告改成9%。', evidenceIds: [evidence.id] }] }) };

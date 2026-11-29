@@ -37,7 +37,7 @@ export type { RunBudget, RunUsage } from "../../session/src/index.js";
 const REQUEST_ASSEMBLY_VERSION = "agent-request-v1";
 export const RUN_PLAN_VERSION = "bounded-writing-loop-v2";
 const MAX_INTERACTIVE_RETRY_WAIT_MS = 30_000;
-const MAX_FIXED_FACT_MODEL_REQUESTS = 4;
+export const MAX_FIXED_FACT_MODEL_REQUESTS = 4;
 
 export interface FinalOutputCommitInput {
   readonly projectId: string;

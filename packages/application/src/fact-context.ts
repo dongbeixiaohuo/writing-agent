@@ -4,6 +4,7 @@ import type { RuntimeEvent, SessionStore } from '../../runtime/session/src/index
 import { ToolExecutionFault, type ToolDefinition } from '../../runtime/tools/src/index.js';
 import { inlineMaterialContext } from './material-context.js';
 import { defaultFactTitleContent } from './publication-choice.js';
+import { ledgerEntries, verifyLedgerCandidates } from './fact-ledger-comparison.js';
 
 /** Lossless request projection only: the persisted ledger and fact gate are unchanged.
  * No claim selection by lexical matching, no quote clipping, no inferred verification. */
@@ -67,6 +68,7 @@ type FactArtifact = { id: string; kind: string; content: string };
 export type FactBinding = { body: FactArtifact; evidence: FactArtifact; titleVersionId: string | null; finalTitle?: string | undefined; distributionCopy?: string | undefined;
   generatedTitleContent?: string | undefined };
 type PreparedClaim = { claimId: string; claimText: string; articleQuote: string; location: 'body' | 'title' | 'distributionCopy'; matchedEvidenceIds: string[];
+  ledgerMatches?: { ledgerId: string; anchor: string }[];
   suggestedQuery?: string; checkReason?: 'key_fact' | 'suspected_error'; risk?: 'red' | 'yellow' | 'green' };
 export type FactPreparation = { bodyVersionId: string; evidenceVersionId: string; titleVersionId: string | null; preparationId: string;
   claims: PreparedClaim[]; noFactualClaimsReason: string; defaultTitleContent?: string; flowVersion?: 1; bindingHash?: string };
@@ -123,9 +125,15 @@ export function factPreparation(storage: Pick<SessionStore, 'listRunEvents'>, ru
   if (!binding) return null;
   const event = storage.listRunEvents(runId).findLast(e => e.type === 'tool.completed' && (e.payload.result as any)?.ok === true && (e.payload.result as any)?.toolName === 'prepare_fact_check');
   const saved = (event?.payload.result as any)?.result as FactPreparation | undefined;
-  return saved && saved.bodyVersionId === binding.body.id && saved.evidenceVersionId === binding.evidence.id &&
-    (saved.titleVersionId === binding.titleVersionId ||
-      (saved.defaultTitleContent !== undefined && saved.defaultTitleContent === binding.generatedTitleContent)) ? saved : null;
+  if (!saved || saved.bodyVersionId!==binding.body.id || saved.evidenceVersionId!==binding.evidence.id ||
+      (saved.titleVersionId!==binding.titleVersionId && !(saved.defaultTitleContent!==undefined && saved.defaultTitleContent===binding.generatedTitleContent))) return null;
+  if (saved.flowVersion!==1 || saved.claims.every(c=>c.ledgerMatches!==undefined)) return saved;
+  // Recheck the snippet-based candidates in RC123 preparations using the very same bound ledger.
+  const ledger=ledgerEntries(binding.evidence.content);
+  return {...saved,claims:saved.claims.map(c=>{
+    const ledgerMatches=verifyLedgerCandidates(c.articleQuote,c.claimText,c.matchedEvidenceIds,ledger);
+    return {...c,ledgerMatches,matchedEvidenceIds:ledgerMatches.map(m=>m.ledgerId)};
+  })};
 }
 
 /** Older outputs may discover a real error without the optional reason. Preserve

@@ -30,17 +30,17 @@ class RecoveryProvider extends ModelProviderBase {
     if (input.factPhase === 'extract') {
       assert.ok(input.body.includes(articleQuote));
       result = { claims: [{ articleQuote, claimText, location: 'body',
-        suggestedQuery: '58% 82% general-purpose chatbots hallucinated legal queries' }], noFactualClaimsReason: '' };
+        matchedEvidenceIds:['E007'], suggestedQuery: '58% 82% general-purpose chatbots hallucinated legal queries' }], noFactualClaimsReason: '' };
     } else {
       assert.equal(input.factPhase, 'verify');
       assert.equal(input.claims[0].articleQuote, articleQuote);
-      const row = input.claims[0].evidence.find((item: { text: string }) => item.text.includes('general-purpose chatbots'));
+      const row = input.claims[0].evidence.find((item: { source_quote: string }) => item.source_quote.includes('general-purpose chatbots'));
       assert.ok(row, '现实台账的引句指出通用聊天机器人');
       result = { judgments: [{ claimId: input.claims[0].claimId,
-        status: this.conclusion === 'blocked' ? 'CONTRADICTED' : 'UNSUPPORTED', important: true,
-        summary: this.conclusion === 'blocked' ? '台账引句的统计对象是通用聊天机器人。' : '本次替身保留证据不足的结论。',
-        action: this.conclusion === 'blocked' ? '确保幻觉率的陈述明确保留通用聊天机器人这一范围。' : '记录为查不到。',
-        evidenceIds: this.conclusion === 'blocked' ? [row.id] : [] }] };
+        status: this.conclusion === 'blocked' ? 'CONTRADICTED' : 'SUPPORTED', important: true,
+        summary: this.conclusion === 'blocked' ? '台账引句的统计对象是通用聊天机器人。' : '台账引文确认了通用聊天机器人的调查范围。',
+        action: this.conclusion === 'blocked' ? '确保幻觉率的陈述明确保留通用聊天机器人这一范围。' : '保留调查对象。',
+        evidenceIds: [row.id] }] };
     }
     yield { type: 'text_delta', delta: JSON.stringify(result) };
     yield { type: 'completed', finishReason: 'stop' };

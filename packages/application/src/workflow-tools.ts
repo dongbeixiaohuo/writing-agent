@@ -36,7 +36,7 @@ import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublica
 import { COMPACT_RESEARCH_SCHEMA, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
 import { validateFixedFactSubmission } from './fixed-fact-check.js';
-import { ledgerOriginals } from './fact-evidence-windows.js';
+import { ledgerEntries, matchesLedgerEntry, type LedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { confirmedWritingDirection } from './conversation-intake.js';
@@ -816,7 +816,7 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
     return event.type === 'tool.completed' && execution?.ok && execution.toolName === 'prepare_fact_check' &&
       execution.result?.preparationId === preparation.preparationId;
   })?.projectSeq;
-  const ledger = new Map(ledgerOriginals(binding).map(row => [row.ledgerId, row]));
+  const ledger = new Map(ledgerEntries(binding.evidence.content).map(row => [row.ledgerId, row]));
   if (!run || preparedAt === undefined) return [];
   for (const event of events) {
     if (event.type !== 'request.dispatch_attempted' || event.projectSeq <= preparedAt ||
@@ -827,8 +827,9 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
     for (const message of request.request.messages) {
       if (message.role !== 'user') continue;
       let sent: { factPhase?: string; bodyVersionId?: string; evidenceVersionId?: string; titleVersionId?: string | null;
-        claims?: { claimId?: string; articleQuote?: string; claimText?: string;
-          evidence?: { ledgerId?: string; text?: string; start?: number; url?: string }[] }[] };
+        claims?: { claimId?: string; articleQuote?: string; claimText?: string; route?: string;
+          omittedLedgerIds?: string[];
+          evidence?: (Partial<LedgerEntry> & {text?:string; start?:number})[] }[] };
       try { sent = JSON.parse(message.content); } catch { continue; }
       if (sent?.factPhase !== 'verify' || sent.bodyVersionId !== binding.body.id ||
           sent.evidenceVersionId !== binding.evidence.id ||
@@ -842,9 +843,11 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
         return Boolean(item && article?.includes(claim.articleQuote) && item.articleQuote === claim.articleQuote && item.claimText === claim.claimText &&
           Array.isArray(item.evidence) && claim.matchedEvidenceIds.every(id => {
             const original = ledger.get(id);
+            if (item.route) return item.route === 'ledger' && (item.evidence!.some(row => matchesLedgerEntry(row, original)) ||
+              (original && !item.evidence!.length && item.omittedLedgerIds?.includes(id)));
             return original && item.evidence!.some(row => row?.ledgerId === id && row.url === original.url &&
               typeof row.start === 'number' && Number.isSafeInteger(row.start) && row.start >= 0 &&
-              typeof row.text === 'string' && row.text.length > 0 && original.text.slice(row.start, row.start + row.text.length) === row.text);
+              typeof row.text === 'string' && row.text.length > 0 && original.source_quote.slice(row.start, row.start + row.text.length) === row.text);
           }));
       });
       if (allClaimsDelivered) {

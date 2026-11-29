@@ -181,7 +181,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
       const state = JSON.parse(request.messages[1]!.content);
       let output: object;
       if (state.factPhase === 'extract') {
-        output = { claims: [{ claimText, articleQuote: claimText, location: 'body', suggestedQuery: '调查 68% 休假 样本人数' }], noFactualClaimsReason: '' };
+        output = { claims: [{ claimText, articleQuote: claimText, location: 'body', matchedEvidenceIds: ['E042'], suggestedQuery: '调查 68% 休假 样本人数' }], noFactualClaimsReason: '' };
       } else {
         assert.equal(state.factPhase, 'verify');
         assert.equal(state.claims.length, 1);
@@ -191,7 +191,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
         const [passage] = claim.evidence;
         assert.equal(passage.ledgerId, 'E042');
         assert.equal(passage.url, allowedUrl);
-        assert.equal(passage.text, quote);
+        assert.equal(passage.source_quote, quote);
         assert.doesNotMatch(JSON.stringify(state), /站点导航|调查说明/);
         output = { judgments: [{ claimId: claim.claimId, status: 'SUPPORTED', important: true, summary: quote,
           action: '无需修改', evidenceIds: [passage.id] }] };

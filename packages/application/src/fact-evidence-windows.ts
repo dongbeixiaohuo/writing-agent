@@ -1,6 +1,6 @@
 import type { StoragePort } from '../../writing-core/src/index.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
-import type { FactBinding, FactPreparation } from './fact-context.js';
+import type { FactPreparation } from './fact-context.js';
 import { numberedSearchResults } from './fact-search.js';
 type SourceStore = Pick<SessionStore, 'listRunEvents' | 'getRun'> & Pick<StoragePort, 'getArtifactVersion'>;
 type Claim = FactPreparation['claims'][number];
@@ -15,6 +15,66 @@ export type FactWindow = {
   ledgerId?: string;
 };
 type Original = Omit<FactWindow, 'claimId' | 'start'>;
+
+// A cached result about the same case does not establish that it discusses the missing date.
+// Center the excerpt on the actual date, including English dates in a Chinese manuscript.
+export function chooseFactGapWindows(claim: Claim, rows: readonly Original[]): FactWindow[] {
+  const date = claim.articleQuote.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/u);
+  if (!date) {
+    // A topic occurring throughout a manuscript is a weak cache key for a new question.
+    // Require a second, independent term from the focused query in the delivered passage.
+    const terms = words([claim.claimText, claim.suggestedQuery ?? ''].join(' ')).filter(term => !/^\d+$/.test(term));
+    const independent = terms.filter(term => !terms.some(other => other !== term && other.includes(term))).map(term => {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const latin = /^[a-z0-9]+$/i.test(term);
+      return {
+        latin,
+        pattern: new RegExp(latin ? `(?<![a-z0-9])${escaped}(?![a-z0-9])` : escaped, 'iu')
+      };
+    });
+    const names = [...claim.claimText.matchAll(/(?<![A-Za-z])[A-Z][A-Za-z]{2,}(?![A-Za-z])/g)].map(m => m[0].toLowerCase());
+    const ranked = chooseFactWindows(claim, rows, Math.max(4, rows.length));
+    return ranked.filter(w => {
+      const passage = w.text.toLowerCase();
+      if (claim.articleQuote.length >= 4 && passage.includes(claim.articleQuote.toLowerCase())) return true;
+      const languageTerms = independent.filter(t => t.latin ? /[a-z]/.test(passage) : /\p{Script=Han}/u.test(passage));
+      const hits = languageTerms.filter(t => t.pattern.test(passage)).length;
+      const identified = names.some(name => new RegExp(`(?<![a-z0-9])${name}(?![a-z0-9])`, 'i').test(passage + ' ' + w.url.split(/[?#]/)[0]));
+      return hits >= 2 && (identified || hits >= Math.ceil(languageTerms.length / 2));
+    }).slice(0, 4);
+  }
+  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const month = Number(date[1]),
+    day = Number(date[2]),
+    name = months[month - 1];
+  if (!name || day < 1 || day > 31) return [];
+  const englishMonth = name.length > 3 ? `(?:${name}|${name.slice(0, 3)}\\.?)` : name;
+  const when = new RegExp(`(?<![0-9])(?:0?${month}\\s*月\\s*0?${day}\\s*[日号]|\\b${englishMonth}\\s+0?${day}(?:st|nd|rd|th)?\\b|\\b0?${day}\\s+${englishMonth}\\b|\\d{4}[-/]0?${month}[-/]0?${day}(?![0-9]))`, 'giu');
+  const terms = words(claim.suggestedQuery ?? claim.claimText).filter(term => !/^\d+$/.test(term) && !['是否', '日期', '提交日期', name.toLowerCase(), name.slice(0, 3).toLowerCase()].includes(term));
+  const hits = rows.flatMap(row => Array.from(row.text.matchAll(when), match => {
+    const start = Math.max(0, Math.min(match.index - 180, row.text.length - 600));
+    const text = row.text.slice(start, start + 600);
+    const candidate = (text + ' ' + row.url.split(/[?#]/)[0]).toLowerCase();
+    const rank = terms.filter(term => candidate.includes(term)).length;
+    return {
+      window: {
+        ...row,
+        claimId: claim.claimId,
+        start,
+        text
+      },
+      rank
+    };
+  })).filter(hit => hit.rank > 0).sort((a, b) => b.rank - a.rank);
+  const seen = new Set<string>();
+  return hits.filter(({
+    window
+  }) => {
+    if (seen.has(window.text)) return false;
+    seen.add(window.text);
+    return true;
+  }).slice(0, 4).map(hit => hit.window);
+}
 const stop = new Set('with from that this case cases other tools bring own been 以及 其中 一个 来源 事实 事件 这个 有关 企业 其他'.split(' '));
 const segmenter = new Intl.Segmenter('zh', {
   granularity: 'word'
@@ -74,27 +134,6 @@ export function searchOriginals(storage: SourceStore, runId: string): Original[]
   for (const list of byCall.values()) rows.push(...list);
   return rows;
 }
-export function ledgerOriginals(binding: FactBinding): Original[] {
-  let value;
-  try {
-    value = JSON.parse(binding.evidence.content);
-  } catch {
-    return [];
-  }
-  return (Array.isArray(value?.claims) ? value.claims : []).flatMap((r: any, i: number) => {
-    if (typeof r.evidence_id !== 'string' || typeof r.source_quote !== 'string' || !r.source_quote.trim()) return [];
-    const source = Array.isArray(value.sources) ? value.sources.find((s: any) => s.source_id === r.source_id) : null;
-    return [{
-      sourceCallId: '',
-      sourceRunId: '',
-      resultNumber: i + 1,
-      ledgerId: r.evidence_id,
-      url: String(r.source_url ?? source?.source_url ?? ''),
-      text: r.source_quote
-    }];
-  });
-}
-
 // Scores choose windows only. Keep different qualifiers for the same subject,
 // including competing populations next to a percentage. Only the judge infers support.
 export function chooseFactWindows(claim: Claim, rows: readonly Original[], limit = 4): FactWindow[] {

@@ -34,7 +34,7 @@ class FixedFactProvider extends ModelProviderBase {
   readonly verification: VerificationInput[] = [];
 
   constructor(private readonly options: {
-    claims?: (typeof publicClaim)[];
+    claims?: (typeof publicClaim & { matchedEvidenceIds?: string[] })[];
     judge?: (input: VerificationInput, attempt: number) => unknown[];
     failure?: (attempt: number) => ModelError | undefined;
     id?: string;
@@ -157,7 +157,7 @@ test('matching ledger source is reused and verification receives only the claim 
   ] });
   let networkCalls = 0;
   fetchStub(t, async () => { networkCalls++; throw new Error('unexpected egress'); });
-  const provider = new FixedFactProvider({ judge: ({ claims }) => {
+  const provider = new FixedFactProvider({ claims: [{...publicClaim,matchedEvidenceIds:['E042']}], judge: ({ claims }) => {
     assert.equal(claims.length, 1);
     assert.deepEqual(claims[0]!.evidence.map(item => item.ledgerId), ['E042']);
     return [verdict(claims[0]!, 'SUPPORTED', [claims[0]!.evidence[0]!.id])];
@@ -179,6 +179,74 @@ test('matching ledger source is reused and verification receives only the claim 
   assert.equal(saved.verificationMethod, 'material_comparison');
   assert.equal(saved.matchedEvidenceId, 'E042');
   assert.deepEqual(saved.verificationRecordIds, []);
+});
+
+test('an oversized use boundary is reported without claiming a comparison or sending its fact to search', async t => {
+  const { storage, input } = fixture(t, articleQuote, { claims: [
+    { evidence_id: 'E042', claim_type: 'date', claim_text: publicClaim.claimText, source_quote: articleQuote,
+      source_title: '公告', source_publisher: '登记机构', accessed_at: '2026-11-28', reliability: 'high',
+      verification_status: '待核实', use_boundary: '仅适用于本期间。'.repeat(4000), source_url: sourceURL },
+  ] });
+  const provider = new FixedFactProvider({ claims: [{ ...publicClaim, matchedEvidenceIds: ['E042'] }] });
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily });
+  fetchStub(t, async () => { throw new Error('unexpected search'); });
+  const result = await app.runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.deepEqual(toolRequests(storage, result.runId), ['prepare_fact_check', 'record_fact_judgment', 'submit_fact_check']);
+  assert.equal(provider.requests.length, 2);
+  assert.deepEqual(provider.verification[0]!.claims[0]!.evidence, []);
+  const [saved] = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
+  assert.equal(saved?.status, 'UNSUPPORTED');
+  assert.equal(saved.ledgerComparison, undefined);
+  assert.deepEqual(saved.verificationRecordIds, []);
+  assert.match(saved.evidenceSummary, /E042.*超出输入上限/);
+});
+
+test('an excerpt obtained for a sibling in the first round can settle a ledger gap without sending another word', async t => {
+  const datedQuote = articleQuote + '附件于3月1日提交。';
+  const otherQuote = '法务另交了一份附件。';
+  const filingQuery = 'Example filing March 1 affidavit';
+  const { storage, input } = fixture(t, [datedQuote, otherQuote].join('\n'), { claims: [
+    { evidence_id: 'E042', claim_type: 'date', claim_text: articleQuote, source_quote: articleQuote,
+      source_title: '项目公告', source_publisher: '登记机构', accessed_at: '2026-11-28', reliability: 'high',
+      verification_status: '待核实', use_boundary: '只记录项目发布年份。', source_url: sourceURL },
+  ] });
+  const sent: string[] = [];
+  fetchStub(t, async (_url, init) => {
+    sent.push(JSON.parse(String(init?.body)).query);
+    return Response.json({ results: [{ url: 'https://example.test/filing', title: 'Example filing',
+      content: 'On March 1, 2025, Example filed its affidavit and attachment.' }] });
+  });
+  const provider = new FixedFactProvider({ claims: [
+    { ...publicClaim, articleQuote: datedQuote, claimText: datedQuote, matchedEvidenceIds: ['E042'] },
+    { ...publicClaim, articleQuote: otherQuote, claimText: otherQuote, suggestedQuery: filingQuery },
+  ], judge: ({ claims }, round) => {
+    if (round === 1) {
+      assert.deepEqual(claims[0]!.evidence.map(row => row.id), ['E042']);
+      return [
+        { ...verdict(claims[0]!, 'UNSUPPORTED', ['E042']), partial: true, summary: '台账只记载发布年份。',
+          uncoveredPoint: '附件是否于3月1日提交', gapQuote: '3月1日提交', supplementQuery: filingQuery },
+        verdict(claims[1]!, 'SUPPORTED', [claims[1]!.evidence[0]!.id]),
+      ];
+    }
+    assert.deepEqual(claims.map(claim => claim.articleQuote), ['3月1日提交']);
+    assert.match(claims[0]!.evidence[0]!.text, /March 1/);
+    return [verdict(claims[0]!, 'SUPPORTED', [claims[0]!.evidence[0]!.id])];
+  } });
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily });
+  const result = await app.runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.deepEqual(sent, [filingQuery]);
+  assert.equal(provider.verification.length, 2);
+  const events = storage.listRunEvents(result.runId);
+  assert.equal(events.filter(event => event.type === 'search.attempt_started').length, 1);
+  const [mixed, external] = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
+  assert.equal(mixed!.externalGap?.status, 'SUPPORTED');
+  assert.equal(mixed!.ledgerComparison?.evidenceIds[0], 'E042');
+  const receipt = events.find(e => e.type === 'tool.requested' && e.payload.toolName === 'import_fact_source_rows');
+  assert.ok(receipt);
+  assert.deepEqual(mixed!.verificationRecordIds, [receipt.payload.callId]);
+  assert.notDeepEqual(mixed!.verificationRecordIds, external!.verificationRecordIds);
 });
 
 test('disabled search makes no requests or tools available and explains that the assessment was not verified online', async t => {
