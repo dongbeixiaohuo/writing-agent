@@ -98,6 +98,46 @@ export function independentQueryKey(query: string): string {
   return query.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
 }
 
+interface FixedFactSearchReceipt {
+  query: string;
+  claimIds: string[];
+  callId: string;
+  operationId: string;
+  state: 'completed' | 'failed' | 'skipped' | 'unknown';
+  queryDispatched: boolean;
+  quotaCharged: boolean;
+  result?: FactSearchResult;
+  reason?: string;
+}
+
+export function fixedFactSearchReceipts(events: ReturnType<SessionStore['listRunEvents']>): Map<string, FixedFactSearchReceipt> {
+  const receipts = new Map<string, FixedFactSearchReceipt>();
+  const requests = new Map(events.filter(event => event.type === 'tool.requested' && event.payload.fixedFactSearch === true)
+    .map(event => [event.operationId, event]));
+  const sent = new Set(events.filter(event => event.type === 'search.attempt_started' && event.payload.queryDispatched === true)
+    .map(event => event.operationId));
+  for (const event of events) {
+    const skipped = event.type === 'search.skipped' && event.payload.fixedFactSearch === true;
+    const request = requests.get(event.operationId);
+    if (!skipped && (!request || !['tool.completed', 'tool.failed'].includes(event.type))) continue;
+    const argumentsForWord = (skipped ? event.payload : request?.payload.arguments) as { query?: unknown; claimIds?: unknown } | undefined;
+    const { query, claimIds } = argumentsForWord ?? {};
+    const callId = (request ?? event).payload.callId;
+    if (typeof query !== 'string' || typeof callId !== 'string') continue;
+    const envelope = event.payload.result as { result?: FactSearchResult; error?: { code?: string } } | undefined;
+    const result = envelope?.result;
+    const reason = skipped ? String(event.payload.reason) : envelope?.error?.code ?? result?.failureCode;
+    // A crash before the paid query could be sent leaves no external outcome to reconcile.
+    if (reason === 'SEARCH_INTERRUPTED_BEFORE_SEND') continue;
+    const queryDispatched = sent.has(event.operationId);
+    receipts.set(independentQueryKey(query), { query, callId, operationId: event.operationId,
+      claimIds: Array.isArray(claimIds) ? claimIds.filter((item): item is string => typeof item === 'string') : [],
+      state: skipped ? 'skipped' : reason === 'SEARCH_OUTCOME_UNKNOWN' ? 'unknown' : result?.mode === 'external' ? 'completed' : 'failed',
+      queryDispatched, quotaCharged: queryDispatched, ...(result ? { result } : {}), ...(reason ? { reason } : {}) });
+  }
+  return receipts;
+}
+
 function dispatchedSearchEvents(events: ReturnType<SessionStore['listRunEvents']>) {
   const completed = new Map(events.filter(e => e.type === 'tool.completed').map(e => [e.operationId,
     (e.payload.result as { result?: FactSearchResult } | undefined)?.result]));
@@ -114,6 +154,13 @@ class SearchTimeoutError extends Error {
   constructor(public readonly code: 'SEARCH_TIMEOUT' | 'SEARCH_REQUEST_TIMEOUT' | 'SEARCH_APPROVAL_TIMEOUT') {
     super(code);
     this.name = 'SearchTimeoutError';
+  }
+}
+
+class SearchDispatchError extends Error {
+  constructor(public readonly code: 'SEARCH_DISPATCH_RECORD_FAILED' | 'SEARCH_NOT_AUTHORIZED') {
+    super(code);
+    this.name = 'SearchDispatchError';
   }
 }
 
@@ -184,6 +231,7 @@ export function createFactSearchTools(options: {
   const cache = new Map<string, FactSearchResult>();
   const dispatched = new Map<string, Set<string>>();
   const attemptCounts = new Map<string, number>();
+  const reservedByRun = new Map<string, Set<string>>();
   const discovered = new Map<string, Set<string>>();
   const deniedRuns = new Set<string>();
   function rememberSources(runId: string, evidenceText: string) {
@@ -200,11 +248,13 @@ export function createFactSearchTools(options: {
     if (!isSearchLimit(target)) throw new TypeError(`search target must be an integer from ${MIN_SEARCH_LIMIT} to ${MAX_SEARCH_LIMIT}`);
     return target;
   };
-  const budget = (runId: string) => {
+  const budget = (runId: string, fixed = false) => {
     const events = scopedEvents(runId);
     const decisions = searchDecisions(events);
-    const limit = configuredTarget() + decisions.filter(d => d.action === 'extend').length * SEARCH_EXTENSION;
-    const stopped = decisions.some(d => d.action === 'continue');
+    const limit = fixed ? (enabled() ? Math.min(6, configuredTarget()) : 0)
+      : configuredTarget() + decisions.filter(d => d.action === 'extend').length * SEARCH_EXTENSION;
+    const stopped = decisions.some(d => d.action === 'continue') || fixed && (deniedRuns.has(runId) || events.some(event =>
+      event.type === 'tool.completed' && (event.payload.result as { result?: FactSearchResult } | undefined)?.result?.authorization === 'denied'));
     const retryEvent = events.findLast(e => e.type === 'run.resumed' && (e.payload.factSearchDecision as any)?.action === 'retry');
     const retryRequest = events.find(e => e.type === 'tool.requested' && e.operationId === (retryEvent?.payload.factSearchDecision as any)?.requestId);
     const retryQuery = (retryRequest?.payload.arguments as { query?: string } | undefined)?.query?.trim();
@@ -220,11 +270,11 @@ export function createFactSearchTools(options: {
     const last = events.findLast(e => e.type === 'tool.completed' &&
       (e.payload.result as { toolName?: string } | undefined)?.toolName === toolName);
     const lastResult = (last?.payload.result as { result?: FactSearchResult } | undefined)?.result;
-    const unavailable = lastResult?.mode === 'unavailable' && lastResult.queryDispatched === false &&
+    const unavailable = !fixed && lastResult?.mode === 'unavailable' && lastResult.queryDispatched === false &&
       Boolean(lastResult.attempts?.length) && lastResult.attempts!.every(a => a.errorCode !== 'SEARCH_QUERY_TOO_LONG');
-    return { limit, target: limit, used, attemptsUsed, stopped, retryQuery: pendingRetryQuery,
+    return { limit, target: limit, used, attemptsUsed, stopped, retryQuery: fixed ? null : pendingRetryQuery,
       canSearch: enabled() && !stopped && (!unavailable || Boolean(pendingRetryQuery)),
-      remaining: Math.max(0, limit - used), scope: 'whole_run_including_rework',
+      remaining: Math.max(0, limit - used - (fixed ? reservedByRun.get(runId)?.size ?? 0 : 0)), scope: 'whole_run_including_rework',
       ...(stopped ? { notice: '用户选择不再搜索，按已有材料继续。' }
         : unavailable ? { notice: '搜索服务未能发出查询，按已有材料继续，并说明仍缺少的公开材料。' } : {}) };
   };
@@ -376,19 +426,26 @@ export function createFactSearchTools(options: {
     const providers = enabledSearchProviders(config);
     const routeKey = providers.join(',');
     const attempts: SearchAttempt[] = [];
-    const currentBudget = budget(runId);
-    const base: Omit<FactSearchResult, 'mode' | 'notice'> = { provider: null, instructionAuthority: 'none', retrievedAt: new Date().toISOString(), evidenceText: '', route: providers, attempts, searchLimit: currentBudget.limit };
+    const fixed = context?.fixedFactSearch === true && !research;
+    const currentBudget = budget(runId, fixed);
+    const base: Omit<FactSearchResult, 'mode' | 'notice'> = { provider: null, instructionAuthority: 'none', retrievedAt: new Date().toISOString(), evidenceText: '', route: providers, attempts,
+      searchLimit: currentBudget.limit, ...(fixed ? { queryDispatched: false, quotaCharged: false } : {}) };
     const progress = (message: string) => {
       // A cancelled run may already be terminal; do not let telemetry mask its AbortError.
       if (signal?.aborted) return;
-      if (context && options.storage) options.storage.recordRunEvent({ projectId: context.projectId, runId,
-        operationId: context.operationId, type: 'search.progress', payload: { message } });
+      if (context && options.storage) {
+        try {
+          options.storage.recordRunEvent({ projectId: context.projectId, runId, operationId: context.operationId, type: 'search.progress', payload: { message } });
+        } catch (error) {
+          if (!fixed) throw error;
+        }
+      }
     };
     if (!providers.length) return { ...base, mode: 'model_only', notice: MODEL_ONLY_FACT_NOTICE };
     const normalized = query.trim();
     const queryKey = independentQueryKey(normalized);
     const recover = (result: FactSearchResult, kind: FactSearchRecoveryRequest['kind'], reason: string): FactSearchResult => {
-      if (!context || research) return result;
+      if (!context || research || fixed) return result;
       const b = budget(runId);
       return { ...result, recoveryRequired: { requestId: context.operationId, kind, query: normalized,
         used: b.used, limit: b.target, attemptsUsed: b.attemptsUsed, attemptsLimit: b.target, reason } };
@@ -418,7 +475,8 @@ export function createFactSearchTools(options: {
       if (envelope?.ok && !obsoleteApproval && !(retryPending && event.projectSeq < retry!.projectSeq) && envelope.result?.route?.join() === routeKey) cache.set(cacheKey, envelope.result);
     }
     const previous = cache.get(cacheKey);
-    if (previous) { rememberSources(runId, previous.evidenceText); progress('复用本轮已保存的检索结果，没有再次请求搜索服务。'); return { ...previous, cacheHit: true }; }
+    if (previous) { rememberSources(runId, previous.evidenceText); progress('复用本轮已保存的检索结果，没有再次请求搜索服务。'); return { ...previous, cacheHit: true,
+      ...(fixed ? { quotaCharged: false, queryDispatched: false } : {}) }; }
     if (currentBudget.stopped) return { ...base, mode: 'unavailable', quotaCharged: false, failureCode: 'SEARCH_USER_DECLINED', notice: currentBudget.notice! };
     const notAuthorized = { ...base, mode: 'unavailable' as const,
       authorization: 'denied' as const, failureCode: 'SEARCH_NOT_AUTHORIZED',
@@ -428,105 +486,139 @@ export function createFactSearchTools(options: {
     if (!automatic && (deniedRuns.has(runId) || previousDenied)) return notAuthorized;
     if (!currentBudget.canSearch) return { ...base, mode: 'unavailable', quotaCharged: false,
       failureCode: 'SEARCH_UNAVAILABLE', notice: currentBudget.notice ?? '当前无法查询，使用已有材料继续。' };
-    if (automatic) {
-      base.authorizationMs = 0;
-      progress('已按搜索设置自动授权本次公开事实检索，不再逐次弹窗；检索词、服务与结果记录在运行记录中。');
-    } else {
-      const approvalDeadline = deadline(signal, approvalTimeoutMs, 'SEARCH_APPROVAL_TIMEOUT');
-      const approvalStartedAt = Date.now();
-      let approved = false;
+    const knownQuery = dispatched.get(runId)?.has(queryKey) || knownAttempts.some(e => independentQueryKey(String(e.payload.query)) === queryKey);
+    const reservations = reservedByRun.get(runId) ?? new Set<string>();
+    if (fixed) {
+      if (knownQuery) return { ...base, mode: 'unavailable', failureCode: 'SEARCH_ALREADY_DISPATCHED', notice: '该词已派发，恢复时不会自动重发。' };
+      if (reservations.has(queryKey) || currentBudget.remaining === 0) return { ...base, mode: 'unavailable', failureCode: 'SEARCH_LIMIT_REACHED',
+        notice: '该词因剩余搜索额度不足而未发送，使用已有材料继续。' };
+      // Acquire this quota before the first await, including manual approval and credential lookup.
+      reservations.add(queryKey);
+      reservedByRun.set(runId, reservations);
+    }
+    try {
+      return await sendReservedSearch();
+    } finally {
+      if (fixed) {
+        reservations.delete(queryKey);
+        if (reservations.size === 0) reservedByRun.delete(runId);
+      }
+    }
+
+    async function sendReservedSearch(): Promise<FactSearchResult> {
+      if (automatic) {
+        base.authorizationMs = 0;
+        progress('已按搜索设置自动授权本次公开事实检索，不再逐次弹窗；检索词、服务与结果记录在运行记录中。');
+      } else {
+        const approvalDeadline = deadline(signal, approvalTimeoutMs, 'SEARCH_APPROVAL_TIMEOUT');
+        const approvalStartedAt = Date.now();
+        let approved = false;
+        try {
+          progress(`等待你授权检索词；尚未请求 ${providers.map(searchProviderName).join(' / ')}。授权等待不计入搜索网络时限。`);
+          approved = await waitFor(Promise.resolve().then(() => config.authorizeQuery?.({ query: normalized, providers, runId, signal: approvalDeadline.signal })), approvalDeadline.signal) === true;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (error instanceof SearchTimeoutError) {
+            progress('等待搜索授权超时；没有请求任何搜索服务。');
+            const result: FactSearchResult = { ...base, mode: 'unavailable', authorization: 'timeout', authorizationMs: Date.now() - approvalStartedAt,
+              failureCode: 'SEARCH_APPROVAL_TIMEOUT', notice: '等待你确认外发检索词已超时，尚未调用搜索服务；这不是搜索服务网络超时。本轮先使用已有材料，未联网验证。' };
+            cache.set(cacheKey, result); return result;
+          }
+          progress('搜索授权窗口未能完成；没有请求任何搜索服务。');
+          const result: FactSearchResult = { ...base, mode: 'unavailable', authorizationMs: Date.now() - approvalStartedAt,
+            failureCode: 'SEARCH_APPROVAL_FAILED', notice: '搜索授权未完成，尚未请求搜索服务；本轮请使用已有材料，不把它当作服务商搜索失败。' };
+          cache.set(cacheKey, result); return result;
+        } finally { approvalDeadline.dispose(); }
+        base.authorizationMs = Date.now() - approvalStartedAt;
+        if (!approved) { deniedRuns.add(runId); progress('未授权外发，没有请求搜索服务。'); return { ...notAuthorized, authorizationMs: base.authorizationMs }; }
+      }
+      base.authorization = 'approved';
+      const searchDeadline = deadline(signal, overallTimeoutMs, 'SEARCH_TIMEOUT');
+      const networkStartedAt = Date.now();
+      let queryDispatched = false;
+      const markDispatched = () => {
+        if (queryDispatched) return;
+        const currentConfig = options.configuration();
+        if (fixed && (deniedRuns.has(runId) || enabledSearchProviders(currentConfig).join() !== routeKey ||
+            (automatic && currentConfig.authorizationMode !== 'enabled_services'))) throw new SearchDispatchError('SEARCH_NOT_AUTHORIZED');
+        const ordinal = budget(runId, fixed).attemptsUsed + 1;
+        try {
+          if (context && options.storage) options.storage.recordRunEvent({ projectId: context.projectId, runId, operationId: context.operationId,
+            type: 'search.attempt_started', payload: { query: normalized, ordinal, queryDispatched: true, ...(fixed ? { fixedFactSearch: true } : {}) } });
+          else if (fixed) throw new Error('Persistent search dispatch requires session storage');
+        } catch (error) {
+          if (!fixed) throw error;
+          throw new SearchDispatchError('SEARCH_DISPATCH_RECORD_FAILED');
+        }
+        queryDispatched = true;
+        if (fixed) reservations.delete(queryKey);
+        const queries = dispatched.get(runId) ?? new Set<string>();
+        queries.add(queryKey);
+        dispatched.set(runId, queries);
+        attemptCounts.set(runId, ordinal);
+        base.searchOrdinal = budget(runId, fixed).used;
+        base.queryDispatched = true;
+      };
       try {
-        progress(`等待你授权检索词；尚未请求 ${providers.map(searchProviderName).join(' / ')}。授权等待不计入搜索网络时限。`);
-        approved = await waitFor(Promise.resolve().then(() => config.authorizeQuery?.({ query: normalized, providers, runId, signal: approvalDeadline.signal })), approvalDeadline.signal) === true;
+        const boundedSignal = searchDeadline.signal;
+        if (enabledSearchProviders(options.configuration()).join() !== routeKey) return notAuthorized;
+        for (const [index, provider] of providers.entries()) {
+          boundedSignal.throwIfAborted();
+          const remaining = Math.max(1, overallTimeoutMs - (Date.now() - networkStartedAt));
+          const providerDeadline = deadline(boundedSignal, Math.min(providerTimeoutMs, Math.max(1, Math.floor(remaining / (providers.length - index)))), 'SEARCH_REQUEST_TIMEOUT');
+          const startedAt = Date.now();
+          let httpRequests = 0;
+          const sent = (querySent = true) => {
+            if (querySent) markDispatched();
+            httpRequests++;
+            progress(`${searchProviderName(provider)} 已发出第 ${httpRequests} 个 HTTP 请求${provider === 'parallel' ? '（含 MCP 握手）' : ''}；阶段独立查询 ${budget(runId, fixed).used} 次。`);
+          };
+          const preparation = provider === 'parallel' ? '准备 Parallel MCP 连接' : provider === 'keenable'
+            ? '准备 Keenable 公开搜索' : `准备 ${searchProviderName(provider)}，正在读取已保存的凭据`;
+          progress(`${preparation}${index ? '；上一服务未成功，正在回退' : ''}。`);
+          try {
+            const evidenceText = provider === 'parallel'
+              ? await parallel(normalized, providerDeadline.signal, sent)
+              : provider === 'keenable' ? await keenable(normalized, providerDeadline.signal, sent)
+                : provider === 'deepseek' ? await deepseek(normalized, providerDeadline.signal, config, sent)
+                  : await tavily(normalized, providerDeadline.signal, config, sent);
+            attempts.push({ provider, status: 'completed', elapsedMs: Date.now() - startedAt, httpRequests });
+            progress(`${searchProviderName(provider)} 已返回搜索结果；来源仍需核对，不代表事实已经通过。`);
+            const result: FactSearchResult = { ...base, mode: 'external', provider, evidenceText, quotaCharged: !knownQuery,
+              notice: `${index ? `${providers.slice(0, index).map(searchProviderName).join(' / ')} 不可用，已使用 ${searchProviderName(provider)}。` : ''}检索结果仅是待核对来源，不代表事实已通过验证；没有匹配结果不等于事实错误。` };
+            rememberSources(runId, evidenceText);
+            cache.set(cacheKey, result); return result;
+          } catch (error) {
+            const code = error instanceof SearchTimeoutError ? error.code : error instanceof Error && /^SEARCH_[A-Z0-9_]+$/.test(error.message) ? error.message : 'SEARCH_UNAVAILABLE';
+            attempts.push({ provider, status: 'failed', elapsedMs: Date.now() - startedAt, httpRequests, errorCode: code });
+            progress(`${searchProviderName(provider)} 未成功：${code}；实际发出 ${httpRequests} 个 HTTP 请求。`);
+            if (error instanceof SearchDispatchError) {
+              return error.code === 'SEARCH_NOT_AUTHORIZED' ? { ...notAuthorized, authorizationMs: base.authorizationMs }
+                : { ...base, mode: 'unavailable', failureCode: error.code, notice: '未能保存搜索派发记录，已停止发送该检索词。' };
+            }
+            if (boundedSignal.aborted) throw abortReason(boundedSignal);
+          } finally { providerDeadline.dispose(); }
+        }
+        const pureTimeout = attempts.length > 0 && attempts.every(a => a.errorCode === 'SEARCH_REQUEST_TIMEOUT');
+        const noResults = attempts.some(a => a.errorCode === 'SEARCH_NO_RESULTS');
+        const failureCode = noResults ? 'SEARCH_NO_RESULTS' : pureTimeout ? 'SEARCH_REQUEST_TIMEOUT' : 'SEARCH_UNAVAILABLE';
+        const failure: FactSearchResult = { ...base, mode: 'unavailable', failureCode, queryDispatched,
+          quotaCharged: queryDispatched && !knownQuery, notice: noResults
+            ? '搜索未返回可用结果。可沿同一问题换词，或使用已有材料继续，未查到的内容不当成已核实。'
+            : failureCode + '：本次搜索未取得结果。' };
+        const result = noResults ? failure : recover(failure, pureTimeout ? 'timeout' : 'failure',
+          pureTimeout ? '搜索服务等待超时，没有取得结果。是否重试本次搜索？' : '搜索服务请求失败，没有取得结果。是否重试本次搜索？');
+        cache.set(cacheKey, result); return result;
       } catch (error) {
-        signal?.throwIfAborted();
-        if (error instanceof SearchTimeoutError) {
-          progress('等待搜索授权超时；没有请求任何搜索服务。');
-          const result: FactSearchResult = { ...base, mode: 'unavailable', authorization: 'timeout', authorizationMs: Date.now() - approvalStartedAt,
-            failureCode: 'SEARCH_APPROVAL_TIMEOUT', notice: '等待你确认外发检索词已超时，尚未调用搜索服务；这不是搜索服务网络超时。本轮先使用已有材料，未联网验证。' };
+        if (error instanceof SearchTimeoutError && error.code === 'SEARCH_TIMEOUT') {
+          const result = recover({ ...base, mode: 'unavailable', failureCode: 'SEARCH_TIMEOUT', queryDispatched, quotaCharged: queryDispatched && !knownQuery,
+            notice: 'SEARCH_TIMEOUT：整次搜索达到时限，没有取得结果。' },
+            'timeout', '整次搜索等待超时，没有取得结果。是否重试本次搜索？');
           cache.set(cacheKey, result); return result;
         }
-        progress('搜索授权窗口未能完成；没有请求任何搜索服务。');
-        const result: FactSearchResult = { ...base, mode: 'unavailable', authorizationMs: Date.now() - approvalStartedAt,
-          failureCode: 'SEARCH_APPROVAL_FAILED', notice: '搜索授权未完成，尚未请求搜索服务；本轮请使用已有材料，不把它当作服务商搜索失败。' };
-        cache.set(cacheKey, result); return result;
-      } finally { approvalDeadline.dispose(); }
-      base.authorizationMs = Date.now() - approvalStartedAt;
-      if (!approved) { deniedRuns.add(runId); progress('未授权外发，没有请求搜索服务。'); return { ...notAuthorized, authorizationMs: base.authorizationMs }; }
+        throw error;
+      } finally { searchDeadline.dispose(); }
     }
-    base.authorization = 'approved';
-    const searchDeadline = deadline(signal, overallTimeoutMs, 'SEARCH_TIMEOUT');
-    const networkStartedAt = Date.now();
-    const knownQuery = dispatched.get(runId)?.has(queryKey) || knownAttempts.some(e => independentQueryKey(String(e.payload.query)) === queryKey);
-    let queryDispatched = false;
-    const markDispatched = () => {
-      if (queryDispatched) return;
-      queryDispatched = true;
-      const ordinal = budget(runId).attemptsUsed + 1;
-      if (context && options.storage) options.storage.recordRunEvent({ projectId: context.projectId, runId, operationId: context.operationId,
-        type: 'search.attempt_started', payload: { query: normalized, ordinal, queryDispatched: true } });
-      const queries = dispatched.get(runId) ?? new Set<string>();
-      queries.add(queryKey);
-      dispatched.set(runId, queries);
-      attemptCounts.set(runId, ordinal);
-      base.searchOrdinal = budget(runId).used;
-      base.queryDispatched = true;
-    };
-    try {
-      const boundedSignal = searchDeadline.signal;
-      if (enabledSearchProviders(options.configuration()).join() !== routeKey) return notAuthorized;
-      for (const [index, provider] of providers.entries()) {
-        boundedSignal.throwIfAborted();
-        const remaining = Math.max(1, overallTimeoutMs - (Date.now() - networkStartedAt));
-        const providerDeadline = deadline(boundedSignal, Math.min(providerTimeoutMs, Math.max(1, Math.floor(remaining / (providers.length - index)))), 'SEARCH_REQUEST_TIMEOUT');
-        const startedAt = Date.now();
-        let httpRequests = 0;
-        const sent = (querySent = true) => {
-          if (querySent) markDispatched();
-          httpRequests++;
-          progress(`${searchProviderName(provider)} 已发出第 ${httpRequests} 个 HTTP 请求${provider === 'parallel' ? '（含 MCP 握手）' : ''}；阶段独立查询 ${budget(runId).used} 次。`);
-        };
-        const preparation = provider === 'parallel' ? '准备 Parallel MCP 连接' : provider === 'keenable'
-          ? '准备 Keenable 公开搜索' : `准备 ${searchProviderName(provider)}，正在读取已保存的凭据`;
-        progress(`${preparation}${index ? '；上一服务未成功，正在回退' : ''}。`);
-        try {
-          const evidenceText = provider === 'parallel'
-            ? await parallel(normalized, providerDeadline.signal, sent)
-            : provider === 'keenable' ? await keenable(normalized, providerDeadline.signal, sent)
-              : provider === 'deepseek' ? await deepseek(normalized, providerDeadline.signal, config, sent)
-                : await tavily(normalized, providerDeadline.signal, config, sent);
-          attempts.push({ provider, status: 'completed', elapsedMs: Date.now() - startedAt, httpRequests });
-          progress(`${searchProviderName(provider)} 已返回搜索结果；来源仍需核对，不代表事实已经通过。`);
-          const result: FactSearchResult = { ...base, mode: 'external', provider, evidenceText, quotaCharged: !knownQuery,
-            notice: `${index ? `${providers.slice(0, index).map(searchProviderName).join(' / ')} 不可用，已使用 ${searchProviderName(provider)}。` : ''}检索结果仅是待核对来源，不代表事实已通过验证；没有匹配结果不等于事实错误。` };
-          rememberSources(runId, evidenceText);
-          cache.set(cacheKey, result); return result;
-        } catch (error) {
-          const code = error instanceof SearchTimeoutError ? error.code : error instanceof Error && /^SEARCH_[A-Z0-9_]+$/.test(error.message) ? error.message : 'SEARCH_UNAVAILABLE';
-          attempts.push({ provider, status: 'failed', elapsedMs: Date.now() - startedAt, httpRequests, errorCode: code });
-          progress(`${searchProviderName(provider)} 未成功：${code}；实际发出 ${httpRequests} 个 HTTP 请求。`);
-          if (boundedSignal.aborted) throw abortReason(boundedSignal);
-        } finally { providerDeadline.dispose(); }
-      }
-      const pureTimeout = attempts.length > 0 && attempts.every(a => a.errorCode === 'SEARCH_REQUEST_TIMEOUT');
-      const noResults = attempts.some(a => a.errorCode === 'SEARCH_NO_RESULTS');
-      const failureCode = noResults ? 'SEARCH_NO_RESULTS' : pureTimeout ? 'SEARCH_REQUEST_TIMEOUT' : 'SEARCH_UNAVAILABLE';
-      const failure: FactSearchResult = { ...base, mode: 'unavailable', failureCode, queryDispatched,
-        quotaCharged: queryDispatched && !knownQuery, notice: noResults
-          ? '搜索未返回可用结果。可沿同一问题换词，或使用已有材料继续，未查到的内容不当成已核实。'
-          : failureCode + '：本次搜索未取得结果。' };
-      const result = noResults ? failure : recover(failure, pureTimeout ? 'timeout' : 'failure',
-        pureTimeout ? '搜索服务等待超时，没有取得结果。是否重试本次搜索？' : '搜索服务请求失败，没有取得结果。是否重试本次搜索？');
-      cache.set(cacheKey, result); return result;
-    } catch (error) {
-      if (error instanceof SearchTimeoutError && error.code === 'SEARCH_TIMEOUT') {
-        const result = recover({ ...base, mode: 'unavailable', failureCode: 'SEARCH_TIMEOUT', queryDispatched, quotaCharged: queryDispatched && !knownQuery,
-          notice: 'SEARCH_TIMEOUT：整次搜索达到时限，没有取得结果。' },
-          'timeout', '整次搜索等待超时，没有取得结果。是否重试本次搜索？');
-        cache.set(cacheKey, result); return result;
-      }
-      throw error;
-    } finally { searchDeadline.dispose(); }
   }
   const definition: ToolDefinition<{ query: string }, JsonValue> = {
     name: toolName, version: '1.0.0', effect: 'read_only', permissions: ['network:https:read'],
@@ -537,11 +629,11 @@ export function createFactSearchTools(options: {
     inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 500 } }, required: ['query'], additionalProperties: false },
     async execute(args, context) {
       const result = await search(args.query, context.abortSignal, context.runId, context);
-      const originals = result.mode === 'external' ? numberedSearchResults(result.evidenceText).map(({ resultNumber, title, url }) => ({
-        resultNumber, title: title.slice(0, 120), url,
+      const originals = result.mode === 'external' ? numberedSearchResults(result.evidenceText).map(({ resultNumber, title, url, excerpt }) => ({
+        resultNumber, title: title.slice(0, 120), url, ...(context.fixedFactSearch ? { excerpt } : {}),
       })) : [];
       return { ...result, ...(originals.length ? { originals,
-        readOriginal: 'Use read_fact_source with this tool call ID as searchCallId and an originals resultNumber. Keep the URL as saved.' } : {}) } as unknown as JsonValue;
+        readOriginal: 'Use read_fact_source with this call ID as searchCallId and the selected originals entry’s resultNumber. url is optional and must match that entry exactly if included.' } : {}) } as unknown as JsonValue;
     },
   };
   const isDiscoveredSource = (url: string, runId: string) => {
@@ -555,5 +647,6 @@ export function createFactSearchTools(options: {
     }
     try { return discovered.get(runId)?.has(new URL(url).href) ?? false; } catch { return false; }
   };
-  return { enabled, automatic, configuredTarget, instructions, search, budget, progress, pause, isDiscoveredSource, definitions: [definition as unknown as ToolDefinition<never, JsonValue>] };
+  return { enabled, automatic, configuredTarget, instructions, search, budget, progress, pause, isDiscoveredSource,
+    fixedQueryReceipts: (runId: string) => fixedFactSearchReceipts(scopedEvents(runId)), definitions: [definition as unknown as ToolDefinition<never, JsonValue>] };
 }

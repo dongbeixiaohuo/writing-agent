@@ -9,6 +9,8 @@ export const TOOL_PRESENTATION: Readonly<Record<string, { label: string; descrip
   ['director_decide', '导演调度', '调度', '记录导演的分派、追问、返工或结束决定；调度本身不等于专家已完成任务。'],
   ['submit_writing_stage', '保存写作阶段', '保存', '校验并保存当前专家的阶段成果；不代表整篇文章已通过核查。'],
   ['submit_fact_check', '提交事实核查', '保存', '保存绑定指定稿件版本的核查结论；提交成功不等于核查通过。'],
+  ['import_fact_source_rows', '复用已有来源', '读取', '从原会话已保存的搜索回执提取相关原句。'],
+  ['record_fact_judgment', '整理逐条判断', '检查', '把本次判断对应到实际提供的证据。'],
   ['prepare_fact_check', '提取待核实事实', '检查', '从当前完整成稿与已选标题提取实际出现的事实，保存绑定版本；提取不等于验证通过。'],
   ['read_fact_evidence', '读取相关证据', '读取', '按编号读取当前绑定证据的完整引文、出处和适用边界，不重读全部账本。'],
   ['read_fact_record', '回读已保存的检索结果', '读取', '按来源和段落读取本轮完整搜索或来源记录；不联网、不再消耗搜索次数。'],

@@ -1,13 +1,18 @@
 import type {
   ArtifactKind,
   ArtifactVersion,
+  FactCheckInputSnapshot,
   FactClaim,
   JsonValue,
   MutationResult,
+  PersistedFactAssessment,
+  PersistedFactCheckSnapshot,
   ProjectMode,
   StoragePort,
 } from "../../writing-core/src/index.js";
 import type { RunRecord, RuntimeEvent, SessionStore } from "../../runtime/session/src/index.js";
+import type { AgentRequestPolicy } from '../../runtime/agent/src/index.js';
+import type { WorkspaceStorage } from '../../storage/src/index.js';
 import {
   workflowStageSequence,
   type WritingWorkflowStage,
@@ -20,18 +25,20 @@ import {
 
 // The workflow layer needs run history for cross-run stage carry-over; the
 // concrete workspace storage implements both ports.
-type WorkflowStorage = StoragePort & Pick<SessionStore, 'listRunEvents'> & {
+type WorkflowStorage = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRequestSnapshot'> & {
   getRun(runId: string): RunRecord | null;
   listRuns(projectId: string, sessionId?: string): RunRecord[];
 };
 
 type ContentStage = Exclude<WritingWorkflowStage, "fact_check">;
-import { canonicalJson, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
-import { defaultFactTitleContent, isPublicationSelectionCurrent } from './publication-choice.js';
+import { canonicalJson, contentHash, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
+import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext } from './publication-choice.js';
 import { COMPACT_RESEARCH_SCHEMA, prepareResearchEvidence } from './research-evidence.js';
-import { normalizeFactVerification } from './fact-context.js';
+import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
+import { validateFixedFactSubmission } from './fixed-fact-check.js';
+import { ledgerOriginals } from './fact-evidence-windows.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
-import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
+import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { confirmedWritingDirection } from './conversation-intake.js';
 import { researchReadings } from './research-readings.js';
 import { usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
@@ -106,6 +113,9 @@ export interface WritingWorkflowTools {
   readonly definitions: readonly ToolDefinition<never, JsonValue>[];
   isReady(runId: string): boolean;
   approveReadiness(context: ToolExecutionContext, reason: string, deliveredArtifacts?: readonly string[]): JsonValue;
+  factSubmission(runId: string): ReturnType<typeof factSubmissionForRun>;
+  factSubmissionRecoveryPolicy(runId: string): AgentRequestPolicy | null;
+  factCheckBlockedPause(runId: string): { reason: string; payload: Readonly<Record<string, JsonValue>> } | null;
   unreadReadinessArtifactIds(runId: string): readonly string[];
   invalidate(context: ToolExecutionContext, stage: WritingWorkflowStage): readonly WritingWorkflowStage[];
   progress(runId: string): {
@@ -599,6 +609,7 @@ function commitStageArtifact(
   content: string,
   findings?: readonly ReviewFinding[],
   reading?: ReadingAssessment,
+  prewriting?: PrewritingAssessment,
 ): ArtifactVersion {
   const project = storage.inspectProject(context.projectId);
   if (project === null) {
@@ -623,7 +634,9 @@ function commitStageArtifact(
       : storage.listArtifactVersions(context.projectId, kind, key).at(-1)?.id ?? null;
   const prior = storage.listArtifactVersions(context.projectId, kind, key).find((version) => version.operationId === `${context.operationId}:artifact`);
   if (prior !== undefined) {
-    if (prior.content !== persistedContent) throw new ToolExecutionFault("IDEMPOTENCY_CONFLICT", "The submitted artifact differs from this operation's committed result");
+    if (prior.content !== persistedContent && !(prewriting && isLegacyBookmarkOutline(prior.content, prewriting))) {
+      throw new ToolExecutionFault("IDEMPOTENCY_CONFLICT", "The submitted artifact differs from this operation's committed result");
+    }
     return prior;
   }
   const committed = storage.commitArtifactVersion({
@@ -689,6 +702,166 @@ function markStage(
     requestSnapshotId: null,
     actor: actor(stage, context.runId),
   }));
+}
+
+function currentFactBinding(storage: StoragePort, projectId: string): FactBinding | null {
+  const project = storage.inspectProject(projectId);
+  const body = project?.latestBodyVersionId ? storage.getArtifactVersion(project.latestBodyVersionId) : null;
+  const evidence = project?.currentEvidenceVersionId ? storage.getArtifactVersion(project.currentEvidenceVersionId) : null;
+  if (!project || body?.kind !== 'body' || body.projectId !== projectId ||
+      evidence?.kind !== 'evidence' || evidence.projectId !== projectId) return null;
+  const title = project.currentTitleVersionId ? storage.getArtifactVersion(project.currentTitleVersionId) : null;
+  if (project.currentTitleVersionId && (title?.kind !== 'title' || title.projectId !== projectId)) return null;
+  const publication = selectedPublicationContext(storage, projectId);
+  return { body, evidence, titleVersionId: project.currentTitleVersionId,
+    finalTitle: publication?.finalTitle, distributionCopy: publication?.distributionCopy ?? undefined,
+    generatedTitleContent: title?.reason === 'workflow:fact-check-title' ? title.content : undefined };
+}
+
+function factSubmissionKey(projectId: string, runId: string, preparation: FactPreparation | null, snapshot: FactCheckInputSnapshot): string {
+  return contentHash(canonicalJson({ projectId, runId, preparationId: preparation?.preparationId ?? null,
+    bodyVersionId: snapshot.bodyVersionId, bodyHash: snapshot.bodyHash,
+    titleVersionId: snapshot.titleVersionId, titleHash: snapshot.titleHash, distributionCopyHash: snapshot.distributionCopyHash,
+    evidenceVersionId: snapshot.evidenceVersionId, evidenceHash: snapshot.evidenceHash }));
+}
+
+function matchingFactSnapshot(storage: StoragePort, projectId: string, binding: FactBinding, snapshot: PersistedFactCheckSnapshot): boolean {
+  if (!binding.titleVersionId || snapshot.projectId !== projectId || snapshot.bodyVersionId !== binding.body.id ||
+      snapshot.evidenceVersionId !== binding.evidence.id || snapshot.titleVersionId !== binding.titleVersionId) return false;
+  const title = storage.getArtifactVersion(binding.titleVersionId);
+  if (!title || (title.reason === 'author-publication-selection' && !isPublicationSelectionCurrent(storage, projectId))) return false;
+  try {
+    const current = createFactCheckInputSnapshot({ snapshotId: snapshot.snapshotId,
+      bodyVersionId: binding.body.id, bodyContent: binding.body.content, evidenceVersionId: binding.evidence.id,
+      evidenceContent: binding.evidence.content, titleVersionId: title.id, titleContent: title.content });
+    return snapshot.bodyHash === current.bodyHash && snapshot.evidenceHash === current.evidenceHash &&
+      snapshot.titleHash === current.titleHash && snapshot.distributionCopyHash === current.distributionCopyHash;
+  } catch { return false; }
+}
+
+function factSubmissionResult(snapshot: PersistedFactCheckSnapshot, assessment: PersistedFactAssessment, submissionKey: string): JsonValue {
+  return { stage: 'fact_check', snapshotId: snapshot.snapshotId, assessmentId: assessment.id, submissionKey,
+    status: assessment.status, blockers: [...assessment.blockers], bodyVersionId: snapshot.bodyVersionId, nextStage: null,
+    unresolvedClaims: assessment.payload.claims.filter(claim => assessment.blockers.includes(claim.claimId))
+      .map(({ claimText, recommendedAction }) => ({ claimText, recommendedAction })) };
+}
+
+export function hasPendingFixedFactAssignment(events: readonly Pick<RuntimeEvent, 'type' | 'payload'>[]): boolean {
+  if (events.find(event => event.type === 'run.started')?.payload.factCheckProtocol !== 'fixed-v1') return false;
+  const decision = events.findLast(event => {
+    const execution = event.payload.result as { ok?: boolean; toolName?: string } | undefined;
+    return event.type === 'tool.completed' && execution?.ok === true && execution.toolName === 'director_decide';
+  });
+  const execution = decision?.payload.result as { result?: { collaboration?: { stage?: string; status?: string } } } | undefined;
+  return execution?.result?.collaboration?.stage === 'fact_check' && execution.result.collaboration.status === 'dispatched';
+}
+
+export function factSubmissionForRun(storage: WorkflowStorage, projectId: string, runId: string) {
+  const run = storage.getRun(runId);
+  if (!run || run.projectId !== projectId || run.status === 'cancelled') return null;
+  const { snapshot, assessment, invalidations } = storage.getFactCheckStatus(projectId);
+  if (!snapshot || !assessment || invalidations.length || assessment.actor.kind !== 'agent' ||
+      ![actor('fact_check', runId).id, 'fact_check'].includes(assessment.actor.id) || assessment.actor.runId !== runId ||
+      assessment.payload.snapshotId !== snapshot.snapshotId || assessment.payload.bodyVersionId !== snapshot.bodyVersionId ||
+      assessment.payload.titleVersionId !== snapshot.titleVersionId ||
+      assessment.claimsHash !== contentHash(canonicalJson(assessment.payload)) ||
+      assessment.reportHash !== contentHash(assessment.reportContent)) return null;
+  const binding = currentFactBinding(storage, projectId);
+  if (!binding || !matchingFactSnapshot(storage, projectId, binding, snapshot)) return null;
+  const events = storage.listRunEvents(runId);
+  const preparation = factPreparation(storage, runId, binding);
+  const submissionKey = factSubmissionKey(projectId, runId, preparation, snapshot);
+  const recorded = storage.listEvents(projectId, assessment.createdEventSeq - 1).find(event =>
+    event.projectSeq === assessment.createdEventSeq && event.type === 'fact.assessment_recorded' &&
+    event.operationId === assessment.operationId && event.payload.assessmentId === assessment.id &&
+    event.payload.snapshotId === snapshot.snapshotId);
+  if (!recorded || (recorded.payload.submissionKey !== undefined && recorded.payload.submissionKey !== submissionKey)) return null;
+  const recoveryOfOperationId = assessment.operationId.endsWith(':evaluation') ? assessment.operationId.slice(0, -':evaluation'.length) : assessment.operationId;
+  if (recorded.payload.submissionKey === undefined && !events.some(event => event.type === 'tool.requested' &&
+    event.operationId === recoveryOfOperationId && event.payload.toolName === 'submit_fact_check')) return null;
+  const receipt = events.find(event => {
+    if (event.type !== 'tool.completed' || event.projectSeq <= assessment.createdEventSeq) return false;
+    const execution = event.payload.result as { ok?: boolean; toolName?: string; result?: Record<string, unknown> } | undefined;
+    const result = execution?.result;
+    return execution?.ok === true && execution.toolName === 'submit_fact_check' && result?.assessmentId === assessment.id &&
+      result.snapshotId === snapshot.snapshotId && result.status === assessment.status &&
+      (result.submissionKey === submissionKey || (result.submissionKey === undefined && event.operationId === recoveryOfOperationId));
+  }) ?? null;
+  return { snapshot, assessment, submissionKey, recoveryOfOperationId, receipt };
+}
+
+function ensureFactStageMarker(storage: StoragePort, context: Pick<ToolExecutionContext, 'projectId' | 'runId' | 'operationId'>,
+  snapshot: PersistedFactCheckSnapshot, assessmentId: string, submissionKey: string): void {
+  if (markerPayload(stageMarker(storage, context.projectId, context.runId, 'fact_check'))?.artifactVersionId === assessmentId) return;
+  markStage(storage, context, 'fact_check', assessmentId, undefined, undefined, snapshot.bodyVersionId, { submissionKey });
+}
+
+export function recoverFactSubmission(storage: WorkflowStorage & Pick<WorkspaceStorage, 'recordFactSubmissionRecovery'>,
+  projectId: string, runId: string, operationId: string): ReturnType<typeof factSubmissionForRun> {
+  const saved = factSubmissionForRun(storage, projectId, runId);
+  if (!saved || saved.receipt || storage.getRun(runId)?.status === 'running') return saved;
+  ensureFactStageMarker(storage, { projectId, runId, operationId }, saved.snapshot, saved.assessment.id, saved.submissionKey);
+  storage.recordFactSubmissionRecovery({ projectId, runId, operationId, snapshotId: saved.snapshot.snapshotId,
+    assessmentId: saved.assessment.id, submissionKey: saved.submissionKey, recoveryOfOperationId: saved.recoveryOfOperationId,
+    result: factSubmissionResult(saved.snapshot, saved.assessment, saved.submissionKey) });
+  return factSubmissionForRun(storage, projectId, runId);
+}
+
+function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, runId: string,
+  binding: FactBinding, preparation: FactPreparation): string[] {
+  const events = storage.listRunEvents(runId);
+  const run = storage.getRun(runId);
+  const preparedAt = events.find(event => {
+    const execution = event.payload.result as { ok?: boolean; toolName?: string; result?: { preparationId?: string } } | undefined;
+    return event.type === 'tool.completed' && execution?.ok && execution.toolName === 'prepare_fact_check' &&
+      execution.result?.preparationId === preparation.preparationId;
+  })?.projectSeq;
+  const ledger = new Map(ledgerOriginals(binding).map(row => [row.ledgerId, row]));
+  if (!run || preparedAt === undefined) return [];
+  for (const event of events) {
+    if (event.type !== 'request.dispatch_attempted' || event.projectSeq <= preparedAt ||
+        typeof event.payload.snapshotId !== 'string' || event.payload.actor !== 'fact_check') continue;
+    const request = storage.getRequestSnapshot(event.payload.snapshotId);
+    if (!request || request.projectId !== projectId || request.runId !== runId ||
+        request.sessionId !== run.sessionId || request.requestId !== event.payload.requestId) continue;
+    for (const message of request.request.messages) {
+      if (message.role !== 'user') continue;
+      let sent: { factPhase?: string; bodyVersionId?: string; evidenceVersionId?: string; titleVersionId?: string | null;
+        claims?: { claimId?: string; articleQuote?: string; claimText?: string;
+          evidence?: { ledgerId?: string; text?: string; start?: number; url?: string }[] }[] };
+      try { sent = JSON.parse(message.content); } catch { continue; }
+      if (sent?.factPhase !== 'verify' || sent.bodyVersionId !== binding.body.id ||
+          sent.evidenceVersionId !== binding.evidence.id ||
+          (sent.titleVersionId !== binding.titleVersionId &&
+            !(sent.titleVersionId === preparation.titleVersionId && preparation.defaultTitleContent !== undefined &&
+              preparation.defaultTitleContent === binding.generatedTitleContent)) ||
+          !Array.isArray(sent.claims) || sent.claims.length !== preparation.claims.length) continue;
+      const allClaimsDelivered = preparation.claims.every(claim => {
+        const article = claim.location === 'title' ? binding.finalTitle : claim.location === 'distributionCopy' ? binding.distributionCopy : binding.body.content;
+        const item = sent.claims!.find(candidate => candidate?.claimId === claim.claimId);
+        return Boolean(item && article?.includes(claim.articleQuote) && item.articleQuote === claim.articleQuote && item.claimText === claim.claimText &&
+          Array.isArray(item.evidence) && claim.matchedEvidenceIds.every(id => {
+            const original = ledger.get(id);
+            return original && item.evidence!.some(row => row?.ledgerId === id && row.url === original.url &&
+              typeof row.start === 'number' && Number.isSafeInteger(row.start) && row.start >= 0 &&
+              typeof row.text === 'string' && row.text.length > 0 && original.text.slice(row.start, row.start + row.text.length) === row.text);
+          }));
+      });
+      if (allClaimsDelivered) {
+        const readVersions = events.flatMap(read => {
+          const execution = read.payload.result as { ok?: boolean; toolName?: string; result?: {
+            versionId?: string; content?: string; contentHash?: string } } | undefined;
+          if (read.type !== 'tool.completed' || !execution?.ok || execution.toolName !== 'read_artifact_version' ||
+              !execution.result?.versionId) return [];
+          const version = storage.getArtifactVersion(execution.result.versionId);
+          return version?.projectId === projectId && execution.result.content === version.content &&
+            execution.result.contentHash === version.contentHash ? [version.id] : [];
+        });
+        return [binding.body.id, binding.evidence.id, ...readVersions];
+      }
+    }
+  }
+  return [];
 }
 
 function revisionComparisonContent(runId: string, candidates: { original: ArtifactVersion; revised: ArtifactVersion },
@@ -1878,7 +2051,7 @@ export function createWritingWorkflowTools(options: {
           (languageSource === null ? undefined : storage.getArtifactVersion(languageSource.artifactVersionId)?.content);
         assertCleanBodyStageContent(args.stage, content, structureBaseline, isReadingFirstRun(storage, projectId, context.runId));
       }
-      const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading);
+      const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);
       if (prewriting) savePrewriting(context, prewriting, artifact.id);
       if (comparison && candidates) {
         commitRevisionComparison(storage, context, artifact.id, revisionComparisonContent(context.runId, candidates, artifact.id, comparison,
@@ -1931,7 +2104,7 @@ export function createWritingWorkflowTools(options: {
     name: "submit_fact_check",
     version: "1.0.0",
     description:
-      "Compare prepared important facts with available sources. Only red-risk significant errors or unresolved critical facts block delivery; medium/low risks do not. Runtime validates the report and provenance.",
+      "Compare prepared important facts with available sources. Runtime validates the report and provenance.",
     inputSchema: FACT_CHECK_SCHEMA,
     effect: "local_idempotent",
     permissions: ["workflow:submit", "fact:submit"],
@@ -1939,38 +2112,53 @@ export function createWritingWorkflowTools(options: {
       if (context.projectId !== projectId) {
         throw new ToolExecutionFault("PROJECT_SCOPE_MISMATCH", "Workflow belongs to another project");
       }
-      if (!factCheckOnly) assertWritingReady(context);
-      if (!factCheckOnly) assertExpectedStage(storage, context, mode, "fact_check");
-      if (!factCheckOnly) assertContinuationContextRead(context, "fact_check");
       let project = storage.inspectProject(context.projectId);
-      if (
-        project === null ||
-        project.latestBodyVersionId === null ||
-        project.currentEvidenceVersionId === null
-      ) {
+      const binding = currentFactBinding(storage, context.projectId);
+      const run = storage.getRun(context.runId);
+      if (!run || run.projectId !== projectId || run.status !== 'running') {
+        throw new ToolExecutionFault('RUN_NOT_ACTIVE', 'Fact-check submission requires the active assigned run');
+      }
+      if (!project || !binding) {
         throw new ToolExecutionFault(
           "FACT_INPUTS_INCOMPLETE",
           "Final body and evidence must exist before fact checking",
         );
       }
-      const body = storage.getArtifactVersion(project.latestBodyVersionId);
-      if (project.latestBodyVersionId !== context.expectedBodyVersionId) throw new ToolExecutionFault("BASE_VERSION_CONFLICT", "The body changed after this fact-check assignment; request a fresh assignment before evaluating it");
-      if (body === null) {
-        throw new ToolExecutionFault("FACT_INPUTS_INCOMPLETE", "Final body could not be read");
-      }
-      const evidence = storage.getArtifactVersion(project.currentEvidenceVersionId);
-      if (evidence === null || evidence.kind !== "evidence") {
-        throw new ToolExecutionFault("FACT_INPUTS_INCOMPLETE", "Evidence ledger could not be read");
+      const { body, evidence } = binding;
+      if (body.id !== context.expectedBodyVersionId) throw new ToolExecutionFault("BASE_VERSION_CONFLICT", "The body changed after this fact-check assignment; request a fresh assignment before evaluating it");
+      const previous = factSubmissionForRun(storage, projectId, context.runId);
+      if (previous) {
+        ensureFactStageMarker(storage, context, previous.snapshot, previous.assessment.id, previous.submissionKey);
+        return factSubmissionResult(previous.snapshot, previous.assessment, previous.submissionKey);
       }
       const runEvents = storage.listRunEvents(context.runId);
       const searchLimitations = factSearchLimitations(runEvents);
-      const preparation = (runEvents.findLast(event => event.type === 'tool.completed' &&
-        (event.payload.result as any)?.ok === true && (event.payload.result as any)?.toolName === 'prepare_fact_check')?.payload.result as any)?.result;
-      const claims = normalizeFactVerification(runEvents, preparation?.bodyVersionId === body.id && preparation?.evidenceVersionId === evidence.id ? preparation : null,
-        // Category is presentation metadata, not a factual verdict. Avoid a
-        // full model rewrite just for an invented label; all gate/provenance
-        // fields retain their existing strict validation. Raw args stay in trace.
-        args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const }));
+      const preparation = factPreparation(storage, context.runId, binding);
+      if (preparation?.flowVersion === 1) {
+        const failure = factSubmissionError(preparation, args);
+        if (failure) throw new ToolExecutionFault(failure.code, failure.message, failure.retryable, failure.details);
+      }
+      if (!factCheckOnly) {
+        if (preparation?.flowVersion === 1) {
+          const delivered = deliveredFactArtifacts(storage, projectId, context.runId, binding, preparation);
+          if (!delivered.length) {
+            throw new ToolExecutionFault('READINESS_CONTEXT_READ_REQUIRED', '核查请求缺少已派发的正文原句或证据台账摘录。', false,
+              { unreadArtifactVersionIds: [body.id, evidence.id] });
+          }
+          const required = new Set(requiredContextArtifacts(context, 'fact_check').map(item => item.artifactVersionId));
+          approveReadiness(context, '已核对实际派发的核查输入及对应版本。', delivered.filter(id => required.has(id)));
+        }
+        assertWritingReady(context);
+        assertExpectedStage(storage, context, mode, "fact_check");
+        assertContinuationContextRead(context, "fact_check");
+      }
+      const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
+      const claims = preparation?.flowVersion === 1
+        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims).map(claim => ({
+          ...claim, risk: claim.risk === 'red' && !(claim.status === 'CONTRADICTED' &&
+            (claim.matchedEvidenceId || claim.verificationRecordIds?.length)) ? 'yellow' as const : claim.risk,
+        }))
+        : normalizeFactVerification(runEvents, preparation, typedClaims);
       const validEvidenceIds = evidenceIdsFromLedger(evidence.content);
       const validEvidenceIdSet = new Set(validEvidenceIds);
       const invalidEvidenceIds = [...new Set(args.claims
@@ -2032,16 +2220,30 @@ export function createWritingWorkflowTools(options: {
       if (project === null) {
         throw new ToolExecutionFault("PROJECT_NOT_FOUND", "Writing project is unavailable");
       }
-      const frozen = storage.createFactCheckSnapshot({
-        operationId: `${context.operationId}:snapshot`,
-        projectId: context.projectId,
-        expectedProjectRevision: project.revision,
-        bodyVersionId: body.id,
-        titleVersionId: titleValue.versionId,
-        evidenceVersionId: evidence.id,
-        actor: actor("fact_check", context.runId),
-      });
-      const frozenValue = value(frozen);
+      const keySnapshot = createFactCheckInputSnapshot({ snapshotId: `${context.operationId}:key`,
+        bodyVersionId: body.id, bodyContent: body.content, titleVersionId: titleValue.versionId, titleContent,
+        evidenceVersionId: evidence.id, evidenceContent: evidence.content });
+      const submissionKey = factSubmissionKey(projectId, context.runId, preparation, keySnapshot);
+      const current = storage.getFactCheckStatus(projectId);
+      const currentSnapshot = current.snapshot;
+      const snapshotCreated = currentSnapshot && !current.assessment && !current.invalidations.length &&
+        storage.listEvents(projectId, currentSnapshot.createdEventSeq - 1).find(event =>
+          event.projectSeq === currentSnapshot.createdEventSeq && event.type === 'fact.snapshot_created' &&
+          event.payload.snapshotId === currentSnapshot.snapshotId && event.payload.submissionKey === submissionKey &&
+          event.actor.kind === 'agent' && event.actor.runId === context.runId);
+      const snapshotId = snapshotCreated && currentSnapshot &&
+        matchingFactSnapshot(storage, projectId, { ...binding, titleVersionId: titleValue.versionId }, currentSnapshot)
+        ? currentSnapshot.snapshotId
+        : value(storage.createFactCheckSnapshot({
+          operationId: `${context.operationId}:snapshot`,
+          projectId: context.projectId,
+          expectedProjectRevision: project.revision,
+          bodyVersionId: body.id,
+          titleVersionId: titleValue.versionId,
+          evidenceVersionId: evidence.id,
+          submissionKey,
+          actor: actor("fact_check", context.runId),
+        })).snapshotId;
       project = storage.inspectProject(context.projectId);
       if (project === null) {
         throw new ToolExecutionFault("PROJECT_NOT_FOUND", "Writing project is unavailable");
@@ -2050,10 +2252,11 @@ export function createWritingWorkflowTools(options: {
         operationId: `${context.operationId}:evaluation`,
         projectId: context.projectId,
         expectedProjectRevision: project.revision,
-        snapshotId: frozenValue.snapshotId,
+        snapshotId,
+        submissionKey,
         payload: {
           schemaVersion: "fact-check-v2",
-          snapshotId: frozenValue.snapshotId,
+          snapshotId,
           bodyVersionId: body.id,
           titleVersionId: titleValue.versionId,
           coverage: { body: true, title: true, distributionCopy: true },
@@ -2063,18 +2266,11 @@ export function createWritingWorkflowTools(options: {
         },
         actor: actor("fact_check", context.runId),
       });
-      const evaluation = value(evaluated);
-      markStage(storage, context, "fact_check", evaluation.assessmentId);
-      return {
-        stage: "fact_check",
-        snapshotId: evaluation.snapshotId,
-        assessmentId: evaluation.assessmentId,
-        status: evaluation.status,
-        blockers: [...evaluation.blockers],
-        unresolvedClaims: args.claims.filter((claim) => evaluation.blockers.includes(claim.claimId)).map((claim) => ({ claimText: claim.claimText, recommendedAction: claim.recommendedAction })),
-        bodyVersionId: body.id,
-        nextStage: null,
-      };
+      value(evaluated);
+      const saved = factSubmissionForRun(storage, projectId, context.runId);
+      if (!saved) throw new ToolExecutionFault('FACT_SUBMISSION_RECOVERY_REQUIRED', '已保存的核查结果与本次提交的绑定不一致。', true);
+      ensureFactStageMarker(storage, context, saved.snapshot, saved.assessment.id, submissionKey);
+      return factSubmissionResult(saved.snapshot, saved.assessment, submissionKey);
     },
   };
 
@@ -2193,6 +2389,26 @@ export function createWritingWorkflowTools(options: {
     recoverCentralRevision,
     isReady,
     approveReadiness,
+    factSubmission: runId => factSubmissionForRun(storage, projectId, runId),
+    factSubmissionRecoveryPolicy(runId) {
+      const saved = factSubmissionForRun(storage, projectId, runId);
+      if (!saved || saved.receipt) return null;
+      return { actor: 'fact_check', scopeId: `fact-receipt:${saved.submissionKey}`, systemPrompt: '', userMessage: '',
+        expectedBodyVersionId: saved.snapshot.bodyVersionId, allowedTools: ['submit_fact_check'], modelTools: [],
+        localTool: { name: 'submit_fact_check', arguments: { claims: [], noFactualClaimsReason: '' },
+          recoveryOfOperationId: saved.recoveryOfOperationId, failurePauseReason: 'FACT_SUBMISSION_RECOVERY_REQUIRED' } };
+    },
+    factCheckBlockedPause(runId) {
+      const saved = factSubmissionForRun(storage, projectId, runId);
+      if (saved?.receipt && saved.assessment.status === 'blocked') {
+        const binding = currentFactBinding(storage, projectId);
+        const preparation = factPreparation(storage, runId, binding);
+        if (preparation?.flowVersion !== 1) return null;
+        return { reason: 'FACT_CHECK_BLOCKED', payload: { kind: 'fact_check_blocked', nextStage: 'fact_check',
+          assessmentId: saved.assessment.id, snapshotId: saved.snapshot.snapshotId, bodyVersionId: saved.snapshot.bodyVersionId } };
+      }
+      return null;
+    },
     recoverConfirmedBody,
     recoverLanguageReview,
     pendingCheckpoint(runId) {

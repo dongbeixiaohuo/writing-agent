@@ -324,11 +324,13 @@ export const CreateFactCheckSnapshotCommandSchema = MutationEnvelopeSchema.exten
   bodyVersionId: NonEmptyIdSchema,
   titleVersionId: NonEmptyIdSchema,
   evidenceVersionId: NonEmptyIdSchema,
+  submissionKey: ContentHashSchema.optional(),
 });
 
 export const EvaluateFactCheckSnapshotCommandSchema = MutationEnvelopeSchema.extend({
   snapshotId: NonEmptyIdSchema,
   payload: FactCheckClaimsPayloadSchema,
+  submissionKey: ContentHashSchema.optional(),
 });
 
 export const RollbackArtifactVersionCommandSchema = MutationEnvelopeSchema.extend({
@@ -978,7 +980,7 @@ export function finalLockedTitle(content: string): string | null {
   return null;
 }
 
-function lockedDistributionCopy(content: string): string | null {
+export function lockedDistributionCopy(content: string): string | null {
   if (
     !["平台分发文案", "分发文案选择", "最终分发文案"].some((label) =>
       content.includes(label),

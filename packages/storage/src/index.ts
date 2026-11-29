@@ -35,6 +35,7 @@ import {
   ExportPublicationCommandSchema,
   FactCheckClaimsPayloadSchema,
   ImportMaterialCommandSchema,
+  lockedDistributionCopy,
   parseBodyDocument,
   ProposeRevisionCommandSchema,
   RecordDecisionCommandSchema,
@@ -63,6 +64,7 @@ import {
   type DecisionRecord,
   type DomainEvent,
   type EvaluateFactCheckSnapshotCommand,
+  type JsonValue,
   type ExportPublicationCommand,
   type ExportRecord,
   type FactCheckInvalidation,
@@ -125,6 +127,8 @@ import {
   type StartRunInput,
 } from "../../runtime/session/src/index.js";
 import type { ModelRequest } from "../../runtime/llm/src/index.js";
+import { FACT_CHECK_TRANSFER_REASON, factCheckHandoffPointers, isPausedLegacyFactCheck,
+  type FactCheckHandoffBinding, type FactCheckHandoffInput, type FactCheckHandoffResult } from './fact-check-handoff.js';
 import {
   APPLICATION_ID,
   createSchema,
@@ -1416,6 +1420,10 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
   }
 
   startRun(input: StartRunInput): RunRecord {
+    return this.runtimeWrite(now => this.insertRun(input, now));
+  }
+
+  private insertRun(input: StartRunInput, now: string, factCheckHandoff?: Record<string, unknown>): RunRecord {
     const runId = requireRuntimeId(input.runId, "runId");
     const sessionId = requireRuntimeId(input.sessionId, "sessionId");
     const projectId = requireRuntimeId(input.projectId, "projectId");
@@ -1433,7 +1441,6 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     )];
     const budgetJson = canonicalJson(budget);
     const usageJson = canonicalJson(usage);
-    return this.runtimeWrite((now) => {
       const session = this.getSession(sessionId);
       if (session === null || session.projectId !== projectId) {
         throw new SessionStoreError(
@@ -1475,6 +1482,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           sessionId,
           planVersion,
           ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
+          ...(input.factCheckProtocol === undefined ? {} : { factCheckProtocol: input.factCheckProtocol }),
           ...(input.expectedBodyVersionId === undefined ? {} : { expectedBodyVersionId: input.expectedBodyVersionId }),
           ...(input.displayInstruction === undefined
             ? {}
@@ -1482,6 +1490,8 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           ...(requiredArtifactVersionIds.length === 0
             ? {}
             : { requiredArtifactVersionIds }),
+          ...(input.purpose === 'writing-pack:fact-check' ? { factCheckBinding: this.currentFactCheckRunBinding(projectId)?.binding ?? null } : {}),
+          ...factCheckHandoff,
         },
         now,
         runId,
@@ -1500,7 +1510,129 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         startedAt: now,
         completedAt: null,
       };
+  }
+
+  private currentFactCheckRunBinding(projectId: string): { binding: FactCheckHandoffBinding; title: ArtifactVersion | null } | null {
+    const project = this.getProjectRow(projectId);
+    if (!project?.latest_body_version_id || !project.current_evidence_version_id) return null;
+    const body = this.getArtifactVersion(project.latest_body_version_id);
+    const evidence = this.getArtifactVersion(project.current_evidence_version_id);
+    const title = project.current_title_version_id ? this.getArtifactVersion(project.current_title_version_id) : null;
+    if (body?.projectId !== projectId || body.kind !== 'body' || evidence?.projectId !== projectId || evidence.kind !== 'evidence' ||
+        (project.current_title_version_id && (title?.projectId !== projectId || title.kind !== 'title'))) return null;
+    const copy = title ? lockedDistributionCopy(title.content) : null;
+    return { title, binding: { bodyVersionId: body.id, bodyHash: contentHash(body.content), evidenceVersionId: evidence.id,
+      evidenceHash: contentHash(evidence.content), titleVersionId: title?.id ?? null, titleHash: title ? contentHash(title.content) : null,
+      distributionCopyHash: copy === null ? null : contentHash(copy) } };
+  }
+
+  resolveFactCheckHandoff(input: FactCheckHandoffInput, start?: StartRunInput): FactCheckHandoffResult {
+    return this.runtimeWrite(now => {
+      const { projectId, sessionId, operationId } = input;
+      const project = this.getProjectRow(projectId);
+      const session = this.getSession(sessionId);
+      if (!project || session?.projectId !== projectId) return { kind: 'unrelated' };
+      const current = this.currentFactCheckRunBinding(projectId);
+      if (!current) return { kind: 'unrelated' };
+      const { binding, title } = current;
+      const bindingJson = canonicalJson(binding);
+      const matchesCurrent = (comparison: unknown, runId: string) => {
+        if (!comparison || typeof comparison !== 'object') return false;
+        if (canonicalJson(comparison) === bindingJson) return true;
+        // An autonomous check can lock its generated title during local submit.
+        // Recognize that one transition when reopening the submitting run.
+        if (title?.reason !== 'workflow:fact-check-title' || title.actor.kind !== 'agent' || title.actor.runId !== runId) return false;
+        const priorId = (comparison as Partial<FactCheckHandoffBinding>).titleVersionId;
+        const prior = typeof priorId === 'string' ? this.getArtifactVersion(priorId) : null;
+        if (priorId !== null && (prior?.projectId !== projectId || prior.kind !== 'title' || prior.reason !== 'workflow:fact-check-title')) return false;
+        const copy = prior ? lockedDistributionCopy(prior.content) : null;
+        return canonicalJson(comparison) === canonicalJson({ ...binding, titleVersionId: prior?.id ?? null,
+          titleHash: prior ? contentHash(prior.content) : null, distributionCopyHash: copy === null ? null : contentHash(copy) });
+      };
+      const events = this.listEvents(projectId);
+      const runs = this.listRuns(projectId, sessionId);
+      const requestedRun = input.runId ? runs.find(run => run.id === input.runId) : undefined;
+      if (input.mode !== 'recheck' && !requestedRun) return { kind: 'unrelated' };
+      const pointers = factCheckHandoffPointers(events).filter(pointer => pointer.sessionId === sessionId);
+      const matches = pointers.filter(pointer => matchesCurrent(pointer.binding, pointer.runId));
+      const requestedPointer = pointers.find(pointer => pointer.runId === requestedRun?.id);
+      const pausedSource = () => (requestedRun ? [requestedRun] : runs).findLast(run =>
+        isPausedLegacyFactCheck(run, events.filter(event => event.runId === run.id), input));
+      const matchedPointer = matches.findLast(pointer => input.mode === 'recheck' || pointer.sourceRunId === requestedRun?.id || pointer.key === requestedPointer?.key);
+      const sourceRunId = matchedPointer?.sourceRunId ?? (input.mode !== 'resume' ? pausedSource()?.id : undefined);
+      const blockedRun = input.mode === 'continue' && requestedRun?.stopReason === 'FACT_CHECK_BLOCKED' ? requestedRun : undefined;
+      if (input.mode === 'continue' && !sourceRunId && !blockedRun) return { kind: 'unrelated' };
+      const metadata = sourceRunId ? { factCheckHandoffKey: `fact-check-handoff:${sourceRunId}`, sourceRunId, factCheckBinding: binding } : undefined;
+      const firstTargetRunId = pointers.find(pointer => pointer.key === metadata?.factCheckHandoffKey)?.runId;
+
+      const { snapshot, assessment, invalidations } = this.getFactCheckStatus(projectId);
+      if (snapshot && assessment?.actor.kind === 'agent' && invalidations.length === 0 && snapshot.projectId === projectId && assessment.projectId === projectId) {
+        const assessmentRunId = assessment.actor.runId;
+        const assessmentRun = runs.find(run => run.id === assessmentRunId);
+        const snapshotCreated = events.find(event => event.projectSeq === snapshot.createdEventSeq && event.type === 'fact.snapshot_created');
+        const recorded = events.find(event => event.projectSeq === assessment.createdEventSeq && event.type === 'fact.assessment_recorded');
+        const actual = { bodyVersionId: snapshot.bodyVersionId, bodyHash: snapshot.bodyHash, evidenceVersionId: snapshot.evidenceVersionId,
+          evidenceHash: snapshot.evidenceHash, titleVersionId: snapshot.titleVersionId, titleHash: snapshot.titleHash,
+          distributionCopyHash: snapshot.distributionCopyHash };
+        if (assessmentRun && canonicalJson(actual) === bindingJson &&
+            snapshotCreated?.payload.snapshotId === snapshot.snapshotId && snapshotCreated.actor.kind === 'agent' && snapshotCreated.actor.runId === assessmentRunId &&
+            recorded?.payload.assessmentId === assessment.id && recorded.actor.kind === 'agent' && recorded.actor.runId === assessmentRunId &&
+            (!blockedRun || blockedRun.id === assessmentRunId) &&
+            (input.mode !== 'resume' || assessmentRunId === requestedRun?.id || matchedPointer)) {
+          if (metadata && assessmentRun.id !== sourceRunId && !matches.some(pointer => pointer.sourceRunId === sourceRunId && pointer.runId === assessmentRunId)) {
+            this.insertEvent(projectId, this.nextProjectSeq(projectId), 'fact.handoff_linked', { kind: 'runtime', id: 'fact-check-handoff' },
+              operationId, { ...metadata, sessionId, targetRunId: assessmentRunId, assessmentId: assessment.id,
+                factCheckFirstTargetRunId: firstTargetRunId ?? assessmentRunId }, now, assessmentRunId);
+          }
+          return { kind: 'target', run: assessmentRun, created: false, assessmentId: assessment.id };
+        }
+      }
+      const target = matchedPointer ? runs.find(run => run.id === matchedPointer.runId) : undefined;
+      const terminal = target?.status === 'failed' || target?.status === 'cancelled';
+      const previousCommand = input.mode === 'recheck' && matches.find(pointer => pointer.operationId === operationId);
+      const previousTarget = previousCommand ? runs.find(run => run.id === previousCommand.runId) : undefined;
+      if (previousTarget) return { kind: 'target', run: previousTarget, created: false };
+      if (target && !(input.mode === 'recheck' && terminal)) return { kind: 'target', run: target, created: false };
+      if (blockedRun) return { kind: 'target', run: blockedRun, created: false };
+      if (input.mode === 'resume') {
+        if (requestedPointer) throw new SessionStoreError('FACT_INPUTS_STALE', 'The article changed after this fact check started');
+        const start = events.find(event => event.runId === requestedRun?.id && event.type === 'run.started' && event.payload.purpose === 'writing-pack:fact-check');
+        if (requestedRun && start?.payload.factCheckBinding && !matchesCurrent(start.payload.factCheckBinding, requestedRun.id)) {
+          throw new SessionStoreError('FACT_INPUTS_STALE', 'The article changed after this fact check started');
+        }
+        return requestedRun && start
+          ? { kind: 'target', run: requestedRun, created: false } : { kind: 'unrelated' };
+      }
+      if (!sourceRunId || !metadata) return { kind: 'unrelated' };
+      if (!start) return { kind: 'needs_start', sourceRunId };
+      if (start.sessionId !== sessionId || start.projectId !== projectId || start.expectedBodyVersionId !== binding.bodyVersionId || project.revision !== input.expectedProjectRevision) {
+        throw new SessionStoreError('PROJECT_REVISION_CONFLICT', 'The article changed before the handoff could start');
+      }
+      if (this.listRuns(projectId).some(run => ['running', 'queued', 'paused'].includes(run.status))) {
+        throw new SessionStoreError('RUN_ALREADY_ACTIVE', 'Another run is active for this project');
+      }
+      const source = runs.find(run => run.id === sourceRunId);
+      if (!target && source?.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && !input.retryUnknown) {
+        throw new SessionStoreError('UNKNOWN_OUTCOME_REQUIRES_CONFIRMATION', 'The previous model result is unknown');
+      }
+      return { kind: 'target', run: this.insertRun(start, now, { ...metadata, factCheckFirstTargetRunId: firstTargetRunId ?? start.runId }), created: true };
     });
+  }
+
+  settleFactCheckHandoffs(projectId: string): void {
+    const pointers = factCheckHandoffPointers(this.listEvents(projectId));
+    for (const pointer of pointers) {
+      const source = this.getRun(pointer.sourceRunId);
+      const target = this.getRun(pointer.runId);
+      if (source?.projectId !== projectId || source.sessionId !== pointer.sessionId || target?.projectId !== projectId ||
+          target.sessionId !== pointer.sessionId || target.id === source.id || !['interrupted', 'waiting_user', 'budget_exhausted'].includes(source.status)) continue;
+      if (pointer.assessmentId && !this.listRunEvents(target.id).some(event => {
+        if (event.type !== 'tool.completed') return false;
+        const receipt = event.payload.result as { ok?: boolean; toolName?: string; result?: { assessmentId?: string } } | undefined;
+        return receipt?.ok === true && receipt.toolName === 'submit_fact_check' && receipt.result?.assessmentId === pointer.assessmentId;
+      })) continue;
+      this.cancelRun({ projectId, runId: source.id, operationId: `${pointer.key}:retire`, reason: FACT_CHECK_TRANSFER_REASON });
+    }
   }
 
   getRun(runId: string): RunRecord | null {
@@ -2050,6 +2182,72 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     return rows.map(runtimeOperationFromRow);
   }
 
+  /** Repair the formal receipt of an already-persisted assessment when its
+   * original run is closed. No external work or run transition is involved. */
+  recordFactSubmissionRecovery(input: { projectId: string; runId: string; operationId: string; snapshotId: string;
+    assessmentId: string; submissionKey: string; recoveryOfOperationId: string; result: JsonValue }): void {
+    this.runtimeWrite(now => {
+      const { projectId, runId, operationId, snapshotId, assessmentId, submissionKey, recoveryOfOperationId } = input;
+      const run = this.getRun(runId);
+      const { snapshot, assessment, invalidations } = this.getFactCheckStatus(projectId);
+      if (!run || run.projectId !== projectId || run.status === 'cancelled' || run.status === 'running' ||
+          snapshot?.snapshotId !== snapshotId || assessment?.id !== assessmentId || invalidations.length ||
+          assessment.actor.kind !== 'agent' || assessment.actor.runId !== runId ||
+          (assessment.operationId !== recoveryOfOperationId && assessment.operationId !== `${recoveryOfOperationId}:evaluation`)) {
+        throw new SessionStoreError('FACT_SUBMISSION_RECOVERY_REQUIRED', 'The assessment is no longer bound to this run and current manuscript.');
+      }
+      const events = this.listRunEvents(runId);
+      if (events.some(event => {
+        const envelope = event.payload.result as { ok?: boolean; toolName?: string; result?: {
+          assessmentId?: string; snapshotId?: string; status?: string; submissionKey?: string } } | undefined;
+        return event.type === 'tool.completed' && envelope?.ok === true && envelope.toolName === 'submit_fact_check' &&
+          envelope.result?.assessmentId === assessmentId && envelope.result.snapshotId === snapshotId && envelope.result.status === assessment.status &&
+          (envelope.result.submissionKey === submissionKey || (envelope.result.submissionKey === undefined && event.operationId === recoveryOfOperationId));
+      })) return;
+      const callId = `${operationId}:call`;
+      const toolName = 'submit_fact_check';
+      const actor = { kind: 'agent' as const, id: 'agent-runtime', runId };
+      const argumentsValue = { claims: [], noFactualClaimsReason: '' };
+      const metadata = { runId, callId, toolName, origin: 'harness_workflow', recoveryOfOperationId };
+      const result = { ok: true, runId, operationId, callId, toolName, result: input.result };
+      this.database.prepare(`
+        INSERT INTO runtime_operations(operation_id, project_id, run_id, kind, effect, input_hash, state,
+          result_json, created_at, dispatched_at, completed_at)
+        VALUES (?, ?, ?, 'tool_call', 'local_idempotent', ?, 'completed', ?, ?, ?, ?)
+      `).run(operationId, projectId, runId, contentHash(canonicalJson({ ...metadata, arguments: argumentsValue })),
+        canonicalJson(result), now, now, now);
+      this.insertEvent(projectId, this.nextProjectSeq(projectId), 'tool.requested', actor, operationId,
+        { ...metadata, actor: 'fact_check', arguments: argumentsValue }, now, runId);
+      this.insertEvent(projectId, this.nextProjectSeq(projectId), 'tool.completed', actor, operationId,
+        { ...metadata, result }, now, runId);
+    });
+  }
+
+  private settleInterruptedFactSearches(projectId: string, runId: string, now: string, cancelled = false): void {
+    const operations = this.database.prepare(
+      "SELECT operation_id FROM runtime_operations WHERE run_id = ? AND state = 'dispatched' AND kind = 'tool_call' AND effect = 'read_only'",
+    ).all(runId) as { operation_id: string }[];
+    const pending = new Set(operations.map(operation => operation.operation_id));
+    if (pending.size === 0) return;
+    const events = this.listRunEvents(runId);
+    const sent = new Set(events.filter(event => event.type === 'search.attempt_started' && event.payload.queryDispatched === true)
+      .map(event => event.operationId));
+    for (const event of events) {
+      if (!pending.has(event.operationId) || event.type !== 'tool.requested' || event.payload.fixedFactSearch !== true ||
+          event.payload.toolName !== 'search_fact_sources') continue;
+      const queryDispatched = sent.has(event.operationId);
+      const code = cancelled ? 'ABORTED' : queryDispatched ? 'SEARCH_OUTCOME_UNKNOWN' : 'SEARCH_INTERRUPTED_BEFORE_SEND';
+      const message = cancelled ? '本次搜索已停止。' : queryDispatched ? '已派发检索词，关闭应用时尚未收到结果。'
+        : '应用关闭时尚未发出该检索词。';
+      const result = { ok: false, operationId: event.operationId, runId, toolName: event.payload.toolName, callId: event.payload.callId,
+        error: { code, message, retryable: !cancelled && !queryDispatched, details: { queryDispatched, quotaCharged: queryDispatched } } };
+      this.database.prepare("UPDATE runtime_operations SET state = ?, error_json = ?, completed_at = ? WHERE operation_id = ?")
+        .run(cancelled ? 'cancelled' : 'failed', canonicalJson(result), now, event.operationId);
+      this.insertEvent(projectId, this.nextProjectSeq(projectId), 'tool.failed', { kind: 'agent', id: 'runtime-recovery', runId }, event.operationId,
+        { runId, requestId: event.payload.requestId, callId: event.payload.callId, fixedFactSearch: true, result }, now, runId);
+    }
+  }
+
   recoverProjectRuns(projectIdInput: string): RecoveredRun[] {
     const projectId = requireRuntimeId(projectIdInput, "projectId");
     return this.runtimeWrite((now) => {
@@ -2080,6 +2278,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           runId,
         );
 
+        this.settleInterruptedFactSearches(projectId, runId, now);
         const dispatched = this.database
           .prepare(
             "SELECT * FROM runtime_operations WHERE run_id = ? AND state = 'dispatched' ORDER BY rowid ASC",
@@ -2279,6 +2478,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             WHERE id = ?`,
         )
         .run(reason, now, runId);
+      this.settleInterruptedFactSearches(projectId, runId, now, true);
       this.database
         .prepare(
           `UPDATE runtime_operations
@@ -4233,6 +4433,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             evidenceVersionId: snapshot.evidenceVersionId,
             evidenceHash: snapshot.evidenceHash,
             policyVersion: snapshot.policyVersion,
+            ...(command.submissionKey ? { submissionKey: command.submissionKey } : {}),
           },
           now,
         );
@@ -4413,6 +4614,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             blockers: evaluation.blockers,
             claimsHash: evaluation.claimsHash,
             reportHash: evaluation.reportHash,
+            ...(command.submissionKey ? { submissionKey: command.submissionKey } : {}),
           },
           now,
         );

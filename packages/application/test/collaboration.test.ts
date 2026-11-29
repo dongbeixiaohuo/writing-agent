@@ -12,7 +12,7 @@ import { getPublicationCandidates, choosePublicationCandidate } from '../src/pub
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
 import { directorFixtureTurn, editorialPlanFixture, factPreparationFixtureEvents, publicStageFixtureEvents, readerSimulationFixtureEvents, revisionComparisonFixture, readingFixture } from './collaboration-fixture.js';
 import type { ReviewFinding } from '../src/review-closure.js';
-import { withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
+import { intentFixtureEvents, withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
 import { createWritingWorkflowTools } from '../src/workflow-tools.js';
 import { deliveredInlineMaterialIds, inlineMaterialContext } from '../src/material-context.js';
 import { getConversationIntakeState } from '../src/conversation-intake.js';
@@ -21,11 +21,40 @@ import { expandResearchEvidence, prepareResearchEvidence } from '../src/research
 import { saveProjectStyleSelection } from '../src/style-selection.js';
 import { styleStatistics, STYLE_APPLICATION_POLICY } from '../../writing-core/src/style-package.js';
 
+const contradictedArticleQuote = '发布公告称今年增长99%。';
+const contradictionEvidence = {
+  evidence_id: 'E042', claim_type: 'number', claim_text: '发布公告确认今年增长9%。',
+  source_title: '发布公告', source_url: 'https://example.com/release', source_publisher: '公告发布方',
+  source_quote: '发布公告确认今年增长9%，且澄清此前的增长99%是录入错误。',
+  accessed_at: '2026-11-28', reliability: 'high', use_boundary: '只核对公告的当年增长率。', verification_status: 'collected',
+};
+
 export class CollaborationProvider extends ModelProviderBase {
   requests: ModelRequest[] = [];
   constructor(readonly blocked = false) { super("collaboration-mock", "1.0.0", { protocol: "mock", tools: "supported", streaming: "supported", usage: "unknown" }); }
   protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+    const intent = intentFixtureEvents(request);
+    if (intent) { yield* intent; return; }
     this.requests.push(structuredClone(request));
+    const user = request.messages[1]?.content;
+    if (this.blocked && user?.startsWith('{"factPhase"')) {
+      const facts = JSON.parse(user);
+      if (facts.factPhase === 'extract' && facts.body.includes(contradictedArticleQuote)) {
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [{ articleQuote: contradictedArticleQuote,
+          claimText: '公告写的是增长99%', location: 'body', suggestedQuery: '发布公告 增长99% 增长9% 录入错误' }],
+          noFactualClaimsReason: '' }) };
+        yield { type: 'completed', finishReason: 'stop' }; return;
+      }
+      if (facts.factPhase === 'verify' && facts.claims.length) {
+        const claim = facts.claims[0];
+        const evidence = claim.evidence.find((item: { ledgerId?: string; text: string }) =>
+          item.ledgerId === 'E042' && item.text.includes('增长9%'));
+        assert.ok(evidence);
+        yield { type: 'text_delta', delta: JSON.stringify({ judgments: [{ claimId: claim.claimId, status: 'CONTRADICTED',
+          important: true, summary: '发布公告澄清增长率为9%。', action: '按公告改成9%。', evidenceIds: [evidence.id] }] }) };
+        yield { type: 'completed', finishReason: 'stop' }; return;
+      }
+    }
     const reader = readerSimulationFixtureEvents(request);
     if (reader) { yield* reader; return; }
     const extraction = factPreparationFixtureEvents(request);
@@ -55,10 +84,6 @@ export class CollaborationProvider extends ModelProviderBase {
       }
       name = state.ready ? "director_decide" : "assess_writing_readiness";
       args = state.ready ? { action: state.nextStage === null ? "finish" : "dispatch", stage: state.nextStage, reason: "按输入版本推进；综合独立意见后安排修订", inputVersionIds: state.inputVersionIds, questions: [] } : { status: "ready", reason: "当前个人表达范围充分", questions: [] };
-      if (this.blocked && state.ready && state.nextStage === 'fact_check' && state.factCheck?.status === 'blocked') {
-        name = 'assess_writing_readiness';
-        args = { status: 'needs_input', reason: '作者要求保留的增长数据缺少来源，需要确认。', questions: ['关于「增长99%」：这是你想保留的真实数据吗？请提供来源，或决定去掉它。'] };
-      }
     } else if (state.actor === 'title') {
       name = 'submit_publication_candidates';
       args = { candidates: [
@@ -66,12 +91,12 @@ export class CollaborationProvider extends ModelProviderBase {
         { title: '把安静留在窗边', opening: null, distributionCopy: null, rationale: '保留具体意象' },
         { title: '停下来听一听', opening: null, distributionCopy: null, rationale: '邀请读者感受' },
       ] };
-    } else if (state.stage === "fact_check") {
-      name = "submit_fact_check";
-      args = this.blocked ? { claims: [{ claimId: "C001", claimText: "增长99%", claimType: "number", location: "body", status: "UNSUPPORTED", risk: "red", supportScope: "none", matchedEvidenceId: null, sourceReference: null, evidenceSummary: "没有来源", recommendedAction: "提供数据来源" }], noFactualClaimsReason: "" } : { claims: [], noFactualClaimsReason: "文章只表达个人感受，无外部事实主张。" };
     } else {
       name = "submit_writing_stage";
-      args = { stage: state.stage, content: state.stage === "research" ? '{"claims":[],"notes":"仅个人感受"}' : state.stage?.startsWith("review_") ? `SECRET_OPINION_${state.stage}` : `# 安静\n\n我喜欢这样的安静。${state.stage}${raw.includes("改成对比结构") ? "对比版" : ""}` };
+      const body = `# 安静\n\n我喜欢这样的安静。${state.stage}${raw.includes("改成对比结构") ? "对比版" : ""}${this.blocked ? `\n\n${contradictedArticleQuote}` : ''}`;
+      const ledger = this.blocked ? JSON.stringify({ claims: [contradictionEvidence], notes: '已记录公告核查的范围。' })
+        : '{"claims":[],"notes":"仅个人感受"}';
+      args = { stage: state.stage, content: state.stage === 'research' ? ledger : state.stage?.startsWith('review_') ? `SECRET_OPINION_${state.stage}` : body };
     }
     const prose = publicStageFixtureEvents(request, name, args);
     if (prose) { yield* prose; return; }
@@ -117,6 +142,8 @@ for (const interruptedCommit of [false, true]) for (const action of ['resume_che
       assert.equal(f.storage.getRun(source.runId)?.status, 'interrupted');
     }
     const afterAuthor = provider.requests.length;
+    const beforeHandoff = f.storage.listEvents('p').at(-1)!.projectSeq;
+    const previousAssessmentId = f.storage.getFactCheckStatus('p').assessment?.id;
     const restarted = new WritingApplicationService({ storage: f.storage, provider: withIntentFixture(provider) });
     const model = { model: 'mock', parameters: {}, providerLabel: 'test', credentialReference: null, budget: f.input.budget };
     bridge = createApplicationBridge({ service: restarted, model, workspaceId: 'test' });
@@ -125,14 +152,36 @@ for (const interruptedCommit of [false, true]) for (const action of ['resume_che
       await bridge.refresh();
       if (!f.storage.listRuns('p').some(r => r.status === 'running')) break;
     }
-    assert.ok(provider.requests.length > afterAuthor);
     const consumed = f.storage.listEvents('p').filter(e => ['run.started', 'run.resumed'].includes(e.type) && e.operationId.startsWith('workflow-handoff:'));
     assert.equal(consumed.length, 1);
+    const factHandoff = action === 'fact_check' || action === 'continue_title';
+    if (factHandoff) {
+      const runId = consumed[0]!.runId!;
+      assert.equal(consumed[0]!.type, action === 'fact_check' ? 'run.started' : 'run.resumed');
+      assert.equal(runId === first.runId, action === 'continue_title');
+      assert.equal(f.storage.getRun(runId)?.status, 'completed');
+      assert.equal(f.storage.getRun(runId)?.sessionId, sessionId);
+      // withIntentFixture answers fixed fact model requests before the wrapped
+      // provider sees them. Count actual dispatched request snapshots instead.
+      const dispatches = f.storage.listRunEvents(runId).filter(event => event.projectSeq > beforeHandoff &&
+        event.type === 'request.dispatch_attempted' && ['fact_extract', 'fact_check'].includes(String(event.payload.actor)));
+      assert.deepEqual(dispatches.map(event => event.payload.actor), ['fact_extract', 'fact_check']);
+      const report = f.storage.getFactCheckStatus('p');
+      assert.equal(report.status, 'passed');
+      assert.notEqual(report.assessment?.id, previousAssessmentId);
+      assert.equal(report.assessment?.actor.kind === 'agent' && report.assessment.actor.runId, runId);
+    } else assert.ok(provider.requests.length > afterAuthor);
     const count = provider.requests.length;
+    const dispatched = f.storage.listEvents('p').filter(event => event.type === 'request.dispatch_attempted').length;
     bridge.dispose();
     bridge = createApplicationBridge({ service: new WritingApplicationService({ storage: f.storage, provider: withIntentFixture(provider) }), model, workspaceId: 'test' });
     await bridge.refresh();
     assert.equal(provider.requests.length, count);
+    if (factHandoff) {
+      const events = f.storage.listEvents('p');
+      assert.equal(events.filter(event => event.type === 'request.dispatch_attempted').length, dispatched);
+      assert.equal(events.filter(event => ['run.started', 'run.resumed'].includes(event.type) && event.operationId.startsWith('workflow-handoff:')).length, 1);
+    }
     if (action === 'resume_checkpoint') assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'draft');
   } finally { bridge?.dispose(); f.close(); }
 });
@@ -148,15 +197,15 @@ for (const parallelEnabled of [false, true]) it(`full workflow keeps research an
     const checks = provider.requests.filter(request => collaborationState(request)?.stage === 'fact_check');
     assert.ok(checks.length > 0);
     for (const request of provider.requests) {
-      const expected = parallelEnabled && collaborationState(request)?.stage === 'fact_check' && !request.tools?.some(t => t.name === 'prepare_fact_check');
-      assert.equal(request.tools?.some(tool => tool.name === 'search_fact_sources') ?? false, expected);
+      assert.equal(request.tools?.some(tool => tool.name === 'search_fact_sources') ?? false, false);
       assert.equal(request.tools?.some(tool => tool.name === 'read_fact_source') ?? false,
-        expected || parallelEnabled && collaborationState(request)?.stage === 'research');
+        parallelEnabled && collaborationState(request)?.stage === 'research');
       assert.equal(request.tools?.some(tool => tool.name === 'search_research_sources') ?? false,
         parallelEnabled && collaborationState(request)?.stage === 'research');
     }
     const verification = checks.find(request => (collaborationState(request) as any)?.factPhase === 'verify')!;
-    assert.match(verification.messages[0]!.content, parallelEnabled ? /只对仍存疑.*正文实际写出.*search_fact_sources/u : /未启用外部搜索.*未联网/u);
+    assert.equal(verification.tools?.length ?? 0, 0);
+    assert.equal(verification.messages.length, 2);
   } finally { f.close(); }
 });
 
@@ -187,15 +236,72 @@ it('optional front research uses configured Tavily before the outline without fo
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(queries, 2);
     assert.equal(f.storage.listRunEvents(result.runId).filter(e => e.type === 'tool.requested' && e.payload.toolName === 'search_research_sources').length, 2);
-    const states = provider.requests.map(r => JSON.parse(r.messages.find(m => m.role === 'user')!.content.split('\nCOLLABORATION_STATE=')[1] ?? '{}'));
-    assert.equal(states.find(s => s.factPhase === 'verify').searchBudget.used, 0);
+    const verify=provider.requests.find(r=>collaborationState(r)?.factPhase==='verify');
+    assert.ok(verify);
+    assert.equal(f.storage.listRunEvents(result.runId).filter(e=>e.type==='tool.requested' && e.payload.toolName==='search_fact_sources').length,0);
   } finally { globalThis.fetch = original; f.close(); }
+});
+
+it('resumes research from saved numbered sources and reads an exact quote without another search', async () => {
+  const quote = 'The report calls this “a limited sample”.';
+  const url = 'https://example.com/report?edition=2';
+  let step = 0;
+  class ResumingResearcher extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (collaborationState(request)?.actor === 'research') {
+        step++;
+        if (step === 1) {
+          yield { type: 'tool_call_delta', index: 0, id: 'saved-search', name: 'search_research_sources', argumentsDelta: '{"query":"sample report"}' };
+        } else if (step === 2) {
+          yield { type: 'error', error: { code: 'TIMEOUT', message: 'fixture timeout after search', retryable: true } }; return;
+        } else if (step === 3) {
+          const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
+          assert.deepEqual(state.savedResearchSources.searches[0].originals[1], { resultNumber: 2, title: 'Report', url });
+          assert.equal(state.savedResearchSources.searches[0].searchCallId, 'saved-search');
+          assert.ok(!request.tools?.some(t => t.name === 'search_research_sources'));
+          assert.ok(request.tools?.some(t => t.name === 'read_fact_record'));
+          yield { type: 'tool_call_delta', index: 0, id: 'local-read', name: 'read_fact_record',
+            argumentsDelta: JSON.stringify({ callId: 'saved-search', resultNumber: 2, findText: '"a limited sample"' }) };
+        } else {
+          const read = request.messages.find(m => m.role === 'tool' && m.name === 'read_fact_record')!;
+          const result = JSON.parse(read.content).result;
+          assert.equal(result.matchKind, 'typographic');
+          assert.ok(result.text.includes(quote));
+          assert.equal(result.source.url, url);
+          assert.ok(request.tools?.some(t => t.name === 'search_research_sources'), 'a new gap can still be researched after using the saved records');
+          yield* super.providerStream(request); return;
+        }
+        yield { type: 'completed', finishReason: 'tool_calls' }; return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new ResumingResearcher(), f = setup(provider, 'co_creation');
+  const originalFetch = globalThis.fetch;
+  let queries = 0;
+  globalThis.fetch = async () => {
+    queries++;
+    return Response.json({ results: [{ title: 'Index', url: 'https://example.com/', content: 'Index.' },
+      { title: 'Report', url, content: 'Introduction. '.repeat(70) + quote }] });
+  };
+  const open = () => new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
+    parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic',
+  }) });
+  try {
+    const first = await open().runDraft(f.input);
+    assert.equal(first.ok, false);
+    const resumed = await open().resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-research', decision: 'retry_unknown',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
+    assert.equal(f.storage.getRun(resumed.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(resumed));
+    assert.ok(step >= 4);
+    assert.equal(queries, 1);
+  } finally { globalThis.fetch = originalFetch; f.close(); }
 });
 
 function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation') {
   const path = mkdtempSync(join(tmpdir(), "writing-collaboration-"));
   const storage = openWorkspaceStorage({ workspacePath: path });
-  const app = new WritingApplicationService({ storage, provider: withIntentFixture(provider) });
+  const app = new WritingApplicationService({ storage, provider });
   const actor = { kind: "user", id: "u" } as const;
   app.createProject({ operationId: "project", projectId: "p", name: "test", mode, actor });
   for (let i = 0; i < materialCount; i++) {
@@ -577,27 +683,17 @@ it('scopes research to supplied evidence without demanding unavailable searches 
   } finally { f.close(); }
 });
 
-it('fact check offers local material readback without resending the writing packet', async () => {
+it('fact judgment omits the writing packet and all reader tools', async () => {
   const provider = new CollaborationProvider(); const f = setup(provider, 'autonomous', 1);
   try {
     const result = await f.app.runDraft({ ...f.input, userInstruction: '数字如有冲突请标明，保留我的判断。' });
     assert.equal(result.ok, true);
     const request = provider.requests.find(r => collaborationState(r)?.actor === 'fact_check')!;
-    const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-    assert.ok(state.materialCatalog.some((item: { materialId: string }) => item.materialId === "m-0"));
-    assert.doesNotMatch(request.messages[1]!.content, /写安静的观察，要求 0/u);
+    const state = JSON.parse(request.messages[1]!.content);
     assert.equal(state.factPhase, 'verify');
-    assert.equal(state.artifacts.find((a: any) => a.kind === 'body').content.projection, 'fact_article_catalog');
-    assert.ok(request.tools?.some(t => t.name === 'read_fact_article'));
-    assert.equal(typeof state.artifacts.find((a: any) => a.kind === 'evidence').content, 'object');
-    assert.equal(state.authorAuthorization, undefined);
-    assert.ok(Array.isArray(state.preparedClaims));
-    assert.match(request.messages[0]!.content, /(?:关键|重要)事实/u);
-    assert.match(request.messages[0]!.content, /(?:存疑|疑点|疑似错误)/u);
-    assert.ok(request.messages[0]!.content.length < 1400);
-    assert.doesNotMatch(request.messages[1]!.content, /必须先用 read_material|约 800 字符/);
-    assert.ok(!request.tools?.some(t => t.name === 'read_artifact_version'), 'no reread tool when bound artifacts already provided in full');
-    assert.ok(request.tools?.some(t => t.name === 'read_material'), 'the specialist may read the needed local passage');
+    assert.deepEqual(state.claims, []);
+    assert.equal(request.tools?.length ?? 0, 0);
+    assert.doesNotMatch(request.messages[1]!.content, /写安静的观察，要求 0|materialCatalog|必须先用 read_material/u);
   } finally { f.close(); }
 });
 
@@ -2565,66 +2661,6 @@ it('finishes a passed workflow without asking the model for an inapplicable stag
   } finally { f.close(); }
 });
 
-it('returns fact findings to the director before asking the author to fix agent work', async () => {
-  let directorReviewed = false;
-  class ResolveFacts extends CollaborationProvider {
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const state = collaborationState(request) as any;
-      if (state?.actor === 'director' && state.factCheck?.status === 'blocked') {
-        directorReviewed = true;
-        yield { type: 'tool_call_delta', index: 0, id: 'specific-user-choice', name: 'assess_writing_readiness', argumentsDelta: JSON.stringify({ status: 'needs_input', reason: '已核对当前稿件和写作约定，需要作者决定是否保留这一真实数据。', questions: ['这处增长数据是你希望保留的真实信息吗？如果不是，我会去掉它。'] }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const f = setup(new ResolveFacts(true));
-  try {
-    const result = await f.app.runDraft(f.input);
-    assert.equal(directorReviewed, true, 'failed assessment must not bypass director and manufacture a material request');
-    const wait = f.storage.listRunEvents(result.runId).findLast(e => e.type === 'run.waiting_user');
-    assert.match(JSON.stringify(wait?.payload), /是你希望保留的真实信息/u);
-    assert.equal(f.storage.getFactCheckStatus('p').status, 'blocked', 'routing must not waive publication checks');
-  } finally { f.close(); }
-});
-
-it('repairs an agent-introduced unsupported detail internally and rechecks the new body without author homework', async () => {
-  class InternalRepair extends CollaborationProvider {
-    checks = 0;
-    reworked = false;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const state = collaborationState(request) as any;
-      if (state?.actor === 'director' && state.ready && state.factCheck?.status === 'blocked' && !this.reworked) {
-        this.reworked = true;
-        yield { type: 'tool_call_delta', index: 0, id: 'repair-own-detail', name: 'director_decide', argumentsDelta: JSON.stringify({ action: 'rework', stage: 'central_revision', reason: '增长99%是主笔自行加入的无来源数字，不是作者要求。删除该细节，保留原方向与其他正文，再独立核查。', questions: [] }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      if (state?.stage === 'fact_check') {
-        const first = this.checks++ === 0;
-        yield { type: 'tool_call_delta', index: 0, id: `fact-${this.checks}`, name: 'submit_fact_check', argumentsDelta: JSON.stringify(first ? { claims: [{ claimId: 'C001', claimText: '增长99%', claimType: 'number', location: 'body', status: 'UNSUPPORTED', risk: 'red', supportScope: 'none', matchedEvidenceId: null, sourceReference: null, evidenceSummary: '主笔自行加入，材料不支持', recommendedAction: '删去无依据数字，不改变作者方向' }], noFactualClaimsReason: '' } : { claims: [], noFactualClaimsReason: '无依据数字已移除，只有主观感受。' }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      if (['draft', 'central_revision', 'language_review'].includes(state?.stage)) {
-        yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: state.stage,
-          content: this.reworked ? '# 安静\n\n安静让我觉得轻松。' : '# 安静\n\n安静让我觉得轻松，效率增长99%。' })!;
-        return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new InternalRepair(); const f = setup(provider);
-  try {
-    const result = await f.app.runDraft(f.input);
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(provider.checks, 2);
-    assert.equal(f.storage.listRunEvents(result.runId).some(e => e.type === 'run.waiting_user'), false);
-    const body = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!;
-    assert.doesNotMatch(body.content, /99%/);
-    assert.equal(f.storage.getFactCheckStatus('p').snapshot?.bodyVersionId, body.id);
-    assert.equal(f.storage.getRun(result.runId)?.usage.majorRevisions, 1);
-  } finally { f.close(); }
-});
-
 for (const targetStage of ['outline', 'draft', 'review_editor', 'review_publish', 'central_revision', 'language_review']) {
 const jsonReviewOutput = targetStage === 'outline' || targetStage === 'review_editor' || targetStage === 'review_publish' || targetStage === 'central_revision' || targetStage === 'language_review';
 const savedOnly = jsonReviewOutput || targetStage === 'outline' || targetStage === 'language_review';
@@ -2779,7 +2815,7 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
   try {
     const result = await f.app.runDraft(f.input);
     await bridge.selectSession('p', result.sessionId);
-    for (const [index, phrase] of ['这个方向可以吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '这三个模拟读者的感受，你怎么看？', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
+    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '这三个模拟读者的感受，你怎么看？', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
       if (index > 0) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: result.runId, operationId: `inline-confirm-${index}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       if (index === 5) {
         const listEvents = f.storage.listEvents.bind(f.storage);
@@ -3016,14 +3052,12 @@ it('fact specialist contract explicitly separates uncertain evidence from schema
   const provider = new CollaborationProvider(); const f = setup(provider);
   try {
     await f.app.runDraft(f.input);
-    const request = provider.requests.find(r => collaborationState(r)?.stage === 'fact_check')!;
+    const request = provider.requests.find(r => collaborationState(r)?.factPhase === 'verify')!;
     assert.ok(request);
-    assert.match(request.messages[0]!.content, /NEEDS_USER_SOURCE/);
     assert.match(request.messages[0]!.content, /UNSUPPORTED/);
-    assert.match(request.messages[0]!.content, /中低风险[^。\n]*不阻断/u);
-    assert.match(request.messages[0]!.content, /external_source.*callId.*URL/u);
-    assert.ok(request.tools?.some(tool => tool.name === 'submit_fact_check'));
-    assert.equal(request.parameters.toolChoice, 'required');
+    assert.match(request.messages[0]!.content, /明确相反.*CONTRADICTED/u);
+    assert.match(request.messages[0]!.content, /evidence.id/u);
+    assert.equal(request.tools?.length ?? 0,0);
     const director = provider.requests.find(r => collaborationState(r)?.actor === 'director' && !collaborationState(r)?.ready)!;
     assert.equal(director.parameters.toolChoice, 'required', 'readiness must be a tool call, not repeated prose about readiness');
   } finally { f.close(); }
@@ -3058,56 +3092,6 @@ it('gives precise repair guidance for dispatch questions without silently discar
   } finally { f.close(); }
 });
 
-it('resumed collaboration fact check retires consumed pages even during schema correction without losing raw trace', async () => {
-  class ContinuedFactProvider extends CollaborationProvider {
-    readonly factRequests: ModelRequest[] = [];
-    invalidSubmissionSent = false;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const state: any = collaborationState(request);
-      if (state?.stage !== 'fact_check' || state.factPhase !== 'verify') { yield* super.providerStream(request); return; }
-      this.requests.push(structuredClone(request));
-      this.factRequests.push(structuredClone(request));
-      const reads = request.messages.filter(m => m.role === 'tool' && m.name === 'read_fact_article');
-      const evidenceRead = request.messages.some(m => m.role === 'tool' && m.name === 'read_fact_evidence');
-      const name = reads.length < 2 ? 'read_fact_article' : !evidenceRead ? 'read_fact_evidence' : 'submit_fact_check';
-      const args = reads.length < 2 ? { offset: reads.length * 8, maxChars: 8 } : !evidenceRead ? { evidenceIds: [] }
-        : { claims: [], noFactualClaimsReason: this.invalidSubmissionSent ? '全文只有作者的感受，无待查关键事实。' : 99 };
-      if (name === 'submit_fact_check') this.invalidSubmissionSent = true;
-      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name, argumentsDelta: JSON.stringify(args) };
-      yield { type: 'completed', finishReason: 'tool_calls' };
-    }
-  }
-  const provider = new ContinuedFactProvider();
-  const f = setup(provider, 'co_creation');
-  try {
-    const first = await f.app.runDraft(f.input);
-    for (let index = 0; index < 6; index++) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input,
-      expectedProjectRevision: f.storage.inspectProject('p')!.revision, runId: first.runId, operationId: `continuation-${index}`, decision: 'resume', userInstruction: '继续' })).result;
-    const candidates = getPublicationCandidates(f.storage, 'p')!;
-    choosePublicationCandidate(f.storage, 'p', 'continuation-title', '就用第一个', candidates.id, 1);
-    const result = await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input,
-      expectedProjectRevision: f.storage.inspectProject('p')!.revision, runId: first.runId, operationId: 'continuation-fact', decision: 'resume', userInstruction: '标题已确认，请继续核查' })).result;
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
-    assert.equal(provider.factRequests.length, 5, 'two article pages, one evidence read, one invalid submission and one bounded correction');
-    const secondRead = provider.factRequests[1]!.messages.find(m => m.role === 'tool' && m.name === 'read_fact_article')!;
-    assert.equal(JSON.parse(secondRead.content).result.requestProjection, undefined, 'newly requested page is delivered intact');
-    const activePages = provider.factRequests[2]!.messages.filter(m => m.role === 'tool' && m.name === 'read_fact_article');
-    assert.ok(activePages.every(m => JSON.parse(m.content).result.text.length === 8), 'active article pages remain visible together');
-    for (const request of provider.factRequests.slice(3)) {
-      const reads = request.messages.filter(m => m.role === 'tool' && m.name === 'read_fact_article');
-      assert.equal(JSON.parse(reads[0]!.content).result.requestProjection, 'read_receipt_not_source');
-      assert.equal(JSON.parse(reads[1]!.content).result.requestProjection, 'read_receipt_not_source');
-      assert.equal(JSON.parse(request.messages.find(m => m.role === 'tool' && m.name === 'read_fact_evidence')!.content).result.requestProjection, undefined);
-      assert.match(request.messages[0]!.content, /不从头重读完整正文和原始素材/);
-    }
-    const rawReads = f.storage.listRunEvents(first.runId).filter(e => e.type === 'tool.completed' && (e.payload.result as any)?.toolName === 'read_fact_article');
-    assert.equal(rawReads.length, 2);
-    assert.equal((rawReads[0]!.payload.result as any).result.text.length, 8, 'request-only projection must not delete the recorded page');
-    assert.equal((rawReads[0]!.payload.result as any).result.requestProjection, undefined);
-  } finally { f.close(); }
-});
-
 it('waits for co-author title selection before fact-checking and preserves that choice', async () => {
   const provider = new CollaborationProvider();
   const f = setup(provider, 'co_creation');
@@ -3128,10 +3112,8 @@ it('waits for co-author title selection before fact-checking and preserves that 
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, titleVersion, 'fact checking must not replace selected title');
     const requests = f.storage.listRequestSnapshots(first.runId).slice(beforeFactCheck).map(row => row.request);
-    assert.deepEqual(requests.map(request => request.tools?.some(tool => tool.name === 'prepare_fact_check') ? 'extract'
-      : request.tools?.some(tool => tool.name === 'submit_fact_check') ? 'verify' : 'other'), ['extract', 'verify']);
-    assert.equal(requests[0]?.parameters.lightReasoning, true);
-    assert.equal(requests[1]?.parameters.lightReasoning, undefined);
+    assert.deepEqual(requests.map(request => collaborationState(request)?.factPhase), ['extract','verify']);
+    assert.ok(requests.every(r => !r.tools?.length && r.messages.length===2));
     const events = f.storage.listRunEvents(first.runId);
     const lastResume = events.findLastIndex(e => e.type === 'run.resumed');
     const segment = events.slice(lastResume + 1);
@@ -3202,7 +3184,9 @@ it('continues the same waiting workflow after the user selects the publication t
   class TitleConversationProvider extends CollaborationProvider {
     selected = false;
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)) { yield* super.providerStream(request); return; }
+      if (collaborationState(request) || request.tools?.some(t=>t.name==='interpret_author_reply')) {
+        yield* super.providerStream(request); return;
+      }
       const name = this.selected ? 'respond_author' : 'choose_publication';
       const args = this.selected ? { reply: '已确认标题，将继续原写作任务的核查。' } : { candidateVersionId: candidateId, index: 1 };
       this.selected = true;
@@ -3239,7 +3223,7 @@ it("uses real director decisions and independent same-draft reviews before compl
       if (role === 'review_reader') assert.match(request.messages[0]!.content, /模拟反应.*不是真实用户调研/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
-      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /事实核查专员|写作助手.*提取/u);
+      else if (role === 'fact_check' || role === 'fact_extract') assert.match(request.messages[0]!.content, /事实核查员|写作助手.*提取/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);
@@ -3256,7 +3240,7 @@ it("uses real director decisions and independent same-draft reviews before compl
     const revision = provider.requests.find((request) => request.messages[0]?.content.includes("ACTOR=central_revision"))!;
     assert.match(revision.messages[1]!.content, /taskInstruction.*综合独立意见/u);
     assert.equal(reader.tools?.some((tool) => tool.name === "director_decide") ?? false, false);
-    for (const request of provider.requests.filter((request) => !['director', 'outline', 'fact_check', 'review_editor', 'review_reader', 'language_review'].includes(collaborationState(request)?.actor ?? ''))) {
+    for (const request of provider.requests.filter((request) => !['director', 'outline', 'fact_check', 'fact_extract', 'review_editor', 'review_reader', 'language_review'].includes(collaborationState(request)?.actor ?? ''))) {
       assert.match(request.messages[1]!.content, /taskInstruction/u);
       assert.match(request.messages[1]!.content, /expectedArtifact/u);
       assert.doesNotMatch(request.messages[0]!.content, /你是 Writing Agent 的主笔|并非已隔离|每个新开始或恢复的执行段/u);
@@ -3380,84 +3364,64 @@ it("rejects review cross-reads and body-write tools while preserving the common 
   } finally { f.close(); }
 });
 
-it("never completes a writing run with blocked facts", async () => {
-  const f = setup(new CollaborationProvider(true));
+it('pauses for the author after saving a sourced contradiction and resumes the existing report', async () => {
+  const provider = new CollaborationProvider(true);
+  const f = setup(provider);
+  let bridge: ReturnType<typeof createApplicationBridge> | undefined;
   try {
     const result = await f.app.runDraft(f.input);
+    const run = f.storage.getRun(result.runId)!;
+    const facts = f.storage.getFactCheckStatus('p');
     assert.equal(result.ok, false);
-    assert.equal(f.storage.getRun(result.runId)?.status, "waiting_user", JSON.stringify(result));
-    assert.equal(f.storage.getRun(result.runId)?.stopReason, "WRITING_INPUT_REQUIRED");
-    assert.equal(f.storage.listRunEvents(result.runId).some((event) => event.type === "run.completed"), false);
-    assert.match(JSON.stringify(f.storage.listRunEvents(result.runId).find((event) => event.type === "run.waiting_user")?.payload.questions), /增长99%/u);
-    const questions = f.storage.listRunEvents(result.runId).find((event) => event.type === "run.waiting_user")!.payload.questions as string[];
-    assert.ok(questions.length <= 2);
-    assert.doesNotMatch(questions.join(""), /\{"claimText"/u);
-    assert.match(questions[0]!, /关于「增长99%」/u);
-  } finally { f.close(); }
+    assert.equal(run.status, 'waiting_user', JSON.stringify(result));
+    assert.equal(run.stopReason, 'FACT_CHECK_BLOCKED');
+    assert.equal(facts.assessment?.payload.claims[0]?.matchedEvidenceId, 'E042');
+    assert.equal(facts.assessment?.payload.claims[0]?.status, 'CONTRADICTED');
+    const events = f.storage.listRunEvents(run.id);
+    assert.equal(events.findLast(event => event.type === 'run.waiting_user')?.payload.assessmentId, facts.assessment?.id);
+    assert.equal(events.some(event => event.type === 'run.completed' || event.type === 'tool.requested' &&
+      event.payload.toolName === 'director_decide' && (event.payload.arguments as { action?: string } | undefined)?.action === 'finish'), false);
+
+    bridge = createApplicationBridge({ service: f.app, workspaceId: 'test', initialProjectId: 'p', initialSessionId: run.sessionId,
+      model: { model: 'mock', parameters: {}, providerLabel: 'test', credentialReference: null, budget: f.input.budget } });
+    const requests = provider.requests.length;
+    await bridge.resumeRun(run.id, 'resume', { operationId: 'view-existing-blocked-facts' });
+    assert.equal(provider.requests.length, requests);
+    assert.equal(f.storage.listRunEvents(run.id).filter(event => event.type === 'run.resumed').length,
+      events.filter(event => event.type === 'run.resumed').length);
+    assert.equal(f.storage.getFactCheckStatus('p').assessment?.id, facts.assessment?.id);
+    const reports = bridge.getSnapshot().timelineBySession[run.sessionId]?.filter(item => item.id.endsWith(':fact-report'));
+    assert.equal(reports?.length, 1);
+    assert.ok(reports?.[0]?.kind === 'message' && typeof reports[0].activeDurationMs === 'number');
+  } finally { bridge?.dispose(); f.close(); }
 });
 
-it("reworks the blocked current body with its fact findings after authorized user edits, then checks the new body", async () => {
-  let resumed = false; let blockedBody = ""; let oldDraft = "";
-  class FactRework extends CollaborationProvider {
-    attemptedWrongDispatch = false;
-    reworked = false;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const state = collaborationState(request);
-      const ready = state?.ready || request.messages.some((message) => message.role === "tool" && message.name === "assess_writing_readiness" && JSON.parse(message.content).result?.status === "ready");
-      if (resumed && state?.actor === "director" && ready && state.nextStage === "fact_check" && !this.reworked) {
-        assert.match(request.messages[0]!.content, /rework central_revision/u);
-        assert.match(request.messages[1]!.content, /请删去增长99%的句子/u);
-        const wrong = !this.attemptedWrongDispatch;
-        if (!wrong) {
-          assert.match(JSON.stringify(request.messages), /rework.*central_revision/u);
-          this.reworked = true;
-        }
-        this.attemptedWrongDispatch = true;
-        yield { type: "tool_call_delta", index: 0, id: `correct-rework-${wrong}`, name: "director_decide", argumentsDelta: JSON.stringify({ action: wrong ? "dispatch" : "rework", stage: wrong ? "language_review" : "central_revision", reason: "按用户授权删除增长99%的句子，保留其他正文。", questions: [] }) };
-        yield { type: "completed", finishReason: "tool_calls" }; return;
-      }
-      if (resumed && state?.stage === "central_revision") {
-        assert.ok(state.inputVersionIds.includes(blockedBody));
-        assert.equal(state.inputVersionIds.includes(oldDraft), false);
-        assert.match(request.messages[1]!.content, /增长99%.*提供数据来源/u);
-        const read = new Set(request.messages.flatMap((message) => message.role === "tool" && message.name === "read_artifact_version" ? [JSON.parse(message.content).result?.versionId] : []));
-        const findings = (JSON.parse(request.messages[1]!.content.split("\nCOLLABORATION_STATE=")[1]!) as any).artifacts.find((item: any) => item.kind === "report")?.id;
-        if (findings && !read.has(findings)) {
-          yield { type: 'tool_call_delta', index: 0, id: 'read-rework-findings', name: 'read_artifact_version', argumentsDelta: JSON.stringify({ versionId: findings }) };
-          yield { type: 'completed', finishReason: 'tool_calls' }; return;
-        }
-      }
-      if (resumed && (state?.stage === "central_revision" || state?.stage === "language_review")) {
-        if (state.stage === 'language_review') {
-          const comparison = state.revisionComparison!;
-          assert.deepEqual(comparison.allowedSelectionIds, [comparison.revisedVersionId], 'fact repair cannot reopen the initial draft for selection');
-        }
-        yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: state.stage,
-          content: '# 安静\n\n已按授权删去数字，只表达我的感受。' })!;
-        return;
-      }
-      if (resumed && state?.stage === "fact_check") {
-        assert.equal(state.inputVersionIds.includes(blockedBody), false);
-        yield { type: "tool_call_delta", index: 0, id: "recheck-new-body", name: "submit_fact_check", argumentsDelta: JSON.stringify({ claims: [], noFactualClaimsReason: "数字已删，仅个人感受。" }) };
-        yield { type: "completed", finishReason: "tool_calls" }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const f = setup(new FactRework(true));
+it('keeps a blocked report current until the author accepts a manuscript correction', async () => {
+  const f = setup(new CollaborationProvider(true));
+  let bridge: ReturnType<typeof createApplicationBridge> | undefined;
   try {
-    const first = await f.app.runDraft(f.input);
-    assert.equal(f.storage.getRun(first.runId)?.status, "waiting_user");
-    blockedBody = f.storage.inspectProject("p")!.latestBodyVersionId!;
-    oldDraft = f.storage.listArtifactVersions("p", "body", "main")[0]!.id;
-    resumed = true;
-    const next = await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: f.storage.inspectProject("p")!.revision, runId: first.runId, operationId: "authorize-fact-edit", decision: "resume", userInstruction: "请删去增长99%的句子，先修改正文后重新核查，无需再问同一授权。" })).result;
-    assert.equal(next.ok, true, JSON.stringify({ next, failures: f.storage.listRunEvents(first.runId).filter((event) => event.type === "tool.failed").slice(-3).map((event) => event.payload) }));
-    assert.equal(next.runId, first.runId);
-    assert.equal(f.storage.getRun(first.runId)?.usage.majorRevisions, 1);
-    assert.notEqual(f.storage.inspectProject("p")!.latestBodyVersionId, blockedBody);
-    assert.equal(f.storage.getFactCheckStatus("p").status, "passed");
-  } finally { f.close(); }
+    const result = await f.app.runDraft(f.input);
+    const run = f.storage.getRun(result.runId)!;
+    assert.equal(run.stopReason, 'FACT_CHECK_BLOCKED');
+    const previous = f.storage.getFactCheckStatus('p').assessment!;
+    bridge = createApplicationBridge({ service: f.app, workspaceId: 'test', initialProjectId: 'p', initialSessionId: run.sessionId,
+      model: { model: 'mock', parameters: {}, providerLabel: 'test', credentialReference: null, budget: f.input.budget } });
+    const workspace = bridge.getSnapshot().revisionWorkspace;
+    const target = workspace.blocks.find(block => block.content.includes(contradictedArticleQuote))!;
+    const proposal = await bridge.proposeRevision({ baseBodyVersionId: workspace.bodyVersionId!,
+      instruction: '按原公告把增长率改为9%。',
+      edits: [{ type: 'replace', targetBlockId: target.id, baseBlockHash: target.contentHash,
+        content: '发布公告称今年增长9%。' }] }, { operationId: 'draft-fact-edit' });
+    assert.equal(f.storage.getFactCheckStatus('p').assessment?.id, previous.id);
+    assert.equal(bridge.getSnapshot().factCheckWorkspace.status, 'blocked');
+    const accepted = await bridge.acceptRevision(proposal.proposalId, { operationId: 'accept-fact-edit' });
+    assert.equal(accepted.status, 'created');
+    const current = f.storage.getArtifactVersion(accepted.versionId)!;
+    assert.match(current.content, /发布公告称今年增长9%/u);
+    assert.doesNotMatch(current.content, /增长99%/u);
+    assert.equal(f.storage.getFactCheckStatus('p').status, 'stale');
+    assert.equal(f.storage.getFactCheckAssessment(previous.snapshotId)?.id, previous.id);
+  } finally { bridge?.dispose(); f.close(); }
 });
 
 it("keeps director and expert calls inside one budget and discards cancelled expert output", async () => {
@@ -3628,10 +3592,10 @@ it("retires an old editing baseline after a new draft and binds fact checking to
     const fact = snapshots.find((snapshot) => collaborationState(snapshot.request)?.stage === "fact_check")!;
     assert.ok(fact);
     assert.equal(JSON.stringify(fact.request.messages).includes(old.result.versionId), false);
-    const state = JSON.parse(fact.request.messages[1]!.content.split("\nCOLLABORATION_STATE=")[1]!);
-    assert.equal(state.artifacts.filter((artifact: any) => artifact.kind === "body").length, 1);
-    assert.equal(state.artifacts.find((artifact: any) => artifact.kind === 'body').id, f.storage.inspectProject("p")!.latestBodyVersionId);
-    assert.match(fact.request.messages[0]!.content, /prepare_fact_check/u);
+    const state = JSON.parse(fact.request.messages[1]!.content);
+    assert.equal(state.factPhase,'extract');
+    assert.equal(state.bodyVersionId, f.storage.inspectProject('p')!.latestBodyVersionId);
+    assert.equal(state.body, f.storage.getArtifactVersion(state.bodyVersionId)!.content);
     const lateDirector = snapshots.filter((snapshot) => collaborationState(snapshot.request)?.actor === "director").at(-1)!;
     assert.equal(JSON.stringify(lateDirector.request.messages).includes(old.result.versionId), false);
   } finally { f.close(); }
@@ -3690,6 +3654,9 @@ it("rejects fact output when its bound body changed during the expert request", 
     const result = await f.app.runDraft(f.input);
     assert.equal(result.ok, false);
     assert.notEqual(f.storage.getFactCheckStatus("p").status, "passed");
+    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'FACT_INPUTS_CHANGED');
+    assert.ok(f.storage.listRunEvents(result.runId).some(e=>e.type==='tool.failed' &&
+      (e.payload.result as any)?.error?.code==='FACT_INPUTS_CHANGED'));
   } finally { f.close(); }
 });
 

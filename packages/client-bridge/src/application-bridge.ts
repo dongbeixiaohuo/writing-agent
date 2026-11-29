@@ -12,10 +12,12 @@ import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { stageActiveDurations } from './stage-timing.js';
+import { toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
+import { hasPendingFixedFactAssignment } from '../../application/src/workflow-tools.js';
 import {
   workflowStageSequence,
   type WritingWorkflowStage,
@@ -269,6 +271,7 @@ function toolDisplayLabel(
     return stage === null ? "保存写作阶段" : WORKFLOW_STAGE_LABELS[stage];
   }
   if (toolName === "submit_fact_check") return WORKFLOW_STAGE_LABELS.fact_check;
+  if (toolName === 'import_fact_source_rows') return toolPresentation(toolName).label;
   return "使用写作工具";
 }
 
@@ -481,6 +484,12 @@ function timelineForSession(
   const displayedAuthorTurns = new Map<string, string>();
   const displayedAuthorReceipts = new Map<string, string>();
   const displayedFactRunIds = new Set<string>();
+  const displayedFactAssessments = new Set<string>();
+  const independentFactRunIds = new Set(projection.events.filter(event => event.type === 'run.started' &&
+    event.payload.purpose === 'writing-pack:fact-check').map(event => event.runId));
+  const factReportRunIds = new Set(projection.events.filter(event => event.type === 'tool.completed' &&
+    successfulToolResult(event.payload)?.stage === 'fact_check' && typeof successfulToolResult(event.payload)?.snapshotId === 'string')
+    .map(event => event.runId));
   const latestModelFailureCodes = new Map<string, string>();
   // Bound to the saved result's event boundary, so later rework never changes
   // the duration shown under an earlier result. Original events are durable.
@@ -573,7 +582,9 @@ function timelineForSession(
       if (stage === 'fact_check' && result !== null && typeof result.snapshotId === 'string') {
         const assessment = projection.factAssessments?.find(report => report.snapshotId === result.snapshotId) ??
           (projection.factCheck.assessment?.snapshotId === result.snapshotId ? projection.factCheck.assessment : null);
-        if (assessment !== null) {
+        const reportKey = assessment && `${event.runId}:${assessment.id}`;
+        if (assessment && reportKey && !displayedFactAssessments.has(reportKey)) {
+          displayedFactAssessments.add(reportKey);
           items.push({ id: `${event.id}:fact-report`, kind: 'message', role: 'assistant', stage: 'fact_check', createdAt,
             ...savedTiming(event.runId, 'fact_check'), body: factCheckCompletionSummary(assessment) });
           displayedFactRunIds.add(event.runId);
@@ -653,15 +664,17 @@ function timelineForSession(
         const current = items[row];
         if (current?.kind === "tool") {
           const succeeded = event.type.endsWith(".completed");
-          const factNeedsWork = event.type === 'tool.completed' &&
+          const blockedFact = event.type === 'tool.completed' &&
             (event.payload.result as { toolName?: string } | undefined)?.toolName === 'submit_fact_check' &&
             successfulToolResult(event.payload)?.status !== 'passed';
+          const factNeedsWork = blockedFact && !independentFactRunIds.has(event.runId);
           const recovered = event.type === "tool.failed" && completedRunIds.has(event.runId);
           const outputRecovery = event.type === 'request.failed' &&
             (event.payload.recovery as { kind?: string } | undefined)?.kind === 'output_truncation';
           items[row] = {
             ...current,
-            detail: outputRecovery ? '回复达到输出上限，正在重新生成完整结果；残缺内容不会保存。' : factNeedsWork ? '核查结果已保存 · 问题待处理，写作暂停' : recovered
+            detail: outputRecovery ? '回复达到输出上限，正在重新生成完整结果；残缺内容不会保存。' : factNeedsWork ? '核查结果已保存 · 问题待处理，写作暂停'
+              : blockedFact ? '核查结果已保存 · 问题待处理，正式导出已关闭' : recovered
               ? "已自动纠正，最终结果不受影响"
               : succeeded
               ? "已完成"
@@ -674,11 +687,20 @@ function timelineForSession(
           };
         }
       }
+      const recoveryOf = event.type === 'tool.completed' ? textPayload(event.payload, 'recoveryOfOperationId') : null;
+      if (recoveryOf && successfulToolResult(event.payload)?.stage === 'fact_check') {
+        const original = operationRows.get(recoveryOf);
+        const originalItem = original === undefined ? undefined : items[original];
+        if (original !== undefined && originalItem?.kind === 'tool') {
+          items[original] = { ...originalItem, state: 'success', detail: '已由恢复完成' };
+        }
+      }
       continue;
     }
     if (event.type === "run.completed") {
       const versionId = textPayload(event.payload, "artifactVersionId");
-      if (versionId !== null && !displayedFactRunIds.has(event.runId)) {
+      if (versionId !== null && !displayedFactRunIds.has(event.runId) &&
+          !(independentFactRunIds.has(event.runId) && factReportRunIds.has(event.runId))) {
         const savedBody = projection.bodyVersions.find((version) => version.id === versionId);
         if (savedBody !== undefined && savedBody.content.trim().length > 0 && !displayedArtifactIds.has(versionId)) {
           items.push({
@@ -702,6 +724,7 @@ function timelineForSession(
       }
     }
     if (event.type === "run.waiting_user") {
+      if (event.payload.stopReason === 'FACT_CHECK_BLOCKED') continue;
       if (event.payload.stopReason === 'FACT_SEARCH_DECISION_REQUIRED') {
         const request = event.payload.searchRecovery as any;
         items.push({ id: event.id, kind: 'message', role: 'assistant', createdAt,
@@ -744,7 +767,7 @@ function timelineForSession(
         continue;
       }
       if (reason === 'CO_CREATION_CHECKPOINT') {
-        const question = stage === 'outline' ? '这个方向可以吗？确认后我继续写初稿，也可以直接告诉我怎么改。'
+        const question = stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
           : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后才交给${textPayload(event.payload, 'nextStage') === 'review_publish' ? '发布' : '读者'}审校专家。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整；确认后才交给读者审校专家。'
@@ -782,11 +805,12 @@ function timelineForSession(
     };
     const terminalState = terminal[event.type];
     if (terminalState !== undefined) {
+      const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       items.push({
         id: event.id,
         kind: "tool",
         ...(event.type === 'run.completed' ? {} : { audience: 'conversation' as const }),
-        label: event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label,
+        label: transferred ? '已转交核查' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label,
         detail:
           event.type === "run.failed"
             ? modelFailureDetail(
@@ -801,13 +825,13 @@ function timelineForSession(
                   : "这次回复没有保存成功，写作助手 Agent 已暂停。你的消息仍保留，可以重试；具体原因可在运行记录中查看。"
                 : "写作暂时暂停，已保存稿件和已确认选择保留。请点击下方继续按钮，接着完成剩余工作。"
               : event.type === "run.cancelled"
-                ? "本地已停止，可以发送新消息。上游是否停止或计费仍未知；迟到结果不会写入。"
+                ? transferred ? '当前稿件的核查结果与进度显示在此对话。' : '本地已停止，可以发送新消息。上游是否停止或计费仍未知；迟到结果不会写入。'
               : event.type === "run.interrupted"
                 ? "写作中断了，已保存内容仍在，可以接着继续。"
                 : event.type === "run.completed"
                   ? deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '稿件已保存，当前版本可正式导出' : '尚未达到交付条件，请处理当前问题'
                   : terminalState.label,
-        state: event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? 'failure' : terminalState.state,
+        state: transferred ? 'success' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? 'failure' : terminalState.state,
       });
     }
   }
@@ -1034,7 +1058,7 @@ function workflowArtifactView(
       kind: "outline",
       stage: "outline",
       label: PROCESS_ARTIFACT_LABELS.outline,
-      content: artifact.content,
+      content: artifact.displayContent ?? artifact.content,
       createdAt: artifact.createdAt,
       runId,
       bodyVersionId: null,
@@ -1803,17 +1827,14 @@ export class ApplicationClientBridge implements ClientBridge {
       "fact-check.run",
       commandInput("fact-check.run", [this.#snapshot.selectedProjectId]),
       async () => {
-        this.#requireModelConfiguration();
         const generation = this.#snapshot.generation;
         const projectId = this.#snapshot.selectedProjectId;
         if (projectId.length === 0) throw new Error("PROJECT_SELECTION_REQUIRED");
         const projection = this.#service.getProjectProjection(projectId);
-        const active = projection.runs.find((run) => ACTIVE_STATUSES.has(run.status));
-        if (active !== undefined) throw new Error("RUN_ALREADY_ACTIVE");
         const budget = this.#model.budget === undefined
           ? undefined
           : { ...this.#model.budget, maxMajorRevisions: 0 };
-        const handle = this.#service.startFactCheck({
+        const input = {
           projectId,
           expectedProjectRevision: projection.project.revision,
           model: this.#model.model,
@@ -1823,7 +1844,14 @@ export class ApplicationClientBridge implements ClientBridge {
             ? {}
             : { sessionId: this.#snapshot.selectedSessionId }),
           ...(budget === undefined ? {} : { budget }),
-        });
+        };
+        const entry = this.#service.enterFactCheck({ ...input, mode: 'recheck', requireModelConfiguration: () => this.#requireModelConfiguration() });
+        if (!entry) {
+          this.#requireModelConfiguration();
+          if (projection.runs.some(run => ACTIVE_STATUSES.has(run.status))) throw new Error('RUN_ALREADY_ACTIVE');
+        }
+        const handle = entry ? entry.handle : this.#service.startFactCheck(input);
+        const run = entry?.run ?? handle!;
         if (
           this.#snapshot.generation === generation &&
           this.#snapshot.selectedProjectId === projectId
@@ -1831,7 +1859,7 @@ export class ApplicationClientBridge implements ClientBridge {
           this.#replace(
             this.#buildSnapshot(
               projectId,
-              handle.sessionId,
+              run.sessionId,
               generation,
               this.#snapshot.revision + 1,
               this.#snapshot.settings,
@@ -1840,8 +1868,8 @@ export class ApplicationClientBridge implements ClientBridge {
             true,
           );
         }
-        void handle.result.finally(() => this.refresh()).catch(() => undefined);
-        return { runId: handle.runId };
+        void handle?.result.finally(() => this.refresh()).catch(() => undefined);
+        return { runId: entry?.run.id ?? handle!.runId };
       },
     );
   }
@@ -1892,6 +1920,21 @@ export class ApplicationClientBridge implements ClientBridge {
         const projection = this.#service.getProjectProjection(projectId);
         const run = projection.runs.find((candidate) => candidate.id === runId);
         if (run === undefined) throw new Error("RUN_SCOPE_INVALID");
+        const start = projection.events.find(event => event.runId === runId && event.type === 'run.started');
+        if (!feedback && !options.checkpointApproval) {
+          const independent = start?.payload.purpose === 'writing-pack:fact-check';
+          const entry = this.#service.enterFactCheck({ projectId, runId, sessionId: run.sessionId, operationId,
+            mode: independent ? 'resume' : 'continue', decision, expectedProjectRevision: projection.project.revision,
+            model: this.#model.model, parameters: this.#model.parameters,
+            ...(options.factSearchDecision ? { factSearchDecision: options.factSearchDecision } : {}),
+            ...(this.#model.budget === undefined ? {} : { budget: { ...this.#model.budget, maxMajorRevisions: 0 } }),
+            requireModelConfiguration: () => this.#requireModelConfiguration() });
+          if (entry) {
+            await this.selectSession(projectId, entry.run.sessionId);
+            void entry.handle?.result.finally(() => this.refresh()).catch(() => undefined);
+            return;
+          }
+        }
         this.#requireModelConfiguration();
         if ((run.stopReason === 'FACT_SEARCH_DECISION_REQUIRED' || options.factSearchDecision) &&
           (decision !== 'resume' || feedback || options.checkpointApproval)) throw new Error('FACT_SEARCH_DECISION_REQUIRED');
@@ -1919,7 +1962,6 @@ export class ApplicationClientBridge implements ClientBridge {
           await this.sendMessage(feedback, { operationId: `${operationId}:title-discussion` });
           return;
         }
-        const start = projection.events.find(event => event.runId === runId && event.type === 'run.started');
         if (start?.payload.purpose === 'writing-pack:author-conversation') {
           if (!['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) throw new Error('RUN_NOT_RECOVERABLE');
           if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && decision !== 'retry_unknown') throw new Error('UNKNOWN_OUTCOME_REQUIRES_CONFIRMATION');
@@ -1991,7 +2033,8 @@ export class ApplicationClientBridge implements ClientBridge {
           parameters: this.#model.parameters,
           // Retrying transport is not a new author instruction. A synthetic
           // instruction would invalidate the still-pending expert assignment.
-          ...((decision === 'retry_unknown' || ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED'].includes(run.stopReason ?? '')) && feedback.length === 0 ? {} : {
+          ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(projection.events.filter(event => event.runId === runId)) ||
+            ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED'].includes(run.stopReason ?? '')) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback
               : run.stopReason === "CO_CREATION_CHECKPOINT"
@@ -2656,7 +2699,9 @@ export class ApplicationClientBridge implements ClientBridge {
             },
       recoverableRuns: selectedRuns
         .filter(
-          (run) => ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status),
+          (run) => ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status) &&
+            (run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
+              selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id)),
         )
         .map((run) => {
           const checkpoint = selectedProjection === undefined || run.status === 'budget_exhausted'

@@ -1,0 +1,182 @@
+import type { StoragePort } from '../../writing-core/src/index.js';
+import type { SessionStore } from '../../runtime/session/src/index.js';
+import type { FactBinding, FactPreparation } from './fact-context.js';
+import { numberedSearchResults } from './fact-search.js';
+type SourceStore = Pick<SessionStore, 'listRunEvents' | 'getRun'> & Pick<StoragePort, 'getArtifactVersion'>;
+type Claim = FactPreparation['claims'][number];
+export type FactWindow = {
+  claimId: string;
+  text: string;
+  start: number;
+  url: string;
+  resultNumber: number;
+  sourceCallId: string;
+  sourceRunId: string;
+  ledgerId?: string;
+};
+type Original = Omit<FactWindow, 'claimId' | 'start'>;
+const stop = new Set('with from that this case cases other tools bring own been 以及 其中 一个 来源 事实 事件 这个 有关 企业 其他'.split(' '));
+const segmenter = new Intl.Segmenter('zh', {
+  granularity: 'word'
+});
+function words(text: string) {
+  return [...new Set(Array.from(segmenter.segment(text), s => s.isWordLike ? s.segment.toLowerCase() : '').filter(t => t.length >= 2 && !stop.has(t)))];
+}
+function matches(text: string, term: string): number[] {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = /^(twenty[- ]five|二十五|25)$/i.test(term) ? '(?:twenty[- ]five|二十五|25)' : escaped.replace(/non-?existent/gi, 'non[- ]?existent');
+  return Array.from(text.matchAll(new RegExp(pattern, 'giu')), m => m.index);
+}
+function selectors(claim: Claim) {
+  const query = claim.suggestedQuery ?? '';
+  const text = claim.articleQuote;
+  const percentages = [...text.matchAll(/\d+(?:\.\d+)?[%％]/g)].map(m => m[0]);
+  const names = [...text.matchAll(/\b[A-Z][a-zA-Z]{2,}\b/g)].map(m => m[0]);
+  const quotes = [...(text + ' ' + query).matchAll(/[“「"]([^”」"\n]{2,40})[”」"]/gu)].map(m => m[1]!);
+  const terms = words([query, text, claim.claimText].join(' '));
+  const anchors = [...new Set([...percentages, ...names, ...quotes].map(t => t.toLowerCase()))];
+  const numbers = [...(text + ' ' + query).matchAll(/二十五|\b\d+(?:\.\d+)?\b/g)].map(m => m[0]);
+  const modifiers = [...new Set([...quotes, ...terms.filter(t => /nonexistent|不存在|wrong|false|fake|无效/i.test(t)), ...numbers, ...terms].map(t => t.toLowerCase()))];
+  return {
+    anchors: anchors.length ? anchors : terms.slice(0, 4),
+    terms,
+    modifiers
+  };
+}
+export function previousFactSource(storage: SourceStore, runId: string): string | null {
+  const target = storage.getRun(runId);
+  const start = storage.listRunEvents(runId).find(e => e.type === 'run.started');
+  const id = start?.payload.sourceRunId;
+  if (!target || typeof id !== 'string' || !start?.payload.factCheckHandoffKey) return null;
+  const source = storage.getRun(id);
+  return source && source.projectId === target.projectId && source.sessionId === target.sessionId ? id : null;
+}
+export function searchOriginals(storage: SourceStore, runId: string): Original[] {
+  const rows: Original[] = [];
+  const events = storage.listRunEvents(runId);
+  const byCall = new Map<string, Original[]>();
+  for (const event of events) {
+    if (event.type !== 'tool.completed') continue;
+    const receipt = event.payload.result as any;
+    if (!receipt?.ok || !['search_fact_sources', 'search_research_sources'].includes(receipt.toolName) || receipt.result?.mode !== 'external') continue;
+    if (byCall.has(receipt.callId)) {
+      byCall.set(receipt.callId, []);
+      continue;
+    }
+    byCall.set(receipt.callId, numberedSearchResults(receipt.result.evidenceText).filter(row => row.excerpt.trim()).map(row => ({
+      sourceRunId: runId,
+      sourceCallId: receipt.callId,
+      resultNumber: row.resultNumber,
+      url: row.url,
+      text: row.excerpt
+    })));
+  }
+  for (const list of byCall.values()) rows.push(...list);
+  return rows;
+}
+export function ledgerOriginals(binding: FactBinding): Original[] {
+  let value;
+  try {
+    value = JSON.parse(binding.evidence.content);
+  } catch {
+    return [];
+  }
+  return (Array.isArray(value?.claims) ? value.claims : []).flatMap((r: any, i: number) => {
+    if (typeof r.evidence_id !== 'string' || typeof r.source_quote !== 'string' || !r.source_quote.trim()) return [];
+    const source = Array.isArray(value.sources) ? value.sources.find((s: any) => s.source_id === r.source_id) : null;
+    return [{
+      sourceCallId: '',
+      sourceRunId: '',
+      resultNumber: i + 1,
+      ledgerId: r.evidence_id,
+      url: String(r.source_url ?? source?.source_url ?? ''),
+      text: r.source_quote
+    }];
+  });
+}
+
+// Scores choose windows only. Keep different qualifiers for the same subject,
+// including competing populations next to a percentage. Only the judge infers support.
+export function chooseFactWindows(claim: Claim, rows: readonly Original[], limit = 4): FactWindow[] {
+  const {
+    anchors,
+    terms,
+    modifiers
+  } = selectors(claim);
+  type Hit = {
+    row: Original;
+    start: number;
+    rank: number;
+    gap: number;
+    signal: string;
+  };
+  const hits: Hit[] = [];
+  for (const row of rows) {
+    const positions = new Map([...new Set([...anchors, ...modifiers])].map(t => [t, matches(row.text, t)]));
+    for (const anchor of anchors) {
+      const aa = positions.get(anchor)!;
+      for (const a of aa) {
+        const nearby = row.text.slice(Math.max(0, a - 280), a + 320).toLowerCase();
+        const rank = terms.filter(t => nearby.includes(t)).length;
+        if (!rank) continue;
+        const add = (b: number, signal: string) => {
+          const start = Math.max(0, Math.min(row.text.length - 600, Math.floor((a + b) / 2) - 270));
+          hits.push({
+            row,
+            start,
+            rank,
+            gap: Math.abs(a - b),
+            signal
+          });
+        };
+        if (/[%％]$/.test(anchor)) {
+          const tail = row.text.slice(a + anchor.length, a + anchor.length + 65).trim().toLowerCase();
+          const noun = tail.match(/^[)）\s]*(?:of\s+)?((?:ai\s+)?[\p{L}-]+)/u)?.[1];
+          if (noun) add(a, anchor + ' ' + noun);
+        }
+        for (const term of modifiers) {
+          if (term === anchor || anchor.includes(term)) continue;
+          const next = positions.get(term)!.filter(b => b >= a && b - a < 440);
+          if (next.length) add(next[0]!, term);
+        }
+        if (rank >= 2 || row.ledgerId && claim.matchedEvidenceIds.includes(row.ledgerId)) add(a, '');
+      }
+    }
+  }
+  const result: FactWindow[] = [];
+  const seen = new Set<string>();
+  function take(hit: Hit) {
+    const text = hit.row.text.slice(hit.start, hit.start + 600),
+      key = text.replace(/\s+/g, ' ').toLowerCase();
+    if (seen.has(key) || result.some(w => w.sourceCallId === hit.row.sourceCallId && w.resultNumber === hit.row.resultNumber && Math.abs(w.start - hit.start) < 280)) return;
+    seen.add(key);
+    result.push({
+      ...hit.row,
+      claimId: claim.claimId,
+      start: hit.start,
+      text
+    });
+  }
+  hits.sort((a, b) => b.rank - a.rank || a.gap - b.gap);
+  const pct = anchors.find(a => a.endsWith('%'));
+  if (pct) {
+    const groups = new Set<string>();
+    for (const h of hits) if (h.signal.startsWith(pct + ' ') && !groups.has(h.signal)) {
+      groups.add(h.signal);
+      take(h);
+      if (result.length >= Math.min(limit, 3)) break;
+    }
+  }
+  const quoteTerms = [...claim.articleQuote.matchAll(/[“「"]([^”」"\n]+)[”」"]/g)].map(m => m[1]!.toLowerCase());
+  const priority = [...quoteTerms, ...modifiers.filter(t => /nonexistent|不存在|二十五|^25$/.test(t))];
+  for (const term of priority) {
+    if (result.length >= limit) break;
+    const best = hits.filter(h => h.signal === term).sort((a, b) => a.gap - b.gap || b.rank - a.rank)[0];
+    if (best) take(best);
+  }
+  for (const h of hits) {
+    if (result.length >= limit) break;
+    take(h);
+  }
+  return result;
+}

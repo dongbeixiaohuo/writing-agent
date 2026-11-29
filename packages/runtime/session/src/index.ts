@@ -143,6 +143,7 @@ export interface CreateSessionInput {
 
 export interface StartRunInput {
   readonly purpose?: string;
+  readonly factCheckProtocol?: 'fixed-v1';
   readonly expectedBodyVersionId?: string | null;
   readonly runId: string;
   readonly sessionId: string;
@@ -173,6 +174,7 @@ export interface SaveRequestSnapshotInput {
 export type RuntimeEventType =
   | "search.attempt_started"
   | "search.progress"
+  | "search.skipped"
   | "request.dispatch_attempted"
   | "request.completed"
   | "request.failed"

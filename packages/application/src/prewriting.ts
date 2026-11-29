@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { MAX_SEARCH_LIMIT } from '../../writing-core/src/search-limits.js';
-import type { WritingBrief } from '../../writing-core/src/index.js';
+import type { ArtifactVersion, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
 import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
 
 const text = (max: number) => z.string().trim().min(1).max(max);
@@ -144,15 +144,57 @@ export function validateReadingRoute(plan: PrewritingAssessment, sources: readon
   }
 }
 
-/** Render new trial-based plans from one source of truth; legacy text stays. */
+function bookmarkText(route: NonNullable<PrewritingAssessment['readingRoute']>): string {
+  return route.moments.map(m => `> ${m.quote}\n\n${m.interest}`).join('\n\n');
+}
+
 export function prewritingContent(plan: PrewritingAssessment, legacyContent: string): string {
   if (plan.guideSteps?.length && plan.readingRoute) return [
     plan.readingRoute.question,
     ...plan.guideSteps.map(({ heading, action }) => `## ${heading}\n\n${action}`),
   ].join('\n\n');
-  if (plan.readingRoute) return `${plan.readingRoute.question}\n\n${plan.readingRoute.moments.map(m => `> ${m.quote}\n\n${m.interest}`).join('\n\n')}`;
+  if (plan.readingRoute) {
+    const route = plan.readingRoute;
+    const narrative = plan.narrativePlan;
+    if (narrative) return [
+      route.question,
+      ...(narrative.questionToAnswer === route.question ? [] : [`## 文章主线\n\n${narrative.questionToAnswer}`]),
+      `## 开头\n\n${narrative.openingSituation}`,
+      ...(narrative.analysisSections ?? []).map(section => `## ${section.heading}\n\n${section.readerGain}`),
+      `## 结尾\n\n${narrative.ending.focus}`,
+      ...(route.moments.length ? [`## 选用的原文片段\n\n${bookmarkText(route)}`] : []),
+    ].join('\n\n');
+    if (route.moments.length) return `${route.question}\n\n${bookmarkText(route)}`;
+    return `${route.question}\n\n目前只确定了写作方向，还没有具体的展开安排。`;
+  }
   if (plan.decision !== 'ready' || !plan.readerValue?.approaches) return legacyContent;
   return [plan.readerValue.development, ...plan.sections.map(section => `## ${section.heading}\n\n${section.readerGain}`)].join('\n\n');
+}
+
+/** RC120 and earlier saved the bookmark list even when the same submission had a narrative outline. */
+export function isLegacyBookmarkOutline(content: string, plan: PrewritingAssessment): boolean {
+  const route = plan.readingRoute;
+  return Boolean(route && !plan.guideSteps?.length && content === `${route.question}\n\n${bookmarkText(route)}`);
+}
+
+export function createSavedOutlineReader(storage: Pick<StoragePort, 'listArtifactVersions'>, projectId: string) {
+  let reports: Map<string, ArtifactVersion> | undefined;
+  return (outline: ArtifactVersion | null): string | undefined => {
+    if (!outline || outline.projectId !== projectId || outline.kind !== 'outline' || outline.reason !== 'workflow:outline' ||
+        !outline.operationId.endsWith(':artifact') || !(outline.content.endsWith('\n\n') || outline.content.includes('\n\n> '))) return outline?.content;
+    reports ??= new Map(storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment').map(r => [r.operationId, r]));
+    const report = reports.get(outline.operationId.slice(0, -':artifact'.length) + ':prewriting');
+    if (!report) return outline.content;
+    try {
+      const data = JSON.parse(report.content);
+      if (data?.schemaVersion !== 'prewriting-v1' || data.outlineVersionId !== outline.id) return outline.content;
+      const parsed = PrewritingSchema.safeParse(data.assessment);
+      if (parsed.success && parsed.data.decision === 'ready' && isLegacyBookmarkOutline(outline.content, parsed.data)) {
+        return prewritingContent(parsed.data, outline.content);
+      }
+    } catch { /* An unreadable companion report cannot replace the saved text. */ }
+    return outline.content;
+  };
 }
 
 /** Keep the author's question and evidence, without prescribing the writer's answer. */

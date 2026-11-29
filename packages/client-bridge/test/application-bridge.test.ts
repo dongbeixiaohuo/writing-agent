@@ -24,90 +24,70 @@ import { DesktopClientBridge } from '../src/desktop-bridge.js';
 
 const actor = { kind: "user", id: "bridge-test" } as const;
 
-for (const action of ['retry', 'continue', 'beyond-preference'] as const) it(action === 'beyond-preference'
-  ? 'full writing desktop bridge continues past ten searches and saves without a quota checkpoint'
-  : `full writing desktop bridge preserves fact expert across search ${action} after reopen`, async () => {
+function fixedFactInput(request: ModelRequest): { factPhase: string; body?: string; claims?: { claimId: string; evidence: { id: string }[] }[] } | null {
+  const user = request.messages.findLast(message => message.role === 'user')?.content;
+  if (!user?.startsWith('{')) return null;
+  const parsed = JSON.parse(user);
+  return typeof parsed.factPhase === 'string' && (typeof parsed.body === 'string' || Array.isArray(parsed.claims)) ? parsed : null;
+}
+
+function factResponse(value: unknown): ProviderStreamEvent[] {
+  return [{ type: 'text_delta', delta: JSON.stringify(value) }, { type: 'completed', finishReason: 'stop' }];
+}
+
+for (const { name, claims, limit, searchesExpected, timeout } of [
+  { name: 'a timed-out query', claims: 1, limit: 2, searchesExpected: 1, timeout: true },
+  { name: 'the author search limit', claims: 4, limit: 2, searchesExpected: 2, timeout: false },
+  { name: 'the six-query cap', claims: 8, limit: 10, searchesExpected: 6, timeout: false },
+]) it(`full writing desktop bridge saves the fact report after ${name}`, async () => {
   const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bridge-search-recovery-'));
   const storage = openWorkspaceStorage({ workspacePath });
   const originalFetch = globalThis.fetch;
-  const beyondPreference = action === 'beyond-preference';
-  let searches = 0, fail = !beyondPreference, resumed = false;
-  const initialSearches = beyondPreference ? 11 : 1;
-  const turns: unknown[] = [];
+  let searches = 0;
   globalThis.fetch = async (_input, init) => {
     const query = JSON.parse(String(init?.body)).query;
     if (query.startsWith('公开年份')) {
       searches++;
-      if (fail) throw new Error('SEARCH_REQUEST_TIMEOUT');
+      if (timeout) throw new Error('SEARCH_REQUEST_TIMEOUT');
     }
     return Response.json({ results: [] });
   };
   class Provider extends BridgeWritingProvider {
     protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const state = collaborationState(request) as any;
-      turns.push({ actor: state?.actor, stage: state?.stage, phase: state?.factPhase, tools: request.tools?.map(t => t.name) });
-      if (state?.actor === 'fact_check' && state.factPhase === 'verify') {
-        if (searches < initialSearches || state.searchBudget.retryQuery) {
-          yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'search_fact_sources', argumentsDelta: JSON.stringify({ query: beyondPreference ? `公开年份 ${searches}` : '公开年份' }) };
-          yield { type: 'completed', finishReason: 'tool_calls' }; return;
-        }
-        if (resumed) assert.equal(state.stage, 'fact_check');
+      const fixed = fixedFactInput(request);
+      if (!fixed) { yield* super.providerStream(request); return; }
+      assert.deepEqual(request.tools ?? [], []);
+      if (fixed.factPhase === 'extract') {
+        const articleQuote = fixed.body!.split('\n').find(line => line.length && !line.startsWith('#'))!;
+        yield* factResponse({ claims: Array.from({ length: claims }, (_, index) => ({ articleQuote,
+          claimText: `回归查询 ${index + 1}`, suggestedQuery: `公开年份 ${index + 1}`, location: 'body' })), noFactualClaimsReason: '' });
+      } else {
+        yield* factResponse({ judgments: fixed.claims!.map(({ claimId }) => ({ claimId, status: 'UNSUPPORTED',
+          summary: '当前证据不足。', action: '补充出处。', important: true, evidenceIds: [] })) });
       }
-      yield* super.providerStream(request);
     }
   }
-  const configuration = () => ({ parallelEnabled: false, tavilyEnabled: true, searchLimit: 10,
+  const configuration = () => ({ parallelEnabled: false, tavilyEnabled: true, searchLimit: limit,
     authorizationMode: 'enabled_services' as const, getTavilyKey: async () => 'test-key' });
   const service = new WritingApplicationService({ storage, provider: new Provider(), factSearchConfiguration: configuration });
   seedProject(service, 'project-search', '搜索恢复');
-  let bridge = bridgeFor(service);
-  let renderer: DesktopClientBridge | null = null;
+  const bridge = bridgeFor(service);
+  const renderer = new DesktopClientBridge({ invoke: request => dispatchDesktopRpc(bridge, request),
+    subscribe: listener => bridge.subscribe(() => listener(bridge.getSnapshot())) });
   try {
-    await bridge.handshake();
-    const started = await bridge.sendMessage('按已确认简报生成草稿', { operationId: 'start-search' });
-    if (beyondPreference) {
-      await waitUntil(() => storage.getRun(started.runId)?.status === 'completed', 15000);
-      await bridge.refresh();
-      assert.equal(searches, 11);
-      assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
-      assert.equal(bridge.getSnapshot().deliveryWorkspace.formalExportEnabled, true);
-      const events = storage.listRunEvents(started.runId);
-      assert.ok(!events.some(e => e.payload.stopReason === 'FACT_SEARCH_DECISION_REQUIRED'));
-      const lastSearch = events.findLast(e => e.type === 'tool.completed' && (e.payload.result as any)?.toolName === 'search_fact_sources');
-      assert.equal((lastSearch?.payload.result as any)?.result.searchOrdinal, 11);
-      return;
-    }
-    try { await waitUntil(() => bridge.getSnapshot().recoverableRuns.some(r => r.stopReason === 'FACT_SEARCH_DECISION_REQUIRED'), 15000); }
-    catch { throw new Error(JSON.stringify({ run: storage.getRun(started.runId), turns, last: bridge.getSnapshot().lastError })); }
-    assert.equal(searches, initialSearches);
-    const pending = bridge.getSnapshot().recoverableRuns.find(r => r.runId === started.runId)!;
-    assert.equal(pending.inputRequest?.kind, 'search_recovery');
-    assert.equal(pending.inputRequest?.searchRecovery?.kind, 'timeout');
-    assert.equal(bridge.getSnapshot().activeRunId, null);
-    bridge.dispose();
-    const rebuilt = new WritingApplicationService({ storage, provider: new Provider(), factSearchConfiguration: configuration });
-    bridge = bridgeFor(rebuilt);
-    await bridge.handshake();
-    renderer = new DesktopClientBridge({
-      invoke: request => dispatchDesktopRpc(bridge, request),
-      subscribe: listener => bridge.subscribe(() => listener(bridge.getSnapshot())),
-    });
     await renderer.handshake();
-    const requestId = bridge.getSnapshot().recoverableRuns.find(r => r.runId === started.runId)!.inputRequest!.searchRecovery!.requestId;
-    await assert.rejects(renderer.resumeRun(started.runId, 'resume', { operationId: 'stale-decision', factSearchDecision: { requestId: 'old', action } }), { code: 'FACT_SEARCH_DECISION_REQUIRED' });
-    fail = false; resumed = true;
-    await renderer.resumeRun(started.runId, 'resume', { operationId: 'resume-search', factSearchDecision: { requestId, action } });
-    await waitUntil(() => storage.getRun(started.runId)?.status === 'completed', 5000);
+    const started = await renderer.sendMessage('按已确认简报生成草稿', { operationId: 'start-search' });
+    await waitUntil(() => storage.getRun(started.runId)?.status === 'completed', 15000);
     await bridge.refresh();
-    assert.equal(searches, action === 'continue' ? initialSearches : initialSearches + 1);
-    assert.equal(storage.listRuns('project-search').length, 1, 'one writing run, no extra author classification or intake');
+    assert.equal(searches, searchesExpected);
     assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
     assert.equal(bridge.getSnapshot().deliveryWorkspace.formalExportEnabled, true);
     const events = storage.listRunEvents(started.runId);
-    assert.deepEqual(events.filter(e => e.type === 'run.resumed').map(e => e.payload.factSearchDecision), [{ requestId, action }]);
+    assert.ok(!events.some(e => e.payload.stopReason === 'FACT_SEARCH_DECISION_REQUIRED'));
+    assert.equal(events.filter(e => e.type === 'search.attempt_started').length, searchesExpected);
     assert.equal(events.filter(e => e.type === 'tool.completed' && (e.payload.result as any)?.toolName === 'prepare_fact_check').length, 1);
-    assert.equal(events.filter(e => e.type === 'tool.completed' && (e.payload.result as any)?.toolName === 'submit_writing_stage' && (e.payload.result as any)?.result?.stage === 'language_review').length, 1);
-  } finally { renderer?.dispose(); bridge.dispose(); globalThis.fetch = originalFetch; storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+    assert.equal(bridge.getSnapshot().timelineBySession[bridge.getSnapshot().selectedSessionId]?.filter(item => item.id.endsWith(':fact-report')).length, 1);
+  } finally { renderer.dispose(); bridge.dispose(); globalThis.fetch = originalFetch; storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
 });
 
 describe("persisted run presentation", () => {
@@ -163,8 +143,10 @@ class BridgeWritingProvider extends ModelProviderBase {
     if (extraction) {
       // Delivery now finishes locally after fact checking. Hold the last
       // provider response here; there is no final director request to await.
-      this.#finalStarted?.(); this.#finalStarted = null;
-      if (this.holdFinal) await new Promise<void>(resolve => { this.#releaseFinal = resolve; });
+      if (this.#finalStarted) {
+        this.#finalStarted(); this.#finalStarted = null;
+        if (this.holdFinal) await new Promise<void>(resolve => { this.#releaseFinal = resolve; });
+      }
       yield* extraction; return;
     }
     const toolMessages = request.messages.filter((message) => message.role === "tool");
@@ -968,7 +950,7 @@ describe("Application Service client bridge", () => {
       );
       assert.equal(
         factSummary?.kind === "message" &&
-        factSummary.body.includes("合成测试正文没有外部事实主张") &&
+        factSummary.body.includes("此工作流测试只写作者感受") &&
         factSummary.body.includes("未列出的信息做外部验证") &&
         !/快照|门禁|证据账本/u.test(factSummary.body),
         true,
@@ -1190,20 +1172,25 @@ describe("Application Service client bridge", () => {
   it('keeps a blocked fact result labeled as the specialist with durable elapsed time, not a generic assistant receipt', async () => {
     class BlockedFactProvider extends BridgeWritingProvider {
       protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-        const user = request.messages.find(m => m.role === 'user')?.content ?? '';
-        if (!user.startsWith('{') || !JSON.parse(user).factPhase) { yield* super.providerStream(request); return; }
-        const extracting = JSON.parse(user).factPhase === 'extract';
-        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: extracting ? 'prepare_fact_check' : 'submit_fact_check',
-          argumentsDelta: JSON.stringify(extracting ? {
-            claims: [{ claimText: '项目在2025年发布', articleQuote: '项目在2025年发布。', location: 'body', risk: 'red', checkReason: 'suspected_error', matchedEvidenceIds: [] }], noFactualClaimsReason: '',
-          } : { claims: [{ claimId: 'C001', claimText: '项目在2025年发布', claimType: 'date', location: 'body', risk: 'red', status: 'UNSUPPORTED', supportScope: 'none', matchedEvidenceId: null,
-            sourceReference: 'model-knowledge:unverified', evidenceSummary: '关键年份存在疑点，未联网核实。', recommendedAction: '核对重要年份。', verificationMethod: 'model_review', verificationRecordIds: [] }], noFactualClaimsReason: '' }) };
-        yield { type: 'completed', finishReason: 'tool_calls' };
+        const fixed = fixedFactInput(request);
+        if (fixed?.factPhase === 'extract' && fixed.body?.includes('项目在2025年发布。')) {
+          yield* factResponse({ claims: [{ claimText: '项目在2025年发布', articleQuote: '项目在2025年发布。',
+            suggestedQuery: '项目发布年份 2025 2026', location: 'body' }], noFactualClaimsReason: '' });
+        } else if (fixed?.factPhase === 'verify' && fixed.claims?.length) {
+          const claim = fixed.claims[0]!;
+          assert.ok(claim.evidence.length);
+          yield* factResponse({ judgments: [{ claimId: claim.claimId, status: 'CONTRADICTED', summary: '关键年份与项目公告不一致。',
+            action: '将重要发布年份更正为 2026 年。', important: true, evidenceIds: [claim.evidence[0]!.id] }] });
+        } else yield* super.providerStream(request);
       }
     }
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bridge-blocked-fact-'));
     const storage = openWorkspaceStorage({ workspacePath });
-    const service = new WritingApplicationService({ storage, provider: new BlockedFactProvider() });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ results: [{ url: 'https://example.com/announcement', title: '项目信息',
+      content: '项目在2026年发布。此前2025年仅发布测试版。' }] });
+    const service = new WritingApplicationService({ storage, provider: new BlockedFactProvider(), factSearchConfiguration: () => ({
+      parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'test-key' }) });
     seedProject(service, 'project-1', '核查结果');
     const bridge = bridgeFor(service);
     try {
@@ -1214,7 +1201,8 @@ describe("Application Service client bridge", () => {
       const previousFacts = (previous.timelineBySession[previous.selectedSessionId] ?? []).filter(item => item.kind === 'message' && item.stage === 'fact_check');
       await bridge.saveBody(previous.revisionWorkspace.bodyVersionId!, '# 关键事件\n\n项目在2025年发布。', '测试年份疑点');
       const checking = await bridge.runFactCheck();
-      await waitUntil(() => storage.getRun(checking.runId)?.status === 'completed');
+      await waitUntil(() => storage.getRun(checking.runId)?.status !== 'running');
+      assert.equal(storage.getRun(checking.runId)?.status, 'completed', JSON.stringify(storage.listRunEvents(checking.runId).slice(-6)));
       await bridge.refresh();
       const snapshot = bridge.getSnapshot();
       assert.equal(snapshot.factCheckWorkspace.status, 'blocked');
@@ -1222,11 +1210,11 @@ describe("Application Service client bridge", () => {
       assert.equal(messages.length, previousFacts.length + 1);
       const last = messages.at(-1)!;
       assert.ok(last.kind === 'message' && last.activeDurationMs != null);
-      assert.match(last.kind === 'message' ? last.body : '', /关键年份存在疑点|关键.*问题|重要.*年份/u);
+      assert.match(last.kind === 'message' ? last.body : '', /关键年份与项目公告不一致|关键.*问题|重要.*年份/u);
       assert.deepEqual(messages.slice(0, -1), previousFacts, 'new blocked result must not rewrite the earlier passed report');
       await bridge.refresh();
       assert.deepEqual(bridge.getSnapshot().timelineBySession[snapshot.selectedSessionId], snapshot.timelineBySession[snapshot.selectedSessionId]);
-    } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+    } finally { globalThis.fetch = originalFetch; bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
   });
 
   it("persists cancellation before abort and ignores the provider's late fact response", { timeout: 10_000 }, async () => {

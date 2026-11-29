@@ -27,14 +27,17 @@ import {
 import type {
   ToolEffect,
   ToolExecutionResult,
+  ToolPermissionGrant,
   ToolRegistry,
 } from "../../tools/src/index.js";
+import { ToolExecutionFault } from "../../tools/src/types.js";
 
 export type { RunBudget, RunUsage } from "../../session/src/index.js";
 
 const REQUEST_ASSEMBLY_VERSION = "agent-request-v1";
-const RUN_PLAN_VERSION = "bounded-writing-loop-v2";
+export const RUN_PLAN_VERSION = "bounded-writing-loop-v2";
 const MAX_INTERACTIVE_RETRY_WAIT_MS = 30_000;
+const MAX_FIXED_FACT_MODEL_REQUESTS = 4;
 
 export interface FinalOutputCommitInput {
   readonly projectId: string;
@@ -80,6 +83,7 @@ export interface AgentRuntimeOptions {
   ) => ReturnType<typeof createToolPermissionGrant>;
   readonly finalOutputCommitter?: FinalOutputCommitter;
   // Only application-owned policy may declare a durably committed tool result terminal.
+  readonly completeBeforeRequest?: (runId: string) => { readonly content: string; readonly artifactVersionId: string } | null;
   readonly completeAfterTool?: (
     result: ToolExecutionResult,
   ) => { readonly content: string; readonly artifactVersionId: string } | null;
@@ -109,6 +113,8 @@ type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Reco
 export interface AgentRequestPolicy {
   /** Runtime-owned diagnostic identity; never taken from tool arguments. */
   readonly actor?: string;
+  /** Limits actual provider dispatches, including retries across restarts, for this fact-check binding. */
+  readonly fixedFactBinding?: string;
   readonly textAudience?: 'conversation';
   /** Application-authorized public deliverable, not model reasoning or tool authority. */
   readonly outputPreview?: StageOutputPreview;
@@ -126,6 +132,9 @@ export interface AgentRequestPolicy {
   readonly allowedTools: readonly string[];
   /** Tools offered to the model may be narrower than local harness save authority. */
   readonly modelTools?: readonly string[];
+  /** When offered, reserve one model request and tool call for the submission;
+   * a following workflow step may need one more of each after the scope changes. */
+  readonly submissionWithinBudget?: { readonly tool: string; readonly instruction: string; readonly followingStep?: boolean };
   /** Role-specific subsets of registered fields. Tool permissions still apply. */
   readonly roleToolFields?: Readonly<Record<string, RoleToolFields>>;
   readonly toolChoice?: ModelParameters['toolChoice'];
@@ -133,7 +142,14 @@ export interface AgentRequestPolicy {
   readonly disableConfiguredThinking?: boolean;
   readonly lightReasoning?: boolean;
   /** An application decision executed through the same permissions and receipts as model tools. */
-  readonly localTool?: { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>> };
+  readonly localTool?: { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>>;
+    readonly recoveryOfOperationId?: string; readonly failurePauseReason?: string };
+  /** Program-owned fact searches only. Reserve the subsequent local workflow operations. */
+  readonly factSearchBatch?: {
+    readonly calls: readonly Pick<CompletedToolCall, 'id' | 'name' | 'arguments'>[];
+    readonly reservedToolCalls: number;
+    readonly supplemental?: true;
+  };
   readonly authorizeTool?: (call: CompletedToolCall) => boolean;
   /** Business preconditions are not role permissions; return precise correction details. */
   readonly toolValidationError?: (call: CompletedToolCall) => Extract<ToolExecutionResult, { ok: false }>['error'] | null;
@@ -165,6 +181,7 @@ export interface AgentRunInput {
   readonly projectId: string;
   readonly sessionId?: string;
   readonly purpose: string;
+  readonly factCheckProtocol?: 'fixed-v1';
   readonly model: string;
   readonly systemPrompt: string;
   readonly userMessage: string;
@@ -391,6 +408,7 @@ export class AgentRuntime {
     AgentRuntimeOptions["createPermissionGrant"]
   >;
   readonly #finalOutputCommitter: FinalOutputCommitter | undefined;
+  readonly #completeBeforeRequest: NonNullable<AgentRuntimeOptions["completeBeforeRequest"]>;
   readonly #completeAfterTool: NonNullable<AgentRuntimeOptions["completeAfterTool"]>;
   readonly #onModelStream: AgentRuntimeOptions['onModelStream'];
   readonly #pauseAfterTool: NonNullable<AgentRuntimeOptions["pauseAfterTool"]>;
@@ -410,6 +428,7 @@ export class AgentRuntime {
     this.#createPermissionGrant =
       options.createPermissionGrant ?? createToolPermissionGrant;
     this.#finalOutputCommitter = options.finalOutputCommitter;
+    this.#completeBeforeRequest = options.completeBeforeRequest ?? (() => null);
     this.#completeAfterTool = options.completeAfterTool ?? (() => null);
     this.#pauseAfterTool = options.pauseAfterTool ?? (() => null);
     this.#pauseBeforeRequest = options.pauseBeforeRequest ?? (() => null);
@@ -449,6 +468,7 @@ export class AgentRuntime {
       projectId,
       planVersion: RUN_PLAN_VERSION,
       purpose: input.purpose,
+      ...(input.factCheckProtocol === undefined ? {} : { factCheckProtocol: input.factCheckProtocol }),
       ...(input.budget === undefined ? {} : { budget: input.budget }),
       ...(input.displayInstruction === undefined
         ? {}
@@ -605,6 +625,83 @@ export class AgentRuntime {
         retryable: false,
       },
     };
+  }
+
+  async #runFactSearchBatch(active: ActiveRun, input: AgentRunInput, policy: AgentRequestPolicy,
+    batch: NonNullable<AgentRequestPolicy['factSearchBatch']>, permissionGrant: ToolPermissionGrant): Promise<AgentRunResult | null> {
+    const { projectId, runId } = active;
+    if (policy.actor !== 'fact_check' || !Number.isSafeInteger(batch.reservedToolCalls) || batch.reservedToolCalls < 1 ||
+        this.#tools.effectFor('search_fact_sources') !== 'read_only' || batch.calls.some(call => call.name !== 'search_fact_sources') ||
+        new Set(batch.calls.map(call => call.id)).size !== batch.calls.length) {
+      return this.#failRun(active, 'FACT_SEARCH_BATCH_INVALID', 'Invalid fixed fact search batch policy', false);
+    }
+    const run = this.#sessions.getRun(runId)!;
+    const events = this.#sessions.listRunEvents(runId);
+    const used = loopBudgetUsage(run, events);
+    const remaining = run.budget.maxToolCalls - used.toolCalls;
+    if (remaining < batch.reservedToolCalls && !batch.supplemental) {
+      this.#sessions.finishRun({ projectId, runId, operationId: this.#idFactory(), status: 'budget_exhausted', stopReason: 'BUDGET_EXHAUSTED',
+        payload: { actor: policy.actor, remainingToolCalls: remaining, neededToolCalls: batch.reservedToolCalls } });
+      return this.#budgetResult(active);
+    }
+    const requestId = this.#idFactory();
+    const canRejudge = !batch.supplemental || used.modelRequests < run.budget.maxModelRequests &&
+      (!policy.fixedFactBinding || events.filter(event => event.type === 'request.dispatch_attempted' &&
+        event.payload.fixedFactBinding === policy.fixedFactBinding).length < MAX_FIXED_FACT_MODEL_REQUESTS);
+    const admitted = canRejudge ? Math.max(0, remaining - batch.reservedToolCalls) : 0;
+    const skipReason = canRejudge ? 'TOOL_BUDGET_EXHAUSTED' : 'MODEL_BUDGET_EXHAUSTED';
+    for (const call of batch.calls.slice(admitted)) {
+      this.#sessions.recordRunEvent({ projectId, runId, operationId: this.#idFactory(), type: 'search.skipped',
+        payload: { requestId, callId: call.id, query: call.arguments.query, claimIds: call.arguments.claimIds,
+          actor: policy.actor, origin: 'harness_workflow', fixedFactSearch: true, reason: skipReason, queryDispatched: false, quotaCharged: false } });
+    }
+    const plans: { operationId: string; call: CompletedToolCall }[] = [];
+    let preparationError: unknown;
+    try {
+      for (const item of batch.calls.slice(0, admitted)) {
+        const call = { ...item, rawArguments: canonicalJson(item.arguments) };
+        const operationId = this.#idFactory();
+        const operation = { requestId, callId: call.id, toolName: call.name, arguments: call.arguments,
+          origin: 'harness_workflow', fixedFactSearch: true };
+        this.#sessions.prepareRuntimeOperation({ operationId, projectId, runId, kind: 'tool_call', effect: 'read_only', input: operation });
+        const dispatched = this.#sessions.dispatchRuntimeOperation({ operationId, projectId, runId, eventType: 'tool.requested',
+          eventPayload: { ...operation, actor: policy.actor }, budgetUse: { toolCalls: 1 } });
+        if (!dispatched.dispatched) break;
+        plans.push({ operationId, call });
+      }
+    } catch (error) {
+      preparationError = error;
+    }
+    const outcomes = await Promise.allSettled(plans.map(async ({ operationId, call }) => {
+      // Permission checks use the owning policy for every word. Sibling search
+      // receipts can advance planning but cannot change who authorized this batch.
+      const failure = (error: Extract<ToolExecutionResult, { ok: false }>['error']): ToolExecutionResult =>
+        ({ ok: false, operationId, runId, toolName: call.name, callId: call.id, error });
+      let result: ToolExecutionResult;
+      try {
+        const allowed = policy.allowedTools.includes(call.name) && (policy.authorizeTool?.(call) ?? true);
+        const error = allowed ? policy.toolValidationError?.(call) : { code: 'TOOL_PERMISSION_DENIED',
+          message: "Tool or target is outside this actor's assigned scope", retryable: false, details: {} };
+        const searchArguments = { query: call.arguments.query ?? null };
+        result = error ? failure(error) : await this.#tools.execute({ ...call, arguments: searchArguments, rawArguments: canonicalJson(searchArguments) },
+          { projectId, runId, operationId, abortSignal: active.controller.signal, permissionGrant,
+            expectedBodyVersionId: policy.expectedBodyVersionId === undefined ? input.expectedBodyVersionId : policy.expectedBodyVersionId,
+            fixedFactSearch: true });
+      } catch {
+        result = failure({ code: 'TOOL_EXECUTION_FAILED', message: 'The fixed search tool could not complete', retryable: false, details: {} });
+      }
+      if (this.#sessions.getRun(runId)?.status === 'budget_exhausted') return;
+      this.#sessions.settleRuntimeOperation({ operationId, projectId, runId, state: result.ok ? 'completed' : 'failed',
+        eventType: result.ok ? 'tool.completed' : 'tool.failed',
+        eventPayload: { requestId, callId: call.id, fixedFactSearch: true, result },
+        ...(result.ok ? { result: jsonValue(result) } : { error: jsonValue(result) }) });
+    }));
+    if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
+    if (this.#sessions.getRun(runId)?.status === 'budget_exhausted') return this.#budgetResult(active);
+    const rejected = outcomes.find(outcome => outcome.status === 'rejected');
+    if (rejected) throw rejected.reason;
+    if (preparationError) throw preparationError;
+    return null;
   }
 
   #waitingUserResult(active: ActiveRun): AgentRunResult {
@@ -912,13 +1009,28 @@ export class AgentRuntime {
       if (this.#sessions.getRun(runId)?.status === "cancelled") {
         return this.#cancelledResult(active);
       }
+      const savedCompletion = this.#completeBeforeRequest(runId);
+      if (savedCompletion) {
+        return this.#completeRun(active, null, savedCompletion.content, savedCompletion.artifactVersionId);
+      }
       const pendingPause = this.#pauseBeforeRequest(runId);
       if (pendingPause) {
         this.#sessions.pauseRun({ projectId, runId, operationId: this.#idFactory(), ...pendingPause });
         return this.#waitingUserResult(active);
       }
       let requestId = this.#idFactory();
-      const policy = this.#requestPolicy?.(runId);
+      let policy: AgentRequestPolicy | undefined;
+      try {
+        policy = this.#requestPolicy?.(runId);
+      } catch (error) {
+        if (!(error instanceof ToolExecutionFault)) throw error;
+        return this.#failRun(active, error.code, error.message, error.retryable);
+      }
+      if (policy?.factSearchBatch) {
+        const stopped = await this.#runFactSearchBatch(active, input, policy, policy.factSearchBatch, permissionGrant);
+        if (stopped) return stopped;
+        continue executionLoop;
+      }
       const jsonTextOutput = policy?.textOutputTool?.format === 'json_object';
       const outputPreview = jsonTextOutput ? undefined : policy?.outputPreview;
       const localTool = policy?.localTool && !failedLocalScopes.has(policy.scopeId) ? policy.localTool : undefined;
@@ -931,7 +1043,8 @@ export class AgentRuntime {
           return this.#failRun(active, failure.code, failure.message, failure.retryable);
         }
       }
-      const previousDelay = binding && this.#sessions.listRunEvents(runId).findLast(event =>
+      const priorEvents = binding ? this.#sessions.listRunEvents(runId) : undefined;
+      const previousDelay = priorEvents?.findLast(event =>
         event.type === 'run.waiting_user' && event.payload.stopReason === 'PROVIDER_RETRY_DEFERRED');
       if (binding && previousDelay?.payload.provider === binding.provider.id && previousDelay.payload.model === binding.model &&
           typeof previousDelay.payload.retryNotBefore === 'number' && previousDelay.payload.retryNotBefore > Date.now()) {
@@ -964,7 +1077,16 @@ export class AgentRuntime {
         messages[1] = { role: 'user', content: `${messages[1]!.content}\n程序检测到重复获取了完全相同的信息，当前任务没有进展。不要再次读取同一内容或重复确认 ready；使用已获得的信息执行下一步，确有必要信息缺口时提交具体问题。再次重复将暂停本轮。` };
         remindProgress = false;
       }
-      const offeredTools = policy?.modelTools ?? policy?.allowedTools;
+      const policyTools = policy?.modelTools ?? policy?.allowedTools;
+      const submission = policy?.submissionWithinBudget && policyTools?.includes(policy.submissionWithinBudget.tool)
+        ? policy.submissionWithinBudget : undefined;
+      const run = submission ? this.#sessions.getRun(runId)! : undefined;
+      const used = run ? loopBudgetUsage(run, priorEvents ?? this.#sessions.listRunEvents(runId)) : undefined;
+      let remainingToolCalls = run && used ? run.budget.maxToolCalls - used.toolCalls : Infinity;
+      let remainingModelRequests = run && used ? run.budget.maxModelRequests - used.modelRequests : Infinity;
+      const reserved = submission?.followingStep ? 2 : 1;
+      const submissionOnly = !!submission && (remainingToolCalls <= reserved || remainingModelRequests <= reserved);
+      const offeredTools = submissionOnly ? [submission.tool] : policyTools;
       const toolSchemas = this.#tools.schemaSnapshots().filter((tool) => offeredTools === undefined || offeredTools.includes(tool.name));
       for (const [index, tool] of toolSchemas.entries()) {
         const fields = policy?.roleToolFields?.[tool.name];
@@ -988,18 +1110,21 @@ export class AgentRuntime {
       pendingOutputTokenLimit = null;
       const originalHistory = structuredClone(messages);
       const requestHistory = policy?.projectHistory?.(originalHistory) ?? originalHistory;
+      const parameters = structuredClone(input.parameters);
+      if (policy?.fixedFactBinding) delete (parameters as { toolChoice?: unknown }).toolChoice;
       const request: ModelRequest = {
         requestId,
         model: binding?.model ?? input.model,
         messages: requestHistory.map((message, index) => message.role === 'tool' && policy?.projectToolResult
-          ? { ...message, content: policy.projectToolResult(message, { messages: requestHistory, index }) } : message),
+          ? { ...message, content: policy.projectToolResult(message, { messages: requestHistory, index }) }
+          : submissionOnly && index === 0 && message.role === 'system' ? { ...message, content: `${message.content}\n${submission.instruction}` } : message),
         ...(tools.length === 0 ? {} : { tools }),
-        parameters: { ...structuredClone(input.parameters),
+        parameters: { ...parameters,
           ...(policy?.disableConfiguredThinking === undefined ? {} : { disableConfiguredThinking: policy.disableConfiguredThinking }),
           ...(policy?.lightReasoning === undefined ? {} : { lightReasoning: policy.lightReasoning }),
           ...(escalatedOutputTokens === null ? {} : { maxOutputTokens: escalatedOutputTokens }),
           ...(policy?.toolChoice === undefined ? {} : { toolChoice: policy.toolChoice }),
-          ...(requireToolOnContinuation && tools.length > 0 ? { toolChoice: 'required' as const } : {}),
+          ...((submissionOnly || requireToolOnContinuation) && tools.length > 0 ? { toolChoice: 'required' as const } : {}),
         },
       };
       Object.defineProperty(request, "signal", {
@@ -1012,7 +1137,7 @@ export class AgentRuntime {
         const previous = this.#sessions.listRunEvents(runId).findLast(event => event.type === 'request.completed');
         snapshotId = typeof previous?.payload.snapshotId === 'string' ? previous.payload.snapshotId : null;
         attempt = { text: '', finishReason: 'tool_calls', completedToolCalls: [{
-          id: this.#idFactory(), ...localTool, rawArguments: canonicalJson(localTool.arguments),
+          id: this.#idFactory(), name: localTool.name, arguments: localTool.arguments, rawArguments: canonicalJson(localTool.arguments),
         }], error: null, usage: null, stream: {
           headersMs: null, firstReasoningMs: null, lastReasoningMs: null, reasoningEvents: 0,
           firstContentMs: null, lastContentMs: null, contentEvents: 0,
@@ -1067,6 +1192,10 @@ export class AgentRuntime {
             return this.#cancelledResult(active);
           }
           const operationId = this.#idFactory();
+          if (policy?.fixedFactBinding && this.#sessions.listRunEvents(runId).filter(event =>
+            event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === policy.fixedFactBinding).length >= MAX_FIXED_FACT_MODEL_REQUESTS) {
+            return this.#failRun(active, 'FACT_REQUEST_LIMIT', '本稿已达到四次模型请求上限，请查看本轮记录。', false);
+          }
           this.#sessions.prepareRuntimeOperation({
             operationId,
             projectId,
@@ -1080,7 +1209,8 @@ export class AgentRuntime {
             projectId,
             runId,
             eventType: "request.dispatch_attempted",
-            eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), requestId, snapshotId, attemptIndex, outputRecoveryAttempt },
+            eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), ...(policy?.fixedFactBinding ? { fixedFactBinding:policy.fixedFactBinding } : {}),
+              requestId, snapshotId, attemptIndex, outputRecoveryAttempt },
             budgetUse: {
               modelRequests: 1,
               ...(attemptIndex + outputRecoveryAttempt === 0 ? {} : { retries: 1 }),
@@ -1088,6 +1218,7 @@ export class AgentRuntime {
             retryAttempt: attemptIndex + outputRecoveryAttempt,
           });
           if (!dispatched.dispatched) return this.#budgetResult(active);
+          remainingModelRequests--;
 
           attempt = await this.#collectModelAttempt(request, binding.provider, active, jsonTextOutput ? undefined : policy?.textAudience, policy?.actor, outputPreview);
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
@@ -1184,6 +1315,10 @@ export class AgentRuntime {
               if (this.#sessions.getRun(runId)?.status === "cancelled") {
                 return this.#cancelledResult(active);
               }
+              if (submission && !submissionOnly && remainingModelRequests === reserved && attemptIndex + outputRecoveryAttempt < run.budget.maxRetriesPerRequest) {
+                // Reassemble the final request with the submission schema.
+                continue executionLoop;
+              }
               attemptIndex += 1;
               continue;
             }
@@ -1247,7 +1382,7 @@ export class AgentRuntime {
       }
 
       if (attempt && attempt.completedToolCalls.length === 0 && !policy?.textOutputTool &&
-          (requireToolOnContinuation || policy?.toolChoice === 'required')) {
+          (submissionOnly || requireToolOnContinuation || policy?.toolChoice === 'required')) {
         schemaCorrectionCount += 1;
         if (schemaCorrectionCount > 2) return this.#failRun(active, 'MODEL_REQUIRED_TOOL_MISSING',
           'Model did not submit the required operation; no result was saved', true);
@@ -1266,6 +1401,9 @@ export class AgentRuntime {
         );
       }
       const textOutputTool = policy?.textOutputTool;
+      if (policy?.fixedFactBinding && !localTool && attempt.completedToolCalls.length) {
+        return this.#failRun(active, 'FACT_TEXT_RESPONSE_REQUIRED', '核查模型返回了未提供的工具调用，请检查该角色的模型设置。', true);
+      }
       const localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined ? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
@@ -1278,6 +1416,7 @@ export class AgentRuntime {
       }
       const harnessTextOutput = localCall !== null;
       const origin = localTool ? 'harness_workflow' : harnessTextOutput ? 'harness_text_output' : undefined;
+      const recovery = localTool?.recoveryOfOperationId ? { recoveryOfOperationId: localTool.recoveryOfOperationId } : {};
       const calls = localCall ? [localCall] : attempt.completedToolCalls;
       if (attempt.finishReason === "tool_calls" || harnessTextOutput) {
         if (!localTool) messages.push({
@@ -1288,6 +1427,12 @@ export class AgentRuntime {
         for (const call of calls) {
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
             return this.#cancelledResult(active);
+          }
+          if (submission && call.name !== submission.tool && (submissionOnly || remainingToolCalls <= reserved)) {
+            // Keep each assistant call paired in model history. No operation was dispatched.
+            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: canonicalJson({ ok: false,
+              error: { code: 'TOOL_RESERVED_FOR_SUBMISSION', message: '本次调用未执行。当前执行段剩余的工具额度留给结果提交。', retryable: false } }) });
+            continue;
           }
           const operationId = this.#idFactory();
           const effect = this.#tools.effectFor(call.name) ?? "external_side_effect";
@@ -1302,6 +1447,7 @@ export class AgentRuntime {
               callId: call.id,
               toolName: call.name,
               arguments: call.arguments,
+              ...recovery,
               ...(origin ? { origin } : {}),
             },
           });
@@ -1317,12 +1463,24 @@ export class AgentRuntime {
               callId: call.id,
               toolName: call.name,
               arguments: call.arguments,
+              ...recovery,
               ...(origin ? { origin } : {}),
             },
             budgetUse: { toolCalls: 1 },
           });
           if (!dispatched.dispatched) return this.#budgetResult(active);
-          const currentPolicy = this.#requestPolicy?.(runId);
+          remainingToolCalls--;
+          let currentPolicy: AgentRequestPolicy | undefined;
+          try {
+            currentPolicy = this.#requestPolicy?.(runId);
+          } catch (error) {
+            if (!(error instanceof ToolExecutionFault)) throw error;
+            const failure = { code: error.code, message: error.message, retryable: error.retryable, details: error.details };
+            const result = { ok: false, operationId, runId, toolName: call.name, callId: call.id, error: failure };
+            this.#sessions.settleRuntimeOperation({ projectId, runId, operationId, state: 'failed',
+              eventType: 'tool.failed', eventPayload: { requestId, callId: call.id, result }, error: jsonValue(failure) });
+            return this.#failRun(active, error.code, error.message, error.retryable);
+          }
           const allowed = policy === undefined || (
             policy.scopeId === currentPolicy?.scopeId && policy.allowedTools.includes(call.name) &&
             (policy.authorizeTool?.(call) ?? true)
@@ -1370,12 +1528,18 @@ export class AgentRuntime {
             runId,
             state: result.ok ? "completed" : "failed",
             eventType: result.ok ? "tool.completed" : "tool.failed",
-            eventPayload: { requestId, callId: call.id, result },
+            eventPayload: { requestId, callId: call.id, ...recovery, result },
             ...(result.ok
               ? { result: jsonValue(result) }
               : { error: jsonValue(result) }),
           });
           if (localTool && policy && !result.ok) {
+            if (localTool.failurePauseReason) {
+              this.#sessions.pauseRun({ projectId, runId, operationId: this.#idFactory(), reason: localTool.failurePauseReason,
+                payload: { actor: policy.actor, ...recovery, validationCode: result.error.code, reason: result.error.message } });
+              return this.#waitingUserResult(active);
+            }
+            if (policy.fixedFactBinding) return this.#failRun(active, result.error.code, result.error.message, result.error.retryable);
             failedLocalScopes.add(policy.scopeId);
             continue executionLoop;
           }
@@ -1446,6 +1610,10 @@ export class AgentRuntime {
           const completion = result.ok ? this.#completeAfterTool(result) : null;
           if (completion !== null) {
             return this.#completeRun(active, snapshotId, completion.content, completion.artifactVersionId);
+          }
+          if (submission?.followingStep && call.name === submission.tool && result.ok) {
+            // Start the next workflow scope before dispatching more calls from this batch.
+            continue executionLoop;
           }
           // Do not invent a model tool call in the conversation. A failed local
           // save is feedback to this same expert; successful stages change scope.
