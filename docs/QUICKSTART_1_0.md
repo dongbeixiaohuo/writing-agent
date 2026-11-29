@@ -1,10 +1,10 @@
 # Writing Agent 桌面版快速开始
 
-当前 Windows x64 桌面版为 **1.0.0-rc.124**。[发布说明](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.124) · [发布验证与历史记录](testing/RELEASE_GATE.md)
+当前 Windows x64 桌面版为 **1.0.0-rc.130**。[发布说明](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.130) · [发布验证与历史记录](testing/RELEASE_GATE.md)
 
 ## 1. 下载、安装与升级
 
-下载 Windows x64 安装包 `Writing-Agent-Setup-1.0.0-rc.124-x64.exe`。安装后可在「设置 → 关于」查看版本。发布页提供 `SHA256SUMS.txt` 和安装升级记录。[下载安装包](https://github.com/dongbeixiaohuo/writing-agent/releases/download/desktop-v1.0.0-rc.124/Writing-Agent-Setup-1.0.0-rc.124-x64.exe) · [发布说明与校验文件](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.124)
+下载 Windows x64 安装包 `Writing-Agent-Setup-1.0.0-rc.130-x64.exe`。安装后可在「设置 → 关于」查看版本。发布页提供 `SHA256SUMS.txt` 和安装升级记录。[下载安装包](https://github.com/dongbeixiaohuo/writing-agent/releases/download/desktop-v1.0.0-rc.130/Writing-Agent-Setup-1.0.0-rc.130-x64.exe) · [发布说明与校验文件](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.130)
 
 维护者本地安装包统一放 `output/desktop`；这不是互联网下载地址。本次 RC 未签名，Windows 可能显示未知发布者提示。核对仓库来源与 SHA-256，不要关闭安全软件来强行安装。建议使用默认本地安装目录，不安装到 OneDrive 等云同步目录。
 
@@ -15,7 +15,7 @@
 3. 运行新版安装包，检查版本与安装位置。安装器设计为先移除旧程序，再安装新版本，保留项目和设置。
 4. 升级后在关于页核对版本，打开旧项目，确认稿件和模型配置仍在。
 
-从 RC117 起，App 启动后会检查新版，打开期间约每 30 分钟再查。也可以到「设置 → 关于」点击「检查更新」。本次 RC124 提供手动安装包，发现新版时可前往 GitHub 下载。
+从 RC117 起，App 启动后会检查新版，打开期间约每 30 分钟再查。也可以到「设置 → 关于」点击「检查更新」。本次 RC130 提供手动安装包，发现新版时可前往 GitHub 下载。
 
 安装与升级的实测范围见 Release 附件和发布记录。需要回到较早版本时，先确认备份与旧版兼容。
 
@@ -48,7 +48,7 @@ Key 优先放在系统凭据存储，不会明文写入模型配置。系统保�
 
 **不选择外部搜索，文章仍可能有事实错误；选择搜索也不等于已证实正确。** 搜索结果只是证据候选，核查专家仍需判断来源、时效和相关性。重要数字、引用、政策等应人工复核。开启并保存搜索设置后，会自动搜索公开事实，不再逐次弹窗；请勿用私人或客户机密作为检索内容。运行记录会显示检索词、服务、耗时、结果及错误原因。来源原文支持公开 HTTP 和 HTTPS 网页；关闭全部服务后不再联网搜索或读取来源，仅使用已有材料与模型复核，并说明未联网验证的限制。
 
-写前研究、写前补查和终稿事实核查的查询批次参考均默认 10 次，可分别调整为 1—30 次。已有素材够写或存疑事实查清时可以提前结束。运行记录按实际发出的独立查询计数，缓存、重复词和重试不增加独立次数。单次查询中的服务回退可能增加 HTTP 请求数。原文打不开时，运行记录会标明原因。
+写前研究按选题提出最多 4 个公开检索词，可在设置中调低。程序并行搜索并保存逐词回执。资料员从返回的摘录选材，程序回填引文和出处。自导演派发起到 90 秒时，用已有摘录交台账，备注列出未完成的选材和检索缺口。写前补查和终稿事实核查有各自的查询设置。运行记录按实际发出的独立查询计数，缓存、重复词和重试不增加独立次数。单次查询中的服务回退可能增加 HTTP 请求数。原文打不开时，运行记录会标明原因。
 
 同状态反复读取没有业务进展时会暂停，点击重试继续原专家；正常分页、保存和角色交接仍可推进。服务商要求等待过久时，会显示恢复提示及有效重试时间；到期前恢复不会提前向同服务和模型发新请求，没有自动恢复定时器。这些保护不保证模型下一次一定正确，具体范围见 [RC88 发布记录](launch/RC88_RELEASE_EXECUTION.md)。OneDrive 路径 GPU 异常与本地路径 smoke 通过分别记录；smoke 禁用硬件加速，不代表正常 GPU 或完整人工旅程通过。
 

@@ -2,7 +2,7 @@ import type {
   BridgeSnapshot,
   RecoverableRunSummary,
   RunRecordView,
-  WritingWorkflowStageId,
+  WorkflowStageView,
 } from '../../../client-bridge/src/protocol.ts'
 
 import { agentPersonas, personaForActor, type AgentPersona } from './agent-personas.ts'
@@ -64,7 +64,7 @@ export interface StageRoleCopy {
   readonly action: string
 }
 
-const STAGE_ROLE_COPY: Readonly<Record<WritingWorkflowStageId, StageRoleCopy>> = {
+const STAGE_ROLE_COPY: Readonly<Record<WorkflowStageView['id'], StageRoleCopy>> = {
   research: { role: '资料研究', action: '整理参考资料与写作依据' },
   outline: { role: '选题策划', action: '形成文章方向与提纲' },
   draft: { role: '内容主笔', action: '完成第一版全文' },
@@ -73,10 +73,11 @@ const STAGE_ROLE_COPY: Readonly<Record<WritingWorkflowStageId, StageRoleCopy>> =
   review_reader: { role: '模拟读者', action: '分别阅读文章，分享各自的感受' },
   central_revision: { role: '内容主笔', action: '集中处理审校意见' },
   language_review: { role: '终审与文字打磨', action: '复核修订结果，清理工作备注和机械表达，保留作者声音' },
+  title: { role: '标题策划', action: '为成稿拟定标题与发布文案' },
   fact_check: { role: '事实核查', action: '核对文章中的重要事实' },
 }
 
-export function stageRoleCopy(stage: WritingWorkflowStageId): StageRoleCopy {
+export function stageRoleCopy(stage: WorkflowStageView['id']): StageRoleCopy {
   return STAGE_ROLE_COPY[stage]
 }
 
@@ -161,10 +162,10 @@ export function checkpointCopy(
     }
   }
   const completedStage = recovery.checkpointStage ?? run?.stages
-    .filter(stage => stage.status === 'completed')
+    .filter(stage => stage.countsTowardsProgress !== false && stage.status === 'completed')
     .at(-1)?.id ?? null
   const nextStage = recovery.nextStage ?? run?.stages
-    .find(stage => stage.status === 'pending' || stage.status === 'running')?.id ?? null
+    .find(stage => stage.countsTowardsProgress !== false && (stage.status === 'pending' || stage.status === 'running'))?.id ?? null
   const completed = completedStage === null ? null : stageRoleCopy(completedStage)
   const next = nextStage === null ? null : stageRoleCopy(nextStage)
 

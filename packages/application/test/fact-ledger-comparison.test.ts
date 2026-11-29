@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { ledgerEntries, ledgerIndex, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from '../src/fact-ledger-comparison.js';
+import { ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from '../src/fact-ledger-comparison.js';
 
 const row = (claim_text: string, source_quote = 'Recorded evidence.', ledgerId = 'E042'): LedgerEntry => ({
   ledgerId, claim_text, source_quote, use_boundary: '查阅原文时注意适用范围。', url: 'https://example.com/source'
@@ -95,6 +95,18 @@ test('统计分母可以留给比对，同值的其他统计及原句附带数�
   assert.deepEqual(select(row('79%的企业领导已经部署AI。')), []);
   assert.deepEqual(select(row('178%的员工自己携带AI工具。')), []);
   assert.deepEqual(select(row('78个员工自己携带AI工具。')), []);
+});
+
+test('约数时长只按相同单位与叙述对象匹配，不把估计值当成精确值', () => {
+  const draft = '描图机几分钟描完这份图纸。';
+  const focus = '描完图纸用了几分钟';
+  const check = (source: string) => verifyLedgerCandidates(draft, focus, ['E042'], [row(source)]);
+  assert.deepEqual(check('描图机数分钟就能描完图纸。'), [{ ledgerId: 'E042', anchor: '数分钟' }]);
+  assert.deepEqual(check('描图机用了几个小时才描完图纸。'), []);
+  assert.deepEqual(check('描图机用了五分钟才描完图纸。'), []);
+  assert.deepEqual(check('电池安装需要几分钟。'), []);
+  assert.deepEqual(listFactDurations('数周、几分钟、几个小时和三个小时').map(item => item.key),
+    ['approx:weeks', 'approx:minutes', 'approx:hours', 'hours:3']);
 });
 
 test('专名需要事实语境，逐字引语支持标点及大小写等价', () => {

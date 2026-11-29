@@ -105,6 +105,34 @@ export class CollaborationProvider extends ModelProviderBase {
   }
 }
 
+type ResearchState = NonNullable<ReturnType<typeof collaborationState>>;
+
+class LightResearchProvider extends CollaborationProvider {
+  researchRequests: ModelRequest[] = [];
+  constructor(private readonly respond: (state: ResearchState, request: ModelRequest) => ProviderStreamEvent[]) { super(); }
+  protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+    const state = collaborationState(request);
+    if (!state?.researchPhase) { yield* super.providerStream(request); return; }
+    this.requests.push(request);
+    this.researchRequests.push(request);
+    yield* this.respond(state, request);
+  }
+}
+
+function researchJson(output: object): ProviderStreamEvent[] {
+  return [{ type: 'text_delta', delta: JSON.stringify(output) }, { type: 'completed', finishReason: 'stop' }];
+}
+
+function tavilyResearch(researchSearchLimit = 4) {
+  return { parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services' as const,
+    researchSearchLimit, getTavilyKey: async () => 'synthetic' };
+}
+
+function researchPhases(provider: LightResearchProvider) {
+  for (const request of provider.researchRequests) assert.deepEqual(request.tools ?? [], []);
+  return provider.researchRequests.map(request => collaborationState(request)!.researchPhase);
+}
+
 for (const interruptedCommit of [false, true]) for (const action of ['resume_checkpoint', 'full_writing', 'fact_check', 'continue_title'] as const) it(`recovers persisted ${action} after process replacement without duplicate handoff (commit interrupted=${interruptedCommit})`, async () => {
   class HandoffProvider extends CollaborationProvider {
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
@@ -186,116 +214,145 @@ for (const interruptedCommit of [false, true]) for (const action of ['resume_che
   } finally { bridge?.dispose(); f.close(); }
 });
 
-for (const parallelEnabled of [false, true]) it(`full workflow keeps research and final searches separate and scopes source reading (enabled=${parallelEnabled})`, async () => {
-  const provider = new CollaborationProvider();
+for (const parallelEnabled of [false, true]) it(`full workflow keeps research and final searches separate (enabled=${parallelEnabled})`, async () => {
+  const provider = new LightResearchProvider(() => researchJson({ queries: [] }));
   const f = setup(provider);
   try {
     const app = new WritingApplicationService({ storage: f.storage, provider,
       factSearchConfiguration: () => ({ parallelEnabled, tavilyEnabled: false }) });
     const result = await app.runDraft(f.input);
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(researchPhases(provider), parallelEnabled ? ['plan'] : []);
     const checks = provider.requests.filter(request => collaborationState(request)?.stage === 'fact_check');
     assert.ok(checks.length > 0);
     for (const request of provider.requests) {
-      assert.equal(request.tools?.some(tool => tool.name === 'search_fact_sources') ?? false, false);
-      assert.equal(request.tools?.some(tool => tool.name === 'read_fact_source') ?? false,
-        parallelEnabled && collaborationState(request)?.stage === 'research');
-      assert.equal(request.tools?.some(tool => tool.name === 'search_research_sources') ?? false,
-        parallelEnabled && collaborationState(request)?.stage === 'research');
+      assert.ok(!request.tools?.some(tool => ['search_fact_sources', 'search_research_sources', 'read_fact_source'].includes(tool.name)));
     }
-    const verification = checks.find(request => (collaborationState(request) as any)?.factPhase === 'verify')!;
+    const verification = checks.find(request => collaborationState(request)?.factPhase === 'verify')!;
     assert.equal(verification.tools?.length ?? 0, 0);
     assert.equal(verification.messages.length, 2);
+    assert.ok(!f.storage.listRunEvents(result.runId).some(event => event.type === 'search.attempt_started'));
   } finally { f.close(); }
 });
 
-it('optional front research uses configured Tavily before the outline without forcing a final search', async () => {
-  class ResearchProvider extends CollaborationProvider {
-    searches = 0;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research' && this.searches < 2) {
-        this.searches++; this.requests.push(request);
-        assert.ok(request.tools?.some(t => t.name === 'search_research_sources'));
-        yield { type: 'tool_call_delta', index: 0, id: `front-search-${this.searches}`, name: 'search_research_sources', argumentsDelta: JSON.stringify({ query: `主题关键公开背景 ${this.searches}` }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      if (collaborationState(request)?.actor === 'research' && this.searches > 0) {
-        assert.ok(request.messages.some(m => m.role === 'tool' && m.content.includes('公开背景摘录')));
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new ResearchProvider(), f = setup(provider);
+it('optional front research batches configured Tavily queries before selecting material without forcing a final search', { timeout: 10000 }, async () => {
+  const queries = ['主题关键公开背景一', '主题关键公开背景二'];
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries })
+    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是公开背景。', boundary: '只按摘录记载。' }], gaps: [] }));
+  const f = setup(provider);
   const original = globalThis.fetch;
-  let queries = 0;
-  globalThis.fetch = async () => { queries++; return Response.json({ results: [{ url: 'https://example.com/fact', content: '公开背景摘录' }] }); };
+  const sent: string[] = [];
+  let active = 0, peak = 0;
+  let release!: () => void;
+  const bothStarted = new Promise<void>(resolve => { release = resolve; });
+  globalThis.fetch = async (_url, init) => {
+    const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+    sent.push(query);
+    active++;
+    peak = Math.max(peak, active);
+    if (active === 2) release();
+    await bothStarted;
+    active--;
+    const number = queries.indexOf(query) + 1;
+    return Response.json({ results: [{ title: '公开背景', url: 'https://example.com/fact/' + number, content: '公开背景摘录 ' + number }] });
+  };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
-      parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic' }) });
+    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
     const result = await app.runDraft(f.input);
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(queries, 2);
-    assert.equal(f.storage.listRunEvents(result.runId).filter(e => e.type === 'tool.requested' && e.payload.toolName === 'search_research_sources').length, 2);
-    const verify=provider.requests.find(r=>collaborationState(r)?.factPhase==='verify');
-    assert.ok(verify);
-    assert.equal(f.storage.listRunEvents(result.runId).filter(e=>e.type==='tool.requested' && e.payload.toolName==='search_fact_sources').length,0);
+    assert.deepEqual(sent.slice().sort(), queries.slice().sort());
+    assert.equal(peak, 2);
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1')?.text, '公开背景摘录 2');
+    const events = f.storage.listRunEvents(result.runId);
+    const batch = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'run_research_searches');
+    assert.ok(batch);
+    const calls = events.filter(event => event.type === 'tool.requested' && event.payload.toolName === 'search_research_sources');
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(event => event.payload.parentOperationId === batch.operationId));
+    assert.ok(provider.requests.some(request => collaborationState(request)?.factPhase === 'verify'));
+    assert.ok(!events.some(event => event.type === 'tool.requested' && event.payload.toolName === 'search_fact_sources'));
+  } finally { release(); globalThis.fetch = original; f.close(); }
+});
+
+it('normalizes an oversized research plan, honors the search limit, and saves the unaltered selected excerpt', async () => {
+  const quote = '原始访谈记录了团队交接时具体核对的两件事。';
+  const queries = ['案例一', '案例二', '案例三', '案例四', '案例五'].map(item => '团队交接 ' + item);
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan'
+    ? researchJson({ queries: [queries[0], ...queries] })
+    : researchJson({ selections: [{ id: 'Q2R1', point: '访谈描述团队交接。', boundary: '只使用访谈摘录。' }], gaps: ['缺少完整原文。'] }));
+  const f = setup(provider, 'co_creation');
+  const original = globalThis.fetch;
+  const sent: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+    sent.push(query);
+    return Response.json({ results: [{ title: '交接访谈', url: 'https://example.org/interview/' + (queries.indexOf(query) + 1), content: quote }] });
+  };
+  try {
+    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch(2) });
+    const run = await app.runDraft(f.input);
+    assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(f.storage.getRun(run.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(run));
+    const events = f.storage.listRunEvents(run.runId);
+    const plan = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'plan_research_queries');
+    assert.deepEqual((plan?.payload.result as any)?.result.queries, queries.slice(0, 4));
+    const batch = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'run_research_searches');
+    const searches = (batch?.payload.result as any)?.result.searches as { query: string; status: string; quotaCharged: boolean }[];
+    assert.deepEqual(searches.map(search => [search.query, search.status, search.quotaCharged]),
+      queries.slice(0, 4).map((query, index) => [query, index < 2 ? 'completed' : 'skipped', index < 2]));
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    const ledger = JSON.parse(saved.content);
+    assert.equal(ledger.claims.length, 1);
+    assert.equal(ledger.claims[0].source_quote, quote);
+    assert.equal(ledger.claims[0].source_url, 'https://example.org/interview/2');
+    assert.equal(ledger.claims[0].verification_status, 'search_excerpt');
+    assert.match(ledger.notes, /缺少完整原文/u);
   } finally { globalThis.fetch = original; f.close(); }
 });
 
-it('resumes research from saved numbered sources and reads an exact quote without another search', async () => {
+it('keeps saved numbered excerpts when selection times out and resumes writing without searching again', async () => {
   const quote = 'The report calls this “a limited sample”.';
   const url = 'https://example.com/report?edition=2';
-  let step = 0;
-  class ResumingResearcher extends CollaborationProvider {
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research') {
-        step++;
-        if (step === 1) {
-          yield { type: 'tool_call_delta', index: 0, id: 'saved-search', name: 'search_research_sources', argumentsDelta: '{"query":"sample report"}' };
-        } else if (step === 2) {
-          yield { type: 'error', error: { code: 'TIMEOUT', message: 'fixture timeout after search', retryable: true } }; return;
-        } else if (step === 3) {
-          const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-          assert.deepEqual(state.savedResearchSources.searches[0].originals[1], { resultNumber: 2, title: 'Report', url });
-          assert.equal(state.savedResearchSources.searches[0].searchCallId, 'saved-search');
-          assert.ok(!request.tools?.some(t => t.name === 'search_research_sources'));
-          assert.ok(request.tools?.some(t => t.name === 'read_fact_record'));
-          yield { type: 'tool_call_delta', index: 0, id: 'local-read', name: 'read_fact_record',
-            argumentsDelta: JSON.stringify({ callId: 'saved-search', resultNumber: 2, findText: '"a limited sample"' }) };
-        } else {
-          const read = request.messages.find(m => m.role === 'tool' && m.name === 'read_fact_record')!;
-          const result = JSON.parse(read.content).result;
-          assert.equal(result.matchKind, 'typographic');
-          assert.ok(result.text.includes(quote));
-          assert.equal(result.source.url, url);
-          assert.ok(request.tools?.some(t => t.name === 'search_research_sources'), 'a new gap can still be researched after using the saved records');
-          yield* super.providerStream(request); return;
-        }
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new ResumingResearcher(), f = setup(provider, 'co_creation');
-  const originalFetch = globalThis.fetch;
-  let queries = 0;
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries: ['sample report'] })
+    : [{ type: 'error', error: { code: 'TIMEOUT', message: 'fixture timeout after search', retryable: true } }]);
+  const f = setup(provider, 'co_creation');
+  const original = globalThis.fetch;
+  let requests = 0;
   globalThis.fetch = async () => {
-    queries++;
-    return Response.json({ results: [{ title: 'Index', url: 'https://example.com/', content: 'Index.' },
-      { title: 'Report', url, content: 'Introduction. '.repeat(70) + quote }] });
+    requests++;
+    return Response.json({ results: [{ title: 'Report', url, content: 'Introduction. ' + quote }] });
   };
-  const open = () => new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
-    parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic',
-  }) });
+  const open = () => new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
   try {
     const first = await open().runDraft(f.input);
-    assert.equal(first.ok, false);
-    const resumed = await open().resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-research', decision: 'retry_unknown',
-      expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
-    assert.equal(f.storage.getRun(resumed.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(resumed));
-    assert.ok(step >= 4);
-    assert.equal(queries, 1);
-  } finally { globalThis.fetch = originalFetch; f.close(); }
+    const events = f.storage.listRunEvents(first.runId);
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    const interrupted = events.find(event => event.type === 'request.failed' && (event.payload.error as any)?.code === 'TIMEOUT');
+    assert.ok(interrupted?.payload.researchInterruption);
+    assert.ok(!events.some(event => event.type === 'request.outcome_unknown'));
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(first));
+    assert.equal(events.findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
+    const artifact = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    const reportKey = `workflow:${first.runId}:research`;
+    const researchReports = f.storage.listArtifactVersions('p', 'report', reportKey).map(version => version.id);
+    assert.equal(researchReports.length, 1);
+    const ledger = JSON.parse(artifact.content);
+    assert.equal(ledger.claims[0].source_url, url);
+    assert.ok(ledger.claims[0].source_quote.includes(quote));
+    assert.equal(ledger.claims[0].verification_status, 'search_excerpt');
+    assert.ok(!provider.researchRequests[1]!.messages.some(message => message.role === 'tool'));
+
+    const result = await open().resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId,
+      operationId: 'resume-after-research-fallback', decision: 'resume', userInstruction: '继续',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
+    assert.equal(f.storage.listRunEvents(result.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'draft');
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(requests, 1);
+    assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, artifact.id);
+    assert.deepEqual(f.storage.listArtifactVersions('p', 'report', reportKey).map(version => version.id), researchReports);
+  } finally { globalThis.fetch = original; f.close(); }
 });
 
 function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation') {
@@ -313,6 +370,106 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const project = storage.inspectProject("p")!;
   return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
+}
+
+for (const scenario of ['pause', 'restart', 'not-dispatched', 'saved', 'author-reply', 'cancelled'] as const) {
+  it(`continues the correct role across the research boundary (${scenario})`, async () => {
+    class RecoveryProvider extends CollaborationProvider {
+      resumeStates: NonNullable<ReturnType<typeof collaborationState>>[] = [];
+      attemptedEarlySubmit = false;
+      attemptedEarlyApproval = false;
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        const state = collaborationState(request);
+        if (state) this.resumeStates.push(state);
+        if (state?.actor === 'research' && !state.ready) {
+          assert.ok(request.tools?.some(tool => tool.name === 'assess_writing_readiness'));
+          if (this.attemptedEarlySubmit) {
+            const unread = state.unreadArtifactVersionIds[0];
+            if (unread && this.attemptedEarlyApproval) {
+              yield { type: 'tool_call_delta', index: 0, id: 'read-research-baseline', name: 'read_artifact_version',
+                argumentsDelta: JSON.stringify({ versionId: unread }) };
+            } else {
+              this.attemptedEarlyApproval = true;
+              yield { type: 'tool_call_delta', index: 0, id: `research-readiness-${request.requestId}`, name: 'assess_writing_readiness',
+                argumentsDelta: JSON.stringify({ status: 'ready', reason: '已核对本次研究的授权材料。', questions: [] }) };
+            }
+            yield { type: 'completed', finishReason: 'tool_calls' }; return;
+          }
+          this.attemptedEarlySubmit = true;
+        }
+        yield* super.providerStream(request);
+      }
+    }
+    const provider = new RecoveryProvider(), f = setup(new CollaborationProvider(), 'co_creation');
+    const restarted = new WritingApplicationService({ storage: f.storage, provider });
+    const bridge = createApplicationBridge({ service: restarted, workspaceId: 'research-resume',
+      model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+    try {
+      const baseline = scenario === 'restart' ? f.storage.commitArtifactVersion({ operationId: 'research-baseline', projectId: 'p',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision, kind: 'body', logicalKey: 'main', baseVersionId: null,
+        requestSnapshotId: null, content: '# 安静\n\n作者喜欢开窗安静地观察。', reason: 'author draft', actor: { kind: 'user', id: 'u' } }) : null;
+      if (baseline) assert.ok(baseline.ok);
+      const maxModelRequests = scenario === 'not-dispatched' ? 1 : scenario === 'saved' || baseline ? 3 : 2;
+      const readRun = f.storage.getRun.bind(f.storage);
+      f.storage.getRun = id => {
+        const run = readRun(id);
+        // Interrupt at a deterministic persisted boundary with enough allowance to resume.
+        return run && { ...run, budget: { ...run.budget, maxModelRequests } };
+      };
+      const first = await f.app.runDraft({ ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+        ...(baseline ? { userInstruction: '保留作者的开窗片段，再写观察。' } : {}) }).finally(() => { f.storage.getRun = readRun; });
+      assert.equal(f.storage.getRun(first.runId)?.status, 'budget_exhausted');
+      const markers = () => f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:research`).map(version => version.id);
+      const researchBefore = markers();
+      assert.equal(researchBefore.length, scenario === 'saved' ? 1 : 0);
+      if (scenario === 'cancelled') {
+        f.app.cancelDraft({ projectId: 'p', runId: first.runId, operationId: 'cancel-research', reason: 'user_stop' });
+      } else {
+        f.storage.resumeRun({ projectId: 'p', runId: first.runId, operationId: 'resume-before-interrupt', decision: 'resume',
+          preservePendingAssignment: true, refreshLoopAllowance: true });
+        if (scenario === 'pause') f.storage.pauseRun({ projectId: 'p', runId: first.runId, operationId: 'research-pause', reason: 'TOOL_FAILURE_LOOP' });
+        else if (scenario === 'author-reply') f.storage.pauseRun({ projectId: 'p', runId: first.runId, operationId: 'ask-before-research', reason: 'WRITING_INPUT_REQUIRED',
+          payload: { reason: '缺少具体环境', questions: ['当时在哪里观察？'], nextStage: 'research' } });
+        else assert.equal(restarted.recoverWorkspace().find(run => run.runId === first.runId)?.status, 'interrupted');
+      }
+      await bridge.selectSession('p', first.sessionId);
+      if (scenario === 'cancelled') {
+        await assert.rejects(bridge.resumeRun(first.runId, 'resume', { operationId: 'resume-research' }), { code: 'RUN_NOT_RESUMABLE' });
+        assert.equal(f.storage.getRun(first.runId)?.stopReason, 'user_stop');
+        assert.equal(provider.resumeStates.length, 0);
+        return;
+      }
+      const expectedActor = scenario === 'pause' || scenario === 'restart' ? 'research' : 'director';
+      if (scenario === 'author-reply') await assert.rejects(bridge.resumeRun(first.runId, 'resume', { operationId: 'missing-author-reply' }), /WRITING_INPUT_ANSWER_REQUIRED/);
+      await bridge.resumeRun(first.runId, 'resume', { operationId: 'resume-research',
+        ...(scenario === 'author-reply' ? { feedback: '当时在家门口等雨停。' } : {}) });
+      const deadline = Date.now() + 10_000;
+      while (f.storage.getRun(first.runId)?.status === 'running') {
+        if (Date.now() > deadline) throw new Error('research continuation did not settle');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      const events = f.storage.listRunEvents(first.runId);
+      const afterResume = events.slice(events.findLastIndex(event => event.type === 'run.resumed'));
+      assert.equal(provider.resumeStates[0]?.actor, expectedActor);
+      assert.equal(provider.resumeStates[0]?.ready, false);
+      assert.equal(afterResume.find(event => event.type === 'request.dispatch_attempted')?.payload.actor, expectedActor);
+      const researchAssignments = events.filter(event => event.type === 'tool.completed' && (event.payload.result as any)?.result?.collaboration?.actor === 'research');
+      assert.equal(researchAssignments.length, scenario === 'author-reply' ? 2 : 1);
+      assert.equal(afterResume[0]?.payload.preservePendingAssignment === true, expectedActor === 'research');
+      if (expectedActor === 'research') {
+        assert.ok(afterResume.some(event => event.type === 'tool.failed' && (event.payload.result as any)?.error?.code === 'WRITING_READINESS_REQUIRED'),
+          'an existing assignment must not replace the pending readiness check');
+      }
+      if (baseline) {
+        assert.deepEqual(provider.resumeStates[0]?.unreadArtifactVersionIds, [baseline.result.versionId]);
+        assert.ok(afterResume.some(event => event.type === 'tool.failed' && (event.payload.result as any)?.error?.code === 'READINESS_CONTEXT_READ_REQUIRED'));
+        assert.ok(afterResume.some(event => event.type === 'tool.completed' && (event.payload.result as any)?.result?.versionId === baseline.result.versionId));
+      }
+      assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(afterResume.filter(event => event.type === 'tool.failed' || event.type === 'run.waiting_user')));
+      assert.equal(markers().length, 1);
+      if (scenario === 'saved') assert.deepEqual(markers(), researchBefore);
+    } finally { bridge.dispose(); f.close(); }
+  });
 }
 
 for (const version of [2, 3] as const) it(`uses v${version} project style across writing stages without leaking samples into fact checks or reader simulations`, async () => {
@@ -697,33 +854,32 @@ it('fact judgment omits the writing packet and all reader tools', async () => {
   } finally { f.close(); }
 });
 
-it('lets research inspect source pages while retaining URL authorization and the existing search budget', async () => {
-  class SourceReader extends CollaborationProvider {
-    attempted = false;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research' && !this.attempted) {
-        this.attempted = true;
-        assert.ok(request.tools?.some(t => t.name === 'read_fact_source'));
-        assert.ok(request.tools?.some(t => t.name === 'search_research_sources'));
-        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'read_fact_source',
-          argumentsDelta: JSON.stringify({ url: 'https://example.com/not-in-sources' }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new SourceReader(), f = setup(provider, 'co_creation');
+it('keeps unapproved source-page requests out of network research and saves supplied materials', async () => {
+  const unauthorizedUrl = 'https://example.com/not-in-sources';
+  const provider = new LightResearchProvider((_state, request) => [
+    { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'read_fact_source', argumentsDelta: JSON.stringify({ url: unauthorizedUrl }) },
+    { type: 'completed', finishReason: 'tool_calls' },
+  ]);
+  const supplied = '团队在会议之后核对原始记录，并只保留了能归属的观察。';
+  const f = setup(provider, 'co_creation', 1, 'quick', supplied);
+  const original = globalThis.fetch;
+  const outbound: string[] = [];
+  globalThis.fetch = async url => { outbound.push(String(url)); return Response.json({ results: [] }); };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider: withIntentFixture(provider),
-      factSearchConfiguration: () => ({ parallelEnabled: true, tavilyEnabled: false }) });
+    const app = new WritingApplicationService({ storage: f.storage, provider,
+      factSearchConfiguration: () => tavilyResearch() });
     const result = await app.runDraft(f.input);
+    assert.deepEqual(researchPhases(provider), ['plan']);
+    assert.deepEqual(outbound, []);
     assert.equal(f.storage.getRun(result.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(result));
-    assert.ok(f.storage.listRunEvents(result.runId).some(e => e.type === 'tool.failed' &&
-      (e.payload.result as any).error.code === 'FACT_SOURCE_NOT_IN_LEDGER'), 'unknown URLs must be rejected before network access');
-    const research = provider.requests.find(r => collaborationState(r)?.stage === 'research')!;
-    assert.equal((collaborationState(research) as any).researchSearchBudget.used, 0);
-    assert.equal((collaborationState(research) as any).researchSearchBudget.target, undefined);
-  } finally { f.close(); }
+    const events = f.storage.listRunEvents(result.runId);
+    assert.ok(events.some(e => e.type === 'request.failed' && (e.payload.error as any)?.code === 'MODEL_RESPONSE_INVALID'));
+    assert.ok(!events.some(e => e.type === 'tool.requested' && e.payload.toolName === 'read_fact_source'));
+    assert.ok(!events.some(e => e.type === 'search.attempt_started'));
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    assert.equal(JSON.parse(saved.content).claims[0].source_quote, supplied);
+    assert.doesNotMatch(saved.content, /not-in-sources/u);
+  } finally { globalThis.fetch = original; f.close(); }
 });
 
 it('projects evidence and original sources for non-blind downstream experts, with on-demand source access', async () => {
@@ -3684,7 +3840,7 @@ it("reconstructs a legacy run baseline from pre-start history, not the resumed c
   }
 });
 
-for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-json'] as const) {
+for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'redundant-closing-tag'] as const) {
   it(`continues from research without a repeated model submission (${scenario})`, async () => {
     const ledger = compactResearch();
     const originalClaims = ledger.claims.slice(0, 12).map((claim, index) => ({ ...claim, evidence_id: `E${String(index + 1).padStart(3, '0')}` }));
@@ -3694,7 +3850,7 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
     const submitted = scenario === 'fde-alias' ? JSON.stringify({ ...ledger, claims: originalClaims, editorialPlan: fdePlan })
       : scenario === 'mixed-invalid' ? { ...ledger, claims: [invalidClaim, ...originalClaims.slice(1)], editorialPlan: fdePlan }
         : scenario === 'all-unusable' ? { sources: ledger.sources, claims: [invalidClaim], notes: '', editorialPlan: { malformed: true } }
-          : '{"sources":[],"claims":[{"claim_text":"这条残缺断言不能入账"';
+          : JSON.stringify({ ...ledger, claims: originalClaims, editorialPlan: plan }) + '</content>';
     const provider = new CompactResearchProvider(submitted);
     const f = setup(provider, 'co_creation');
     try {
@@ -3704,7 +3860,7 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
       assert.ok(evidenceId, 'research must save its usable subset before stepping into outline');
       const saved = f.storage.getArtifactVersion(evidenceId)!;
       const payload = JSON.parse(saved.content);
-      const survivingIds = scenario === 'fde-alias' ? originalClaims.map(claim => claim.evidence_id)
+      const survivingIds = scenario === 'fde-alias' || scenario === 'redundant-closing-tag' ? originalClaims.map(claim => claim.evidence_id)
         : scenario === 'mixed-invalid' ? originalClaims.slice(1).map(claim => claim.evidence_id) : [];
       assert.deepEqual([...parseEvidenceLedger(saved.content).evidenceIds], survivingIds);
       if (survivingIds.length) {
@@ -3726,3 +3882,16 @@ for (const scenario of ['fde-alias', 'mixed-invalid', 'all-unusable', 'damaged-j
     } finally { f.close(); }
   });
 }
+
+it('keeps a truncated research submission out of both the ledger and the stage-complete marker', async () => {
+  const provider = new CompactResearchProvider('{"sources":[],"claims":[{"claim_text":"这条残缺断言不能入账"');
+  const f = setup(provider, 'co_creation');
+  try {
+    const result = await f.app.runDraft(f.input);
+    const events = f.storage.listRunEvents(result.runId);
+    assert.ok(events.some(e => e.type === 'tool.failed' && (e.payload.result as any)?.error?.code === 'RESEARCH_CONTENT_INVALID'));
+    assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, null);
+    assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${result.runId}:research`), []);
+    assert.ok(!provider.requests.some(r => collaborationState(r)?.actor === 'outline'));
+  } finally { f.close(); }
+});

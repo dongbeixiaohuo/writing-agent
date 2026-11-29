@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { openWorkspaceStorage } from "../../storage/src/index.js";
-import { SecureWebFetchError, type SecureWebFetchResult } from "../../runtime/tools/src/index.js";
+import { SecureWebFetchError, ToolExecutionFault, type SecureWebFetchResult } from "../../runtime/tools/src/index.js";
 import { createFactSourceTool, factToolFailureLoopKey, type FactSourceFetcher } from "../src/fact-web.js";
 
 test('source transport failure is classified without leaking URL credentials or provider text', async () => {
@@ -166,15 +166,19 @@ test('fact reader uses 30s transport and 60s overall bounds and preserves socket
 
 test('per-source failure grouping never separates repeated security or submission denials', () => {
   const call = (url: string) => ({ id:'call', name:'read_fact_source', arguments:{ url }, rawArguments:JSON.stringify({ url }) });
-  const error = (code: string) => ({ code, message:'failure', retryable:false, details:{} });
-  assert.notEqual(factToolFailureLoopKey(call(LEDGER_URL), error('WEB_REQUEST_FAILED')),
-    factToolFailureLoopKey(call(`${LEDGER_URL}/other`), error('WEB_REQUEST_FAILED')));
+  const failure = (code: string) => readFailure(new ToolExecutionFault(code, 'failure'));
+  assert.notEqual(factToolFailureLoopKey(call(LEDGER_URL), failure('WEB_REQUEST_FAILED')),
+    factToolFailureLoopKey(call(`${LEDGER_URL}/other`), failure('WEB_REQUEST_FAILED')));
   for (const code of ['FACT_SOURCE_NOT_IN_LEDGER', 'TOOL_PERMISSION_DENIED', 'NETWORK_PRIVATE_TARGET_DENIED']) {
-    assert.equal(factToolFailureLoopKey(call(LEDGER_URL), error(code)), factToolFailureLoopKey(call(`${LEDGER_URL}/other`), error(code)));
+    assert.equal(factToolFailureLoopKey(call(LEDGER_URL), failure(code)), undefined);
+    assert.equal(factToolFailureLoopKey(call(`${LEDGER_URL}/other`), failure(code)), undefined);
   }
-  assert.equal(factToolFailureLoopKey({ ...call(LEDGER_URL), name:'submit_fact_check' }, error('FACT_EXTERNAL_RECORD_REQUIRED')),
-    'submit_fact_check:FACT_EXTERNAL_RECORD_REQUIRED');
+  assert.equal(factToolFailureLoopKey({ ...call(LEDGER_URL), name:'submit_fact_check' }, failure('FACT_EXTERNAL_RECORD_REQUIRED')), undefined);
 });
+
+function readFailure(error: ToolExecutionFault) {
+  return { ok: false as const, toolName: 'read_fact_source', operationId: 'op', runId: 'r', callId: 'call', error };
+}
 
 test('cached source failures still recheck search configuration and current source authorization', async () => {
   const f = setup('{"claims":[]}');
@@ -392,7 +396,8 @@ test('opens the numbered result with its original query and fences it to its own
     assert.equal(result.resultNumber, 2);
     const byNumber = await tool.execute(ref, context) as any;
     assert.deepEqual(byNumber, { ...result, cacheHit: true });
-    await assert.rejects(async () => tool.execute({ ...ref, url: LEDGER_URL }, context), { code: 'FACT_SOURCE_URL_MISMATCH' });
+    const wrongRedundantUrl = await tool.execute({ ...ref, url: LEDGER_URL }, context);
+    assert.deepEqual(wrongRedundantUrl, byNumber);
     for (const invalidRef of [{ searchCallId: ref.searchCallId }, { resultNumber: 2 }, { ...ref, resultNumber: 42 }]) {
       await assert.rejects(async () => tool.execute({ ...invalidRef, url: LEDGER_URL }, context), { code: 'FACT_SOURCE_RESULT_NOT_FOUND' });
     }
@@ -402,3 +407,86 @@ test('opens the numbered result with its original query and fences it to its own
     assert.deepEqual(captured, [target]);
   } finally { f.close(); }
 });
+
+test('resolves only a unique same-run search receipt and takes its saved URL when numbers repeat across queries', async () => {
+  const f = setup(LEDGER_URL);
+  const ref = { searchCallId: 'call_885abae117d6f787', resultNumber: 2 };
+  const prevUrl = `${LEDGER_URL}?query=prior`;
+  const savedUrl = `${LEDGER_URL}?query=selected%2Fencoded#section`;
+  try {
+    f.storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    f.storage.startRun({ projectId: 'p', sessionId: 's', runId: 'new', purpose: 'test', planVersion: 'test', operationId: 'start' });
+    f.storage.startRun({ projectId: 'p', sessionId: 's', runId: 'old', purpose: 'test', planVersion: 'test', operationId: 'start-old' });
+    const search = (runId: string, operationId: string, callId: string, url: string, ok = true) =>
+      f.storage.recordRunEvent({ projectId: 'p', runId, operationId, type: ok ? 'tool.completed' : 'tool.failed',
+        payload: { result: { ok, toolName: 'search_research_sources', callId, result: { mode: 'external',
+          evidenceText: JSON.stringify([null, { url: prevUrl }]),
+          originals: [{ resultNumber: 2, url }] } } } });
+    search('old', 'old-search', 'chatcmpl-tool-885abae117d6f787', prevUrl);
+    search('new', 'prior', 'call_prior', prevUrl);
+    search('new', 'failed', 'chatcmpl-tool-885abae117d6f787', prevUrl, false);
+    const captured: string[] = [];
+    const tool = createFactSourceTool({ storage: f.storage, projectId: 'p', fetcher: fetcherWith('原文', captured) });
+    const context = { projectId: 'p', runId: 'new' } as never;
+    await assert.rejects(async () => tool.execute({ ...ref, url: prevUrl }, context), { code: 'FACT_SOURCE_RESULT_NOT_FOUND' });
+    search('new', 'selected', 'chatcmpl-tool-885abae117d6f787', savedUrl);
+    await assert.rejects(async () => tool.execute({ ...ref, resultNumber: 1, url: prevUrl }, context), { code: 'FACT_SOURCE_RESULT_NOT_FOUND' });
+    const result = await tool.execute({ ...ref, url: prevUrl }, context) as { requestedUrl: string; searchCallId: string };
+    assert.deepEqual(captured, [savedUrl.split('#')[0]]);
+    assert.equal(result.requestedUrl, savedUrl);
+    assert.equal(result.searchCallId, 'chatcmpl-tool-885abae117d6f787');
+    search('new', 'duplicate', 'chatcmpl-tool-885abae117d6f787', prevUrl);
+    await assert.rejects(async () => tool.execute({ ...ref, url: savedUrl }, context), { code: 'FACT_SOURCE_RESULT_NOT_FOUND' });
+    assert.equal(captured.length, 1, 'unresolved and ambiguous numbered reads never fall back to the supplied URL');
+    const suffix = '714b333129484b0b9f6dd1c4';
+    const hyphenated = { searchCallId: 'call-' + suffix, resultNumber: 2 };
+    search('new', 'anthropic', 'call_' + suffix, savedUrl);
+    const resolved = await tool.execute(hyphenated, context) as { searchCallId: string; requestedUrl: string };
+    assert.equal(resolved.searchCallId, 'call_' + suffix);
+    assert.equal(resolved.requestedUrl, savedUrl);
+    search('new', 'other-wire-prefix', 'chatcmpl-tool-' + suffix, prevUrl);
+    await assert.rejects(async () => tool.execute(hyphenated, context), { code: 'FACT_SOURCE_RESULT_NOT_FOUND' });
+    search('new', 'literal', hyphenated.searchCallId, prevUrl);
+    assert.equal((await tool.execute(hyphenated, context) as { requestedUrl: string }).requestedUrl, prevUrl);
+  } finally { f.close(); }
+});
+
+for (const code of ['WEB_HTTP_STATUS_REJECTED', 'WEB_REQUEST_TIMEOUT'] as const) {
+test(`groups ${code} by the authorized request URL including its query`, async () => {
+  const first = `${LEDGER_URL}?id=1`;
+  const second = `${LEDGER_URL}?id=2`;
+  const f = setup(first);
+  try {
+    f.storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    f.storage.startRun({ projectId: 'p', sessionId: 's', runId: 'r', purpose: 'test', planVersion: 'test', operationId: 'start' });
+    for (const [id, url] of [['chatcmpl-tool-885abae117d6f787', `${first}#source`], ['query-2', second]]) {
+      f.storage.recordRunEvent({ projectId: 'p', runId: 'r', operationId: id!, type: 'tool.completed',
+        payload: { result: { ok: true, toolName: 'search_research_sources', callId: id!,
+          result: { mode: 'external', evidenceText: JSON.stringify([{ url }]) } } } });
+    }
+    const captured: string[] = [];
+    const tool = createFactSourceTool({ storage: f.storage, projectId: 'p', fetcher: {
+      async fetchText(url) { captured.push(url); throw new SecureWebFetchError(code, 'failure', code === 'WEB_HTTP_STATUS_REJECTED' ? 403 : undefined); },
+    } });
+    const getKey = async (args: Parameters<typeof tool.execute>[0]) => {
+      try {
+        await tool.execute(args, { runId: 'r' } as never);
+        assert.fail('expected read failure');
+      } catch (error) {
+        assert.ok(error instanceof ToolExecutionFault);
+        return factToolFailureLoopKey({ id: 'call', name: 'read_fact_source', arguments: args, rawArguments: JSON.stringify(args) },
+          readFailure(error));
+      }
+    };
+    const selected = { searchCallId: 'call_885abae117d6f787', resultNumber: 1 };
+    const firstKey = await getKey({ ...selected, url: second });
+    assert.equal(firstKey, await getKey({ ...selected, searchCallId: 'chatcmpl-tool-885abae117d6f787' }));
+    assert.equal(firstKey, await getKey({ url: first }));
+    assert.notEqual(firstKey, await getKey({ searchCallId: 'query-2', resultNumber: 1 }));
+    assert.deepEqual(captured, [first, second]);
+    const missing = { searchCallId: 'missing', resultNumber: 1 };
+    assert.equal(await getKey(missing), await getKey({ ...missing, url: second }));
+    assert.notEqual(await getKey(missing), await getKey({ ...missing, searchCallId: 'unrelated' }));
+  } finally { f.close(); }
+});
+}

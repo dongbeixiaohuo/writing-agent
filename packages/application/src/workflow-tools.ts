@@ -39,6 +39,7 @@ import { validateFixedFactSubmission } from './fixed-fact-check.js';
 import { ledgerEntries, matchesLedgerEntry, type LedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
+import { assertSourceArticleOutline, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedWritingDirection } from './conversation-intake.js';
 import { researchReadings } from './research-readings.js';
 import { usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
@@ -47,6 +48,7 @@ import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quotePa
 import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
+import { artifactReadProgress } from './artifact-read-progress.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, PERSUASION_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validateColdReviewFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
@@ -851,15 +853,8 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
           }));
       });
       if (allClaimsDelivered) {
-        const readVersions = events.flatMap(read => {
-          const execution = read.payload.result as { ok?: boolean; toolName?: string; result?: {
-            versionId?: string; content?: string; contentHash?: string } } | undefined;
-          if (read.type !== 'tool.completed' || !execution?.ok || execution.toolName !== 'read_artifact_version' ||
-              !execution.result?.versionId) return [];
-          const version = storage.getArtifactVersion(execution.result.versionId);
-          return version?.projectId === projectId && execution.result.content === version.content &&
-            execution.result.contentHash === version.contentHash ? [version.id] : [];
-        });
+        const readVersions = [...artifactReadProgress(events, id => storage.getArtifactVersion(id))]
+          .filter(([, read]) => read.complete).map(([id]) => id);
         return [binding.body.id, binding.evidence.id, ...readVersions];
       }
     }
@@ -1800,7 +1795,7 @@ export function createWritingWorkflowTools(options: {
         nextStage: stage,
         unreadArtifacts,
         correction:
-          "Call read_artifact_version once for every unread artifactVersionId, then resubmit the same stage using that persisted context as the editing baseline.",
+          "Read every unread artifactVersionId with read_artifact_version, following nextOffset until complete, then resubmit the same stage using that persisted context as the editing baseline.",
       },
     );
   };
@@ -1958,20 +1953,29 @@ export function createWritingWorkflowTools(options: {
         const briefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
         const confirmedDirection = Boolean(confirmedWritingDirection(storage, projectId, briefVersion));
         const { content: prepared, ...adjustment } = prepareResearchEvidence(content, { requirePlan: options.requireEditorialPlan === true, confirmedDirection });
+        if (adjustment.damagedPayload) {
+          throw new ToolExecutionFault('RESEARCH_CONTENT_INVALID',
+            'submit_writing_stage.content 的研究台账不是完整 JSON 对象。请保留原证据编号和条目，修正格式后重新提交。', true);
+        }
         if (options.requireEditorialPlan && !confirmedDirection && adjustment.planStatus === 'skipped') {
           throw new ToolExecutionFault('EDITORIAL_PLAN_INVALID', 'There is no confirmed writing direction and no usable editorial plan.', true);
         }
         content = prepared;
-        if (adjustment.omittedClaims || adjustment.omittedCounterclaims || adjustment.normalizedClaimIds || adjustment.damagedPayload || adjustment.planStatus || adjustment.discardedLegacyMetadata) {
+        if (adjustment.omittedClaims || adjustment.omittedCounterclaims || adjustment.normalizedClaimIds || adjustment.planStatus || adjustment.discardedLegacyMetadata) {
           researchAdjustment = adjustment;
         }
       }
       if (args.prewriting !== undefined && args.stage !== 'outline') throw new ToolExecutionFault('PREWRITING_UNEXPECTED', 'Only the outline editor submits prewriting.');
+      const outlineBriefId = args.stage === 'outline' ? storage.inspectProject(projectId)?.currentBriefVersionId : undefined;
+      const outlineBrief = outlineBriefId ? storage.getWritingBriefVersion(outlineBriefId) : null;
+      const sourceArticleUse = outlineBrief?.brief.sourceArticleUse;
+      const sourceArticleMaterials = sourceArticleUse ? wechatArticleMaterials(storage.listMaterials(projectId)
+        .filter(material => outlineBrief!.brief.materialIds.includes(material.id))) : [];
+      const sourceArticles = sourceArticleReferences(sourceArticleMaterials);
       let prewriting: PrewritingAssessment | undefined;
       if (args.stage === 'outline' && prewritingRequired(context.runId)) {
         const research = stageArtifact(storage, projectId, context.runId, 'research')!;
-        const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
-        const briefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
+        const briefVersion = outlineBrief;
         const readingSelection = readerValueRequired(context.runId);
         const confirmedDirection = readingSelection ? confirmedWritingDirection(storage, projectId, briefVersion) : undefined;
         const materials = storage.listMaterials(projectId).filter(material => !confirmedDirection || briefVersion!.brief.materialIds.includes(material.id));
@@ -1980,11 +1984,14 @@ export function createWritingWorkflowTools(options: {
         const focus = confirmedDirection ? confirmedWritingFocus(confirmedDirection, authorWords) : undefined;
         const practicalGuide = Boolean(confirmedDirection) && isPracticalGuide(briefVersion?.brief);
         const sources = withResearchSupplement(storage, context.runId, research,
-          researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide));
+          researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide,
+            sourceArticleUse === 'response' ? sourceArticleMaterials : []));
         try {
           prewriting = parsePrewriting(args.prewriting, research.content, content, readingSelection,
-            confirmedDirection ? { direction: confirmedDirection, sources, authorWords, practicalGuide, ...(focus ? { focus } : {}) } : undefined);
-          if (!confirmedDirection) validateReadingRoute(prewriting, sources);
+            confirmedDirection ? { direction: confirmedDirection, sources, authorWords, practicalGuide, ...(focus ? { focus } : {}),
+              ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
+          if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
+          if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }
         if (confirmedDirection && usesPublicSources(briefVersion?.brief)) {
@@ -2000,6 +2007,7 @@ export function createWritingWorkflowTools(options: {
             message: '提纲 Agent 发现文章的关键问题还没有讲清，正在安排补查或与你确认切口。' };
         }
       }
+      if (args.stage === 'outline' && sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
       if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
         throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');
       }
@@ -2168,8 +2176,8 @@ export function createWritingWorkflowTools(options: {
       }
       const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
       const claims = preparation?.flowVersion === 1
-        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims).map(claim => ({
-          ...claim, risk: claim.risk === 'red' && !(claim.status === 'CONTRADICTED' &&
+        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding).map(claim => ({
+          ...claim, risk: claim.risk === 'red' && claim.priorBlocker?.status !== 'unresolved' && !(claim.status === 'CONTRADICTED' &&
             (claim.matchedEvidenceId || claim.verificationRecordIds?.length)) ? 'yellow' as const : claim.risk,
         }))
         : normalizeFactVerification(runEvents, preparation, typedClaims);

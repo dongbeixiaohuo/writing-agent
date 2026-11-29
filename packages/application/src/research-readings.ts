@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
-import { savedNumberedSearchResults } from './fact-search.js';
+import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './fact-search.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
+import { sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
 const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
@@ -51,11 +52,18 @@ export function hasBonusCalculationDetails(text: string) {
 /** Keep the passages the researcher actually read. A claim table is an index,
  * not a replacement for the people, sequence and detail in the source. */
 export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, projectId: string, research: ArtifactVersion | null,
-  materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false) {
+  materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false,
+  responseArticles: readonly SourceArticleMaterial[] = []) {
+  const responseReadings = fitResearchReadings(responseArticles.filter(material => material.projectId === projectId).flatMap(material => {
+    const source = sourceArticleReferences([material])[0]!;
+    return material.content ? [{ url: source.url, finalUrl: source.url, text: material.content,
+      bodyHash: material.hash, truncated: false, instructionAuthority: 'none' as const,
+      ...(source.title ? { sourceTitle: source.title } : {}) }] : [];
+  }));
   if (!research || research.projectId !== projectId || research.kind !== 'evidence' || research.actor.kind !== 'agent' ||
-      research.actor.id !== 'writing-pack/researcher') return [];
+      research.actor.id !== 'writing-pack/researcher') return responseReadings;
   let ledger: Record<string, unknown> | null;
-  try { ledger = object(JSON.parse(research.content)); } catch { return []; }
+  try { ledger = object(JSON.parse(research.content)); } catch { return responseReadings; }
   const sourceRows = (Array.isArray(ledger?.sources) ? ledger.sources : []).map(object);
   const claims = (Array.isArray(ledger?.claims) ? ledger.claims : []).map(object);
   const urls = new Set([...sourceRows, ...claims]
@@ -65,6 +73,13 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     e.runId === runId && e.projectSeq < research.createdEventSeq);
   const requests = new Map(events.filter(e => e.type === 'tool.requested' && e.payload.actor === 'research' &&
     e.payload.toolName === 'read_fact_source').map(e => [e.operationId, e]));
+  const requestedUrls = new Map([...requests].map(([operationId, request]) => {
+    const args = object(request.payload.arguments);
+    const url = args?.searchCallId !== undefined || args?.resultNumber !== undefined
+      ? resolveSavedNumberedSearchResult(events.filter(event => event.projectSeq < request.projectSeq), args.searchCallId, args.resultNumber)?.url
+      : typeof args?.url === 'string' ? args.url : undefined;
+    return [operationId, url];
+  }));
   const searched = savedNumberedSearchResults(events).filter(source => source.searchTool === 'search_research_sources');
   const quotes = claims.flatMap(claim => {
     const url = claim?.source_url ?? sourceRows.find(row => row?.source_id === claim?.source_id)?.source_url;
@@ -72,6 +87,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     const kind = claim?.claim_type;
     return typeof url === 'string' && typeof quote === 'string' && quote.trim().length >= 12 ? [{
       url, quote, action: kind === 'action_step' || kind === 'complaint_procedure', caseReport: kind === 'case_report',
+      searchExcerpt: claim?.verification_status === 'search_excerpt',
     }] : [];
   });
   // A query may be absent from a ledger URL only when the saved excerpt
@@ -94,10 +110,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
   for (const event of [...events].reverse()) {
     if (event.type !== 'tool.completed') continue;
     const request = requests.get(event.operationId), envelope = object(event.payload.result), result = object(envelope?.result);
-    const args = object(request?.payload.arguments);
-    const savedSource = request && args?.searchCallId ? searched.find(source => source.searchCallId === args.searchCallId &&
-      source.resultNumber === args.resultNumber && source.searchSeq < request.projectSeq) : undefined;
-    const url = savedSource?.url ?? args?.url;
+    const url = requestedUrls.get(event.operationId);
     if (!request || envelope?.ok !== true || envelope.toolName !== 'read_fact_source' || envelope.runId !== runId ||
         envelope.operationId !== event.operationId || envelope.callId !== event.payload.callId || request.payload.callId !== event.payload.callId ||
         request.payload.requestId !== event.payload.requestId || request.projectSeq >= event.projectSeq ||
@@ -128,18 +141,17 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
       truncated: text.length !== material.content.length, instructionAuthority: 'none' });
     seen.add(sourceKey(url)); remaining -= text.length;
   }
-  const savedExcerpt = ({ url, quote, action }: typeof quotes[number], limit: number): ResearchReading | undefined => {
-    const source = fromSearch(url, quote);
+  const savedExcerpt = ({ url, quote, action, searchExcerpt }: typeof quotes[number], limit: number): ResearchReading | undefined => {
+    const explicitlyBound = searchExcerpt && searched.find(source => source.url === url && source.excerpt.includes(quote));
+    const source = explicitlyBound || fromSearch(url, quote);
     if (!source || passages.some(reading => sameArticle(reading.url, source.url))) return;
-    const failedRead = events.some(event => {
+    if (!explicitlyBound && !events.some(event => {
       if (event.type !== 'tool.failed') return false;
       const request = requests.get(event.operationId);
-      const args = object(request?.payload.arguments);
-      return request !== undefined && source.searchSeq < request.projectSeq &&
-        (args?.searchCallId === source.searchCallId && args?.resultNumber === source.resultNumber ||
-          typeof args?.url === 'string' && sameArticle(args.url, source.url));
-    });
-    if (!failedRead) return;
+      const url = requestedUrls.get(event.operationId);
+      return request !== undefined && source.searchSeq < request.projectSeq && request.projectSeq < event.projectSeq &&
+        typeof url === 'string' && sameArticle(url, source.url);
+    })) return;
     const text = source.excerpt.slice(0, Math.min(4000, limit));
     if (!text.includes(quote)) return;
     return { url: source.url, finalUrl: source.url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
@@ -170,5 +182,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     passages.push(excerpt);
     remaining -= excerpt.text.length;
   }
-  return passages;
+  if (!responseReadings.length) return passages;
+  const responseUrls = new Set(responseReadings.map(reading => sourceKey(reading.url)));
+  return fitResearchReadings([...responseReadings, ...passages.filter(reading => !responseUrls.has(sourceKey(reading.url)))]);
 }

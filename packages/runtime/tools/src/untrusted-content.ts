@@ -92,7 +92,7 @@ function normalizedArticleText(value: string): string {
     .trim();
 }
 
-function isWechatUrl(value: string | undefined): boolean {
+export function isWechatUrl(value: string | undefined): boolean {
   if (value === undefined) return false;
   try {
     return new URL(value).hostname.toLowerCase() === "mp.weixin.qq.com";

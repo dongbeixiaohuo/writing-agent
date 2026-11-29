@@ -262,12 +262,31 @@ function FactCheckPanel({
 
       {workspace.assessment !== null && <section className={css.factSection}>
         <h3>核查结论</h3>
+        {workspace.assessment.claims.some(claim => claim.priorBlocker) && <div className={css.claimList}>
+          <h4>此前阻断项复核</h4>
+          {workspace.assessment.claims.flatMap(claim => {
+            const prior = claim.priorBlocker
+            if (!prior) return []
+            return <article className={clsx(css.claimCard, prior.status === 'unresolved' && css.claimBlocked)} key={claim.claimId}>
+              <strong>{prior.status === 'resolved_by_evidence' ? '新依据化解' : '仍未解决'}</strong>
+              <p>{claim.articleQuote ?? claim.claimText}</p>
+              {claim.articleQuote && <small>待核断言：{claim.claimText}</small>}
+              <small>此前阻断：{prior.previousFinding}</small>
+              <small>本次处理：{prior.reason}</small>
+              {prior.evidence && <>
+                <small>新依据：{prior.evidence.quote}</small>
+                <small>来源：{[prior.evidence.sourceReference, prior.evidence.ledgerId].filter(Boolean).join(' · ') || prior.evidence.recordId}</small>
+              </>}
+            </article>
+          })}
+        </div>}
         {workspace.assessment.claims.length === 0
           ? <p className={css.factEmpty}>没有识别到需要外部来源支持的事实主张；系统仍已完整覆盖正文和标题。</p>
           : <><div className={css.claimList}>{importantClaims.map(claim => (
               <article className={clsx(css.claimCard, workspace.assessment?.blockers.includes(claim.claimId) && css.claimBlocked)} key={claim.claimId}>
                 <div><strong>{factClaimStatusLabel(claim)}</strong><span>{claim.location} · 风险 {claim.risk === 'red' ? '高' : claim.risk === 'yellow' ? '中' : '低'}</span></div>
-                <p>{claim.claimText}</p>
+                <p>{claim.articleQuote ?? claim.claimText}</p>
+                {claim.articleQuote && claim.articleQuote !== claim.claimText && <small>待核断言：{claim.claimText}</small>}
                 <small>核查依据：{claim.evidenceSummary}</small>
                 <small>建议处理：{claim.recommendedAction}</small>
                 <small>来源：{claim.sourceReference ?? claim.evidenceId ?? '尚未提供'}</small>
@@ -278,7 +297,9 @@ function FactCheckPanel({
               <summary>中低风险记录（{backgroundClaims.length} 条，忽略、不阻断新报告）</summary>
               <div className={css.claimList}>{backgroundClaims.map(claim => <article className={css.claimCard} key={claim.claimId}>
                 <div><strong>{factClaimStatusLabel(claim)}</strong><span>风险 {claim.risk === 'yellow' ? '中' : '低'}</span></div>
-                <p>{claim.claimText}</p><small>记录依据：{claim.evidenceSummary}</small>
+                <p>{claim.articleQuote ?? claim.claimText}</p>
+                {claim.articleQuote && claim.articleQuote !== claim.claimText && <small>待核断言：{claim.claimText}</small>}
+                <small>记录依据：{claim.evidenceSummary}</small>
               </article>)}</div>
             </details>}</>}
         <details className={css.factTechnical}>

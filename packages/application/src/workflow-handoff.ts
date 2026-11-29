@@ -43,6 +43,12 @@ export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, proj
     }
   }
   const bodies = storage.listArtifactVersions(projectId, 'body', 'main');
+  const acceptedRevisions = new Map(events.flatMap(event => {
+    const { proposalId, baseBodyVersionId, versionId, status } = event.payload;
+    return event.type === 'revision.accepted' && event.actor.kind === 'user' && status === 'created' &&
+      typeof proposalId === 'string' && typeof baseBodyVersionId === 'string' && typeof versionId === 'string'
+      ? [[proposalId, { baseBodyVersionId, versionId, eventSeq: event.projectSeq }] as const] : [];
+  }));
   const candidates: WorkflowHandoff[] = [];
   const add = (source: ArtifactVersion, fields: Omit<WorkflowHandoff, 'id' | 'operationId' | 'projectId' | 'source'>) => {
     const operationId = `workflow-handoff:${source.id}`;
@@ -65,6 +71,15 @@ export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, proj
     const intent = typeof data.intentReceiptId === 'string' ? storage.getArtifactVersion(data.intentReceiptId) : null;
     const receipt = intent ? JSON.parse(intent.content) : null;
     let action = data.requestedAction;
+    if (action === 'fact_check_after_revision') {
+      if (receipt?.intent !== 'revise_fact_check' || !Array.isArray(data.proposalIds)) continue;
+      const proposalIds: unknown[] = data.proposalIds;
+      const accepted = proposalIds.map(id => typeof id === 'string' ? acceptedRevisions.get(id) : undefined).find(acceptance =>
+        acceptance && acceptance.baseBodyVersionId === data.bodyVersionId && acceptance.eventSeq > source.createdEventSeq);
+      if (accepted) add(source, { sessionId: run.sessionId, action: 'fact_check', userMessage: '核查刚接受的事实修订稿',
+        bodyVersionId: accepted.versionId, briefVersionId: receipt.briefVersionId ?? null });
+      continue;
+    }
     const titleWait = titleWaitBySessionId.get(run.sessionId);
     if (!action && receipt?.intent === 'select_title' && titleWait) action = 'continue_title';
     if (!['full_writing', 'resume_checkpoint', 'fact_check', 'continue_title'].includes(action)) continue;

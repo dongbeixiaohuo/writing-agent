@@ -90,6 +90,8 @@ export type ToolExecutionResult =
 
 export type ToolInvocation = CompletedToolCall;
 
+export const DEFAULT_TOOL_OUTPUT_BYTES = 64 * 1024;
+
 export class ToolExecutionFault extends Error {
   constructor(
     public readonly code: ToolErrorCode | string,

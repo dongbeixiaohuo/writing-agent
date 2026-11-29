@@ -4,10 +4,181 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { openWorkspaceStorage } from "../../../storage/src/index.js";
-import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "../../llm/src/index.js";
+import { ModelProviderBase, type ModelEvent, type ModelRequest, type ProviderStreamEvent } from "../../llm/src/index.js";
 import { ToolRegistry, ToolExecutionFault } from "../../tools/src/index.js";
-import { AgentRuntime } from "../src/index.js";
+import { AgentRuntime, type ResearchModelInterruption } from "../src/index.js";
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
+
+function researchDeadlineFixture(provider: ModelProviderBase, deadlineAt: number, options: {
+  onModelStream?: (event: ModelEvent) => void;
+  jsonTextOutput?: boolean;
+  materialOnly?: boolean;
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'research-deadline-'));
+  const storage = openWorkspaceStorage({ workspacePath: dir });
+  storage.createProject({ projectId: 'p', operationId: 'p', name: 'research', mode: 'quick', actor: { kind: 'user', id: 'u' } });
+  const saved: string[] = [];
+  const interruptions: ResearchModelInterruption[] = [];
+  const tools = ToolRegistry.create([{ name: 'submit', version: '1.0.0', description: 'Save a ledger', effect: 'local_idempotent',
+    permissions: [], inputSchema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'] },
+    execute(arguments_) {
+      const content = (arguments_ as { content: string }).content;
+      saved.push(content);
+      return { content };
+    },
+  }]);
+  const runtime = new AgentRuntime({ provider, sessions: storage, tools,
+    onModelStream: ({ event }) => { if (event) options.onModelStream?.(event); },
+    requestPolicy: (_runId, interruption) => {
+      const base = { scopeId: 'research:assignment', actor: 'research', allowedTools: ['submit'], systemPrompt: 'research', userMessage: 'research' };
+      if (!interruption) return { ...base, ...(options.materialOnly ? { materialResearchDeadlineAt: deadlineAt } : { researchDeadlineAt: deadlineAt }),
+        ...(options.jsonTextOutput ? { modelTools: [], textOutputTool: { name: 'submit', format: 'json_object' as const, arguments: {} } } : {}) };
+      interruptions.push(interruption);
+      return { ...base, scopeId: 'research:assignment:local',
+        localTool: { name: 'submit', arguments: { content: 'saved sources' } } };
+    },
+    completeAfterTool: result => result.ok ? { content: saved.at(-1)!, artifactVersionId: 'ledger' } : null,
+  });
+  const input = { projectId: 'p', purpose: 'test', model: 'm', parameters: {}, systemPrompt: 'root', userMessage: 'root',
+    grantedPermissions: [], expectedBodyVersionId: null, budget: { maxModelRequests: 5, maxToolCalls: 2, maxRetriesPerRequest: 2, maxMajorRevisions: 0 } };
+  return { runtime, storage, input, saved, interruptions, close() { storage.close(); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+function signalLatch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const scenario of ['stage deadline', 'material-only deadline', 'manual cancellation'] as const) {
+  it(`retires an uncooperative research provider on ${scenario}`, { timeout: 3000 }, async t => {
+    const manual = scenario === 'manual cancellation';
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 });
+    const deadlineAt = Date.now() + 1000;
+    const streamed = signalLatch();
+    const release = signalLatch();
+    const closed = signalLatch();
+    let providerSignal: AbortSignal | undefined;
+    class Provider extends ModelProviderBase {
+      constructor() { super('uncooperative', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+      protected async *providerStream(): AsyncIterable<ProviderStreamEvent> { assert.fail('use the raw stream'); }
+      async *stream(request: ModelRequest): AsyncIterable<ModelEvent> {
+        providerSignal = request.signal;
+        try {
+          yield { type: 'text_delta', sequence: 1, delta: 'unsaved partial research' };
+          await release.promise;
+          yield { type: 'tool_call_complete', sequence: 2, index: 0, call: { id: 'late', name: 'submit', rawArguments: '{"content":"late"}', arguments: { content: 'late' } } };
+          yield { type: 'completed', sequence: 3, finishReason: 'tool_calls', provider: this.id, model: request.model, adapterVersion: this.adapterVersion };
+        } finally { closed.resolve(); }
+      }
+    }
+    const seen: ModelEvent[] = [];
+    const f = researchDeadlineFixture(new Provider(), deadlineAt,
+      { onModelStream: event => { seen.push(event); streamed.resolve(); }, materialOnly: scenario === 'material-only deadline' });
+    try {
+      const run = f.runtime.start(f.input);
+      await streamed.promise;
+      if (manual) run.cancel();
+      else t.mock.timers.tick(1000);
+      const result = await run.result;
+      assert.equal(result.ok, !manual, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 1);
+      assert.equal(providerSignal?.aborted, true);
+      const events = f.storage.listRunEvents(run.runId);
+      const failure = events.find(event => event.type === 'request.failed');
+      assert.equal(events.some(event => event.type === 'request.outcome_unknown'), false);
+      assert.equal(f.storage.listRequestSnapshots(run.runId).length, 1);
+      if (manual) {
+        assert.equal(result.ok ? null : result.error.code, 'CANCELLED');
+        assert.equal(f.storage.getRun(run.runId)?.status, 'cancelled');
+        assert.equal(failure, undefined);
+        assert.deepEqual(f.interruptions, []);
+      } else {
+        const interruption = { scopeId: 'research:assignment', code: 'RESEARCH_DEADLINE_EXCEEDED' };
+        assert.equal(result.ok ? result.artifactVersionId : null, 'ledger');
+        assert.equal(result.toolCallCount, 1);
+        assert.equal(f.storage.getRun(run.runId)?.usage.retries, 0);
+        assert.equal(failure?.payload.researchDeadlineAt, deadlineAt);
+        assert.deepEqual(failure?.payload.researchInterruption, interruption);
+        assert.equal(failure?.payload.snapshotId, f.storage.listRequestSnapshots(run.runId)[0]?.snapshotId);
+        assert.equal((failure?.payload.stream as { contentEvents: number })?.contentEvents, 1);
+        assert.deepEqual(f.interruptions, [interruption, interruption]);
+      }
+      release.resolve();
+      await closed.promise;
+      assert.deepEqual(f.saved, manual ? [] : ['saved sources']);
+      assert.deepEqual(seen.map(event => event.type), ['text_delta']);
+      assert.deepEqual(f.storage.listRunEvents(run.runId), events);
+    } finally { release.resolve(); f.close(); }
+  });
+}
+
+for (const scenario of ['deadline', 'model allowance', 'reserved save slot'] as const) {
+  it(`does not charge a research request when preflight reaches the ${scenario}`, async () => {
+    class Provider extends ModelProviderBase {
+      constructor() { super('preflight', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+      protected async *providerStream(): AsyncIterable<ProviderStreamEvent> { assert.fail('unexpected model dispatch'); }
+    }
+    const f = researchDeadlineFixture(new Provider(), Date.now() + (scenario === 'deadline' ? -1 : 60_000));
+    try {
+      const result = await f.runtime.run({ ...f.input, budget: { ...f.input.budget,
+        maxModelRequests: scenario === 'model allowance' ? 0 : 5,
+        maxToolCalls: scenario === 'reserved save slot' ? 1 : 2 } });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 0);
+      assert.equal(result.toolCallCount, 1);
+      assert.deepEqual(f.saved, ['saved sources']);
+      assert.equal(f.interruptions[0]?.code, scenario === 'deadline' ? 'RESEARCH_DEADLINE_EXCEEDED' : 'BUDGET_EXHAUSTED');
+      assert.deepEqual(f.storage.listRequestSnapshots(result.runId), []);
+    } finally { f.close(); }
+  });
+}
+
+for (const code of ['NETWORK_ERROR', 'RATE_LIMITED', 'MODEL_REQUIRED_TOOL_MISSING', 'STAGE_OUTPUT_JSON_INVALID'] as const) {
+  it(`settles research ${code} and uses saved sources without another model request`, async () => {
+    const transport = { phase: 'stream_idle' as const, timeoutMs: 800, elapsedMs: 950, firstResponseMs: 150, lastActivityMs: 150 };
+    class Provider extends ModelProviderBase {
+      constructor() { super('failure', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+      protected async *providerStream(): AsyncIterable<ProviderStreamEvent> {
+        if (code === 'STAGE_OUTPUT_JSON_INVALID' || code === 'MODEL_REQUIRED_TOOL_MISSING') {
+          if (code === 'STAGE_OUTPUT_JSON_INVALID') yield { type: 'text_delta', delta: '{"content":' };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else yield { type: 'error', error: { code, message: 'upstream issue', retryable: true,
+          ...(code === 'NETWORK_ERROR' ? { transport } : { retryAfterMs: 6000 }) } };
+      }
+    }
+    const f = researchDeadlineFixture(new Provider(), Date.now() + 60_000, { jsonTextOutput: code === 'STAGE_OUTPUT_JSON_INVALID' });
+    try {
+      const result = await f.runtime.run(f.input);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 1);
+      assert.deepEqual(f.saved, ['saved sources']);
+      const events = f.storage.listRunEvents(result.runId);
+      const failure = events.find(event => event.type === 'request.failed');
+      assert.deepEqual(failure?.payload.researchInterruption, { scopeId: 'research:assignment', code });
+      assert.deepEqual(failure?.payload.transport, code === 'NETWORK_ERROR' ? transport : undefined);
+      assert.equal(events.some(event => event.type === 'request.outcome_unknown' || event.type === 'run.waiting_user'), false);
+    } finally { f.close(); }
+  });
+}
+
+it('retains material-only research reconciliation for an early transport error', async () => {
+  class Provider extends ModelProviderBase {
+    constructor() { super('material-network', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(): AsyncIterable<ProviderStreamEvent> {
+      yield { type: 'error', error: { code: 'TIMEOUT', message: 'transport timeout', retryable: true } };
+    }
+  }
+  const f = researchDeadlineFixture(new Provider(), Date.now() + 60_000, { materialOnly: true });
+  try {
+    const result = await f.runtime.run(f.input);
+    assert.equal(result.ok ? null : result.error.code, 'UNKNOWN_EXTERNAL_OUTCOME');
+    assert.equal(result.modelRequestCount, 1);
+    assert.equal(result.toolCallCount, 0);
+    assert.deepEqual(f.interruptions, []);
+    assert.equal(f.storage.getRun(result.runId)?.status, 'waiting_user');
+  } finally { f.close(); }
+});
 
 it('restricts role fields in the offered schema and durable snapshot without changing the registry', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'role-schema-'));
@@ -320,7 +491,7 @@ it(`counts source read failures by target without weakening submission gates: sa
     ]);
     const runtime = new AgentRuntime({provider:new Provider(),sessions:storage,tools,
       requestPolicy:()=>({scopeId:'fact',actor:'fact_check',systemPrompt:'check',userMessage:'saved search excerpts',allowedTools:['read_fact_source','submit_fact_check'],
-        toolFailureLoopKey:(call: any, error: any)=>`${call.name}:${error.code}:${call.arguments.url ?? ''}`}),
+        toolFailureLoopKey: call => call.name === 'read_fact_source' ? (call.arguments as { url: string }).url : undefined }),
       completeAfterTool:result=>result.ok && result.toolName === 'submit_fact_check' ? {artifactVersionId:'body',content:'checked using saved excerpts; original unread'} : null});
     const result = await runtime.run({projectId:'p',purpose:'test',model:'m',parameters:{},systemPrompt:'root',userMessage:'root',grantedPermissions:[],expectedBodyVersionId:null,
       budget:{maxModelRequests:4,maxToolCalls:8,maxRetriesPerRequest:0,maxMajorRevisions:0}});
@@ -329,6 +500,42 @@ it(`counts source read failures by target without weakening submission gates: sa
     assert.equal(storage.getRun(result.runId)!.status, repeatSameSource ? 'waiting_user' : 'completed');
     assert.equal(storage.getRun(result.runId)!.stopReason, repeatSameSource ? 'TOOL_FAILURE_LOOP' : null);
   } finally {storage.close(); rmSync(dir,{recursive:true,force:true});}
+});
+}
+
+for (const successfulUrl of ['same', 'other']) {
+it(`a successful source read clears only its own earlier failure counts: ${successfulUrl}`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'source-failure-reset-'));
+  const storage = openWorkspaceStorage({ workspacePath: dir });
+  let requests = 0;
+  class Provider extends ModelProviderBase {
+    constructor() { super('source-retry', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(): AsyncIterable<ProviderStreamEvent> {
+      requests++;
+      yield { type: 'tool_call_delta', index: 0, id: `read-${requests}`, name: 'read_fact_source',
+        argumentsDelta: JSON.stringify({ url: requests === 3 ? successfulUrl : 'same' }) };
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  try {
+    storage.createProject({ operationId: 'p', projectId: 'p', name: 'fixture', mode: 'quick', actor: { kind: 'user', id: 'u' } });
+    const tools = ToolRegistry.create([{ name: 'read_fact_source', version: '1.0.0', description: 'read', effect: 'read_only', permissions: [],
+      inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+      execute(args: { url: string }) {
+        if (requests === 3) return { requestedUrl: args.url };
+        throw new ToolExecutionFault('WEB_HTTP_STATUS_REJECTED', 'source refused');
+      } }]);
+    const runtime = new AgentRuntime({ provider: new Provider(), sessions: storage, tools,
+      requestPolicy: () => ({ scopeId: 'research', actor: 'research', systemPrompt: 'check', userMessage: 'check',
+        allowedTools: ['read_fact_source'], toolFailureLoopKey: call => (call.arguments as { url: string }).url }),
+    });
+    const result = await runtime.run({ projectId: 'p', purpose: 'test', model: 'm', parameters: {}, systemPrompt: 'root', userMessage: 'root',
+      grantedPermissions: [], expectedBodyVersionId: null, budget: { maxModelRequests: 8, maxToolCalls: 8, maxRetriesPerRequest: 0, maxMajorRevisions: 0 } });
+    assert.equal(result.ok, false);
+    assert.equal(storage.getRun(result.runId)?.stopReason, 'TOOL_FAILURE_LOOP');
+    assert.equal(storage.listRunEvents(result.runId).at(-1)?.payload.attempts, 3);
+    assert.equal(requests, successfulUrl === 'same' ? 6 : 4);
+  } finally { storage.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 }
 

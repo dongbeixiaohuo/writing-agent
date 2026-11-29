@@ -123,6 +123,17 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   }
 
   lines.push(`核查结果：共核对 ${claims.length} 条可核实信息，${problems.length === 0 ? '未发现需要纠正的事实问题' : `有 ${problems.length} 条需要处理`}。`);
+  const followUps = claims.flatMap(claim => {
+    const prior = record(claim.priorBlocker);
+    if (!prior) return [];
+    const evidence = record(prior.evidence);
+    const quote = text(evidence?.quote);
+    const source = text(evidence?.sourceReference) ?? text(evidence?.ledgerId);
+    return [`- **${prior.status === 'resolved_by_evidence' ? '新依据化解' : '仍未解决'}** · ${bounded(text(claim.articleQuote) ?? text(claim.claimText) ?? '', 360)}`,
+      `  - ${bounded(text(prior.reason) ?? '', 500)}`,
+      ...(quote ? [`  - 新依据：${bounded(quote, 400)}${source ? `（${bounded(source)}）` : ''}`] : [])].join('\n');
+  });
+  if (followUps.length) lines.push('此前阻断项复核：\n\n' + followUps.join('\n'));
   const keyFacts = claims.filter(claim => !isProblem(claim) && (claim.checkReason === 'key_fact' || claim.checkReason === 'suspected_error'));
   if (keyFacts.length) {
     lines.push('已核对的重点：\n\n' + keyFacts.slice(0, MAX_KEY_FACTS).map(claim =>
@@ -130,12 +141,14 @@ export function factCheckCompletionSummary(assessment: unknown): string {
     ).join('\n'));
   }
   for (const [index, claim] of problems.slice(0, MAX_DISPLAYED_CLAIMS).entries()) {
-    const claimText = text(claim.claimText) ?? '未保存主张原文';
+    const claimText = text(claim.claimText) ?? '未保存待核断言';
+    const articleQuote = text(claim.articleQuote);
     const location = text(claim.location);
     const evidenceSummary = text(claim.evidenceSummary) ?? '未保存证据摘要。';
     lines.push([
-      `**${index + 1}. ${bounded(claimText, 360)}${location === null ? '' : `（${bounded(location, 120)}）`}**`,
+      `**${index + 1}. ${bounded(articleQuote ?? claimText, 360)}${location === null ? '' : `（${bounded(location, 120)}）`}**`,
       '',
+      ...(articleQuote && articleQuote !== claimText ? [`- 待核断言：${bounded(claimText, 360)}`] : []),
       `- 结论：${statusLabel(claim)}`,
       `- 依据：${bounded(evidenceSummary, 500)}`,
       `- 来源：${sourceLabel(claim)}`,

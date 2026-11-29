@@ -10,6 +10,48 @@ import { pendingStageCheckpoint } from "../src/workflow-tools.js";
 import { collaborationState, publicStageFixtureEvents } from "./collaboration-fixture.js";
 import { withCheckpointIntent, withIntentFixture } from "./intent-fixture.js";
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { createBuiltinReadTools, createToolPermissionGrant, ToolRegistry } from '../../runtime/tools/src/index.js';
+import type { RuntimeEvent } from '../../runtime/session/src/index.js';
+import { contentHash, type ArtifactVersion } from '../../writing-core/src/index.js';
+import { resumedArtifactReadProgress } from '../src/artifact-read-progress.js';
+
+it('requires every byte-bounded ledger page from the same version after resume', async () => {
+  const content = '场景🎤 "原句"\n'.repeat(8000);
+  const version: ArtifactVersion = { id: 'ledger', projectId: 'project', artifactId: 'evidence', kind: 'evidence', logicalKey: 'main',
+    content, contentHash: contentHash(content), actor: { kind: 'agent', id: 'research', runId: 'r' }, parentVersionIds: [],
+    requestSnapshotId: null, createdEventSeq: 1, createdAt: '2026-11-29T00:00:00Z', operationId: 'save', reason: 'research' };
+  const getVersion = (id: string) => id === version.id ? version : null;
+  const registry = ToolRegistry.create(createBuiltinReadTools({ versions: { getArtifactVersion: getVersion },
+    materials: { listMaterials: () => [], getMaterial: () => null } }));
+  const context = { projectId: 'project', runId: 'r', operationId: 'read', expectedBodyVersionId: null,
+    abortSignal: new AbortController().signal, permissionGrant: createToolPermissionGrant({ projectId: 'project', runId: 'r', permissions: ['artifact:read'] }) };
+  const receipts: RuntimeEvent[] = [], parts: string[] = [];
+  let offset = 0;
+  do {
+    const args = offset ? { versionId: version.id, offset } : { versionId: version.id };
+    const result = await registry.execute({ id: 'read-' + offset, name: 'read_artifact_version', arguments: args, rawArguments: JSON.stringify(args) }, context);
+    assert.ok(result.ok && result.outputBytes <= 65536);
+    const page = result.result as { offset: number; nextOffset: number; totalChars: number; content: string; truncated: boolean };
+    assert.equal(page.offset, offset);
+    assert.ok(page.nextOffset > offset);
+    offset = page.nextOffset;
+    parts.push(page.content);
+    receipts.push({ id: 'r' + offset, runId: 'r', projectId: 'project', operationId: 'read', projectSeq: receipts.length + 1,
+      occurredAt: version.createdAt, type: 'tool.completed', payload: { result } });
+    if (!page.truncated) break;
+  } while (receipts.length < 12);
+  assert.ok(receipts.length >= 3);
+  assert.equal(parts.join(''), content);
+  const complete = (events: RuntimeEvent[]) => resumedArtifactReadProgress(events, getVersion).get(version.id)?.complete === true;
+  assert.equal(complete(receipts), true);
+  assert.equal(complete([receipts[0]!, receipts[0]!, ...receipts.slice(2)]), false, 'a duplicate cannot fill an interior gap');
+  assert.equal(complete([...receipts.slice(0,-1), { ...receipts[0]!, type: 'run.resumed' }, receipts.at(-1)!]), false);
+  const last = receipts.at(-1)!;
+  const envelope = last.payload.result as { result: Record<string, unknown> };
+  for (const override of [{contentHash:'old'}, {content:'替换'}, {versionId:'unbound'}]) {
+    assert.equal(complete([...receipts.slice(0,-1), { ...last, payload: {result: {...envelope, result: {...envelope.result,...override}}} }]), false);
+  }
+});
 
 class RecoveryProvider extends ModelProviderBase {
   readonly requests: ModelRequest[] = [];

@@ -53,7 +53,7 @@ export function selectedSourceCoverage(plan: PrewritingAssessment, readings: rea
 
 function operation(runId: string) { return `outline-research-supplement:${runId}`; }
 
-const queryHasPrivateDetails = /[\r\n@]|(?:密码|密钥|手机号|身份证)|\b(?:api[_ -]?key|password|bearer)\b|(?:\+?86[- ]?)?1[3-9]\d{9}/iu;
+export const queryHasPrivateDetails = /[\r\n@]|(?:密码|密钥|手机号|身份证)|\b(?:api[_ -]?key|password|bearer)\b|(?:\+?86[- ]?)?1[3-9]\d{9}/iu;
 
 type ResearchGap = NonNullable<PrewritingAssessment['researchGap']>;
 type SupplementEvidence = NonNullable<ResearchReading['supplementEvidence']>;

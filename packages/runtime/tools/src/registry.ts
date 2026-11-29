@@ -10,6 +10,7 @@ import {
 } from "../../../writing-core/src/index.js";
 import { isIssuedPermissionGrant } from "./permission-grant.js";
 import {
+  DEFAULT_TOOL_OUTPUT_BYTES,
   ToolExecutionFault,
   type ToolDefinition,
   type ToolExecutionContext,
@@ -147,7 +148,7 @@ export class ToolRegistry {
     definitions: readonly ToolDefinition<never, JsonValue>[],
     options: ToolRegistryOptions = {},
   ): ToolRegistry {
-    const maxOutputBytes = options.maxOutputBytes ?? 64 * 1024;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_TOOL_OUTPUT_BYTES;
     if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
       throw new TypeError("maxOutputBytes must be a positive safe integer");
     }

@@ -15,6 +15,7 @@ export {
 } from "./network-policy.js";
 export {
   extractUntrustedWebText,
+  isWechatUrl,
   type UntrustedWebText,
 } from "./untrusted-content.js";
 export {
@@ -34,6 +35,7 @@ export {
 } from "./module-host.js";
 export {
   createBuiltinReadTools,
+  artifactReadNeedsPaging,
   type ArtifactVersionReadPort,
   type BuiltinReadToolDependencies,
   type MaterialReadPort,

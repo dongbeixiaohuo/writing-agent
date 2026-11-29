@@ -51,7 +51,7 @@ test('run trace starts as a bounded searchable ledger with an explicit inspector
   assert.doesNotMatch(html, /输入摘要 1<\/span>/u)
   assert.match(html, /输入摘要 61/u)
   assert.match(html, /输出摘要 61/u)
-  assert.match(html, /选择左侧步骤查看真实请求与结果/u)
+  assert.match(html, /选择一个步骤查看请求与结果/u)
   assert.match(html, /role="tablist"/u)
   assert.match(html, /概览.*输入.*输出.*工具格式.*时序/u)
   assert.doesNotMatch(html, /查看旧版分段统计/u)

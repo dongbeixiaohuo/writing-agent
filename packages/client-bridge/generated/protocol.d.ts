@@ -24,6 +24,7 @@ export interface ProjectSummary {
     };
     id: string;
     name: string;
+    updatedAt?: string;
     sessionIds: readonly string[];
     revision: number;
     latestProjectSeq: number;
@@ -59,16 +60,31 @@ export interface ToolActivity {
 export type TimelineItem = ChatMessage | ToolActivity;
 export type WritingWorkflowStageId = 'research' | 'outline' | 'draft' | 'review_editor' | 'review_publish' | 'review_reader' | 'central_revision' | 'language_review' | 'fact_check';
 export interface WorkflowStageView {
-    id: WritingWorkflowStageId;
+    id: WritingWorkflowStageId | 'title';
     label: string;
     status: 'pending' | 'running' | 'completed' | 'failed';
     detail: string;
+    countsTowardsProgress?: boolean;
+    metrics?: RunActivityMetrics;
     /** Recorded model/tool active time, accumulated across resumes; null for legacy missing actor data. */
     activeDurationMs?: number | null;
+}
+export interface RunActivityMetrics {
+    readonly roles: readonly string[];
+    readonly activeDurationMs: number | null;
+    readonly modelRequests: number;
+    readonly toolCalls: number;
+    /** Sum of available reports. Null means there is no reported total; a reported zero is retained. */
+    readonly reportedTokens: number | null;
+    /** Settled attempts lacking a total. Requests still in progress are not missing a report yet. */
+    readonly missingTokenRequests: number;
+    readonly traceStepIds: readonly string[];
 }
 export interface RunRecordView {
     activity?: readonly TimelineItem[];
     diagnostics?: RunDiagnosticsView;
+    activityTotals?: RunActivityMetrics;
+    unassignedActivity?: RunActivityMetrics;
     purpose?: string;
     waitingFor?: 'publication_selection';
     replyPreview?: string;
@@ -305,6 +321,20 @@ export type FactGateViewStatus = 'not_checked' | 'checking' | 'passed' | 'blocke
 export interface FactClaimView {
     claimId: string;
     claimText: string;
+    articleQuote?: string;
+    priorBlocker?: {
+        snapshotId: string;
+        claimId: string;
+        previousFinding: string;
+        reason: string;
+        status: 'unresolved' | 'resolved_by_evidence';
+        evidence?: {
+            quote: string;
+            sourceReference?: string | undefined;
+            recordId?: string | undefined;
+            ledgerId?: string | undefined;
+        } | undefined;
+    };
     location: string;
     status: 'SUPPORTED' | 'UNSUPPORTED' | 'CONTRADICTED' | 'BROKEN_LINK' | 'NEEDS_USER_SOURCE';
     risk: 'red' | 'yellow' | 'green';
@@ -467,11 +497,6 @@ export interface BridgeSnapshot {
             name: string;
             startedAt: number;
         };
-        materials?: readonly {
-            id: string;
-            label: string;
-            text: string;
-        }[];
     } | null;
     liveReply?: {
         runId: string;

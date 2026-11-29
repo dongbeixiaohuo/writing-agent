@@ -134,6 +134,8 @@ export function readingFixture(content: string) {
 
 export interface CollaborationFixtureState {
   factPhase?: 'extract' | 'verify';
+  researchPhase?: 'plan' | 'select';
+  passages?: { id: string; kind: string; title: string; text: string }[];
   actor: string; stage: string | null; nextStage: string | null; ready: boolean; finished: boolean;
   inputVersionIds: string[]; completedStages: string[];
   unreadArtifactVersionIds: string[];

@@ -1,0 +1,160 @@
+import type { SessionStore } from '../../runtime/session/src/index.js';
+import { contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
+import type { FactBinding, FactPreparation } from './fact-context.js';
+import { ledgerEntries } from './fact-ledger-comparison.js';
+import { defaultFactTitleContent } from './publication-choice.js';
+
+type Store = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRequestSnapshot'>;
+type Prepared = FactPreparation['claims'][number];
+type Proof = { quote: string; sourceReference?: string };
+export type FactBlocker = {
+  snapshotId: string;
+  claim: FactClaim;
+  prepared: Prepared | undefined;
+  knownProofs: Proof[];
+};
+
+const normalized = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
+const evidenceText = (text: string) => normalized(text).replace(/[^\p{L}\p{N}]/gu, '');
+const blockerKey = (claim: FactClaim) => JSON.stringify([claim.location, claim.articleQuote ?? '', normalized(claim.claimText)]);
+const identity = (snapshotId: string, claimId: string) => JSON.stringify([snapshotId, claimId]);
+const words = new Intl.Segmenter('zh', { granularity: 'word' });
+const abstractWords = new Set(['文章', '正文', '核查', '文中', '材料', '断言', '内容', '证明', '具体', '明确', '支持', '依据', '证据', '问题', '原句']);
+
+export function matchesFactBlocker(blocker: FactBlocker, claim: Pick<FactClaim, 'location' | 'articleQuote' | 'claimText'>): boolean {
+  return blocker.claim.articleQuote !== undefined && claim.location === blocker.claim.location &&
+    claim.articleQuote === blocker.claim.articleQuote && claim.claimText === blocker.claim.claimText;
+}
+
+function sourceKey(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol)) return value;
+    for (const name of Array.from(url.searchParams.keys())) if (/^(?:utm_.*|fbclid|gclid)$/iu.test(name)) url.searchParams.delete(name);
+    url.searchParams.sort();
+    return `${url.host.replace(/^www\./u, '')}${url.pathname.replace(/\/$/u, '')}${url.search}`;
+  } catch { return value; }
+}
+
+export function isNewBlockerEvidence(blocker: FactBlocker, proof: Proof): boolean {
+  const quote = evidenceText(proof.quote);
+  const source = sourceKey(proof.sourceReference);
+  return !!quote && !blocker.knownProofs.some(old => {
+    const previous = evidenceText(old.quote);
+    return previous === '' ? source !== undefined && source === sourceKey(old.sourceReference) :
+      quote.includes(previous) || previous.includes(quote);
+  });
+}
+
+export function isSpecificBlockerResolution(claim: FactClaim, quote: string, explanation: string): boolean {
+  if (evidenceText(quote).length < 8 || evidenceText(explanation).length < 8) return false;
+  const grounding = evidenceText(explanation);
+  return Array.from(words.segment(`${claim.claimText} ${claim.articleQuote ?? ''}`)).some(({ segment, isWordLike }) => {
+    const term = evidenceText(segment);
+    return isWordLike && term.length >= 2 && !abstractWords.has(term) && grounding.includes(term);
+  });
+}
+
+function historicalInput(storage: Store, assessment: PersistedFactAssessment, bodyId: string, titleId: string, evidenceId: string) {
+  const actor = assessment.actor;
+  const events = actor.kind === 'agent' && actor.runId ? storage.listRunEvents(actor.runId) : [];
+  const match = events.findLast(event => {
+    const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: FactPreparation } | undefined;
+    return event.type === 'tool.completed' && event.projectSeq < assessment.createdEventSeq &&
+      receipt?.toolName === 'prepare_fact_check' && receipt.ok && receipt.result?.bodyVersionId === bodyId &&
+      receipt.result.evidenceVersionId === evidenceId && (receipt.result.titleVersionId === titleId || receipt.result.defaultTitleContent !== undefined);
+  });
+  const preparation = (match?.payload.result as { result?: FactPreparation } | undefined)?.result;
+  const requests = new Map(events.filter(event => event.type === 'request.dispatch_attempted')
+    .map(event => [event.payload.requestId, event.payload.snapshotId]));
+  const groups = events.flatMap(event => {
+    const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: { preparationId?: string } } | undefined;
+    if (event.type !== 'tool.completed' || event.projectSeq >= assessment.createdEventSeq || !preparation ||
+        receipt?.toolName !== 'record_fact_judgment' || !receipt.ok || receipt.result?.preparationId !== preparation.preparationId) return [];
+    const id = requests.get(event.payload.requestId);
+    const snapshot = typeof id === 'string' ? storage.getRequestSnapshot(id) : null;
+    if (snapshot?.projectId !== assessment.projectId || snapshot.runId !== (actor.kind === 'agent' ? actor.runId : null)) return [];
+    try {
+      const input = JSON.parse(snapshot.request.messages[1]?.content ?? 'null');
+      if (input?.factPhase !== 'verify' || input.bodyVersionId !== bodyId || input.evidenceVersionId !== evidenceId ||
+          input.titleVersionId !== preparation.titleVersionId || !Array.isArray(input.claims)) return [];
+      return input.claims as { claimId: string; articleQuote: string; claimText: string; route?: string;
+        evidence: { text?: string; source_quote?: string; url?: string }[] }[];
+    } catch { return []; }
+  });
+  return { preparation, groups };
+}
+
+/** New body text starts a new history. Within the same body, compare title and
+ * distribution copy separately. A retry cannot inherit its own report. */
+export function activeFactBlockers(storage: Store, projectId: string, runId: string, binding: FactBinding): FactBlocker[] {
+  const bodyHash = contentHash(binding.body.content);
+  const finalTitle = binding.finalTitle ?? finalLockedTitle(defaultFactTitleContent(binding.body.content));
+  const copy = binding.distributionCopy ?? '';
+  const articleAt = (location: string) => location === 'body' ? binding.body.content : location === 'title' ? finalTitle :
+    location === 'distributionCopy' ? copy : null;
+  const currentLedger = ledgerEntries(binding.evidence.content);
+  const pending = new Map<string, FactBlocker>();
+  const references = new Map<string, string>();
+  for (const event of storage.listEvents(projectId)) {
+    const id = event.payload.snapshotId;
+    if (event.type !== 'fact.assessment_recorded' || typeof id !== 'string' ||
+        (event.actor.kind === 'agent' && event.actor.runId === runId)) continue;
+    const snapshot = storage.getFactCheckSnapshot(id);
+    if (snapshot?.projectId !== projectId || snapshot.bodyHash !== bodyHash) continue;
+    const title = storage.getArtifactVersion(snapshot.titleVersionId);
+    const sameTitle = title?.projectId === projectId && finalLockedTitle(title.content) === finalTitle;
+    const sameCopy = title?.projectId === projectId && (lockedDistributionCopy(title.content) ?? '') === copy;
+    const assessment = storage.getFactCheckAssessment(id);
+    if (assessment?.projectId !== projectId || assessment.createdEventSeq !== event.projectSeq || assessment.id !== event.payload.assessmentId ||
+        (assessment.actor.kind === 'agent' && assessment.actor.runId === runId)) continue;
+    const comparable = assessment.payload.claims.filter(claim => claim.location === 'title' ? sameTitle : claim.location === 'distributionCopy' ? sameCopy : true);
+    const red = comparable.filter(claim => claim.risk === 'red' && assessment.blockers.includes(claim.claimId));
+    for (const claim of comparable) {
+      const followUp = claim.priorBlocker;
+      if (followUp?.status !== 'resolved_by_evidence' || !followUp.evidence || claim.status !== 'SUPPORTED' || claim.risk !== 'green') continue;
+      const proof = followUp.evidence;
+      if (proof.ledgerId && !currentLedger.some(row => row.ledgerId === proof.ledgerId && row.source_quote.includes(proof.quote) &&
+        sourceKey(row.url || undefined) === sourceKey(proof.sourceReference))) continue;
+      const resolved = references.get(identity(followUp.snapshotId, followUp.claimId));
+      const blocker = resolved ? pending.get(resolved) : undefined;
+      if (resolved && blocker?.snapshotId === followUp.snapshotId && blocker.claim.claimId === followUp.claimId) pending.delete(resolved);
+    }
+    if (!red.length) continue;
+    const { preparation, groups } = historicalInput(storage, assessment, snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId);
+    const ledger = ledgerEntries(storage.getArtifactVersion(snapshot.evidenceVersionId)?.content ?? '');
+    for (const claim of red) {
+      const prepared = preparation?.claims.find(item => item.claimId === claim.claimId && item.claimText === claim.claimText && item.location === claim.location);
+      const source = articleAt(claim.location);
+      const articleQuote = [claim.articleQuote, prepared?.articleQuote, claim.claimText].find(quote => quote && source?.includes(quote));
+      const anchored = { ...claim, articleQuote };
+      const prior = claim.priorBlocker;
+      const referenced = prior ? references.get(identity(prior.snapshotId, prior.claimId)) : undefined;
+      const key = referenced ?? blockerKey(anchored);
+      const knownProofs: Proof[] = [
+        ...groups.filter(group => group.claimId === claim.claimId && (group.route === 'gap' ||
+          group.articleQuote === articleQuote && group.claimText === claim.claimText)).flatMap(group => group.evidence.map(row => ({
+            quote: row.source_quote ?? row.text ?? '', ...(row.url ? { sourceReference: row.url } : {}),
+          }))),
+        ...ledger.filter(row => row.ledgerId === claim.matchedEvidenceId && row.source_quote.trim()).map(row => ({ quote: row.source_quote,
+          ...(row.url ? { sourceReference: row.url } : {}),
+        })),
+      ];
+      for (const url of claim.sourceReference?.match(/https?:\/\/\S+/gu) ?? []) {
+        // A legacy URL without its excerpt cannot distinguish a different passage on the same page.
+        if (!knownProofs.some(proof => proof.quote.trim() && sourceKey(proof.sourceReference) === sourceKey(url))) {
+          knownProofs.push({ quote: '', sourceReference: url });
+        }
+      }
+      const existing = pending.get(key);
+      if (existing) {
+        const knownKeys = new Set(existing.knownProofs.map(proof => JSON.stringify([sourceKey(proof.sourceReference), evidenceText(proof.quote)])));
+        existing.knownProofs.push(...knownProofs.filter(proof => !knownKeys.has(JSON.stringify([sourceKey(proof.sourceReference), evidenceText(proof.quote)]))));
+      }
+      else pending.set(key, { snapshotId: snapshot.snapshotId, claim: anchored, prepared, knownProofs });
+      references.set(identity(snapshot.snapshotId, claim.claimId), key);
+    }
+  }
+  return [...pending.values()];
+}
