@@ -620,6 +620,8 @@ export function createWritingCollaboration(options: {
           actor: 'central_revision', stage: 'central_revision', revisionMode: 'paragraphs', ready: current.ready, finished: false,
           nextStage: current.nextStage, inputVersionIds: inputs, unreadArtifactVersionIds: [],
           confirmedFocus, authorReplies, authorClarifications, ...(!focusedReview ? { taskInstruction: assignment.reason } : {}),
+          ...(focusedReview ? { firsthandMaterialIds: writingBrief?.authorAuthorization.firsthandMaterialIds
+            .filter(id => authorized.some(material => material.id === id && material.role === 'user_firsthand')) ?? [] } : {}),
           baseBodyVersionId: repairBody.id, paragraphScope,
           ...(precedingBody.length ? { precedingBody } : {}),
           ...(focusedReview ? { sources: workflow.lintSources(runId) } : { sourceReadings: researchReadings(storage, projectId, research, authorized) }),

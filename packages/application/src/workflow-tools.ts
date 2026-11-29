@@ -1564,18 +1564,22 @@ export function createWritingWorkflowTools(options: {
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
         let lint = checkLintSubmission(runId, base, args.lintEdits);
-        // A skipped edit can leave identical prose with a different receipt.
-        for (const olderChecks of [{}, { checkLocalSampleSizes: false }, { checkLocalSampleSizes: false, checkDetachedReferences: false }]) {
+        for (const preserveBoundaries of [true, false]) {
           if (matchesSaved(lint)) break;
-          lint = checkLintSubmission(runId, base, args.lintEdits, olderChecks, true);
+          // Replay older checks solely to reconcile the body already committed by this operation.
+          if (!preserveBoundaries) lint = checkLintSubmission(runId, base, args.lintEdits, { preserveBoundaries });
+          for (const olderChecks of [{}, { checkLocalSampleSizes: false }, { checkLocalSampleSizes: false, checkDetachedReferences: false }]) {
+            if (matchesSaved(lint)) break;
+            lint = checkLintSubmission(runId, base, args.lintEdits, { ...olderChecks, preserveBoundaries }, true);
+          }
+          if (!matchesSaved(lint)) {
+            // These oldest receipts contain only fully accepted batches.
+            const legacy = applyLintEdits(base.content, base.id, args.lintEdits, lintSources(runId), protectedHypotheses(runId),
+              { checkIntroducedRepeats: false, checkDetachedReferences: false, checkLocalSampleSizes: false, preserveBoundaries });
+            if (!legacy.rejected.length && matchesSaved(legacy)) lint = legacy;
+          }
         }
-        if (!matchesSaved(lint)) {
-          // Older receipts contain only fully accepted batches. Recover one only if it reproduces the committed body exactly.
-          const legacy = applyLintEdits(base.content, base.id, args.lintEdits, lintSources(runId), protectedHypotheses(runId),
-            { checkIntroducedRepeats: false, checkDetachedReferences: false, checkLocalSampleSizes: false });
-          if (legacy.rejected.length || !matchesSaved(legacy)) return null;
-          lint = legacy;
-        }
+        if (!matchesSaved(lint)) return null;
         if (marker) return marker;
         markStage(storage, { projectId, runId, operationId }, 'language_review', body.id, undefined, undefined, body.id,
           lintStageData(lint));
@@ -1628,9 +1632,7 @@ export function createWritingWorkflowTools(options: {
     const bodyId = storage.inspectProject(projectId)?.latestBodyVersionId;
     const body = bodyId ? storage.getArtifactVersion(bodyId) : null;
     const args = request.payload.arguments as Partial<SubmitWritingStageArgs> | undefined;
-    let paragraphRepair: ReturnType<typeof paragraphSubmission> = null;
-    try { paragraphRepair = args ? paragraphSubmission(runId, assignment.expectedBodyVersionId, args, true) : null; } catch { return null; }
-    if (!body || args?.stage !== 'central_revision' || (paragraphRepair?.content ?? args.content) !== body.content ||
+    if (!body || args?.stage !== 'central_revision' ||
         !closure.reviewVersionIds.every(id => assignment.inputVersionIds.includes(id))) return null;
     const ownBody = body.operationId === `${request.operationId}:artifact` && body.actor.kind === 'agent' && body.actor.runId === runId &&
       body.reason === 'workflow:central_revision' && body.createdEventSeq > request.projectSeq &&
@@ -1641,6 +1643,15 @@ export function createWritingWorkflowTools(options: {
     // can be reconciled. Before-marker failures safely retry the same stage.
     if (!ownBody && !(body.id === assignment.expectedBodyVersionId && marker?.operationId === `${request.operationId}:marker`)) return null;
     if (!marker && nextStageForRun(runId) !== 'central_revision') return null;
+    let paragraphRepair: ReturnType<typeof paragraphSubmission> | undefined;
+    // The durable body disambiguates current sentence-scoped repairs from older whole-paragraph receipts.
+    for (const legacy of args.reviewEdits === undefined ? [false] : [false, true]) {
+      try {
+        const candidate = paragraphSubmission(runId, assignment.expectedBodyVersionId, args, legacy);
+        if ((candidate?.content ?? args.content) === body.content) { paragraphRepair = candidate; break; }
+      } catch { /* Try the old receipt format when present. */ }
+    }
+    if (paragraphRepair === undefined) return null;
     try {
       const work = revisionWork(runId, assignment.expectedBodyVersionId)?.closure ?? closure;
       const resolutions = paragraphRepair || args.resolutions === undefined && needsArticleRedevelopment(work.findings)

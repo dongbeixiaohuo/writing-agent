@@ -73,6 +73,39 @@ test('lint preserves unrelated text and rejects stale, unsupported, ambiguous an
   assert.equal(overlapping.content, body.replace(wording.quote, wording.replacement));
 });
 
+test('lint keeps the sentence boundary when deleting a repeated explanation after a colon', () => {
+  const repeat = '：用AI的那组，写出来的东西被评价更高，脑区连接性更低，事后对自己写的东西记忆也更弱。';
+  const lead = '但那个实验测到的，只是研究期内的事';
+  const follow = '它没有追踪这些人半年后、一年后还怎么写东西。';
+  const note = '这句话前文已经说过了。';
+  const standalone = '这一段按既有规则须由终审保留。';
+  const optional = '事实上';
+  const ambiguous = '大家都知道？';
+  const article = [title, lead + repeat + follow, opening + note + correction, standalone,
+    `老板${optional}叫大家继续工作。`, `经理说${ambiguous}工厂开始放假了。`].join('\n\n');
+  const remove = (quote: string) => ({ kind: 'wording', quote, replacement: '', reason: '删去重复内容。' });
+  const result = applyLintEdits(article, 'body', patch([repeat, note, standalone, optional, ambiguous].map(remove)), sources);
+  assert.equal(result.content, article.replace(repeat, '。').replace(note, '').replace(optional, ''));
+  assert.deepEqual(result.appliedIndexes, [1, 2, 4]);
+  assert.deepEqual(rejectedIndexes(result), [3, 5]);
+  assert.match(result.rejected[1]!.message, /句末标点/u);
+});
+
+test('lint preserves existing section numbers when rewriting headings', () => {
+  const article = [title, '## 1｜样本', opening, '## 二、复核 ##', correction, '## 最后', attribution].join('\n\n');
+  const heading = (quote: string, replacement: string) => ({ kind: 'section_heading', quote, replacement, reason: '明确小标题。' });
+  const result = applyLintEdits(article, 'body', patch([
+    heading('## 1｜样本', '谁参与了研究'),
+    heading('## 二、复核 ##', '三、先回到原文'),
+    heading('## 二、复核 ##', '二、先回到原文'),
+    heading('## 最后', '把“查过了”做完'),
+  ]), sources);
+  assert.deepEqual(result.appliedIndexes, [1, 3, 4]);
+  assert.deepEqual(rejectedIndexes(result), [2]);
+  assert.equal(result.content, article.replace('1｜样本', '1｜谁参与了研究').replace('二、复核 ##', '二、先回到原文 ##')
+    .replace('## 最后', '## 把“查过了”做完'));
+});
+
 test('final reading keeps an inference about the figures while screening an actual source note', () => {
   const original = '至于公司整体毛利率和单个项目回本的关系，材料没有拆开。';
   const comparison = '这是公司整体的毛利率，不能单凭这 82%，认定一个项目已经回本。';
@@ -383,6 +416,38 @@ test('a finding anchored in the close can repair the original inference before t
   assert.equal(replay.finalBody, expected);
 });
 
+test('a rule outside the last two paragraphs narrows in place without importing the review exception', async () => {
+  const rule = '所以我给自己定了条规矩：每个要交出去的句子，都要指回我亲手核过的一手来源。';
+  const action = '指不出来，就不交。';
+  const narrowed = '交付前，我会把稿里的数字、判例和引文逐一跟原文对一遍。';
+  const reviewException = '至于概括、判断和综合多份材料的句子，本来就没有单一来源，那就得说清楚是我的判断。';
+  const authorRule = '至于原件怎么留，哪份材料做参照，就把它一并放进交接文件。';
+  const article = [title, opening, '## 最后', rule + action, authorRule, '把该查的亲手查完。', '下次交稿前翻到原文。'].join('\n\n');
+  const expected = article.replace(rule, narrowed);
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article, stopAfterCentralRevision: true,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [{ ...diagnosis, severity: 'suggestion', quote: rule,
+        issue: '要求每句话对应一手来源，概括、判断和综合多份材料的句子无法这样做。' }] };
+      assert.equal(stage, 'central_revision');
+      assert.deepEqual(state.paragraphScope.directParagraphIds, ['p4']);
+      assert.deepEqual(state.paragraphScope.endingParagraphIds, ['p4', 'p5', 'p6', 'p7']);
+      assert.equal(state.revisionFeedback.findings[0].originQuote, undefined);
+      assert.deepEqual(state.firsthandMaterialIds, []);
+      assert.match(request.messages[0]!.content, /revisionFeedback.*留在审校记录/u);
+      assert.match(request.messages[0]!.content, /适用的对象直接写进原句.*仍可写进正文/u);
+      assert.match(request.messages[0]!.content, /短期观察.*不能通过换主语、写成作者感受.*保留同一个结论/u);
+      assert.match(request.messages[0]!.content, /没有 originQuote.*完整原句.*kind=sentence/u);
+      return { reviewEdits: patch([{ findingId: state.revisionFeedback.findings[0].id, kind: 'sentence',
+        replacement: narrowed + reviewException }], state.baseBodyVersionId) };
+    },
+  });
+  assert.equal(replay.finalBody, expected);
+  assert.equal(replay.bodyVersions.at(-1)?.content, expected);
+  assert.ok(replay.finalBody!.includes(authorRule));
+  assert.ok(!replay.finalBody!.includes(reviewException));
+});
+
 test('an explicitly selected excerpt binds the earlier sentence and writes the two accepted closing edits locally', async () => {
   const early = '报表没对上，就是交接漏了一笔。';
   const late = '对不上的地方，就是交接出错的位置。';
@@ -457,6 +522,37 @@ test('the normal focused-review handoff binds a verified earlier inference to a 
       }
       assert.equal(state.body, expected);
       return { lintEdits: patch([], state.baseBodyVersionId) };
+    },
+  });
+  assert.equal(replay.finalBody, expected);
+});
+
+test('a related sentence repair keeps its paragraph context and still reads an older whole-paragraph receipt', async () => {
+  const claim = '对不上账，就一定是交接漏了一笔。';
+  const narrowed = '账目出现差额时，先核对最后一次交接。';
+  const before = '以前他只拿出当天的表。现在他把最近两天的交接表并排放。';
+  const repeat = '有差额肯定是交接漏了一笔。';
+  const relatedSentence = '有差额就从两张表第一次不一致的地方查起。';
+  const article = [title, opening, claim, before + repeat].join('\n\n');
+  const expected = article.replace(claim, narrowed).replace(repeat, relatedSentence);
+  const edit = { findingId: 'f1', kind: 'sentence', replacement: narrowed,
+    relatedEdits: [{ paragraphId: 'p4', quote: repeat, reason: '这里也把差额归到交接。', replacement: relatedSentence }] };
+  const anchors = [{ id: 'f1', quote: claim }];
+  assert.equal(applyReviewEdits(article, 'body', patch([edit]), anchors, []).content, expected);
+  assert.equal(applyReviewEdits(article, 'body', patch([edit]), anchors, [], true).content,
+    article.replace(claim, narrowed).replace(before + repeat, relatedSentence));
+  const wholeParagraph = '他先摊开最近两天的交接表。' + relatedSentence;
+  const wholeEdit = { ...edit, relatedEdits: [{ ...edit.relatedEdits[0], replacement: wholeParagraph }] };
+  assert.equal(applyReviewEdits(article, 'body', patch([wholeEdit]), anchors, []).content,
+    article.replace(claim, narrowed).replace(before + repeat, wholeParagraph));
+  assert.throws(() => applyReviewEdits(article + repeat, 'body', patch([edit]), anchors, []), /关联原句重复/u);
+
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article, stopAfterCentralRevision: true,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [{ ...finding, quote: claim, issue: '账目差额还不能定为交接漏项。' }] };
+      assert.equal(stage, 'central_revision');
+      return { reviewEdits: patch([{ ...edit, findingId: state.revisionFeedback.findings[0].id }], state.baseBodyVersionId) };
     },
   });
   assert.equal(replay.finalBody, expected);
@@ -634,9 +730,12 @@ test('mixed review findings identify exactly which edit needs a sentence or a pa
   const action = { findingId: 'f2', kind: 'paragraph', replacement: '拿到原始凭据，再请另一人核对金额。' };
   assert.throws(() => applyReviewEdits(article, 'body', patch([{ ...narrow, kind: 'paragraph' }, action]), findings, []),
     /edits\[0\]\.kind.*f1.*sentence/u);
-  assert.throws(() => applyReviewEdits(article, 'body', patch([narrow, { ...action, kind: 'sentence' }]), findings, []),
-    /edits\[1\]\.kind.*f2.*paragraph/u);
+  const fragment = [{ ...findings[0]! }, { id: 'f2', quote: '就能保证账目无误。' }];
+  assert.throws(() => applyReviewEdits(article, 'body', patch([narrow, { ...action, kind: 'sentence' }]), fragment, []),
+    /edits\[1\]\.kind.*f2.*不是完整原句/u);
   assert.equal(applyReviewEdits(article, 'body', patch([narrow, action]), findings, []).content,
+    article.replace(first, narrow.replacement).replace(instruction, action.replacement));
+  assert.equal(applyReviewEdits(article, 'body', patch([narrow, { ...action, kind: 'sentence' }]), findings, []).content,
     article.replace(first, narrow.replacement).replace(instruction, action.replacement));
 });
 
