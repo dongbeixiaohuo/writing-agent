@@ -123,6 +123,11 @@ test('completed run copy distinguishes publication-ready and blocked delivery', 
   assert.doesNotMatch(progress.runSavedStageLabel(record()), /%/u)
 })
 
+test('a ready run with skipped stages displays the actual saved stage count', () => {
+  assert.equal(runProgressSummary(record({ status: 'completed', totalStages: 9, completedStages: 7, publicationReady: true })),
+    '已保存 7/9 个阶段 · 事实核查通过，可正式导出')
+})
+
 test('main composer can respond to a co-creation checkpoint, but not retry an unknown outcome', () => {
   const recovery = { runId: 'run-1', sessionId: 'session-1', status: 'waiting_user' as const, stopReason: 'CO_CREATION_CHECKPOINT' }
   assert.equal(composerRecoveryMode([recovery], 'session-1'), 'answer')

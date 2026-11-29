@@ -1,10 +1,10 @@
 import clsx from 'clsx'
 import { draftKey, readDraft, saveDraft, removeProjectDrafts } from './draft-storage.ts'
 import { useConversationCreation } from './conversation-creation.js'
-import { RunDiagnostics } from './RunDiagnostics.tsx'
 import { FailureAnalysisSettings } from './FailureAnalysisSettings.tsx'
 import { DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
-import { RunTrace, type RunTraceProps } from './RunTrace.tsx'
+import { RunRecords } from './RunRecords.tsx'
+import './RunRecords.css'
 import './RunTrace.css'
 import { ConversationWorking } from './ConversationWorking.tsx'
 import { conversationWithPreview } from './conversation-stream.ts'
@@ -86,7 +86,7 @@ import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
 import { removeDuplicateDirectionOptions } from '../../../writing-core/src/direction-options.ts'
-import { runProgressSummary, runDisplayStatus, runSavedStageLabel, runStopReasonLabel } from './run-records.ts'
+import { runProgressSummary, runDisplayStatus, runSavedStageLabel } from './run-records.ts'
 import { publicationGateNotice, factVerificationNotice } from './publication-gate.ts'
 import { ConversationExportCard } from './ConversationExportCard.tsx'
 import { ConversationRevisionCard } from './ConversationRevisionCard.tsx'
@@ -262,33 +262,23 @@ function Timeline({ items, brand, footer, diagnostic = false }: { items: readonl
   )
 }
 
-function WorkflowProgress({ run, detailed = false }: { run: RunRecordView; detailed?: boolean }) {
-  const percent = run.totalStages === 0
-    ? 0
-    : Math.round((run.completedStages / run.totalStages) * 100)
-  return <section className={clsx(css.workflowProgress, detailed && css.workflowProgressDetailed)} aria-label="写作工作流进度">
+function WorkflowProgress({ run }: { run: RunRecordView }) {
+  return <section className={css.workflowProgress} aria-label="写作工作流进度">
     <div className={css.workflowProgressHeader}>
       <div><span className={css.runStatus} data-run-status={run.status}>{runDisplayStatus(run)}</span><strong>{runProgressSummary(run)}</strong></div>
       {run.totalStages > 0 && <span>{runSavedStageLabel(run)}</span>}
     </div>
-    {run.totalStages > 0 && <>
-      {detailed && <div className={css.workflowProgressTrack} aria-label="阶段保存进度，不代表交付就绪"><span style={{ width: `${percent}%` }} /></div>}
-      <ol className={detailed ? css.stageExecutionList : css.workflowStages}>
-        {run.stages.map(stage => <li key={stage.id} data-stage-status={stage.status}>
+    {run.stages.length > 0 && <ol className={css.workflowStages}>
+      {run.stages.map(stage => {
+        const persona = personaForActor(stage.id)
+        return <li key={stage.id} data-stage-status={stage.status}>
           <span className={css.workflowStageIcon}>{stage.status === 'completed' ? <CheckIcon /> : <ToolIcon />}</span>
-          <div><strong>{stage.label}</strong><small>{stageRoleCopy(stage.id).role}{detailed ? ` · ${stage.detail}` : ''}</small>
+          <div><strong>{stage.label}</strong>{persona && <small>{agentPersonas[persona]}</small>}
             {stage.activeDurationMs != null && <small>处理用时 {Math.round(stage.activeDurationMs / 1000)} 秒</small>}
-            {detailed && <><p>{stageRoleCopy(stage.id).action}</p>
-              {(run.diagnostics?.segments.some(segment => segment.decisions.some(decision => decision.stage === stage.id))) && <details>
-                <summary>查看本阶段分派与返工记录</summary>
-                {run.diagnostics?.segments.flatMap(segment => segment.decisions.filter(decision => decision.stage === stage.id).map(decision =>
-                  <p key={decision.id}><small>{segment.label} · {decision.status === 'rework' ? '返工' : '导演安排'}</small>{decision.reason}</p>))}
-              </details>}
-            </>}
           </div>
-        </li>)}
-      </ol>
-    </>}
+        </li>
+      })}
+    </ol>}
   </section>
 }
 
@@ -429,32 +419,6 @@ function PublicationGateNoticeCard({
       </li>)}
     </ul>}
   </section>
-}
-
-export function RunRecords({ records, activeRunId, liveActivity, loadDetail, analyzeFailure, openFailureSettings }: Pick<RunTraceProps, 'records' | 'activeRunId' | 'liveActivity' | 'loadDetail' | 'analyzeFailure' | 'openFailureSettings'>) {
-  if (records.length === 0) return <div className={css.emptyRunRecords}><strong>还没有运行记录</strong><span>提交第一条写作指令后，这里会显示每个阶段的真实进度、用量和结果。</span></div>
-  return <div className={css.runRecords}>
-    <div className={css.runRecordsIntro}><h2>运行记录</h2><p>点开任意一步，查看助手做了什么、用了多久。遇到问题时，这里会说明发生了什么和接下来可以怎么做。</p></div>
-    <RunTrace records={records} activeRunId={activeRunId} liveActivity={liveActivity} loadDetail={loadDetail}
-      analyzeFailure={analyzeFailure} openFailureSettings={openFailureSettings} />
-    <details><summary>写作阶段与累计用量</summary>
-    {[...records].reverse().map(run => <article className={css.runRecordCard} key={run.id}>
-      <div className={css.runRecordHeader}>
-        <div><span>{run.purpose === 'writing-pack:intake' ? '需求交流' : run.purpose === 'writing-pack:author-conversation' ? '改稿与讨论' : run.totalStages > 1 ? `写作流程 · ${run.totalStages} 个阶段` : run.purpose === 'writing-pack:fact-check' ? '专项事实核查' : '专项处理'}{run.diagnostics ? ` · ${run.diagnostics.segments.length} 次执行（含续接）` : ''}</span><h3>{run.displayInstruction.startsWith('按刚才确认的方向继续：') ? '按已确认的写作方向继续' : run.displayInstruction}</h3></div>
-        <time dateTime={run.startedAt}>{new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(run.startedAt))}</time>
-      </div>
-      <WorkflowProgress run={run} detailed />
-      <dl className={css.runUsage}>
-        <div><dt>本执行段模型请求</dt><dd>{run.modelRequests} / {run.maxModelRequests}</dd></div>
-        <div><dt>本执行段工具调用</dt><dd>{run.toolCalls} / {run.maxToolCalls}</dd></div>
-        <div><dt>本记录累计 Token</dt><dd>{run.totalTokens === null ? '服务商未报告' : run.totalTokens.toLocaleString('zh-CN')}</dd></div>
-      </dl>
-      {run.stopReason !== null && run.status !== 'completed' && <p className={css.runStopReason}>当前状态：{run.waitingFor === 'publication_selection' ? runProgressSummary(run) : runStopReasonLabel(run.stopReason)}</p>}
-      {run.diagnostics && run.diagnostics.segments.length > 0
-        ? <details className={css.runActivity}><summary>执行详情 · 模型、工具与调度记录</summary><RunDiagnostics diagnostics={run.diagnostics} /></details>
-        : (run.activity?.length ?? 0) > 0 && <details className={css.runActivity}><summary>执行详情 · 模型、工具与调度记录</summary><Timeline items={run.activity!} brand={WRITING_AGENT_BRAND} diagnostic /></details>}
-    </article>)}</details>
-  </div>
 }
 
 interface ComposerSubmission {

@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { RunDiagnosticsView } from '../../client-bridge/src/protocol.ts'
+import type { RunActivityMetrics, RunDiagnosticsView, RunRecordView } from '../../client-bridge/src/protocol.ts'
 import { RunDiagnostics } from '../src/shell/RunDiagnostics.tsx'
+import { RunRecords } from '../src/shell/RunRecords.tsx'
 import { RunTrace } from '../src/shell/RunTrace.tsx'
 
 test('execution details expose grouped reads and each model attempt, with explicit unknown usage and real error codes', () => {
@@ -31,7 +32,7 @@ test('execution details expose grouped reads and each model attempt, with explic
   assert.match(html, /请策划形成提纲/u)
   assert.match(html, /<details class="run-diagnostics-block run-diagnostics-models"><summary>/u)
   assert.match(html, /<details class="run-diagnostics-reason"><summary>/u)
-  assert.match(html, /选题策划/u)
+  assert.match(html, /提纲师段小纲/u)
   assert.match(html, /已分派/u)
   assert.match(html, /<details class="run-diagnostics-identifiers"><summary>/u)
   assert.match(html.replace(/<[^>]+>/gu, ''), /执行段 1 · 恢复后\s*｜\s*2 次模型请求/u)
@@ -61,9 +62,9 @@ test('run trace presents chronological live work instead of repeated run summary
   const html = renderToStaticMarkup(<RunTrace records={records} activeRunId="run-1" liveActivity={{
     runId: 'run-1', requestId: 'request-fact', actor: 'fact_check', phase: 'waiting', startedAt: Date.parse('2026-10-02T07:17:09.000Z'), lastActivityAt: null,
   }} now={Date.parse('2026-10-02T07:17:39.000Z')} />)
-  assert.match(html, /写作导演.*模型响应/u)
+  assert.match(html, /写作导演托尼老师.*模型响应/u)
   assert.match(html, /3 分 15 秒/u)
-  assert.match(html, /事实核查.*等待模型响应/u)
+  assert.match(html, /核查员查有据.*等待模型响应/u)
   assert.match(html, /已等待 30 秒/u)
   assert.match(html, /aria-current="step"/u)
   assert.match(html, /当前活动/u)
@@ -99,7 +100,7 @@ test('live trace distinguishes private model activity from visible content and h
     runId: 'run-live', requestId: 'request-live', actor: 'fact_check', phase: 'receiving', startedAt, lastActivityAt: startedAt + 2000,
     lastEventKind: 'tool_arguments', receivedEvents: 5, activeTool: { name: 'search_fact_sources', startedAt: startedAt + 3000 },
   }} now={startedAt + 8000} />)
-  assert.match(tool, /事实核查.*模型响应/u)
+  assert.match(tool, /核查员查有据.*模型响应/u)
   assert.match(tool, /搜索事实来源.*进行中.*已进行 5 秒/u)
   assert.match(tool, /当前活动/u)
   assert.doesNotMatch(tool, /等待模型响应/u)
@@ -142,4 +143,75 @@ test('a dangling tool after a stopped run is not presented as model waiting or s
   assert.match(html, /运行已结束，未记录工具完成结果/u)
   assert.doesNotMatch(html, /等待模型响应|进行中/u)
   assert.doesNotMatch(html, /aria-current="step"|当前活动/u)
+})
+
+const stageTimestamp = '2026-11-30T03:00:00.000Z'
+
+function stageMetrics(roles: string[], traceStepIds: string[], overrides: Partial<RunActivityMetrics> = {}): RunActivityMetrics {
+  return { roles, activeDurationMs: 9000, modelRequests: 1, toolCalls: 0, reportedTokens: 0, missingTokenRequests: 0, traceStepIds, ...overrides }
+}
+
+function stagedRun(): RunRecordView {
+  return {
+    id: 'staged-run', status: 'completed', displayInstruction: '按阶段写文章', startedAt: stageTimestamp, completedAt: stageTimestamp,
+    stopReason: null, modelRequests: 12, maxModelRequests: 24, toolCalls: 6, maxToolCalls: 32, totalTokens: 999999,
+    completedStages: 2, totalStages: 2, publicationReady: true,
+    stages: [
+      { id: 'review_reader', label: '读者试读', status: 'completed', detail: '已保存', metrics: stageMetrics(['review_reader_a', '模拟读者 B · 目标读者', 'review_reader_c'], ['reader'], { modelRequests: 2, toolCalls: 1, reportedTokens: 1200, missingTokenRequests: 1 }) },
+      { id: 'title', label: '标题策划', status: 'completed', detail: '已保存', countsTowardsProgress: false, metrics: stageMetrics(['title'], ['title']) },
+      { id: 'fact_check', label: '事实核查', status: 'completed', detail: '已保存', metrics: stageMetrics(['fact_extract', '核查员查有据'], ['fact']) },
+    ],
+    unassignedActivity: stageMetrics(['unknown'], ['unassigned'], { modelRequests: 1, reportedTokens: null, missingTokenRequests: 1 }),
+    diagnostics: { segments: [], trace: [
+      { id: 'reader', segmentId: 'seg', occurredAt: stageTimestamp, completedAt: stageTimestamp, kind: 'model', status: 'completed', label: '试读响应', actorLabel: '模拟读者 B · 目标读者', durationMs: 9000, inputPreview: '试读独有输入', outputPreview: '试读独有结果', errorCode: null },
+      { id: 'title', segmentId: 'seg', occurredAt: stageTimestamp, completedAt: stageTimestamp, kind: 'model', status: 'completed', label: '标题响应', actorLabel: 'title', durationMs: 9000, inputPreview: '标题独有输入', outputPreview: '标题独有结果', errorCode: null },
+      { id: 'fact', segmentId: 'seg', occurredAt: stageTimestamp, completedAt: stageTimestamp, kind: 'tool', status: 'failed', label: '核查失败', actorLabel: 'fact_checker', durationMs: 300, inputPreview: '核查独有输入', errorCode: 'TIMEOUT' },
+      { id: 'unassigned', segmentId: 'seg', occurredAt: stageTimestamp, completedAt: stageTimestamp, kind: 'model', status: 'failed', label: '独立未归属响应', durationMs: 400, inputPreview: '未归属独有输入', errorCode: 'TIMEOUT' },
+    ] },
+  }
+}
+
+test('run records start with the stage list, names, duration and reported usage, without loading technical rows', () => {
+  const html = renderToStaticMarkup(<RunRecords records={[stagedRun()]} />)
+  assert.ok(html.indexOf('data-stage-id="review_reader"') < html.indexOf('data-stage-id="title"'))
+  assert.ok(html.indexOf('data-stage-id="title"') < html.indexOf('data-stage-id="fact_check"'))
+  assert.match(html, /2\/2 阶段已保存/u)
+  assert.equal(html.match(/模拟读者三人组/gu)?.length, 1)
+  assert.match(html, /标题策划何起名/u)
+  assert.match(html, /核查员查有据/u)
+  assert.match(html, /用时 9 秒.*模型 2 次.*工具 1 次.*已报告 Token 1,200.*缺报 1 次/u)
+  assert.match(html, /已报告 Token 0/u)
+  assert.match(html, /未归入阶段的操作.*未记录角色.*已报告 Token 未报告/u)
+  assert.match(html, /aria-expanded="false"/u)
+  assert.doesNotMatch(html, /步骤账本|独有输入|独有结果|999,999|写作阶段与累计用量/u)
+})
+
+test('stage inspector only includes its recorded steps and retains the reader perspective', () => {
+  const record = stagedRun()
+  const html = renderToStaticMarkup(<RunTrace records={[record]} scope={{ stepIds: ['reader'], includeLive: false }} />)
+  assert.match(html, /模拟读者三人组 · B · 目标读者.*试读独有输入.*试读独有结果/u)
+  assert.doesNotMatch(html, /标题独有输入|核查独有输入|未归属独有输入/u)
+})
+
+test('run records keep a separate runnable row for an independent discussion and live history', () => {
+  const independent: RunRecordView = { ...stagedRun(), id: 'discussion', status: 'running', purpose: 'writing-pack:author-conversation', displayInstruction: '讨论标题',
+    stages: [], completedStages: 0, totalStages: 0, diagnostics: { segments: [], trace: [] }, unassignedActivity: stageMetrics(['author'], []), publicationReady: false }
+  const live = { runId: 'discussion', requestId: 'r-live', actor: 'author', phase: 'waiting' as const, startedAt: Date.parse(stageTimestamp), lastActivityAt: null }
+  const html = renderToStaticMarkup(<RunRecords records={[independent]} activeRunId="discussion" liveActivity={live} />)
+  assert.match(html, /data-stage-id="standalone".*改稿与讨论.*写作助手汤大姆.*等待模型响应.*查看执行步骤/u)
+  assert.doesNotMatch(html, /已保存阶段|未归入阶段的操作|步骤账本/u)
+  const steps = renderToStaticMarkup(<RunTrace records={[independent]} activeRunId="discussion" liveActivity={live} scope={{ stepIds: [], includeLive: true }} now={live.startedAt + 4000} />)
+  assert.match(steps, /写作助手汤大姆.*等待模型响应.*当前活动.*已等待 4 秒/u)
+})
+
+test('run cards prioritize the active run, then the latest completion or recorded activity', () => {
+  const staged = stagedRun()
+  const fullRun: RunRecordView = { ...staged, id: 'main', startedAt: '2026-11-30T03:00:00Z', completedAt: '2026-11-30T07:50:12Z' }
+  const checkpoint: RunRecordView = { ...staged, id: 'checkpoint', startedAt: '2026-11-30T06:00:00Z', completedAt: '2026-11-30T06:05:00Z' }
+  const unfinished: RunRecordView = { ...staged, id: 'ongoing', status: 'running', startedAt: '2026-11-30T02:00:00Z', completedAt: null }
+  const resumed: RunRecordView = { ...staged, id: 'resumed', status: 'paused', startedAt: '2026-11-30T01:00:00Z', completedAt: null,
+    diagnostics: { segments: [{ id: 'resumed-segment', label: '执行段 2 · 恢复后', startedAt: '2026-11-30T07:20:00Z', modelRequests: [], toolGroups: [], decisions: [] }] } }
+  const html = renderToStaticMarkup(<RunRecords records={[resumed, unfinished, fullRun, checkpoint]} activeRunId="ongoing" />)
+  const order = [...html.matchAll(/<article class="run-record" data-run-id="([^"]+)"/gu)].map(match => match[1])
+  assert.deepEqual(order, ['ongoing', 'main', 'resumed', 'checkpoint'])
 })

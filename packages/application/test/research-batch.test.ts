@@ -47,9 +47,18 @@ function context(operationId = 'batch', abortSignal = new AbortController().sign
   return { ...run, operationId, abortSignal, expectedBodyVersionId: null, permissionGrant };
 }
 
-it('runs independent keywords concurrently, keeps the fast receipt at deadline, and does not resend the slow keyword', async () => {
+it('runs independent keywords concurrently, keeps the fast receipt at deadline, and does not resend the slow keyword', { timeout: 10_000 }, async t => {
   const f = fixture();
   try {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    let confirmFastSave!: () => void;
+    const fastSaved = new Promise<void>(resolve => { confirmFastSave = resolve; });
+    const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+    t.mock.method(f.storage, 'settleRuntimeOperation', (input: Parameters<typeof settle>[0]) => {
+      const receipt = settle(input);
+      if (input.eventType === 'tool.completed') confirmFastSave();
+      return receipt;
+    });
     const requested: string[] = [];
     let finishFast!: () => void;
     let finishSlow!: () => void;
@@ -62,8 +71,13 @@ it('runs independent keywords concurrently, keeps the fast receipt at deadline, 
       await (query === 'slow' ? slow : bothStarted);
       return response();
     });
-    const result = await executeResearchBatch({ storage: f.storage, search, queries: ['public fact', ' ＰＵＢＬＩＣ　ＦＡＣＴ ', 'slow'],
+    const batch = executeResearchBatch({ storage: f.storage, search, queries: ['public fact', ' ＰＵＢＬＩＣ　ＦＡＣＴ ', 'slow'],
       deadlineAt: Date.now() + 350 }, context());
+    // Advance the deadline only after the fast result is durable. The speed of
+    // the runner's SQLite writes has no bearing on the ordering under test.
+    await fastSaved;
+    t.mock.timers.tick(350);
+    const result = await batch;
     assert.deepEqual(requested, ['public fact', 'slow'], 'the fast request waited for the slow request to start');
     const [fast, delayed] = result.searches;
     assert.equal(fast?.status, 'completed');
@@ -208,17 +222,23 @@ it('honors explicit per-keyword permission without prompting again after a denia
   } finally { f.close(); }
 });
 
-it('records approval interrupted by the batch deadline without retrying the dialog on resume', async () => {
+it('records approval interrupted by the batch deadline without retrying the dialog on resume', { timeout: 10_000 }, async t => {
   const f = fixture();
   try {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    let showDialog!: () => void;
+    const dialogShown = new Promise<void>(resolve => { showDialog = resolve; });
     let approvals = 0;
     const makeManualSearch = () => createFactSearchTools({ purpose: 'research', storage: f.storage,
       fetch: async () => assert.fail('no approved query'), configuration: () => ({
         parallelEnabled: false, tavilyEnabled: true, getTavilyKey: async () => 'synthetic',
-        authorizeQuery: () => { approvals++; return new Promise(() => {}); },
+        authorizeQuery: () => { approvals++; showDialog(); return new Promise(() => {}); },
       }) });
-    const result = await executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
+    const batch = executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
       queries: ['first', 'second'], deadlineAt: Date.now() + 350 }, context());
+    await dialogShown;
+    t.mock.timers.tick(350);
+    const result = await batch;
     assert.equal(result.searches[0]?.reason, 'SEARCH_APPROVAL_TIMEOUT');
     assert.equal(result.searches[0]?.quotaCharged, false);
     f.restart();
