@@ -82,14 +82,52 @@ export function numberedSearchResults(evidenceText: string): NumberedSource[] {
   });
 }
 
-export function savedNumberedSearchResults(events: ReturnType<SessionStore['listRunEvents']>) {
+function savedExternalSearchReceipts(events: ReturnType<SessionStore['listRunEvents']>) {
   return events.flatMap(event => {
     if (event.type !== 'tool.completed') return [];
-    const saved = event.payload.result as { ok?: boolean; toolName?: string; callId?: string; result?: FactSearchResult } | undefined;
-    if (!saved?.ok || !saved.callId || !['search_research_sources', 'search_fact_sources'].includes(saved.toolName ?? '') ||
-        saved.result?.mode !== 'external' || typeof saved.result.evidenceText !== 'string') return [];
-    return numberedSearchResults(saved.result.evidenceText).map(row => ({ ...row, searchCallId: saved.callId!, searchSeq: event.projectSeq, searchTool: saved.toolName }));
+    const saved = event.payload.result as { ok?: boolean; toolName?: string; callId?: string;
+      result?: { mode?: string; evidenceText?: string; originals?: Partial<NumberedSource>[] } } | undefined;
+    if (saved?.ok !== true || typeof saved.callId !== 'string' || !saved.callId ||
+        (saved.toolName !== 'search_research_sources' && saved.toolName !== 'search_fact_sources') || saved.result?.mode !== 'external') return [];
+    return [{ searchCallId: saved.callId, searchSeq: event.projectSeq, searchTool: saved.toolName, result: saved.result }];
   });
+}
+
+function numberedReceiptResults({ result, ...search }: ReturnType<typeof savedExternalSearchReceipts>[number]) {
+  const evidence = typeof result.evidenceText === 'string' ? numberedSearchResults(result.evidenceText) : [];
+  const rows = Array.isArray(result.originals) ? result.originals.flatMap(row => {
+    if (typeof row?.resultNumber !== 'number' || !Number.isSafeInteger(row.resultNumber) || row.resultNumber < 1 || typeof row.url !== 'string') return [];
+    try {
+      const url = new URL(row.url);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return [];
+    } catch { return []; }
+    const matching = evidence.find(entry => entry.resultNumber === row.resultNumber && entry.url === row.url);
+    return [{ resultNumber: row.resultNumber, url: row.url, title: matching?.title ?? String(row.title ?? ''),
+      excerpt: matching?.excerpt ?? String(row.excerpt ?? ''), publishedDate: matching?.publishedDate ?? '' }];
+  }) : evidence;
+  return rows.map(row => ({ ...row, ...search }));
+}
+
+export function savedNumberedSearchResults(events: ReturnType<SessionStore['listRunEvents']>) {
+  return savedExternalSearchReceipts(events).flatMap(numberedReceiptResults);
+}
+
+// Only the wire prefix may change. Keep the opaque suffix, including UUID
+// separators, byte-for-byte and require a unique successful receipt in scope.
+const wireCallId = /^(?:call[_-]|chatcmpl-tool-)([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$/u;
+
+export function resolveSavedNumberedSearchResult(events: ReturnType<SessionStore['listRunEvents']>, searchCallId: unknown, resultNumber: unknown) {
+  if (typeof searchCallId !== 'string' || typeof resultNumber !== 'number' || !Number.isSafeInteger(resultNumber) || resultNumber < 1) return;
+  const receipts = savedExternalSearchReceipts(events);
+  let matches = receipts.filter(receipt => receipt.searchCallId === searchCallId);
+  if (!matches.length) {
+    const suffix = wireCallId.exec(searchCallId)?.[1];
+    if (!suffix) return;
+    matches = receipts.filter(receipt => wireCallId.exec(receipt.searchCallId)?.[1] === suffix);
+  }
+  if (matches.length !== 1) return;
+  const rows = numberedReceiptResults(matches[0]!).filter(row => row.resultNumber === resultNumber);
+  return rows.length === 1 ? rows[0] : undefined;
 }
 
 export const MODEL_ONLY_FACT_NOTICE = '未启用外部搜索：仅由大模型结合已有材料和自身知识再做一次事实性核查，未联网验证，仍可能遗漏事实错误；重要事实请自行核实。';
@@ -633,7 +671,7 @@ export function createFactSearchTools(options: {
         resultNumber, title: title.slice(0, 120), url, ...(context.fixedFactSearch ? { excerpt } : {}),
       })) : [];
       return { ...result, ...(originals.length ? { originals,
-        readOriginal: 'Use read_fact_source with this call ID as searchCallId and the selected originals entry’s resultNumber. url is optional and must match that entry exactly if included.' } : {}) } as unknown as JsonValue;
+        readOriginal: 'Use read_fact_source with this call ID as searchCallId and the selected originals entry’s resultNumber. The saved result supplies the URL.' } : {}) } as unknown as JsonValue;
     },
   };
   const isDiscoveredSource = (url: string, runId: string) => {

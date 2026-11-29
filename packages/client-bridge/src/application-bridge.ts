@@ -17,6 +17,7 @@ import { runTraceDetail } from './run-trace-detail.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
+import { hasPendingResearchAssignment } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment } from '../../application/src/workflow-tools.js';
 import {
   workflowStageSequence,
@@ -2021,6 +2022,7 @@ export class ApplicationClientBridge implements ClientBridge {
         }
         if (projection.brief === null) throw new Error("WRITING_BRIEF_REQUIRED");
         const budget = budgetForProject(this.#model.budget, projection.project.mode);
+        const runEvents = projection.events.filter(event => event.runId === runId);
         const handle = this.#service.resumeDraft({
           projectId,
           runId,
@@ -2033,7 +2035,8 @@ export class ApplicationClientBridge implements ClientBridge {
           parameters: this.#model.parameters,
           // Retrying transport is not a new author instruction. A synthetic
           // instruction would invalidate the still-pending expert assignment.
-          ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(projection.events.filter(event => event.runId === runId)) ||
+          ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(runEvents) ||
+            (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingResearchAssignment(runEvents)) ||
             ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED'].includes(run.stopReason ?? '')) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback

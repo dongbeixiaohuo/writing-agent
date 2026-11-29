@@ -153,9 +153,9 @@ export interface AgentRequestPolicy {
   readonly authorizeTool?: (call: CompletedToolCall) => boolean;
   /** Business preconditions are not role permissions; return precise correction details. */
   readonly toolValidationError?: (call: CompletedToolCall) => Extract<ToolExecutionResult, { ok: false }>['error'] | null;
-  /** Trusted application policy may distinguish independent failure targets.
-   * Default grouping and the three-rejection limit remain in force. */
-  readonly toolFailureLoopKey?: (call: CompletedToolCall, error: Extract<ToolExecutionResult, { ok: false }>['error']) => string;
+  /** A trusted policy can name the same target on success and failure.
+   * Unscoped failures keep the default tool-and-code grouping. */
+  readonly toolFailureLoopKey?: (call: CompletedToolCall, outcome: ToolExecutionResult) => string | undefined;
   /** Request-only projection of already recorded tool output. Full events and
    * in-memory history stay intact; applications must retain errors and provenance. */
   readonly projectToolResult?: (message: ModelMessage, context: { readonly messages: readonly ModelMessage[]; readonly index: number }) => string;
@@ -1000,7 +1000,7 @@ export class AgentRuntime {
       return { ok: false, ...this.#facts(active), error: { code: 'STAGE_OUTPUT_NOT_SAVED',
         message: 'Automatic regeneration stopped after repeated local save rejection; the saved manuscript is unchanged', retryable: true } };
     };
-    const toolFailureCounts = new Map<string, number>();
+    const toolFailureCounts = new Map<string, Map<string, number>>();
     const successfulReadCounts = new Map<string, { count: number; requestId: string }>();
     let remindProgress = false;
     const failedLocalScopes = new Set<string>();
@@ -1428,6 +1428,16 @@ export class AgentRuntime {
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
             return this.#cancelledResult(active);
           }
+          // A completed read can close collection in the middle of a provider batch.
+          // A new scope builds fresh history; discard the unstarted tail before charging any calls.
+          if (submission && call !== calls[0]) {
+            try {
+              if (this.#requestPolicy?.(runId).scopeId !== policy?.scopeId) continue executionLoop;
+            } catch (error) {
+              if (!(error instanceof ToolExecutionFault)) throw error;
+              return this.#failRun(active, error.code, error.message, error.retryable);
+            }
+          }
           if (submission && call.name !== submission.tool && (submissionOnly || remainingToolCalls <= reserved)) {
             // Keep each assistant call paired in model history. No operation was dispatched.
             messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: canonicalJson({ ok: false,
@@ -1548,17 +1558,24 @@ export class AgentRuntime {
               result.error.details?.automaticCorrections === 1 ? 1 : undefined);
             if (stopped) return stopped;
           }
-          if (!harnessTextOutput && !result.ok) {
-            const failureKey = policy?.toolFailureLoopKey?.(call, result.error) ?? `${call.name}:${result.error.code}`;
-            const failures = (toolFailureCounts.get(failureKey) ?? 0) + 1;
-            toolFailureCounts.set(failureKey, failures);
-            // A gate rejection that keeps repeating cannot be fixed by another
-            // blind resubmit; pause instead of burning more model round-trips.
-            if (failures >= 3) {
-              this.#sessions.pauseRun({ projectId, runId, operationId: this.#idFactory(), reason: 'TOOL_FAILURE_LOOP',
-                payload: { actor: policy?.actor, tool: call.name, validationCode: result.error.code, attempts: failures } });
-              return { ok: false, ...this.#facts(active), error: { code: 'TOOL_FAILURE_LOOP',
-                message: `${call.name} failed ${failures} times with ${result.error.code}; automatic retry stopped`, retryable: true } };
+          if (!harnessTextOutput) {
+            const target = policy?.toolFailureLoopKey?.(call, result);
+            const failureGroup = canonicalJson([call.name, target ?? null]);
+            if (result.ok) {
+              if (target !== undefined) toolFailureCounts.delete(failureGroup);
+            } else {
+              const counts = toolFailureCounts.get(failureGroup) ?? new Map<string, number>();
+              toolFailureCounts.set(failureGroup, counts);
+              const failures = (counts.get(result.error.code) ?? 0) + 1;
+              counts.set(result.error.code, failures);
+              // A gate rejection that keeps repeating cannot be fixed by another
+              // blind resubmit; pause instead of burning more model round-trips.
+              if (failures >= 3) {
+                this.#sessions.pauseRun({ projectId, runId, operationId: this.#idFactory(), reason: 'TOOL_FAILURE_LOOP',
+                  payload: { actor: policy?.actor, tool: call.name, validationCode: result.error.code, attempts: failures } });
+                return { ok: false, ...this.#facts(active), error: { code: 'TOOL_FAILURE_LOOP',
+                  message: `${call.name} failed ${failures} times with ${result.error.code}; automatic retry stopped`, retryable: true } };
+              }
             }
           }
           let repeatedRead = false;

@@ -58,6 +58,23 @@ it('carries the original context from the bound research without converting it t
   assert.equal(JSON.stringify(events), before);
 });
 
+it('binds aliased numbered reads to the saved URL and the paired success receipt', () => {
+  const [request, complete] = read();
+  const result = complete!.payload.result as { result: { requestedUrl: string } };
+  const redundantUrl = 'https://example.org/another-source';
+  const search: RuntimeEvent = { ...request!, id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
+    payload: { result: { ok: true, callId: 'chatcmpl-tool-885abae117d6f787', toolName: 'search_research_sources',
+      result: { mode: 'external', evidenceText: JSON.stringify([{ url }]) } } } };
+  const numbered: RuntimeEvent = { ...request!, payload: { ...request!.payload,
+    arguments: { searchCallId: 'call_885abae117d6f787', resultNumber: 1, url: redundantUrl } } };
+  const get = (events: RuntimeEvent[]) => researchReadings({ listRunEvents: () => events }, 'p', research);
+  assert.equal(get([search, numbered, complete!])[0]?.text, snapshot.content);
+  assert.deepEqual(get([numbered, complete!]), []);
+  const wrong = { ...complete!, payload: { ...complete!.payload,
+    result: { ...result, result: { ...result.result, requestedUrl: redundantUrl } } } };
+  assert.deepEqual(get([search, numbered, wrong]), []);
+});
+
 it('rejects unpaired, failed, unrelated, future and foreign source reads', () => {
   const variants = [read().slice(1), read('future', 101), read().map(e => ({ ...e, runId: 'another-run' })),
     read().map(e => e.type === 'tool.requested' ? { ...e, payload: { ...e.payload, actor: 'review_publish' } } : e),
@@ -99,10 +116,10 @@ it('carries the matching saved excerpt after the numbered article could not be r
   const base = { projectId: 'p', runId: 'r', occurredAt: '2026-11-14' };
   const events: RuntimeEvent[] = [
     { ...base, id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
-      payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
+      payload: { result: { ok: true, callId: 'chatcmpl-tool-885abae117d6f787', toolName: 'search_research_sources',
         result: { mode: 'external', evidenceText: JSON.stringify([{ url: original, excerpt: quote }]) } } } },
     { ...base, id: 'read', projectSeq: 6, operationId: 'read', type: 'tool.requested',
-      payload: { actor: 'research', toolName: 'read_fact_source', arguments: { searchCallId: 'search', resultNumber: 1 } } },
+      payload: { actor: 'research', toolName: 'read_fact_source', arguments: { searchCallId: 'call_885abae117d6f787', resultNumber: 1 } } },
     { ...base, id: 'failed', projectSeq: 7, operationId: 'read', type: 'tool.failed', payload: {} },
   ];
   const get = (rows: RuntimeEvent[]) => researchReadings({ listRunEvents: () => rows }, 'p', bound);
@@ -112,4 +129,28 @@ it('carries the matching saved excerpt after the numbered article could not be r
   assert.match(get(events)[0]?.useBoundary ?? '', /未独立打开原文/u);
   assert.deepEqual(get(events.slice(0, -1)), []);
   assert.deepEqual(get(events.map(row => row.id === 'search' ? { ...row, runId: 'another-run' } : row)), []);
+  assert.deepEqual(get(events.map(row => row.id === 'read' ? { ...row, payload: { ...row.payload,
+    arguments: { searchCallId: 'another-query', resultNumber: 1, url: original } } } : row)), []);
+});
+
+it('carries an explicitly marked unopened excerpt only when its exact URL and quote are saved', () => {
+  const original = `${url}?from=provider#1`;
+  const quote = '从已经保存的公开报道摘录中完整找到这句材料。';
+  const events: RuntimeEvent[] = [{ projectId: 'p', runId: 'r', occurredAt: '2026-11-14',
+    id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
+    payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
+      result: { mode: 'external', evidenceText: JSON.stringify([{ url: original, excerpt: quote }]) } } } }];
+  const claim = { source_id: 'S1', source_quote: quote, verification_status: 'search_excerpt' };
+  const get = (sourceUrl: string, overrides: Partial<typeof claim> = {}, rows = events) =>
+    researchReadings({ listRunEvents: () => rows }, 'p', { ...research,
+      content: JSON.stringify({ sources: [{ source_id: 'S1', source_url: sourceUrl }], claims: [{ ...claim, ...overrides }] }) });
+  const [reading] = get(original);
+  assert.equal(reading?.url, original);
+  assert.equal(reading?.text, quote);
+  assert.equal(reading?.sourceType, 'search_excerpt');
+  assert.match(reading?.useBoundary ?? '', /未独立打开原文/u);
+  assert.deepEqual(get(original, { source_quote: '这是搜索摘录中没有的句子。' }), []);
+  assert.deepEqual(get(url), [], 'a nearby URL without the saved query does not authorize an unopened excerpt');
+  assert.deepEqual(get(original, { verification_status: 'user_provided' }), []);
+  assert.deepEqual(get(original, {}, events.map(event => ({ ...event, runId: 'another-run' }))), []);
 });

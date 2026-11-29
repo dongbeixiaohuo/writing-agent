@@ -32,6 +32,43 @@ test('fact check keeps search excerpts and refers consumed results to the matchi
   assert.equal(last.text, rows[4]!.excerpt);
 });
 
+test('closing research counts settled original reads and uses the same saved result numbers as the reader', () => {
+  const events: RuntimeEvent[] = [];
+  const append = (type: string, operationId: string, payload: RuntimeEvent['payload']) => {
+    const seq = events.length + 1;
+    events.push({ id: String(seq), projectSeq: seq, projectId: 'p', runId: 'r', type, operationId, occurredAt: '', payload });
+  };
+  append('tool.requested', 'search', { actor: 'research', toolName: 'search_research_sources', callId: 'search' });
+  append('tool.completed', 'search', { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
+    result: { mode: 'external', originals: [{ resultNumber: 7, url: 'https://example.org/a', title: '报道', excerpt: '已保存的搜索摘录。' }] } } });
+  for (let i = 0; i < 12; i++) {
+    append('tool.requested', 'read' + i, { actor: 'research', toolName: 'read_fact_source', callId: 'page' + i });
+    append('tool.failed', 'read' + i, {});
+  }
+  append('tool.requested', 'cached', { actor: 'research', toolName: 'read_fact_record' });
+  append('tool.completed', 'cached', {});
+  append('tool.requested', 'supplement', { origin: 'outline_research_supplement', actor: 'research', toolName: 'read_fact_source' });
+  append('tool.failed', 'supplement', {});
+  append('run.resumed', 'continue', { preservePendingAssignment: true });
+  const context = createResearchSourceContext(events, 'p', 'r', events.length, '报道');
+  assert.equal(context.pageReadAttempts, 12);
+  assert.equal(context.recoveredSources?.searches[0]?.originals[0]?.resultNumber, 7);
+  assert.deepEqual(context.submissionExcerpts(), [{ kind: 'search_excerpt', callId: 'search', url: 'https://example.org/a',
+    resultNumber: 7, text: '已保存的搜索摘录。', title: '报道' }]);
+  for (let i = 1; i <= 20; i++) {
+    const callId = 'search-' + i;
+    append('tool.requested', callId, { actor: 'research', toolName: 'search_research_sources', callId });
+    append('tool.completed', callId, { result: { ok: true, toolName: 'search_research_sources', callId,
+      result: { mode: 'external', originals: [{ resultNumber: 3, url: 'https://example.org/' + i, excerpt: '原文'.repeat(300) }] } } });
+  }
+  const closing = createResearchSourceContext(events, 'p', 'r', events.length, '报道').submissionExcerpts();
+  assert.equal(closing.length, 21);
+  assert.equal(closing.at(-1)?.callId, 'search-20');
+  assert.equal(closing.at(-1)?.resultNumber, 3);
+  assert.ok(closing.every(entry => entry.text.length > 0));
+  assert.ok(closing.reduce((sum, entry) => sum + entry.text.length, 0) <= 9600);
+});
+
 test('research projects a relevant late passage and verifies quotes against the original saved page', async () => {
   const originalQuote = 'The “survey” found 75% in the sample.';
   const text = 'Site navigation / '.repeat(300) + originalQuote + ' Related links.'.repeat(150);

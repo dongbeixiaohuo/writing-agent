@@ -242,13 +242,77 @@ it('optional front research uses configured Tavily before the outline without fo
   } finally { globalThis.fetch = original; f.close(); }
 });
 
+it('closes an oversized research batch at the query limit and saves a ledger from the actual excerpts', async () => {
+  const quote = '原始访谈记录了团队交接时具体核对的两件事。';
+  let sent = 0, submitted = 0;
+  class ResearchBatch extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (collaborationState(request)?.actor !== 'research') { yield* super.providerStream(request); return; }
+      if (!sent) {
+        for (let index = 0; index < 6; index++) {
+          yield { type: 'tool_call_delta', index, id: 'batch-' + index, name: 'search_research_sources',
+            argumentsDelta: JSON.stringify({ query: '团队交接实例 ' + index }) };
+        }
+      } else {
+        assert.deepEqual(request.tools?.map(t => t.name), ['submit_writing_stage']);
+        const instructions = request.messages[0]!.content;
+        assert.match(instructions, /submit_writing_stage/);
+        assert.match(instructions, /editorialPlan/);
+        assert.doesNotMatch(instructions, /search_research_sources|read_fact_source|read_fact_record/);
+        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
+        assert.equal(state.externalSearchEnabled, false);
+        assert.equal(state.researchSearchBudget.canSearch, false);
+        const row = state.submissionExcerpts.find((e: { text: string }) => e.text === quote);
+        assert.equal(row.kind, 'search_excerpt');
+        submitted++;
+        yield { type: 'tool_call_delta', index: 0, id: 'research-submit', name: 'submit_writing_stage',
+          argumentsDelta: JSON.stringify({ stage: 'research', content: { claims: [{ evidence_id: 'E042',
+            source_title: '交接访谈', source_publisher: '测试', accessed_at: '2026-11-29', source_url: row.url,
+            claim_type: 'other', claim_text: quote, source_quote: row.text, reliability: 'medium',
+            verification_status: 'search_excerpt', use_boundary: '仅见搜索摘录。' }], notes: '缺少完整原文。',
+            editorialPlan: editorialPlanFixture(['E042']) } }) };
+      }
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  const provider = new ResearchBatch(), f = setup(provider, 'co_creation');
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ results: [{ url: 'https://example.org/interview/' + ++sent, content: quote }] });
+  try {
+    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
+      parallelEnabled: false, tavilyEnabled: true, researchSearchLimit: 2,
+      authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic' }) });
+    const run = await app.runDraft(f.input);
+    assert.equal(sent, 2);
+    assert.equal(submitted, 1);
+    assert.equal(f.storage.getRun(run.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(run));
+    const events = f.storage.listRunEvents(run.runId);
+    assert.equal(events.filter(e => e.type === 'tool.requested' && e.payload.toolName === 'search_research_sources').length, 2);
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    assert.equal(JSON.parse(saved.content).claims.find((row: { evidence_id: string }) => row.evidence_id === 'E042')?.source_quote, quote);
+  } finally { globalThis.fetch = original; f.close(); }
+});
+
 it('resumes research from saved numbered sources and reads an exact quote without another search', async () => {
   const quote = 'The report calls this “a limited sample”.';
   const url = 'https://example.com/report?edition=2';
   let step = 0;
+  let resumed = false;
+  const resumeActors: string[] = [];
   class ResumingResearcher extends CollaborationProvider {
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research') {
+      const current = collaborationState(request);
+      if (resumed && current) resumeActors.push(current.actor);
+      if (resumed && current?.actor === 'research' && !current.ready) {
+        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
+        assert.equal(state.savedResearchSources.searches[0].searchCallId, 'saved-search');
+        assert.ok(request.tools?.some(t => t.name === 'read_fact_record'));
+        assert.ok(request.tools?.some(t => t.name === 'assess_writing_readiness'));
+        yield { type: 'tool_call_delta', index: 0, id: 'recheck-research-inputs', name: 'assess_writing_readiness',
+          argumentsDelta: JSON.stringify({ status: 'ready', reason: '已核对当前研究材料。', questions: [] }) };
+        yield { type: 'completed', finishReason: 'tool_calls' }; return;
+      }
+      if (current?.actor === 'research') {
         step++;
         if (step === 1) {
           yield { type: 'tool_call_delta', index: 0, id: 'saved-search', name: 'search_research_sources', argumentsDelta: '{"query":"sample report"}' };
@@ -290,9 +354,11 @@ it('resumes research from saved numbered sources and reads an exact quote withou
   try {
     const first = await open().runDraft(f.input);
     assert.equal(first.ok, false);
-    const resumed = await open().resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-research', decision: 'retry_unknown',
+    resumed = true;
+    const result = await open().resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-research', decision: 'retry_unknown',
       expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
-    assert.equal(f.storage.getRun(resumed.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(resumed));
+    assert.equal(resumeActors[0], 'research');
+    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(result));
     assert.ok(step >= 4);
     assert.equal(queries, 1);
   } finally { globalThis.fetch = originalFetch; f.close(); }
@@ -313,6 +379,106 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const project = storage.inspectProject("p")!;
   return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
+}
+
+for (const scenario of ['pause', 'restart', 'not-dispatched', 'saved', 'author-reply', 'cancelled'] as const) {
+  it(`continues the correct role across the research boundary (${scenario})`, async () => {
+    class RecoveryProvider extends CollaborationProvider {
+      resumeStates: NonNullable<ReturnType<typeof collaborationState>>[] = [];
+      attemptedEarlySubmit = false;
+      attemptedEarlyApproval = false;
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        const state = collaborationState(request);
+        if (state) this.resumeStates.push(state);
+        if (state?.actor === 'research' && !state.ready) {
+          assert.ok(request.tools?.some(tool => tool.name === 'assess_writing_readiness'));
+          if (this.attemptedEarlySubmit) {
+            const unread = state.unreadArtifactVersionIds[0];
+            if (unread && this.attemptedEarlyApproval) {
+              yield { type: 'tool_call_delta', index: 0, id: 'read-research-baseline', name: 'read_artifact_version',
+                argumentsDelta: JSON.stringify({ versionId: unread }) };
+            } else {
+              this.attemptedEarlyApproval = true;
+              yield { type: 'tool_call_delta', index: 0, id: `research-readiness-${request.requestId}`, name: 'assess_writing_readiness',
+                argumentsDelta: JSON.stringify({ status: 'ready', reason: '已核对本次研究的授权材料。', questions: [] }) };
+            }
+            yield { type: 'completed', finishReason: 'tool_calls' }; return;
+          }
+          this.attemptedEarlySubmit = true;
+        }
+        yield* super.providerStream(request);
+      }
+    }
+    const provider = new RecoveryProvider(), f = setup(new CollaborationProvider(), 'co_creation');
+    const restarted = new WritingApplicationService({ storage: f.storage, provider });
+    const bridge = createApplicationBridge({ service: restarted, workspaceId: 'research-resume',
+      model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+    try {
+      const baseline = scenario === 'restart' ? f.storage.commitArtifactVersion({ operationId: 'research-baseline', projectId: 'p',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision, kind: 'body', logicalKey: 'main', baseVersionId: null,
+        requestSnapshotId: null, content: '# 安静\n\n作者喜欢开窗安静地观察。', reason: 'author draft', actor: { kind: 'user', id: 'u' } }) : null;
+      if (baseline) assert.ok(baseline.ok);
+      const maxModelRequests = scenario === 'not-dispatched' ? 1 : scenario === 'saved' || baseline ? 3 : 2;
+      const readRun = f.storage.getRun.bind(f.storage);
+      f.storage.getRun = id => {
+        const run = readRun(id);
+        // Interrupt at a deterministic persisted boundary with enough allowance to resume.
+        return run && { ...run, budget: { ...run.budget, maxModelRequests } };
+      };
+      const first = await f.app.runDraft({ ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+        ...(baseline ? { userInstruction: '保留作者的开窗片段，再写观察。' } : {}) }).finally(() => { f.storage.getRun = readRun; });
+      assert.equal(f.storage.getRun(first.runId)?.status, 'budget_exhausted');
+      const markers = () => f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:research`).map(version => version.id);
+      const researchBefore = markers();
+      assert.equal(researchBefore.length, scenario === 'saved' ? 1 : 0);
+      if (scenario === 'cancelled') {
+        f.app.cancelDraft({ projectId: 'p', runId: first.runId, operationId: 'cancel-research', reason: 'user_stop' });
+      } else {
+        f.storage.resumeRun({ projectId: 'p', runId: first.runId, operationId: 'resume-before-interrupt', decision: 'resume',
+          preservePendingAssignment: true, refreshLoopAllowance: true });
+        if (scenario === 'pause') f.storage.pauseRun({ projectId: 'p', runId: first.runId, operationId: 'research-pause', reason: 'TOOL_FAILURE_LOOP' });
+        else if (scenario === 'author-reply') f.storage.pauseRun({ projectId: 'p', runId: first.runId, operationId: 'ask-before-research', reason: 'WRITING_INPUT_REQUIRED',
+          payload: { reason: '缺少具体环境', questions: ['当时在哪里观察？'], nextStage: 'research' } });
+        else assert.equal(restarted.recoverWorkspace().find(run => run.runId === first.runId)?.status, 'interrupted');
+      }
+      await bridge.selectSession('p', first.sessionId);
+      if (scenario === 'cancelled') {
+        await assert.rejects(bridge.resumeRun(first.runId, 'resume', { operationId: 'resume-research' }), { code: 'RUN_NOT_RESUMABLE' });
+        assert.equal(f.storage.getRun(first.runId)?.stopReason, 'user_stop');
+        assert.equal(provider.resumeStates.length, 0);
+        return;
+      }
+      const expectedActor = scenario === 'pause' || scenario === 'restart' ? 'research' : 'director';
+      if (scenario === 'author-reply') await assert.rejects(bridge.resumeRun(first.runId, 'resume', { operationId: 'missing-author-reply' }), /WRITING_INPUT_ANSWER_REQUIRED/);
+      await bridge.resumeRun(first.runId, 'resume', { operationId: 'resume-research',
+        ...(scenario === 'author-reply' ? { feedback: '当时在家门口等雨停。' } : {}) });
+      const deadline = Date.now() + 10_000;
+      while (f.storage.getRun(first.runId)?.status === 'running') {
+        if (Date.now() > deadline) throw new Error('research continuation did not settle');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      const events = f.storage.listRunEvents(first.runId);
+      const afterResume = events.slice(events.findLastIndex(event => event.type === 'run.resumed'));
+      assert.equal(provider.resumeStates[0]?.actor, expectedActor);
+      assert.equal(provider.resumeStates[0]?.ready, false);
+      assert.equal(afterResume.find(event => event.type === 'request.dispatch_attempted')?.payload.actor, expectedActor);
+      const researchAssignments = events.filter(event => event.type === 'tool.completed' && (event.payload.result as any)?.result?.collaboration?.actor === 'research');
+      assert.equal(researchAssignments.length, scenario === 'author-reply' ? 2 : 1);
+      assert.equal(afterResume[0]?.payload.preservePendingAssignment === true, expectedActor === 'research');
+      if (expectedActor === 'research') {
+        assert.ok(afterResume.some(event => event.type === 'tool.failed' && (event.payload.result as any)?.error?.code === 'WRITING_READINESS_REQUIRED'),
+          'an existing assignment must not replace the pending readiness check');
+      }
+      if (baseline) {
+        assert.deepEqual(provider.resumeStates[0]?.unreadArtifactVersionIds, [baseline.result.versionId]);
+        assert.ok(afterResume.some(event => event.type === 'tool.failed' && (event.payload.result as any)?.error?.code === 'READINESS_CONTEXT_READ_REQUIRED'));
+        assert.ok(afterResume.some(event => event.type === 'tool.completed' && (event.payload.result as any)?.result?.versionId === baseline.result.versionId));
+      }
+      assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(afterResume.filter(event => event.type === 'tool.failed' || event.type === 'run.waiting_user')));
+      assert.equal(markers().length, 1);
+      if (scenario === 'saved') assert.deepEqual(markers(), researchBefore);
+    } finally { bridge.dispose(); f.close(); }
+  });
 }
 
 for (const version of [2, 3] as const) it(`uses v${version} project style across writing stages without leaking samples into fact checks or reader simulations`, async () => {

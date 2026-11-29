@@ -52,7 +52,7 @@ import {
   stageMarker,
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
-import { createWritingCollaboration } from "./collaboration.js";
+import { createWritingCollaboration, hasPendingResearchAssignment } from "./collaboration.js";
 import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-approval.js';
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
@@ -1553,9 +1553,6 @@ export class WritingApplicationService {
       expertMessage: [prompt.userMessage, latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join("\n\n"),
       factInstruction: [latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join('\n\n'),
       materialIds: briefVersion.brief.materialIds,
-      recoverPendingAssignment: recoveringRunId !== null && !input.userInstruction?.trim() &&
-        (('decision' in input && input.decision === 'retry_unknown') || hasPendingFixedFactAssignment(recoveringEvents) ||
-          ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(this.#storage.getRun(recoveringRunId)?.stopReason ?? '')),
     });
     const tools = ToolRegistry.create([
       ...createBuiltinReadTools({
@@ -2034,6 +2031,11 @@ export class WritingApplicationService {
     if (run.stopReason === 'CO_CREATION_CHECKPOINT' && !receipt) {
       throw new ApplicationServiceError('CHECKPOINT_DECISION_REQUIRED', 'Interpret the current author reply against this saved checkpoint before resuming');
     }
+    const recoveringEvents = this.#storage.listRunEvents(run.id);
+    const preservePendingAssignment = !input.userInstruction?.trim() &&
+      (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
+        (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingResearchAssignment(recoveringEvents)) ||
+        ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(run.stopReason ?? ''));
     const prepared = this.#prepareDraft(
       { ...input, sessionId: run.sessionId },
       true,
@@ -2049,9 +2051,7 @@ export class WritingApplicationService {
         } } : {}),
         refreshLoopAllowance: true,
         ...(searchDecision ? { factSearchDecision: searchDecision } : {}),
-        preservePendingAssignment: !input.userInstruction?.trim() &&
-          (hasPendingFixedFactAssignment(this.#storage.listRunEvents(run.id)) ||
-            ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(run.stopReason ?? '')),
+        preservePendingAssignment,
         projectId,
         runId: input.runId,
         operationId: input.operationId,

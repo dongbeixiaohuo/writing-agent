@@ -320,7 +320,7 @@ it(`counts source read failures by target without weakening submission gates: sa
     ]);
     const runtime = new AgentRuntime({provider:new Provider(),sessions:storage,tools,
       requestPolicy:()=>({scopeId:'fact',actor:'fact_check',systemPrompt:'check',userMessage:'saved search excerpts',allowedTools:['read_fact_source','submit_fact_check'],
-        toolFailureLoopKey:(call: any, error: any)=>`${call.name}:${error.code}:${call.arguments.url ?? ''}`}),
+        toolFailureLoopKey: call => call.name === 'read_fact_source' ? (call.arguments as { url: string }).url : undefined }),
       completeAfterTool:result=>result.ok && result.toolName === 'submit_fact_check' ? {artifactVersionId:'body',content:'checked using saved excerpts; original unread'} : null});
     const result = await runtime.run({projectId:'p',purpose:'test',model:'m',parameters:{},systemPrompt:'root',userMessage:'root',grantedPermissions:[],expectedBodyVersionId:null,
       budget:{maxModelRequests:4,maxToolCalls:8,maxRetriesPerRequest:0,maxMajorRevisions:0}});
@@ -329,6 +329,42 @@ it(`counts source read failures by target without weakening submission gates: sa
     assert.equal(storage.getRun(result.runId)!.status, repeatSameSource ? 'waiting_user' : 'completed');
     assert.equal(storage.getRun(result.runId)!.stopReason, repeatSameSource ? 'TOOL_FAILURE_LOOP' : null);
   } finally {storage.close(); rmSync(dir,{recursive:true,force:true});}
+});
+}
+
+for (const successfulUrl of ['same', 'other']) {
+it(`a successful source read clears only its own earlier failure counts: ${successfulUrl}`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'source-failure-reset-'));
+  const storage = openWorkspaceStorage({ workspacePath: dir });
+  let requests = 0;
+  class Provider extends ModelProviderBase {
+    constructor() { super('source-retry', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(): AsyncIterable<ProviderStreamEvent> {
+      requests++;
+      yield { type: 'tool_call_delta', index: 0, id: `read-${requests}`, name: 'read_fact_source',
+        argumentsDelta: JSON.stringify({ url: requests === 3 ? successfulUrl : 'same' }) };
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  try {
+    storage.createProject({ operationId: 'p', projectId: 'p', name: 'fixture', mode: 'quick', actor: { kind: 'user', id: 'u' } });
+    const tools = ToolRegistry.create([{ name: 'read_fact_source', version: '1.0.0', description: 'read', effect: 'read_only', permissions: [],
+      inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+      execute(args: { url: string }) {
+        if (requests === 3) return { requestedUrl: args.url };
+        throw new ToolExecutionFault('WEB_HTTP_STATUS_REJECTED', 'source refused');
+      } }]);
+    const runtime = new AgentRuntime({ provider: new Provider(), sessions: storage, tools,
+      requestPolicy: () => ({ scopeId: 'research', actor: 'research', systemPrompt: 'check', userMessage: 'check',
+        allowedTools: ['read_fact_source'], toolFailureLoopKey: call => (call.arguments as { url: string }).url }),
+    });
+    const result = await runtime.run({ projectId: 'p', purpose: 'test', model: 'm', parameters: {}, systemPrompt: 'root', userMessage: 'root',
+      grantedPermissions: [], expectedBodyVersionId: null, budget: { maxModelRequests: 8, maxToolCalls: 8, maxRetriesPerRequest: 0, maxMajorRevisions: 0 } });
+    assert.equal(result.ok, false);
+    assert.equal(storage.getRun(result.runId)?.stopReason, 'TOOL_FAILURE_LOOP');
+    assert.equal(storage.listRunEvents(result.runId).at(-1)?.payload.attempts, 3);
+    assert.equal(requests, successfulUrl === 'same' ? 6 : 4);
+  } finally { storage.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 }
 

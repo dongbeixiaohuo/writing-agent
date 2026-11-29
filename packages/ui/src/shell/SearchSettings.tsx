@@ -150,14 +150,14 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
       {route.length > 0 && <div className={css.searchRouteNotice} role="status"><strong>搜索顺序</strong><span>{route.join(' → ')}。请求失败或没有结果时，尝试下一个已启用的服务。</span></div>}
       <p className={css.settingHint}>连接验证会向所选服务发送固定公开查询“中华人民共和国成立日期 1949年10月1日”，不读取你的文章；DeepSeek 每次成功验证消耗一次计费搜索请求，Tavily 每次验证消耗一次 basic 搜索用量。点击“保存并验证”会测试已启用服务，价格和额度以官方账户为准。DeepSeek 检索词最多128个字符，默认只取5条摘要，不额外调用付费 Fetch。可用标记仅代表本次启动中最近一次验证，修改配置或重启后需重新验证。</p>
       <fieldset className={css.searchLimits}>
-        <legend>查询批次参考</legend>
+        <legend>查询次数</legend>
         {([['researchSearchLimit', '写前研究'], ['supplementSearchLimit', '写前补查'], ['searchLimit', '终稿事实核查']] as const).map(([key, label]) =>
           <label className={css.formField} key={key}><span>{label}</span><input aria-label={label} type="number"
             min={MIN_SEARCH_LIMIT} max={MAX_SEARCH_LIMIT} step={1} disabled={busy}
             value={Number.isNaN(settings[key]) ? '' : settings[key] ?? DEFAULT_SEARCH_LIMIT}
             onChange={event => update({ [key]: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
         )}
-        <small className={css.settingHint}>批次参考用于安排查询。已有材料够用时可以直接继续，具体缺口查清就停。运行记录按实际发出的独立查询计数，缓存、重复词和重试不增加独立数。</small>
+        <small className={css.settingHint}>写前研究达到设定的独立查询次数，或已尝试打开 12 次原文，就用已有材料提交研究台账。材料够用时可以提前提交。写前补查的次数供安排批次。缓存、重复词和重试不增加独立查询数。</small>
       </fieldset>
       <p className={css.settingHint}>查询已发出但没有结果或响应超时，仍记为一次实际查询。服务回退和 Parallel 握手产生的额外 HTTP 请求不增加独立次数。单 HTTP 最多 20 秒、单服务最多 30 秒、整次检索含回退最多 60 秒。</p>
       <p className={css.settingHint}>启用搜索后，写作任务可以自动发送公开检索词。请勿将私人或客户机密作为检索内容。具体检索词、服务、耗时与结果可在运行记录查看。关闭全部服务后，任务仅使用已有材料与模型复核。公开 HTTP 和 HTTPS 来源均可读取。已保存的历史核查结果不会自动更新。</p>
