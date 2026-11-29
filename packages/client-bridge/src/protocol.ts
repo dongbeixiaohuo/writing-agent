@@ -71,17 +71,33 @@ export type WritingWorkflowStageId =
   | 'fact_check'
 
 export interface WorkflowStageView {
-  id: WritingWorkflowStageId
+  id: WritingWorkflowStageId | 'title'
   label: string
   status: 'pending' | 'running' | 'completed' | 'failed'
   detail: string
+  countsTowardsProgress?: boolean
+  metrics?: RunActivityMetrics
   /** Recorded model/tool active time, accumulated across resumes; null for legacy missing actor data. */
   activeDurationMs?: number | null
+}
+
+export interface RunActivityMetrics {
+  readonly roles: readonly string[]
+  readonly activeDurationMs: number | null
+  readonly modelRequests: number
+  readonly toolCalls: number
+  /** Sum of available reports. Null means there is no reported total; a reported zero is retained. */
+  readonly reportedTokens: number | null
+  /** Settled attempts lacking a total. Requests still in progress are not missing a report yet. */
+  readonly missingTokenRequests: number
+  readonly traceStepIds: readonly string[]
 }
 
 export interface RunRecordView {
   activity?: readonly TimelineItem[]
   diagnostics?: RunDiagnosticsView
+  activityTotals?: RunActivityMetrics
+  unassignedActivity?: RunActivityMetrics
   purpose?: string
   waitingFor?: 'publication_selection'
   replyPreview?: string

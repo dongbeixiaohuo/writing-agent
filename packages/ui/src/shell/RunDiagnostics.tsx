@@ -1,14 +1,14 @@
 import React from 'react'
-import type { DiagnosticOperationStatus, RunDiagnosticDecision, RunDiagnosticsView, WritingWorkflowStageId } from '../../../client-bridge/src/protocol.ts'
+import type { DiagnosticOperationStatus, RunDiagnosticDecision, RunDiagnosticsView } from '../../../client-bridge/src/protocol.ts'
 import { explainRunFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
-import { stageRoleCopy } from './interaction.ts'
+import { traceActorName } from './RunTrace.tsx'
 
 const STATUS: Readonly<Record<DiagnosticOperationStatus, string>> = {
   pending: '进行中', completed: '已完成', failed: '失败', outcome_unknown: '结果未知',
 }
 
 function assignmentLabel(decision: RunDiagnosticDecision): string {
-  const role = decision.actor === 'director' ? '写作导演' : decision.actor === 'title' ? '标题策划' : stageRoleCopy(decision.stage as WritingWorkflowStageId)?.role ?? decision.actor ?? '专家'
+  const role = traceActorName(decision.actor ?? undefined, true) ?? '未记录角色'
   const status = ({ dispatched: '已分派', finished: '已结束', rework: '安排返工', waiting_user: '等待用户' } as Record<string, string>)[decision.status ?? ''] ?? decision.status
   return [role, status, decision.stage ? `(${decision.stage})` : null].filter(Boolean).join(' · ')
 }
@@ -49,7 +49,7 @@ export function RunDiagnostics({ diagnostics }: { diagnostics: RunDiagnosticsVie
           <dl className="run-diagnostics-tool-info">
             <dt>工具名称：</dt><dd><code>{group.toolName}</code>{group.category ? ` · ${group.category}` : ''}</dd>
             <dt>作用：</dt><dd>{group.description ?? '此历史快照未包含工具用途说明。'}</dd>
-            <dt>调用者：</dt><dd>{group.callers?.map(caller => `${caller.label}（${caller.count} 次）`).join('、') || '未记录调用者'}</dd>
+            <dt>调用者：</dt><dd>{group.callers?.map(caller => `${traceActorName(caller.label, true) ?? '未记录调用者'}（${caller.count} 次）`).join('、') || '未记录调用者'}</dd>
             <dt>执行结果：</dt><dd>{group.outcomes?.length ? group.outcomes.map(outcome => `${outcome.label}（${outcome.count} 次）`).join('；') : tally(group)}</dd>
           </dl>
           {group.targets && <ul>{group.targets.map(target => <li key={`${target.id}:${target.versionId ?? ''}`}>

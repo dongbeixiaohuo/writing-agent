@@ -8,10 +8,12 @@ import type {
 } from "../../application/src/index.js";
 import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.js";
 import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
+import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
-import { stageActiveDurations } from './stage-timing.js';
+import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
+import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
@@ -103,6 +105,20 @@ function collaborationResult(payload: Readonly<Record<string, unknown>>): Readon
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+function directorHandoff(decision: Readonly<Record<string, unknown>>): string | null {
+  const stage = textPayload(decision, 'stage');
+  const persona = personaForActor(stage);
+  const task = stage === 'title' ? '标题策划' : workflowStagePayload(decision, 'stage');
+  const label = task === '标题策划' ? task : task && WORKFLOW_STAGE_LABELS[task];
+  switch (decision.status) {
+    case 'dispatched': return persona && label ? `已将「${label}」交给${agentPersonas[persona]}。` : null;
+    case 'rework': return persona && label ? `「${label}」需要返工，接下来从这一步重新处理。` : null;
+    case 'waiting_user': return '已暂停安排，等待你的决定。';
+    case 'finished': return '本轮写作已完成。';
+    default: return null;
+  }
+}
+
 const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStage, string>> = {
   research: "研究与证据",
   outline: "文章提纲",
@@ -117,7 +133,7 @@ const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStage, string>> = {
 
 // Author-facing labels for whichever expert wrote a conversation reply.
 const AUTHOR_ACTOR_LABELS: Readonly<Record<string, string>> = {
-  director: "写作助手",
+  director: "写作导演",
   research: "资料研究",
   outline: "选题策划",
   draft: "内容主笔",
@@ -477,6 +493,7 @@ function timelineForSession(
   // A no-change polish can reuse the revision's body version. Content identity
   // does not replace stage identity: every checkpoint needs its own visible work.
   const displayedStageArtifacts = new Set<string>();
+  const displayedDirectorDecisions = new Set<string>();
   const outputPreviewIds = new Map<string, string>();
   const stageMessageRows = new Map<string, number>();
   const intakeRunIds = new Set(projection.events.filter(event => event.type === 'run.started' &&
@@ -496,8 +513,11 @@ function timelineForSession(
   // the duration shown under an earlier result. Original events are durable.
   const timingEvents = new Map<string, WritingProjectProjection['events'][number][]>();
   const savedTiming = (runId: string, stage: WritingWorkflowStage | 'title' | null) => {
-    const duration = stage === null ? undefined : stageActiveDurations(timingEvents.get(runId) ?? [], runId).get(stage);
-    return duration === undefined ? {} : { activeDurationMs: duration };
+    if (stage === null) return {};
+    const events = timingEvents.get(runId) ?? [];
+    const duration = intakeRunIds.has(runId) ? stageActiveDurations(events, runId).get(stage)
+      : runStageActivity(events, runId, workflowStageSequence(projection.project.mode)).stages.get(stage)?.activeDurationMs;
+    return duration == null ? {} : { activeDurationMs: duration };
   };
   const deliveryReady = (versionId: string | null): boolean => versionId !== null &&
     projection.currentBody?.id === versionId && projection.factCheck.status === 'passed';
@@ -516,14 +536,17 @@ function timelineForSession(
   const appendSavedStage = (event: WritingProjectProjection['events'][number], runId: string, stage: WritingWorkflowStage,
     artifactId: string, createdAt: string, operationId = event.operationId) => {
     const artifact = [...projection.workflowArtifacts, ...projection.bodyVersions].find(version => version.id === artifactId);
-    if (artifact === undefined || artifact.kind === 'evidence') return;
+    if (artifact === undefined || (artifact.kind === 'evidence') !== (stage === 'research')) return;
     const stageArtifactKey = runId + ':' + stage + ':' + artifactId;
     const comparison = stage === 'language_review' ? comparisonByOperation.get(operationId) : undefined;
     if (!displayedStageArtifacts.has(stageArtifactKey)) {
+      const evidenceIds = stage === 'research' ? successfulToolResult(event.payload)?.evidenceIds : undefined;
       stageMessageRows.set(runId + ':' + stage, items.length);
       items.push({ id: outputPreviewIds.get(operationId) ?? (comparison ? 'saved-language:' + operationId : event.id + ':artifact'), kind: 'message', role: 'assistant', createdAt,
         stage, ...savedTiming(runId, stage),
-        body: '**' + WORKFLOW_STAGE_LABELS[stage] + ' · 已保存**\n\n' + (workflowArtifactView(artifact)?.content ?? artifact.content) });
+        body: stage === 'research'
+          ? `资料台账已保存${Array.isArray(evidenceIds) ? `，共 ${evidenceIds.length} 条材料。` : '。'}`
+          : '**' + WORKFLOW_STAGE_LABELS[stage] + ' · 已保存**\n\n' + (workflowArtifactView(artifact)?.content ?? artifact.content) });
       displayedArtifactIds.add(artifactId);
       displayedStageArtifacts.add(stageArtifactKey);
       modelRows.delete(runId);
@@ -571,11 +594,14 @@ function timelineForSession(
           ...(replyStage ? { stage: replyStage } : {}), ...(actorLabel === null ? {} : { actorLabel }) });
       }
       const collaboration = collaborationResult(event.payload);
-      if (collaboration !== null && typeof collaboration.reason === 'string') {
-        const stage = workflowStagePayload(collaboration, 'stage');
-        items.push({ id: `${event.id}:director`, kind: 'message', audience: 'diagnostic', role: 'assistant', createdAt,
-          body: `**写作导演**${stage === null ? '' : ` · ${WORKFLOW_STAGE_LABELS[stage]}`}\n\n${collaboration.reason}${Array.isArray(collaboration.invalidatedStages) && collaboration.invalidatedStages.length > 0 ? '\n\n受影响阶段将重新处理；旧结果保留在历史中，不再计作本轮完成。' : ''}` });
-        modelRows.delete(event.runId);
+      if (collaboration !== null) {
+        const body = directorHandoff(collaboration);
+        const decisionKey = event.runId + ':' + (textPayload(collaboration, 'decisionId') ?? event.operationId);
+        if (body && !displayedDirectorDecisions.has(decisionKey)) {
+          displayedDirectorDecisions.add(decisionKey);
+          items.push({ id: `${event.id}:director`, kind: 'message', role: 'assistant', actorLabel: '写作导演', createdAt, body });
+          modelRows.delete(event.runId);
+        }
       }
       const result = successfulToolResult(event.payload);
       const stage = result === null ? null : workflowStagePayload(result, 'stage');
@@ -737,7 +763,7 @@ function timelineForSession(
         const pendingQuestions = inputRequest.questions.filter(question => !questionAlreadyCovered(inputRequest.reason, question));
         const questionBlock = pendingQuestions.length === 0 ? '' : `${pendingQuestions.map((question, index) => `${index + 1}. ${question}`).join('\n')}\n\n`;
         items.push({ id: event.id, kind: 'message', role: 'assistant', createdAt,
-          ...(event.payload.kind === 'publication_selection' ? savedTiming(event.runId, 'title') : {}),
+          ...(event.payload.kind === 'publication_selection' ? { actorLabel: '标题策划', ...savedTiming(event.runId, 'title') } : {}),
           body: `需要补充信息，写作已暂停。\n\n${inputRequest.reason}\n\n${questionBlock}请直接回复下面的问题；收到补充并确认信息充分后才会继续。` });
         continue;
       }
@@ -843,48 +869,69 @@ function runRecordView(
   projection: WritingProjectProjection,
   run: RunRecord,
 ): RunRecordView {
-  const startEvent = projection.events.find(
-    (event) => event.runId === run.id && event.type === "run.started",
-  );
+  const runEvents = projection.events.filter(event => event.runId === run.id);
+  const startEvent = runEvents.find(event => event.type === "run.started");
   const displayInstruction =
     (startEvent === undefined
       ? null
       : textPayload(startEvent.payload, "displayInstruction")) ?? "写作任务";
-  const factCheckOnly = displayInstruction === "重新核查当前稿件";
   const purpose = startEvent === undefined ? undefined : textPayload(startEvent.payload, 'purpose') ?? undefined;
-  const sequence: readonly WritingWorkflowStage[] = ['writing-pack:intake', 'writing-pack:author-conversation'].includes(purpose ?? '') ? [] : factCheckOnly
+  const factCheckOnly = purpose === 'writing-pack:fact-check' || displayInstruction === "重新核查当前稿件";
+  const planned: readonly WritingWorkflowStage[] = ['writing-pack:intake', 'writing-pack:author-conversation'].includes(purpose ?? '') ? [] : factCheckOnly
     ? ["fact_check"]
     : workflowStageSequence(projection.project.mode);
-  const state = new Map<WritingWorkflowStage, WorkflowStageView["status"]>();
-  const operationStages = new Map<string, WritingWorkflowStage>();
-  let sawWorkflowTool = false;
+  const state = new Map<WorkflowStageView['id'], WorkflowStageView["status"]>();
+  const carriedStages = new Set<WritingWorkflowStage>();
+  const operationStages = new Map<string, WorkflowStageView['id']>();
+  const skippedStages = new Set<WritingWorkflowStage>();
   let passedFactSnapshotId: string | null = null;
 
   for (const event of projection.events) {
-    if (event.runId !== run.id) continue;
-    if (event.type === 'tool.completed') {
-      const invalidated = collaborationResult(event.payload)?.invalidatedStages;
-      if (Array.isArray(invalidated)) {
-        for (const stage of invalidated) {
-          if (typeof stage === 'string' && sequence.includes(stage as WritingWorkflowStage)) state.set(stage as WritingWorkflowStage, 'pending');
+    if (event.type === 'artifact.version_committed' && event.payload.kind === 'report' &&
+      event.actor.kind === 'agent' && event.actor.runId === run.id) {
+      const stage = planned.find(item => event.payload.logicalKey === `workflow:${run.id}:${item}`);
+      if (stage && stage !== 'fact_check') {
+        if (event.payload.reason === `workflow-stage-carried:${stage}`) {
+          carriedStages.add(stage);
+          state.set(stage, 'completed');
+        } else if (event.payload.reason === `workflow-stage-complete:${stage}`) {
+          carriedStages.delete(stage);
+          state.set(stage, 'completed');
         }
       }
     }
+    if (event.runId !== run.id) continue;
+    if (event.type === 'tool.completed') {
+      const collaboration = collaborationResult(event.payload);
+      const invalidated = collaboration?.invalidatedStages ?? event.payload.invalidatedStages;
+      if (Array.isArray(invalidated)) {
+        for (const stage of planned) {
+          if (invalidated.includes(stage)) {
+            state.set(stage, 'pending');
+            carriedStages.delete(stage);
+          }
+        }
+      }
+      const assigned = recordedWorkflowStage(collaboration?.stage);
+      if (collaboration?.status === 'dispatched' && assigned === 'title' && planned.length > 1) state.set('title', 'running');
+    }
+    if (event.type === 'request.dispatch_attempted') {
+      const stage = recordedActorStage(event.payload.actor);
+      if (stage && stage !== 'title' && planned.includes(stage)) {
+        state.set(stage, mergeWorkflowStageStatus(state.get(stage), 'running'));
+      }
+    }
     if (event.type === "tool.requested") {
-      const toolName = textPayload(event.payload, "toolName");
-      const stage = toolName === "submit_fact_check"
-        ? "fact_check"
-        : toolName === "submit_writing_stage"
-          ? workflowStageArgument(event.payload)
-          : null;
-      if (stage !== null) {
-        sawWorkflowTool = true;
+      const stage = submittedStage(event.payload);
+      if (stage && (stage === 'title' ? planned.length > 1 : planned.includes(stage))) {
         operationStages.set(event.operationId, stage);
         state.set(stage, mergeWorkflowStageStatus(state.get(stage), "running"));
       }
       continue;
     }
-    const stage = operationStages.get(event.operationId);
+    const recoveredOperation = textPayload(event.payload, 'recoveryOfOperationId');
+    const stage = operationStages.get(event.operationId) ??
+      (recoveredOperation === null ? undefined : operationStages.get(recoveredOperation));
     if (stage === undefined) continue;
     if (event.type === "tool.completed") {
       const result = successfulToolResult(event.payload);
@@ -892,37 +939,57 @@ function runRecordView(
         passedFactSnapshotId = result?.status === 'passed' ? textPayload(result, 'snapshotId') : null;
       }
       const handoff = result?.handoff as { kind?: string } | undefined;
-      if (handoff?.kind === 'revision_required') {
+      if (handoff?.kind === 'revision_required' || handoff?.kind === 'prewriting_required') {
         state.set(stage, 'pending');
         continue;
       }
+      if (result === null) continue;
       state.set(stage, stage === 'fact_check' && result?.status !== 'passed'
         ? 'failed'
         : mergeWorkflowStageStatus(state.get(stage), "completed"));
+      // Reading-first runs record the transition from editor straight to revision.
+      if (stage === 'review_editor' && result.nextStage === 'central_revision') {
+        skippedStages.add('review_publish');
+        skippedStages.add('review_reader');
+      } else if (stage === 'review_editor' && (result.nextStage === 'review_publish' || result.nextStage === 'review_reader')) {
+        skippedStages.clear();
+      }
     }
     if (event.type === "tool.failed" || event.type === "tool.outcome_unknown") {
       state.set(stage, mergeWorkflowStageStatus(state.get(stage), "failed"));
     }
   }
 
+  const sequence = planned.filter(stage => !skippedStages.has(stage) || state.get(stage) === 'completed');
+  const activity = runStageActivity(runEvents, run.id, sequence, planned.length > 1);
   const active = ACTIVE_STATUSES.has(run.status);
-  if (active && ![...state.values()].includes("running")) {
-    const next = sequence.find((stage) => state.get(stage) !== "completed");
+  const titleOrder = activity.stageWorkOrder.get('title') ?? activity.firstTitleOrder;
+  const withTitle: WorkflowStageView['id'][] = [...sequence];
+  if (titleOrder !== undefined) {
+    const nextIndex = sequence.findIndex(stage => (activity.stageWorkOrder.get(stage) ?? (carriedStages.has(stage) ? -1 : Infinity)) > titleOrder);
+    withTitle.splice(nextIndex === -1 ? withTitle.length : nextIndex, 0, 'title');
+    if (!state.has('title')) state.set('title', active ? 'running' : run.status === 'failed' ? 'failed' : 'pending');
+  }
+  if (active && !withTitle.some(stage => state.get(stage) === "running")) {
+    const next = withTitle.find((stage) => state.get(stage) !== "completed");
     if (next !== undefined) state.set(next, "running");
   }
-  const showStages = sawWorkflowTool || active;
-  const activeDurations = stageActiveDurations(projection.events, run.id);
+  const showStages = state.size > 0 || activity.stageWorkOrder.size > 0 || active;
   const stages: WorkflowStageView[] = showStages
-    ? sequence.map((stage) => {
-        const status = state.get(stage) ?? "pending";
+    ? withTitle.map((stage) => {
+        const savedStatus = state.get(stage) ?? "pending";
+        const status = savedStatus === 'running' && run.status === 'failed' ? 'failed' : savedStatus;
+        const metrics = activity.stages.get(stage);
         return {
           id: stage,
-          label: WORKFLOW_STAGE_LABELS[stage],
+          label: stage === 'title' ? '标题策划' : WORKFLOW_STAGE_LABELS[stage],
           status,
-          activeDurationMs: activeDurations.get(stage) ?? null,
+          countsTowardsProgress: stage !== 'title',
+          ...(metrics === undefined ? {} : { metrics }),
+          activeDurationMs: metrics?.activeDurationMs ?? null,
           detail:
             status === "completed"
-              ? "已保存"
+              ? stage !== 'title' && carriedStages.has(stage) ? "沿用已保存成果" : "已保存"
               : status === "running"
                 ? "正在处理"
                 : status === "failed"
@@ -931,13 +998,17 @@ function runRecordView(
         };
       })
     : [];
-  const completedStages = stages.filter((stage) => stage.status === "completed").length;
-  const reply = projection.events.filter(event => event.runId === run.id && event.type === 'tool.completed')
+  const formalStages = stages.filter(stage => stage.countsTowardsProgress !== false);
+  const completedStages = formalStages.filter(stage => stage.status === "completed").length;
+  const reply = runEvents.filter(event => event.type === 'tool.completed')
     .map(event => successfulToolResult(event.payload)?.reply).findLast(value => typeof value === 'string');
   const replyText = typeof reply === 'string' ? reply.replace(/\s+/gu, ' ').trim() : '';
+  const budgetUsage = loopBudgetUsage(run, runEvents);
   return {
     id: run.id,
     diagnostics: runDiagnostics(projection, run),
+    ...(activity.total.traceStepIds.length > 0 ? { activityTotals: activity.total } : {}),
+    ...(activity.unassigned.traceStepIds.length > 0 ? { unassignedActivity: activity.unassigned } : {}),
     ...(replyText ? { replyPreview: replyText.length > 240 ? `${replyText.slice(0, 240)}…` : replyText } : {}),
     ...(purpose === undefined ? {} : { purpose }),
     ...(run.status === 'waiting_user' && checkpointStages(projection, run.id).inputRequest?.kind === 'publication_selection'
@@ -947,14 +1018,14 @@ function runRecordView(
     startedAt: run.startedAt,
     completedAt: run.completedAt,
     stopReason: run.stopReason,
-    modelRequests: loopBudgetUsage(run, projection.events.filter(event => event.runId === run.id)).modelRequests,
+    modelRequests: budgetUsage.modelRequests,
     maxModelRequests: run.budget.maxModelRequests,
-    toolCalls: loopBudgetUsage(run, projection.events.filter(event => event.runId === run.id)).toolCalls,
+    toolCalls: budgetUsage.toolCalls,
     maxToolCalls: run.budget.maxToolCalls,
     totalTokens: run.usage.totalTokens,
     stages,
     completedStages,
-    totalStages: stages.length,
+    totalStages: formalStages.length,
     publicationReady:
       run.status === "completed" &&
       state.get("fact_check") === "completed" &&

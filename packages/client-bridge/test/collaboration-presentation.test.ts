@@ -298,13 +298,39 @@ test('run records retain their own tool details and director reasoning for diagn
     f.event('tool.requested', 'read-1', { toolName: 'read_material' });
     f.event('tool.completed', 'read-1', { result: { ok: true, toolName: 'read_material', result: {} } });
     f.event('tool.requested', 'decision', { toolName: 'director_decide' });
-    f.event('tool.completed', 'decision', { result: { ok: true, toolName: 'director_decide', result: { collaboration: { stage: 'fact_check', status: 'completed', reason: '正文 abc123 及标题门禁 passed' } } } });
+    f.event('tool.completed', 'decision', { result: { ok: true, toolName: 'director_decide', result: { collaboration: { stage: 'fact_check', status: 'dispatched', reason: '正文 abc123 及标题门禁 passed' } } } });
     const snapshot = await f.snapshot();
     assert.match(JSON.stringify(snapshot.runRecords[0]?.diagnostics), /读取参考材料/u);
     assert.match(JSON.stringify(snapshot.runRecords[0]?.diagnostics), /abc123/u);
     assert.equal(snapshot.runRecords[0]?.activity, undefined, 'new snapshots use bounded diagnostics rather than legacy timeline activity');
     const director = snapshot.timelineBySession.session.find(item => item.id.endsWith(':director'));
-    assert.equal(director?.kind === 'message' ? director.audience : null, 'diagnostic');
+    assert.ok(director?.kind === 'message' && director.audience !== 'diagnostic');
+    assert.equal(director.actorLabel, '写作导演');
+    assert.match(director.body, /核查员查有据/u);
+    assert.doesNotMatch(director.body, /abc123/u);
+  } finally { f.close(); }
+});
+
+test('old research handoffs replay once in receipt order without putting the ledger into chat', async () => {
+  const f = await fixture();
+  try {
+    const dispatch = (stage: string, op: string) => f.event('tool.completed', op, { result: { ok: true, toolName: 'director_decide',
+      result: { collaboration: { stage, decisionId: stage, status: 'dispatched' } } } });
+    dispatch('research', 'director-one');
+    dispatch('research', 'duplicate');
+    const saved = f.storage.commitArtifactVersion({ projectId: 'project', operationId: 'ledger',
+      expectedProjectRevision: f.storage.inspectProject('project')!.revision, kind: 'evidence', logicalKey: 'main',
+      baseVersionId: null, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '仅在证据详情可见的原文' }] }),
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' } });
+    assert.ok(saved.ok);
+    for (const op of ['saved', 'saved-again']) f.event('tool.completed', op, { result: { ok: true, toolName: 'submit_writing_stage',
+      result: { stage: 'research', artifactVersionId: saved.result.versionId, evidenceIds: ['E042'] } } });
+    dispatch('outline', 'director-two');
+    const chat = (await f.snapshot()).timelineBySession.session.filter(row => row.kind === 'message' && row.role === 'assistant' && row.audience !== 'diagnostic');
+    assert.deepEqual(chat.map(row => row.kind === 'message' && [row.actorLabel ?? row.stage, row.body]), [
+      ['写作导演', '已将「研究与证据」交给资料员包打听。'], ['research', '资料台账已保存，共 1 条材料。'],
+      ['写作导演', '已将「文章提纲」交给提纲师段小纲。'],
+    ]);
   } finally { f.close(); }
 });
 
@@ -515,7 +541,7 @@ test('director decisions and outline content are visible in the conversation wit
     f.event('tool.completed', 'outline', { result: { ok: true, toolName: 'submit_writing_stage', result: { stage: 'outline', artifactVersionId: committed.result.versionId } } });
     const text = JSON.stringify((await f.snapshot()).timelineBySession.session);
     assert.match(text, /写作导演/u);
-    assert.match(text, /材料充分，先请策划形成提纲供你确认/u);
+    assert.match(text, /已将「文章提纲」交给提纲师段小纲/u);
     assert.match(text, /本次提纲/u);
   } finally { f.close(); }
 });

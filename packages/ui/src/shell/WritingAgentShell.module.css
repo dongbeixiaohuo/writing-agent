@@ -686,16 +686,6 @@
   box-shadow: var(--dsw-elevation-low, 0 2px 10px rgb(0 0 0 / 5%));
 }
 
-.workflowProgressDetailed {
-  width: 100%;
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: 0;
-}
-
 .workflowProgressHeader {
   display: flex;
   align-items: flex-start;
@@ -734,22 +724,6 @@
 
 .runStatus[data-run-status='completed'] {
   color: var(--dsw-static-green-900, #125f3e);
-}
-
-.workflowProgressTrack {
-  height: 3px;
-  margin-top: 11px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.workflowProgressTrack span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--dsw-alias-brand-primary);
-  transition: width 240ms ease;
 }
 
 .workflowStages {
@@ -975,101 +949,6 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-}
-
-.runRecords {
-  width: min(calc(100% - 56px), 880px);
-  margin: 0 auto;
-  padding: 30px 0 72px;
-}
-
-.runRecordsIntro h2 {
-  margin: 0;
-  font-size: 20px;
-}
-
-.runRecordsIntro p {
-  margin: 6px 0 20px;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-}
-
-.runRecordCard {
-  margin-bottom: 14px;
-  padding: 18px;
-  border: 1px solid var(--dsw-alias-border-l3);
-  border-radius: 16px;
-  background: var(--dsw-specific-popover);
-}
-
-.runRecordHeader {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 14px;
-}
-
-.runRecordHeader > div > span,
-.runRecordHeader time {
-  color: var(--dsw-alias-label-caption);
-  font-size: 10px;
-}
-
-.runRecordHeader h3 {
-  margin: 4px 0 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.runUsage {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin: 15px 0 0;
-}
-
-.runUsage > div {
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-
-.runUsage dt {
-  color: var(--dsw-alias-label-caption);
-  font-size: 9px;
-}
-
-.runUsage dd {
-  margin: 3px 0 0;
-  font-size: 11px;
-}
-
-.runStopReason {
-  margin: 12px 0 0;
-  color: var(--dsw-static-red-500);
-  font-size: 11px;
-}
-
-.emptyRunRecords {
-  display: grid;
-  place-content: center;
-  flex: 1;
-  min-height: 0;
-  gap: 5px;
-  padding: 40px;
-  color: var(--dsw-alias-label-tertiary);
-  text-align: center;
-}
-
-.emptyRunRecords strong {
-  color: var(--dsw-alias-label-primary);
-}
-
-.emptyRunRecords span {
-  max-width: 420px;
-  font-size: 12px;
-  line-height: 1.6;
 }
 
 .message {
@@ -2902,8 +2781,6 @@ label.searchProviderCard, .searchProviderToggle { grid-template-columns: minmax(
 .workingElapsed { font-variant-numeric: tabular-nums; font-size: 12px; }
 .workingActions button { background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 8px; padding: 4px 12px; cursor: pointer; }
 .workingActions button:disabled { opacity: .55; cursor: default; }
-.runActivity { margin-top: 16px; }
-.runActivity summary { cursor: pointer; padding: 8px 0; }
 .exportEyebrow { color: var(--dsw-alias-state-business-primary); font-size: 12px; font-weight: 600; }
 .conversationExport h2 { margin: 8px 0; font-size: 20px; line-height: 1.4; }
 .conversationExport p { margin: 8px 0 16px; color: var(--dsw-alias-label-secondary); line-height: 1.65; }
@@ -2928,11 +2805,6 @@ label.searchProviderCard, .searchProviderToggle { grid-template-columns: minmax(
 }
 
 .workPreview > small { display: block; color: var(--dsw-alias-label-secondary); }
-.stageExecutionList { margin: 16px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; }
-.stageExecutionList > li { display: flex; gap: 10px; padding: 12px; border-bottom: 1px solid var(--border-color, #e5e7eb); }
-.stageExecutionList small { display: block; color: var(--text-secondary, #6b7280); font-size: 12px; }
-.stageExecutionList p { margin: 6px 0; font-size: 13px; line-height: 1.7; }
-.stageExecutionList summary { cursor: pointer; font-size: 12px; color: var(--brand-color, #4e7bff); }
 
 .modelGroups { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border-color, #d8d3c8); border-radius: 12px; margin-bottom: 20px; }
 .modelGroupRow { display: grid; gap: 5px; }

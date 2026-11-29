@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { stageActiveDurations } from '../src/stage-timing.js'
+import { runStageActivity } from '../src/run-stage-activity.js'
+import type { DomainEvent } from '../../writing-core/src/index.js'
 
 test('stage timing keeps completed research separate and accumulates outline retries across user waits', () => {
   const event = (type: string, operationId: string, seconds: number, payload: Record<string, unknown> = {}) => ({
@@ -63,4 +65,84 @@ test('three overlapping reader requests show wall time once, not the sum of thre
     event('request.failed', 'c', 27, 'review_reader_c'),
     event('request.completed', 'a', 30, 'review_reader_a'),
   ], 'r').get('review_reader'), 25000)
+})
+
+function activityFixture() {
+  const events: DomainEvent[] = []
+  function add(type: string, operationId: string, second: number, payload: DomainEvent['payload'] = {}) {
+    const projectSeq = events.length + 1
+    const id = `e${projectSeq}`
+    events.push({ id, projectSeq, projectId: 'p', runId: 'r', operationId, type,
+      actor: { kind: 'agent', id: 'agent-runtime', runId: 'r' }, occurredAt: new Date(second * 1000).toISOString(), payload })
+    return id
+  }
+  return { add, events }
+}
+
+test('stage activity tracks actual dispatch targets, excludes waits, and reconciles fact recovery receipts', () => {
+  const { add, events } = activityFixture()
+  add('run.started', 'start', 0)
+  const overview = add('request.dispatch_attempted', 'overview', 1, { actor: 'director', requestId: 'setup' })
+  add('request.completed', 'overview', 2, { usage: { totalTokens: 10 } })
+  const director = add('request.dispatch_attempted', 'route-model', 2, { actor: 'director', requestId: 'route' })
+  add('request.completed', 'route-model', 5, { usage: { totalTokens: 60 }, toolCallIds: ['route-call'] })
+  const assignment = add('tool.requested', 'route-tool', 5, { actor: 'director', requestId: 'route', callId: 'route-call',
+    toolName: 'director_decide', arguments: { stage: 'fact_check', action: 'dispatch' } })
+  add('tool.completed', 'route-tool', 6, { result: { ok: true, result: { collaboration: { stage: 'title', actor: 'title', status: 'dispatched' } } } })
+  const title = add('request.dispatch_attempted', 'title', 6, { actor: 'title', requestId: 'title-draft' })
+  add('request.completed', 'title', 8, { usage: { totalTokens: 0 } })
+  add('run.waiting_user', 'select-title', 8)
+  add('run.resumed', 'accept-title', 50)
+  const fact = add('request.dispatch_attempted', 'fact', 51, { actor: 'fact_extract', requestId: 'fact' })
+  add('request.failed', 'fact', 53)
+  const original = add('tool.requested', 'original', 53, { actor: 'fact_check', toolName: 'submit_fact_check' })
+  add('run.interrupted', 'interrupted', 54)
+  const receipt = add('tool.requested', 'recovered', 90, { actor: 'fact_check', toolName: 'submit_fact_check', recoveryOfOperationId: 'original' })
+  add('tool.completed', 'recovered', 90, { recoveryOfOperationId: 'original' })
+  add('run.resumed', 'recheck', 100)
+  const rework = add('tool.requested', 'rework', 101, { stage: 'language_review', toolName: 'director_rework' })
+  add('tool.completed', 'rework', 101)
+  const revision = add('request.dispatch_attempted', 'revision', 102, { actor: 'language_review' })
+  add('request.completed', 'revision', 103, { usage: { totalTokens: 15 } })
+  const activity = runStageActivity(events, 'r', ['language_review', 'fact_check'], true)
+  assert.deepEqual(activity.stages.get('title'), {
+    roles: ['写作导演', '标题策划'], activeDurationMs: 6000, modelRequests: 2, toolCalls: 1,
+    reportedTokens: 60, missingTokenRequests: 0, traceStepIds: [director, assignment, title],
+  })
+  assert.deepEqual(activity.stages.get('fact_check'), {
+    roles: ['提取待查事实', '事实核查'], activeDurationMs: 3000, modelRequests: 1, toolCalls: 1,
+    reportedTokens: null, missingTokenRequests: 1, traceStepIds: [fact, original, receipt],
+  })
+  assert.deepEqual(activity.stages.get('language_review'), {
+    roles: ['写作导演', '语言终审'], activeDurationMs: 1000, modelRequests: 1, toolCalls: 0,
+    reportedTokens: 15, missingTokenRequests: 0, traceStepIds: [rework, revision],
+  })
+  assert.deepEqual(activity.unassigned.traceStepIds, [overview])
+  assert.equal(activity.total.modelRequests, 5)
+  assert.equal(activity.total.toolCalls, 2)
+  assert.equal(activity.total.reportedTokens, 85)
+  assert.equal(activity.total.missingTokenRequests, 1)
+  assert.equal(new Set(activity.total.traceStepIds).size, activity.total.traceStepIds.length)
+})
+
+test('legacy and resumed operations retain unknown stage or usage when the identity is ambiguous', () => {
+  const { add, events } = activityFixture()
+  const oldModel = add('request.dispatch_attempted', 'old-attempt', 0, { requestId: 'reused' })
+  add('request.completed', 'old-attempt', 1, { toolCallIds: ['fact-call'] })
+  add('run.resumed', 'resume', 9)
+  const nextModel = add('request.dispatch_attempted', 'new-attempt', 10, { requestId: 'reused' })
+  add('request.completed', 'new-attempt', 12, { toolCallIds: ['fact-call'], usage: { totalTokens: 0 } })
+  const tool = add('tool.requested', 'saved', 12, { requestId: 'reused', callId: 'fact-call', toolName: 'submit_fact_check' })
+  add('tool.completed', 'saved', 13)
+  const pending = add('request.dispatch_attempted', 'pending', 14, { actor: 'fact_check' })
+  const activity = runStageActivity(events, 'r', ['fact_check'], false)
+  assert.deepEqual(activity.unassigned.traceStepIds, [oldModel])
+  assert.equal(activity.unassigned.reportedTokens, null)
+  assert.equal(activity.unassigned.missingTokenRequests, 1)
+  const fact = activity.stages.get('fact_check')
+  assert.deepEqual(fact?.traceStepIds, [nextModel, tool, pending])
+  assert.equal(fact?.reportedTokens, 0)
+  assert.equal(fact?.missingTokenRequests, 0)
+  assert.equal(fact?.activeDurationMs, 3000)
+  assert.deepEqual(runStageActivity(events, 'r', [], false).unassigned.traceStepIds, [oldModel, nextModel, tool, pending])
 })

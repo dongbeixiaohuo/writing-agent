@@ -41,10 +41,10 @@ test('input breakdown separates body, evidence, sources, history and schemas wit
   assert.ok(intent.parts.some(p => p.key === 'evidence'));
 });
 
-function fixture() {
+function fixture(mode: 'quick' | 'deep' = 'quick') {
   const root = mkdtempSync(join(tmpdir(), 'wa-trace-detail-'));
   const storage = openWorkspaceStorage({ workspacePath: root });
-  storage.createProject({ projectId: 'p', operationId: 'create', name: '轨迹测试', mode: 'quick', actor: { kind: 'user', id: 'test' } });
+  storage.createProject({ projectId: 'p', operationId: 'create', name: '轨迹测试', mode, actor: { kind: 'user', id: 'test' } });
   storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'draft' });
   storage.startRun({ projectId: 'p', sessionId: 's', runId: 'r', planVersion: 'test' });
   const schema = { name: 'read_material', description: '读取授权原文', inputSchema: { type: 'object', properties: { materialId: { type: 'string' } } }, version: 'v1', schemaHash: 'test-hash' };
@@ -76,6 +76,61 @@ test('a revision return does not mark language review complete in the visible wo
     assert.equal(record.stages.find(stage => stage.id === 'language_review')?.status, 'pending');
     assert.equal(record.publicationReady, false);
   } finally { observer?.dispose(); f.close(); }
+});
+
+test('a reading-first run has seven measured formal stages and an extra title step in recorded order', async () => {
+  const f = fixture('deep');
+  try {
+    const saves = [
+      ['research', 'outline'],
+      ['outline', 'draft'],
+      ['draft', 'review_editor'],
+      ['review_editor', 'central_revision'],
+      ['central_revision', 'language_review'],
+      ['language_review', 'fact_check'],
+      ['title', 'fact_check'],
+      ['fact_check', null],
+    ] as const;
+    for (const [actor, nextStage] of saves) {
+      const requestId = `model-${actor}`;
+      const callId = `save-${actor}`;
+      const toolName = actor === 'title' ? 'submit_publication_candidates' : actor === 'fact_check' ? 'submit_fact_check' : 'submit_writing_stage';
+      f.event('request.dispatch_attempted', requestId, { actor, requestId });
+      f.event('request.completed', requestId, { toolCallIds: [callId], usage: { totalTokens: 100 } });
+      f.event('tool.requested', callId, { actor, requestId, callId, toolName, arguments: { stage: actor } });
+      const result = actor === 'fact_check' ? { status: 'passed', snapshotId: 'fact-snapshot' } : { stage: actor, nextStage };
+      f.event('tool.completed', callId, { result: { ok: true, toolName, result } });
+    }
+    f.storage.finishRun({ projectId: 'p', runId: 'r', operationId: 'finish', status: 'completed', stopReason: null });
+    await f.bridge.refresh();
+    const record = f.bridge.getSnapshot().runRecords.find(run => run.id === 'r')!;
+    assert.deepEqual(record.stages.map(stage => stage.id), saves.map(([stage]) => stage));
+    assert.equal(record.completedStages, 7);
+    assert.equal(record.totalStages, 7);
+    assert.equal(record.stages[6]?.countsTowardsProgress, false);
+    assert.equal(record.activityTotals?.modelRequests, 9);
+    assert.equal(record.activityTotals?.toolCalls, 9);
+    assert.equal(record.activityTotals?.reportedTokens, 800);
+    assert.equal(record.activityTotals?.missingTokenRequests, 1);
+    assert.deepEqual(record.unassignedActivity?.traceStepIds, [f.model.id, f.tool.id]);
+    const ids = record.stages.flatMap(stage => stage.metrics?.traceStepIds ?? []).concat(record.unassignedActivity?.traceStepIds ?? []);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.deepEqual(new Set(ids), new Set(record.diagnostics?.trace?.map(step => step.id)));
+  } finally { f.close(); }
+});
+
+test('missing receipts for required stages do not shrink the progress denominator', async () => {
+  const f = fixture();
+  try {
+    f.event('tool.requested', 'submit-research', { toolName: 'submit_writing_stage', arguments: { stage: 'research' } });
+    f.event('tool.completed', 'submit-research', { result: { ok: true, result: { stage: 'research', nextStage: 'outline' } } });
+    f.storage.finishRun({ projectId: 'p', runId: 'r', operationId: 'finish', status: 'completed', stopReason: null });
+    await f.bridge.refresh();
+    const record = f.bridge.getSnapshot().runRecords.find(run => run.id === 'r')!;
+    assert.equal(record.completedStages, 1);
+    assert.equal(record.totalStages, 8);
+    assert.equal(record.stages.find(stage => stage.id === 'review_reader')?.status, 'pending');
+  } finally { f.close(); }
 });
 
 test('search details retain timestamped dispatch and failure history even before a final result', async () => {
