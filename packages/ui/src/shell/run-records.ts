@@ -57,7 +57,12 @@ export function runProgressSummary(run: RunRecordView): string {
     return '等待你补充必要信息 · 后续步骤不会继续'
   }
   if (run.status === 'completed') {
-    if (run.publicationReady) return `全部 ${run.totalStages} 个阶段已保存 · 事实核查通过，可正式导出`
+    if (run.publicationReady) {
+      const saved = run.completedStages === run.totalStages
+        ? `全部 ${run.totalStages} 个阶段已保存`
+        : `已保存 ${run.completedStages}/${run.totalStages} 个阶段`
+      return `${saved} · 事实核查通过，可正式导出`
+    }
     if (run.stages.some(stage => stage.id === 'fact_check' && stage.status === 'completed')) {
       return '本次核查已保存 · 当前稿件能否导出，请查看「稿件与版本」'
     }

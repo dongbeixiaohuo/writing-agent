@@ -70,9 +70,6 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
   const actor = { kind: 'user', id: 'replay' } as const;
   const publicQueries: string[] = [];
   let sourceReads = 0;
-  let initialSearchDispatched = false;
-  let archivedQueriesSent = false;
-  let followupQueriesSent = false;
   let readingsReplayed = false;
   let outlineRequests = 0;
   let draftRequest: ModelRequest | undefined;
@@ -165,25 +162,6 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           yield* tool(request, 'director_decide', { action: 'dispatch', stage: state.nextStage, questions: [],
             reason: '继续作者已确认的方向。', readinessReason: '已有本阶段输入。' });
         } else if (state.stage === 'research') {
-          if (fixture.recordedResearch?.queries.size && (!archivedQueriesSent ||
-            (!followupQueriesSent && request.messages.some(message => message.role === 'tool' && message.content.includes('SEARCH_QUERY_TARGET_UNMET'))))) {
-            const queries = archivedQueriesSent ? fixture.recordedResearch.followupQueries : [...fixture.recordedResearch.queries.keys()];
-            if (archivedQueriesSent) followupQueriesSent = true;
-            archivedQueriesSent = true;
-            for (const [index, query] of queries.entries()) yield { type: 'tool_call_delta', index, id: `${request.requestId}:${index}`,
-              name: 'search_research_sources', argumentsDelta: JSON.stringify({ query }) };
-            yield { type: 'completed', finishReason: 'tool_calls' };
-            return;
-          }
-          if (fixture.firstSearchQuery && outcome !== 'not_authorized') {
-            if (!initialSearchDispatched) {
-              initialSearchDispatched = true;
-              assert.ok(request.tools?.some(definition => definition.name === 'search_research_sources'));
-              yield* tool(request, 'search_research_sources', { query: fixture.firstSearchQuery });
-              return;
-            }
-            assert.ok(request.tools?.some(definition => definition.name === 'search_research_sources'), 'supplement has its own budget');
-          }
           const runId = storage.listRuns(projectId)[0]!.id;
           if (!readingsReplayed) {
             for (const [index, reading] of (fixture.recordedResearch?.readings ?? [fixture.firstReading]).entries()) {
@@ -204,7 +182,23 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
             }
           }
           readingsReplayed = true;
-          yield* tool(request, 'submit_writing_stage', { stage: 'research', content: fixture.researchLedger });
+          if (state.researchPhase === 'plan') {
+            const queries = fixture.recordedResearch
+              ? [...new Set([...fixture.recordedResearch.queries.keys(), ...fixture.recordedResearch.followupQueries])]
+              : fixture.firstSearchQuery ? [fixture.firstSearchQuery] : [];
+            yield { type: 'text_delta', delta: JSON.stringify({ queries: outcome === 'not_authorized' ? [] : queries }) };
+            yield { type: 'completed', finishReason: 'stop' };
+          } else if (state.researchPhase === 'select') {
+            const claims = JSON.parse(fixture.researchLedger).claims as { source_quote: string; claim_type: string }[];
+            const selections = state.passages.slice(0, 6).map((p: { id: string; text: string }) => ({
+              id: p.id, point: p.text, boundary: '保留摘录的适用范围。',
+              claim_type: claims.find(claim => p.text.includes(claim.source_quote))?.claim_type ?? 'other',
+            }));
+            yield { type: 'text_delta', delta: JSON.stringify({ selections, gaps: [] }) };
+            yield { type: 'completed', finishReason: 'stop' };
+          } else {
+            yield* tool(request, 'submit_writing_stage', { stage: 'research', content: fixture.researchLedger });
+          }
         } else {
           assert.equal(state.stage, 'outline');
           outlineRequests++;
