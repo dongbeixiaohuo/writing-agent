@@ -6,6 +6,7 @@ import type {
 } from "../../../writing-core/src/index.js";
 import { sourceReferenceMetadata } from '../../../writing-core/src/source-reference.js';
 import {
+  DEFAULT_TOOL_OUTPUT_BYTES,
   ToolExecutionFault,
   type ToolDefinition,
 } from "./types.js";
@@ -42,6 +43,46 @@ interface ReadMaterialArgs {
 
 interface ReadArtifactVersionArgs {
   readonly versionId: string;
+  readonly offset?: number;
+}
+
+function artifactReadResult(version: ArtifactVersion) {
+  return {
+    versionId: version.id, artifactId: version.artifactId, kind: version.kind, logicalKey: version.logicalKey,
+    content: version.content, contentHash: version.contentHash, parentVersionIds: version.parentVersionIds,
+    requestSnapshotId: version.requestSnapshotId, createdEventSeq: version.createdEventSeq, createdAt: version.createdAt,
+  };
+}
+
+const outputBytes = (result: unknown) => Buffer.byteLength(JSON.stringify(result), 'utf8');
+
+export function artifactReadNeedsPaging(version: ArtifactVersion): boolean {
+  return outputBytes(artifactReadResult(version)) > DEFAULT_TOOL_OUTPUT_BYTES;
+}
+
+function readArtifactPage(version: ArtifactVersion, offset: number | undefined) {
+  const result = artifactReadResult(version);
+  if ((offset === undefined || (offset === 0 && !version.content)) && outputBytes(result) <= DEFAULT_TOOL_OUTPUT_BYTES) return result;
+  const chars = Array.from(version.content);
+  const start = offset ?? 0;
+  if (start > chars.length || (start === chars.length && start > 0)) {
+    throw new ToolExecutionFault('ARTIFACT_OFFSET_OUT_OF_RANGE', 'Use nextOffset from the preceding page.');
+  }
+  const page = (end: number) => ({
+    ...result, content: chars.slice(start, end).join(''), offset: start, nextOffset: end,
+    totalChars: chars.length, truncated: end < chars.length,
+  });
+  // Count the escaped JSON and metadata as the registry does. Offsets count Unicode code points.
+  let low = start, high = Math.min(chars.length, start + DEFAULT_TOOL_OUTPUT_BYTES);
+  while (low < high) {
+    const end = Math.ceil((low + high) / 2);
+    if (outputBytes(page(end)) <= DEFAULT_TOOL_OUTPUT_BYTES) low = end;
+    else high = end - 1;
+  }
+  if (low === start && start < chars.length) {
+    throw new ToolExecutionFault('TOOL_OUTPUT_TOO_LARGE', 'Artifact metadata exceeds the tool output limit.');
+  }
+  return page(low);
 }
 
 function materialNotFound(): ToolExecutionFault {
@@ -185,12 +226,13 @@ export function createBuiltinReadTools(
 
   const readArtifactVersion: ToolDefinition<ReadArtifactVersionArgs, JsonValue> = {
     name: "read_artifact_version",
-    version: "1.0.0",
-    description: "Read one immutable artifact version from the active project",
+    version: "1.1.0",
+    description: "Read an immutable project artifact. If truncated, continue with its nextOffset and the same versionId.",
     inputSchema: {
       type: "object",
       properties: {
         versionId: { type: "string", minLength: 1 },
+        offset: { type: "integer", minimum: 0, description: "Unicode character offset returned by the previous page." },
       },
       required: ["versionId"],
       additionalProperties: false,
@@ -206,18 +248,7 @@ export function createBuiltinReadTools(
         context.projectId,
         args.versionId,
       );
-      return {
-        versionId: version.id,
-        artifactId: version.artifactId,
-        kind: version.kind,
-        logicalKey: version.logicalKey,
-        content: version.content,
-        contentHash: version.contentHash,
-        parentVersionIds: version.parentVersionIds,
-        requestSnapshotId: version.requestSnapshotId,
-        createdEventSeq: version.createdEventSeq,
-        createdAt: version.createdAt,
-      };
+      return readArtifactPage(version, args.offset);
     },
   };
 

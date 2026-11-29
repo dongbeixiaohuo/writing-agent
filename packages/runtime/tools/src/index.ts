@@ -35,6 +35,7 @@ export {
 } from "./module-host.js";
 export {
   createBuiltinReadTools,
+  artifactReadNeedsPaging,
   type ArtifactVersionReadPort,
   type BuiltinReadToolDependencies,
   type MaterialReadPort,

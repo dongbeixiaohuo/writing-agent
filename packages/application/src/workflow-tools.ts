@@ -48,6 +48,7 @@ import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quotePa
 import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
+import { artifactReadProgress } from './artifact-read-progress.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, PERSUASION_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validateColdReviewFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
@@ -852,15 +853,8 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
           }));
       });
       if (allClaimsDelivered) {
-        const readVersions = events.flatMap(read => {
-          const execution = read.payload.result as { ok?: boolean; toolName?: string; result?: {
-            versionId?: string; content?: string; contentHash?: string } } | undefined;
-          if (read.type !== 'tool.completed' || !execution?.ok || execution.toolName !== 'read_artifact_version' ||
-              !execution.result?.versionId) return [];
-          const version = storage.getArtifactVersion(execution.result.versionId);
-          return version?.projectId === projectId && execution.result.content === version.content &&
-            execution.result.contentHash === version.contentHash ? [version.id] : [];
-        });
+        const readVersions = [...artifactReadProgress(events, id => storage.getArtifactVersion(id))]
+          .filter(([, read]) => read.complete).map(([id]) => id);
         return [binding.body.id, binding.evidence.id, ...readVersions];
       }
     }
@@ -1801,7 +1795,7 @@ export function createWritingWorkflowTools(options: {
         nextStage: stage,
         unreadArtifacts,
         correction:
-          "Call read_artifact_version once for every unread artifactVersionId, then resubmit the same stage using that persisted context as the editing baseline.",
+          "Read every unread artifactVersionId with read_artifact_version, following nextOffset until complete, then resubmit the same stage using that persisted context as the editing baseline.",
       },
     );
   };

@@ -4,7 +4,8 @@ import { projectStyleSelection } from './style-selection.js';
 import { STYLE_APPLICATION_POLICY, styleContext } from '../../writing-core/src/style-package.js';
 import { isPublicStageOutput } from '../../writing-core/src/public-stage-output.js';
 import type { RuntimeEvent, SessionStore } from "../../runtime/session/src/index.js";
-import { ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
+import { artifactReadNeedsPaging, ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
+import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
 import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
@@ -350,6 +351,22 @@ export function createWritingCollaboration(options: {
     const localDecision = localDirectorDecision(runId, current);
     const actor = assignment?.actor ?? "director";
     const inputs = pendingResearch && !current.ready ? current.inputs : assignment?.inputVersionIds ?? current.inputs;
+    // Read oversized bound ledgers locally. The director receives its catalog and the
+    // expert receives selected sources; a partial or failed read never clears readiness.
+    if (!current.ready && (actor === 'director' || pendingResearch)) {
+      for (const id of workflow.unreadReadinessArtifactIds(runId)) {
+        if (!inputs.includes(id)) continue;
+        const version = storage.getArtifactVersion(id);
+        if (!version || version.projectId !== projectId || (!pendingResearch && version.kind !== 'evidence') ||
+            !artifactReadNeedsPaging(version)) continue;
+        const progress = resumedArtifactReadProgress(current.events, key => storage.getArtifactVersion(key)).get(id);
+        const offset = progress?.nextOffset ?? 0;
+        return { scopeId: `read-bound-version:${actor}:${id}:${offset}`, actor, expectedBodyVersionId: current.expectedBodyVersionId,
+          systemPrompt: '', userMessage: '', modelTools: [], allowedTools: ['read_artifact_version'],
+          localTool: { name: 'read_artifact_version', arguments: { versionId: id, offset }, failurePauseReason: 'STAGE_OUTPUT_NOT_SAVED' },
+          authorizeTool: call => call.name === 'read_artifact_version' && call.arguments.versionId === id && call.arguments.offset === offset };
+      }
+    }
     const findingsRequired = workflow.reviewFindingsRequired(runId);
     const readerValueRequired = workflow.readerValueRequired(runId);
     const readingFirst = isReadingFirstRun(storage, projectId, runId);
@@ -459,7 +476,7 @@ export function createWritingCollaboration(options: {
         projectToolResult: message => {
           if (message.role === 'tool' && message.name === 'read_artifact_version') {
             try { const envelope = JSON.parse(message.content);
-              if (envelope.ok === true && envelope.result?.versionId === research.id) return JSON.stringify({ ...envelope,
+            if (envelope.ok === true && envelope.result?.versionId === research.id && envelope.result.offset === undefined) return JSON.stringify({ ...envelope,
                 result: { ...envelope.result, content: publicationReviewEvidence(research.content), requestProjection: 'source_quotes_for_prewriting' } });
             } catch { /* Let ordinary tool failures remain visible. */ }
           }
@@ -987,6 +1004,7 @@ export function createWritingCollaboration(options: {
         }
         if (actor === 'central_revision' && message.role === 'tool' && message.name === 'read_artifact_version') {
           try { const envelope = JSON.parse(message.content);
+            if (envelope.result?.offset !== undefined) return message.content;
             if (envelope.ok === true && reviewClosure &&
                 [...reviewClosure.reviewVersionIds, ...reviewClosure.reportVersionIds].includes(envelope.result?.versionId)) {
               return JSON.stringify({ ...envelope, result: { ...envelope.result,
