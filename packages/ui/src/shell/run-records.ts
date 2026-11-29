@@ -20,6 +20,8 @@ export function runStopReasonLabel(reason: string): string {
     CO_CREATION_CHECKPOINT: '等待你确认当前共创阶段',
     WRITING_INPUT_REQUIRED: '写作已暂停，等待你补充必要信息',
     UNKNOWN_EXTERNAL_OUTCOME: 'App 没收到能确认结果的回复。先查看对话或稿件，再决定是否重试',
+    FACT_CHECK_BLOCKED: '事实核查结果已保存，修正报告指出的问题后可重新核查',
+    current_body_fact_check_started: '已转交核查',
     USER_CANCELLED: '你已停止这次运行',
     BUDGET_EXHAUSTED: '这次运行用完了 App 允许的处理次数，已保存的内容还在',
     MODEL_BUDGET_EXHAUSTED: '这次运行已用完可以请求模型的次数',
@@ -42,6 +44,7 @@ export function runStopReasonLabel(reason: string): string {
 }
 
 export function runProgressSummary(run: RunRecordView): string {
+  if (run.stopReason === 'current_body_fact_check_started' || run.stopReason === 'FACT_CHECK_BLOCKED') return runStopReasonLabel(run.stopReason);
   if (['STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED'].includes(run.stopReason ?? '')) return runStopReasonLabel(run.stopReason!);
   if (run.status === 'waiting_user' && run.waitingFor === 'publication_selection') return '等待你选择标题 · 确认后继续核查，正文不重写';
   if (run.purpose === 'writing-pack:author-conversation') return run.status === 'completed'
@@ -77,6 +80,7 @@ export function runProgressSummary(run: RunRecordView): string {
 }
 
 export function runDisplayStatus(run: RunRecordView): string {
+  if (run.stopReason === 'current_body_fact_check_started') return '已转交核查';
   if (run.stopReason === 'STAGE_OUTPUT_NOT_SAVED') return '保存未完成 · 自动重写已暂停';
   if (run.stopReason === 'TOOL_FAILURE_LOOP') return '提交未通过 · 自动重试已暂停';
   if (run.stopReason === 'TOOL_NO_PROGRESS') return '重复读取无进展 · 已暂停';

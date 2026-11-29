@@ -96,13 +96,19 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
         verdict:'还行，能读懂', shareOrSave:'可能留着再读', memorableLine:'没有特别记住的一句'}) };
       yield { type:'completed', finishReason:'stop' }; return;
     }
-    if (request.tools?.length === 1 && request.tools[0]?.name === 'prepare_fact_check') {
-      // Explicit offline mock mode: not a semantic fact-check demonstration.
-      yield { type: 'tool_call_delta', index: 0, id: `mock-extract-${request.requestId}`, name: 'prepare_fact_check',
-        argumentsDelta: JSON.stringify({ claims: [], noFactualClaimsReason: '离线合成测试稿无外部事实；此结论仅用于mock工作流验证。' }) };
-      yield { type: 'completed', finishReason: 'tool_calls' }; return;
+    const userMessage = request.messages.find(message => message.role === 'user')?.content ?? '';
+    if (!request.tools?.length && userMessage.startsWith('{"factPhase":')) {
+      const { factPhase } = JSON.parse(userMessage);
+      if (factPhase === 'extract' || factPhase === 'verify') {
+        // The deterministic fixture has no external facts. Both fixed phases return JSON text.
+        const output = factPhase === 'extract'
+          ? { claims: [], noFactualClaimsReason: '离线合成测试稿只演示写作流程。' }
+          : { judgments: [] };
+        yield { type: 'text_delta', delta: JSON.stringify(output) };
+        yield { type: 'completed', finishReason: 'stop' }; return;
+      }
     }
-    const raw = request.messages.find((message) => message.role === "user")?.content.split("\nCOLLABORATION_STATE=")[1];
+    const raw = userMessage.split("\nCOLLABORATION_STATE=")[1];
     const collaboration = raw === undefined ? null : JSON.parse(raw) as {
       actor: string; stage: string | null; nextStage: string | null; ready: boolean; finished: boolean;
       inputVersionIds: string[]; materials?: Array<{ content: string }>;

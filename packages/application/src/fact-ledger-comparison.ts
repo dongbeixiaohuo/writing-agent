@@ -1,0 +1,247 @@
+export type LedgerEntry = {
+  ledgerId: string;
+  claim_text: string;
+  source_quote: string;
+  use_boundary: string;
+  url: string;
+};
+
+export function matchesLedgerEntry(actual: Partial<LedgerEntry>, original: LedgerEntry | undefined): boolean {
+  return !!original && actual.ledgerId === original.ledgerId && actual.claim_text === original.claim_text &&
+    actual.source_quote === original.source_quote && actual.use_boundary === original.use_boundary && actual.url === original.url;
+}
+
+const record = (value: unknown): Record<string, unknown> | null =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+const string = (value: unknown) => typeof value === 'string' ? value : '';
+const evidenceId = /^E\d{3,}$/u;
+
+export function ledgerEntries(content: string): LedgerEntry[] {
+  let value: Record<string, unknown> | null;
+  try { value = record(JSON.parse(content)); } catch { return []; }
+  if (!Array.isArray(value?.claims)) return [];
+  const urls = new Map<string, string>();
+  for (const item of Array.isArray(value.sources) ? value.sources : []) {
+    const source = record(item);
+    if (typeof source?.source_id === 'string') urls.set(source.source_id, string(source.source_url));
+  }
+  const rows = new Map<string, LedgerEntry>();
+  const seen = new Set<string>();
+  for (const item of value.claims) {
+    const claim = record(item);
+    if (!claim) continue;
+    const { evidence_id, evidenceId: alias, claim_text, source_quote, use_boundary } = claim;
+    for (const id of new Set([evidence_id, alias])) {
+      if (typeof id !== 'string' || !evidenceId.test(id)) continue;
+      const duplicate = seen.has(id);
+      seen.add(id);
+      if (duplicate || evidence_id !== undefined && alias !== undefined && evidence_id !== alias) {
+        rows.delete(id);
+        continue;
+      }
+      if ((!string(claim_text).trim() && !string(source_quote).trim()) || claim.verification_status === 'illustrative') continue;
+      rows.set(id, { ledgerId: id, claim_text: string(claim_text), source_quote: string(source_quote),
+        use_boundary: string(use_boundary), url: string(claim.source_url ?? urls.get(string(claim.source_id))) });
+    }
+  }
+  return [...rows.values()];
+}
+
+export function ledgerIndex(entries: readonly LedgerEntry[]): Array<{ ledgerId: string; claim_text: string }> {
+  const rows = [];
+  let characters = 0;
+  for (const { ledgerId, claim_text, source_quote } of entries) {
+    const summary = (claim_text.trim() ? claim_text : source_quote).replace(/\s+/gu, ' ').trim();
+    const head = summary.length > 140 ? summary.slice(0, 139) + '…' : summary;
+    const row = { ledgerId, claim_text: head };
+    characters += JSON.stringify(row).length + 1;
+    if (characters > 2_400) break;
+    rows.push(row);
+  }
+  return rows;
+}
+
+// Keep offsets in the original passage while normalizing common typography.
+const typography = (text: string) => text.replace(/[！-～　]/gu, c => c.normalize('NFKC'))
+  .replace(/[‐‑‒–—−]/gu, '-')
+  .replace(/[“”「」『』«»]/gu, '"')
+  .replace(/[‘’]/gu, "'");
+const normalized = (text: string) => typography(text).replace(/[A-Z]/gu, c => c.toLowerCase());
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+const chineseDigits = '零一二三四五六七八九';
+const chineseScales: Readonly<Record<string, number>> = { 十: 10, 百: 100, 千: 1000 };
+const chineseNumber = '[零〇一二两三四五六七八九十百千万]+';
+const arabicNumber = '(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?万?';
+const numberText = `(?:${arabicNumber}|${chineseNumber})`;
+
+function numericValue(text: string): number {
+  if (text.includes('万')) {
+    const [tenThousands, remainder] = text.split('万');
+    return numericValue(tenThousands || '一') * 10_000 + numericValue(remainder ?? '');
+  }
+  if (/^[0-9]/u.test(text)) return Number(text.replace(/,/gu, ''));
+  const digits = text.replace(/两/gu, '二').replace(/〇/gu, '零');
+  if (!/[十百千]/u.test(digits)) return Number(Array.from(digits, c => chineseDigits.indexOf(c)).join(''));
+  let total = 0;
+  let digit: number | null = null;
+  for (const c of digits) {
+    const scale = chineseScales[c];
+    if (scale) {
+      total += (digit ?? 1) * scale;
+      digit = null;
+    } else digit = chineseDigits.indexOf(c);
+  }
+  return total + (digit ?? 0);
+}
+
+const monthNames = 'january february march april may june july august september october november december'.split(' ');
+const months = monthNames.map(month => `${month}(?:\\.)?|${month.slice(0, 3)}(?:\\.)?`).join('|');
+const chineseDate = new RegExp(`(?<![\\d.])(?:([0-9]{4})年\\s*)?(${numberText})月\\s*(${numberText})[日号]`, 'gu');
+const isoDate = /(?<![\d.])([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?![\d.])/gu;
+const englishDate = new RegExp(`\\b(${months})\\s+([0-9]{1,2})(?:st|nd|rd|th)?(?:,?\\s+([0-9]{4}))?\\b`, 'gu');
+const percent = new RegExp(`(?<![0-9a-z.第负−])(?:百分之\\s*(${numberText})|(${numberText})\\s*(?:%|percent\\b)|(一半|half\\b))`, 'gu');
+const prefixedMoney = new RegExp(`(?<![a-z])(?:us\\s*)?\\$\\s*(${numberText})([km])?(?![0-9a-z.])`, 'gu');
+const units = {
+  '美元': 'USD', 'usd': 'USD', 'us dollars': 'USD', 'us dollar': 'USD',
+  '元人民币': 'CNY', '人民币': 'CNY', '元': 'CNY', 'cny': 'CNY',
+  '欧元': 'EUR', '英镑': 'GBP', '美分': 'USC',
+  '个人': 'people', '人': 'people', '名': 'people', '位': 'people',
+  '个月': 'months', 'months': 'months', 'month': 'months',
+  '年': 'years', 'years': 'years', 'year': 'years', '天': 'days', 'days': 'days', 'day': 'days',
+  '小时': 'hours', '小时内': 'hours', 'hours': 'hours', 'hour': 'hours',
+  '公斤': 'kg', '千克': 'kg', 'kg': 'kg', '克': 'g', 'g': 'g',
+  '米': 'm', 'km': 'km', '公里': 'km', '厘米': 'cm', 'cm': 'cm',
+  '个': 'count', '组': 'groups', '份': 'documents', '条': 'items', '项': 'items', '次': 'times', '倍': 'ratio',
+} as const;
+const quantifier = new RegExp(`(?<![0-9a-z.第负−])(${numberText})\\s*(${Object.keys(units).sort((a, b) => b.length - a.length).join('|')})(?![a-z0-9])`, 'gu');
+type Signal = { key: string; start: number; text: string; context: string; year?: string };
+
+function sentenceContext(text: string, start: number, end: number): string {
+  const sentenceBoundary = /[。；！？\n!?;]|\.(?![0-9])/u;
+  const left = text.slice(Math.max(0, start - 36), start).split(sentenceBoundary).at(-1) ?? '';
+  const right = text.slice(end, end + 36).split(sentenceBoundary)[0] ?? '';
+  return left + text.slice(start, end) + right;
+}
+
+function quantities(text: string): Signal[] {
+  const source = normalized(text);
+  const signals: Signal[] = [];
+  const add = (key: string, match: RegExpMatchArray, year?: string) => {
+    const start = match.index!;
+    if (signals.some(s => start < s.start + s.text.length && s.start < start + match[0].length)) return;
+    const end = start + match[0].length;
+    const preceding = source.slice(0, start);
+    if (/(?:^|[^%\d])[-负]$/u.test(preceding)) return;
+    signals.push({ key, start, text: text.slice(start, end),
+      context: sentenceContext(source, start, end), ...(year ? { year } : {}) });
+  };
+  for (const m of source.matchAll(chineseDate)) add(`date:${numericValue(m[2]!)}:${numericValue(m[3]!)}`, m, m[1]);
+  for (const m of source.matchAll(isoDate)) add(`date:${Number(m[2])}:${Number(m[3])}`, m, m[1]);
+  for (const m of source.matchAll(englishDate)) {
+    const month = monthNames.findIndex(name => name.slice(0, 3) === m[1]!.slice(0, 3)) + 1;
+    add(`date:${month}:${Number(m[2])}`, m, m[3]);
+  }
+  for (const m of source.matchAll(percent)) add(`percent:${m[3] ? 50 : numericValue(m[1] ?? m[2]!)}`, m);
+  for (const m of source.matchAll(prefixedMoney)) {
+    const scale = m[2] === 'k' ? 1000 : m[2] === 'm' ? 1_000_000 : 1;
+    add(`USD:${numericValue(m[1]!) * scale}`, m);
+  }
+  for (const m of source.matchAll(quantifier)) add(`${units[m[2] as keyof typeof units]}:${numericValue(m[1]!)}`, m);
+  return signals;
+}
+
+const generic = new Set(`ai llm gpt chatgpt tool tools judge researchers researcher lawyers lawyer
+  statistic statistics report survey study source results workers people employees user users work used use
+  using from that with said says their there this they of for and case cases over about more than same
+  法官 律师 研究者 研究员 研究 调查 报告 媒体 法庭 法院 文章 文中 说法 原话 使用 用了 工作 员工 人员 工作者
+  企业 公司 使用者 用户 数据 统计 分母 来源 结果 超过 事实 有关 他们 认为 自己 一个 个人 工作中
+  同一 阶段 数字 数值 个月 美元 判决 实验室 研究所 研究院 大学`.split(/\s+/u));
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+function contextWords(text: string): Set<string> {
+  return new Set(Array.from(segmenter.segment(normalized(text)), s => s.segment)
+    .filter(word => /\p{Script=Han}{2}|[a-z]{4}/u.test(word) && !generic.has(word)));
+}
+function sharesContext(left: string, right: string): boolean {
+  const terms = contextWords(right);
+  return [...contextWords(left)].some(word => terms.has(word));
+}
+
+function equivalent(left: Signal, right: Signal): boolean {
+  if (left.key !== right.key || left.year && right.year && left.year !== right.year) return false;
+  return !/^(percent|count|years|months|days|times|items|documents|groups):/u.test(left.key) ||
+    sharesContext(left.context, right.context);
+}
+
+function phrasePattern(text: string): RegExp {
+  const body = normalized(text).split(/[-\s]+/u).map(escape).join('[-\\s]+');
+  return new RegExp(`(?<![a-z0-9])${body}(?![a-z0-9])`, 'u');
+}
+
+function quotePhrases(text: string): string[] {
+  return Array.from(typography(text).matchAll(/"([^"\n]{2,120})"|《([^》\n]{2,120})》|(?<![a-z])'([^'\n]{2,120})'(?![a-z])/giu),
+    m => (m[1] ?? m[2] ?? m[3]!).trim())
+    .filter(phrase => /[\p{L}\p{N}]/u.test(phrase) && !generic.has(normalized(phrase)));
+}
+
+function names(text: string): string[] {
+  const latin = [...typography(text).matchAll(/(?<![a-z0-9])(?:[A-Z][a-z]{2,}(?:[- ][A-Z][a-z]+)+|[A-Z][a-z]+[A-Z][A-Za-z]*|[A-Z]{3,}|[A-Z][a-z]{2,})(?![a-z0-9])/gu)].map(m => m[0]);
+  const institutions = [...typography(text).matchAll(/(?<![A-Za-z])(?:[A-Z](?:[A-Z]+|[a-z]{2,})[ ]?[\p{Script=Han}]{0,4}|[\p{Script=Han}]{2,5})(?:实验室|大学|研究所|研究院)/gu)].map(m => m[0]);
+  return [...new Set([...institutions, ...latin].filter(name => !generic.has(normalized(name))))];
+}
+
+function findPhrase(source: string, pattern: RegExp): { text: string; context: string } | null {
+  const match = pattern.exec(normalized(source));
+  if (!match) return null;
+  return { text: source.slice(match.index, match.index + match[0].length),
+    context: source.slice(Math.max(0, match.index - 45), match.index + match[0].length + 45) };
+}
+
+// An anchor establishes relevance for comparison, not what the passage proves.
+// Only a phrase from the draft can match. The proposed check narrows the draft
+// anchors and can distinguish a cited utterance from the surrounding event.
+export function verifyLedgerCandidates(articleQuote: string, claimText: string, candidateIds: readonly string[],
+  entries: readonly LedgerEntry[]): Array<{ ledgerId: string; anchor: string }> {
+  if (!articleQuote.trim() || !claimText.trim() || !candidateIds.length) return [];
+  const draftQuotes = quotePhrases(articleQuote);
+  const focus = normalized(claimText);
+  const relevantQuotes = draftQuotes.filter(quote => phrasePattern(quote).test(focus));
+  const exactWords = draftQuotes.length > 0 &&
+    /原话|引语|引文|缩写|释义|逐字|verbatim|abbreviation|exact (?:words|quote)/iu.test(claimText) &&
+    !/术语|命名|terminology/iu.test(claimText);
+  const draftNumbers = quantities(articleQuote);
+  const focusNumbers = quantities(claimText);
+  const relevantNumbers = focusNumbers.length ? draftNumbers.filter(signal => focusNumbers.some(other => other.key === signal.key)) : draftNumbers;
+  const relevantNames = names(articleQuote).filter(name => phrasePattern(name).test(focus));
+  const byId = new Map(entries.map(row => [row.ledgerId, row]));
+  const matches = [];
+  for (const ledgerId of new Set(candidateIds)) {
+    const row = byId.get(ledgerId);
+    if (!row) continue;
+    let anchor: string | undefined;
+    const sources = [row.claim_text, row.source_quote];
+    const phrases = relevantQuotes.length ? relevantQuotes : draftQuotes;
+    for (const phrase of phrases) {
+      const pattern = phrasePattern(phrase);
+      anchor = sources.map(source => findPhrase(source, pattern)?.text).find(Boolean);
+      if (anchor) break;
+    }
+    if (!anchor && !exactWords) {
+      for (const source of sources) {
+        anchor = quantities(source).find(other => relevantNumbers.some(signal => equivalent(signal, other)))?.text;
+        if (anchor) break;
+      }
+    }
+    if (!anchor && !exactWords) {
+      for (const name of relevantNames) {
+        const pattern = phrasePattern(name);
+        const draft = findPhrase(articleQuote, pattern)!;
+        const draftContext = draft.context.replace(new RegExp(pattern.source, 'giu'), '');
+        anchor = sources.map(source => findPhrase(source, pattern))
+          .find(hit => hit && sharesContext(draftContext, hit.context.replace(new RegExp(pattern.source, 'giu'), '')))?.text;
+        if (anchor) break;
+      }
+    }
+    if (anchor) matches.push({ ledgerId, anchor });
+  }
+  return matches;
+}

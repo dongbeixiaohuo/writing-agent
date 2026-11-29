@@ -25,6 +25,8 @@ export interface ToolExecutionContext {
   readonly abortSignal: AbortSignal;
   readonly expectedBodyVersionId: string | null;
   readonly permissionGrant: ToolPermissionGrant;
+  /** Set by the runtime for the fixed workflow's search batch only. */
+  readonly fixedFactSearch?: true;
 }
 
 export interface ToolDefinition<TArgs, TResult extends JsonValue> {

@@ -93,6 +93,9 @@ export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
 ): CheckpointCopy {
+  if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',
+    title: '稿件还有事实问题待处理', description: '查看这次核查指出的原句，你可以在主对话说明怎么修改。',
+    feedbackPlaceholder: '', primaryAction: '查看核查报告' };
   if (recovery.inputRequest?.kind === 'search_recovery') return { persona: 'fact-check', eyebrow: '搜索等待你的决定',
     title: recovery.inputRequest.searchRecovery?.kind === 'limit' ? '搜索已到本轮上限' : '搜索服务未取得结果',
     description: '这次没找到可用的来源。可以再搜一次，也可以先用手头的资料核对，拿不准的地方我会告诉你。', feedbackPlaceholder: '', primaryAction: '选择搜索处理方式' };
@@ -248,7 +251,7 @@ export function recoveryContinueAction(recovery: RecoverableRunSummary): Recover
 }
 
 export function composerRecoveryMode(runs: readonly RecoverableRunSummary[], sessionId: string): 'answer' | 'decision' | null {
-  const pending = runs.filter(run => run.sessionId === sessionId)
+  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED')
   if (pending.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED' || run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)) return 'answer'
   return pending.length > 0 ? 'decision' : null
 }

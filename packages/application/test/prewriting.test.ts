@@ -54,6 +54,17 @@ it('hands off the author’s title question, opening situation and ending withou
   };
   assert.ok(new Ajv().compile(READING_SELECTION_JSON_SCHEMA)(submitted));
   const selection = { direction, sources: [], authorWords: ['《下班不回微信，为什么最后难受的是员工？》', direction] };
+  const proposed = { ...submitted, readingRoute: { question: direction, moments: [
+    { sourceUrl: 'https://example.org', quote: '无法定位的引文', interest: '拟用的材料' },
+  ] } };
+  const bound = parsePrewriting(proposed, JSON.stringify(ledger), '选材完成。', true, selection);
+  const expectedOutline = [direction, '## 文章主线', narrativePlan.questionToAnswer, '## 开头', narrativePlan.openingSituation,
+    ...narrativePlan.analysisSections.flatMap(s => [`## ${s.heading}`, s.readerGain]), '## 结尾', narrativePlan.ending.focus].join('\n\n');
+  assert.deepEqual(bound.readingRoute?.moments, []);
+  assert.equal(prewritingContent(bound, '选材完成。'), expectedOutline);
+  const withSource = parsePrewriting(proposed, JSON.stringify(ledger), '', true,
+    { ...selection, sources: [{ url: 'https://example.org', text: '这里有无法定位的引文这几个字' }] });
+  assert.equal(prewritingContent(withSource, ''), expectedOutline + '\n\n## 选用的原文片段\n\n> 无法定位的引文\n\n拟用的材料');
   const project = (value: unknown, authorWords = selection.authorWords) =>
     draftWritingPlan(parsePrewriting(value, JSON.stringify(ledger), '选材完成。', true, { ...selection, authorWords }));
   const narrativeOf = (handoff: ReturnType<typeof project>) => 'narrativePlan' in handoff ? handoff.narrativePlan : undefined;

@@ -13,6 +13,7 @@ import { pendingReviewCheckpoint } from './review-checkpoint.js';
 import { createConversationIntent, pendingCheckpoint } from './conversation-intent.js';
 import { authorContext } from './agent-context.js';
 import { bodyArticleBaseline, stageArtifact } from './workflow-tools.js';
+import { createSavedOutlineReader } from './prewriting.js';
 import { createReaderTextTasks } from './reader-simulation.js';
 import { SCOPED_IDEATION_GUIDANCE } from './conversation-ideation.js';
 
@@ -26,6 +27,7 @@ function value<T>(result: MutationResult<T>): T {
 }
 
 export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string) {
+  const readOutline = createSavedOutlineReader(storage, projectId);
   const runs = new Map(storage.listRuns(projectId, sessionId).map(run => [run.id, run.sessionId]));
   const pendingQuestions = new Map<string, string[]>();
   return storage.listEvents(projectId).flatMap(event => {
@@ -52,7 +54,7 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
     // Preserve previous plans/review alternatives without replaying private model transcripts.
     if (envelope?.toolName === 'submit_writing_stage' && ['outline', 'review_editor', 'review_publish', 'review_reader'].includes(envelope.result?.stage ?? '')) {
       const version = storage.getArtifactVersion(envelope.result?.artifactVersionId ?? '');
-      if (version) return [{ sequence: event.projectSeq, role: 'assistant', content: version.content }];
+      if (version) return [{ sequence: event.projectSeq, role: 'assistant', content: readOutline(version) ?? version.content }];
     }
     return [];
   });
@@ -375,7 +377,7 @@ export function startAuthorConversation(options: {
       currentQuestion: '是否认可刚保存的当前阶段成果并继续？当前回复针对下面这个新成果；之前已经执行的修改不是本轮新要求。',
       currentCheckpoint: checkpoint,
       savedResult: pendingReview?.artifact?.content ?? (checkpoint.stage === 'outline'
-        ? stageArtifact(storage, project.id, checkpoint.runId, 'outline')?.content : body?.content) ?? null,
+        ? createSavedOutlineReader(storage, project.id)(stageArtifact(storage, project.id, checkpoint.runId, 'outline')) : body?.content) ?? null,
       // Completed revisions were missing from the old public history. Replaying
       // old objections without the replacement made a new approval look like
       // the author was repeating a still-unhandled request.

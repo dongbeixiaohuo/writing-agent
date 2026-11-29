@@ -188,6 +188,14 @@ export const FactClaimSchema = z.object({
   checkReason: FactCheckReasonSchema.optional(),
   verificationMethod: FactVerificationMethodSchema.optional(),
   verificationRecordIds: z.array(z.string().trim().min(1)).max(12).optional(),
+  ledgerComparison: z.object({
+    verificationMethod: z.literal('material_comparison'), evidenceIds: z.array(NonEmptyIdSchema),
+    status: FactClaimStatusSchema, summary: NonEmptyIdSchema, uncoveredPoint: NonEmptyIdSchema.optional(),
+  }).optional(),
+  externalGap: z.object({
+    articleQuote: NonEmptyIdSchema, point: NonEmptyIdSchema, status: FactClaimStatusSchema,
+    summary: NonEmptyIdSchema, verificationRecordIds: z.array(NonEmptyIdSchema),
+  }).optional(),
 });
 export const FactCheckCoverageSchema = z.object({
   body: z.literal(true),
@@ -324,11 +332,13 @@ export const CreateFactCheckSnapshotCommandSchema = MutationEnvelopeSchema.exten
   bodyVersionId: NonEmptyIdSchema,
   titleVersionId: NonEmptyIdSchema,
   evidenceVersionId: NonEmptyIdSchema,
+  submissionKey: ContentHashSchema.optional(),
 });
 
 export const EvaluateFactCheckSnapshotCommandSchema = MutationEnvelopeSchema.extend({
   snapshotId: NonEmptyIdSchema,
   payload: FactCheckClaimsPayloadSchema,
+  submissionKey: ContentHashSchema.optional(),
 });
 
 export const RollbackArtifactVersionCommandSchema = MutationEnvelopeSchema.extend({
@@ -978,7 +988,7 @@ export function finalLockedTitle(content: string): string | null {
   return null;
 }
 
-function lockedDistributionCopy(content: string): string | null {
+export function lockedDistributionCopy(content: string): string | null {
   if (
     !["平台分发文案", "分发文案选择", "最终分发文案"].some((label) =>
       content.includes(label),

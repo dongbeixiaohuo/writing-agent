@@ -1509,7 +1509,7 @@ describe("WritingApplicationService draft closure", () => {
       });
       assert.equal(result.ok, true, JSON.stringify(result));
       assert.equal(result.modelRequestCount, 30, 'includes three reader requests and program-owned completion');
-      assert.equal(result.toolCallCount, 29);
+      assert.equal(result.toolCallCount, 30, 'includes the local fact judgment receipt before submission');
       assert.equal(
         storage.listArtifactVersions("project-1", "review", `review_publish:${result.runId}`).length,
         1,
@@ -1673,7 +1673,7 @@ describe("WritingApplicationService draft closure", () => {
       assert.equal(result.validationKind, "mock_verified");
       assert.equal(result.publicationReady, true);
       assert.equal(result.modelRequestCount, 27, 'three parallel readers share the parent budget and completion is local');
-      assert.equal(result.toolCallCount, 26);
+      assert.equal(result.toolCallCount, 27, 'includes the local fact judgment receipt before submission');
       assert.notEqual(result.artifactVersionId, null);
       assert.equal(provider.requests.length, 27);
       assert.equal(
@@ -1750,7 +1750,8 @@ describe("WritingApplicationService draft closure", () => {
           "assess_writing_readiness",
           "language_review",
           "assess_writing_readiness",
-        "prepare_fact_check",
+          "prepare_fact_check",
+          "record_fact_judgment",
           "submit_fact_check",
         ],
       );

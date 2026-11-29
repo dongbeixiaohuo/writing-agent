@@ -1,0 +1,466 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
+import { contentHash } from '../../writing-core/src/index.js';
+import { searchOriginals } from '../src/fact-evidence-windows.js';
+import type { FactPreparation } from '../src/fact-context.js';
+import { validateFixedFactSubmission } from '../src/fixed-fact-check.js';
+import { WritingApplicationService } from '../src/index.js';
+import { copyFactReplay, replayJudgment } from './helpers/fixed-fact-replay.js';
+
+const replayOptions = { skip: !existsSync('.tmp/rc122-probe/ws.sqlite3') && 'Local RC122 replay database is unavailable' };
+const scenarios = {
+  C001: 'Mata Avianca March 1 2023 Schwartz ChatGPT six fabricated cases filed',
+  C005: 'Mata Avianca Castel June 22 2023 $5000 sanctions notify judges',
+  C006: 'Mata Avianca Castel "doubled down" and did not begin to dribble out the truth until May 25',
+  C008: 'Mata Avianca Schwartz testified "F.3d" "federal district, third department"',
+  C012: 'Microsoft LinkedIn 2024 Work Trend Index 75% six months doubled',
+  C013: 'Microsoft LinkedIn 2024 Work Trend Index more than 50% AI users lazy replaceable',
+  C014: 'Microsoft 2024 Work Trend Index 78% bring own AI tools 79% business leaders competitive',
+  C015: 'MIT Media Lab 54 participants ChatGPT search engine brain-only study groups',
+  C016: 'MIT Media Lab ChatGPT 54 participants cognitive debt',
+};
+const dateQuery = 'Mata v. Avianca LoDuca filed Affirmation in Opposition March 1 2023';
+const dateGap = 'Mata v. Avianca 的反对驳回动议文件是否于 2023 年 3 月 1 日提交？';
+const dateQuote = '3月1日提交法庭的文件';
+const groupGap = 'MIT 媒体实验室实验的参与者如何分组？';
+const groupQuote = '一组用ChatGPT，一组不用';
+const marchFirst = /\bMar(?:ch)?\.?\s+0?1\b|3\s*月\s*1\s*日/i;
+const dateEvidence = /On March 1(?:, 2023)?,?\s+(?:Mr\.\s+)?LoDuca filed an?\s+[“"]?Affirmation in Opposition/i;
+const groupEvidence = /(?:three groups|groups:)[^\n.]{0,100}LLM[^\n.]{0,45}Search Engine[^\n.]{0,45}Brain-only|second group used the search engine[^\n]{0,230}third had no digital assistance/is;
+const judgeQuote = /(?:Castel wrote.{0,42}|individual Respondents\s+)“?doubled down and did not begin to dribble out the truth until May 25/is;
+const reporterQuote = /Schwartz testified.{0,160}F\.3d.{0,45}federal district, third department/is;
+type HistoricalId = keyof typeof scenarios;
+type Replay = ReturnType<typeof copyFactReplay>;
+type LedgerRow = { evidence_id: string; claim_text: string; source_quote: string; use_boundary: string; source_url: string };
+type Ledger = { claims: LedgerRow[] };
+type Evidence = Partial<LedgerRow> & {
+  id: string;
+  claimId?: string;
+  ledgerId?: string;
+  sourceCallId?: string;
+  sourceRunId?: string;
+  resultNumber?: number;
+  start?: number;
+  text?: string;
+  url?: string;
+};
+type Group = {
+  claimId: string;
+  articleQuote: string;
+  claimText: string;
+  route: 'ledger' | 'external' | 'gap';
+  evidence: Evidence[];
+};
+type ModelInput = { factPhase: 'extract' | 'verify'; body?: string; claims?: Group[]; evidenceVersionId: string };
+type TestVerdict = ReturnType<typeof replayJudgment> & { uncoveredPoint?: string; gapQuote?: string; supplementQuery?: string };
+
+function sourcePreparation(replay: Replay) {
+  const event = replay.storage.listRunEvents(replay.sourceRunId).find(e =>
+    e.type === 'tool.completed' && (e.payload.result as { toolName?: string })?.toolName === 'prepare_fact_check');
+  assert.ok(event, 'The old run must contain its saved extraction');
+  const prepared = (event.payload.result as { result: FactPreparation }).result;
+  assert.equal(prepared.claims.length, 19);
+  return prepared;
+}
+
+function fixtureClaims(replay: Replay, historical: FactPreparation, ids: HistoricalId[]) {
+  const body = replay.storage.getArtifactVersion(historical.bodyVersionId)!.content;
+  const mitParagraph = body.split('\n\n').find(paragraph => paragraph.includes('研究者管这叫“潜在认知成本”。'))!;
+  return ids.map(id => {
+    const { articleQuote, claimText, matchedEvidenceIds } = historical.claims.find(claim => claim.claimId === id)!;
+    assert.ok(body.includes(articleQuote));
+    if (id === 'C006') assert.deepEqual(matchedEvidenceIds, ['E011']);
+    return { articleQuote: id === 'C016' ? mitParagraph : articleQuote, claimText, matchedEvidenceIds: id === 'C008' ? ['E011'] : matchedEvidenceIds,
+      location: 'body', suggestedQuery: scenarios[id] };
+  });
+}
+
+function verdict(group: Group, status: string, summary: string, action: string, used?: Evidence): TestVerdict {
+  return { claimId: group.claimId, status, summary, action, important: true, partial: false, evidenceIds: used ? [used.id] : [] };
+}
+
+function readGroup(group: Group): TestVerdict {
+  const { articleQuote, evidence } = group;
+  const findText = (pattern: RegExp) => evidence.find(row => pattern.test(row.text ?? ''));
+  const findLedger = (pattern: RegExp) => evidence.find(row => pattern.test([row.claim_text, row.source_quote, row.use_boundary].join('\n')));
+  const unsupported = (summary: string) => verdict(group, 'UNSUPPORTED', summary, '补充依据。');
+  if (articleQuote === dateQuote) {
+    const row = findText(dateEvidence);
+    return row ? verdict(group, 'SUPPORTED', '裁定记录 LoDuca 于 3 月 1 日提交反对驳回动议的文件。', '无需修改。', row)
+      : unsupported('未查到文件提交日期。');
+  }
+  if (articleQuote === groupQuote) {
+    const row = findText(groupEvidence);
+    return row ? verdict(group, 'CONTRADICTED', '旧搜索原文确认有 LLM、搜索引擎和不用工具三组。', '补写搜索引擎组。', row)
+      : unsupported('未取得研究分组原文。');
+  }
+  if (articleQuote.includes('AI给了他六个判例')) {
+    const row = findLedger(/六个不存在的判例/);
+    if (!row) return unsupported('六个不存在的判例及提交日期未核实。');
+    return { ...verdict(group, 'UNSUPPORTED', '台账确认文书引用了 AI 编造的六个不存在的判例。', '核对 3 月 1 日提交日期。', row),
+      partial: true, uncoveredPoint: dateGap, gapQuote: dateQuote, supplementQuery: dateQuery };
+  }
+  if (articleQuote.includes('6月22日')) {
+    const row = findLedger(/6月22日[^。]*两名律师及其律所罚款5000美元[^。]*每位被冒名的法官致函/);
+    return row ? verdict(group, 'SUPPORTED', '台账确认 6 月 22 日、律师与律所合计罚款 5000 美元和向被冒名法官致函。', '无需修改。', row)
+      : unsupported('需核对裁定日期、罚款和致函范围。');
+  }
+  if (articleQuote.includes('“double down”')) {
+    const row = findText(judgeQuote);
+    return row ? verdict(group, 'CONTRADICTED', '引语原文为 doubled down，开始交代实情是在法院发出说明理由令后。', '改用裁定的原话和时间线。', row)
+      : unsupported('未取得法官关于 double down 的可引原话。');
+  }
+  if (articleQuote.includes('“F.3d”')) {
+    const row = findText(reporterQuote);
+    return row ? verdict(group, 'SUPPORTED', '裁定引述 Schwartz 把 F.3d 理解为 federal district, third department。', '无需修改。', row)
+      : unsupported('未取得 Schwartz 对 F.3d 的作证原话。');
+  }
+  if (articleQuote.includes('75%的受访员工')) {
+    const row = findLedger(/75%的知识工作者[^。]*六个月翻倍/);
+    return row ? verdict(group, 'CONTRADICTED', '台账支持六个月翻倍，75% 的分母是受访知识工作者。', '明确分母为知识工作者。', row)
+      : unsupported('需核对 75% 的分母和翻倍时间。');
+  }
+  if (articleQuote.includes('超过一半的AI使用者')) {
+    const row = findLedger(/more than 50% of AI users[^.]*at work[^.]*lazy[^.]*replaceable/i);
+    return row ? verdict(group, 'SUPPORTED', '官方引文指超过一半的 AI 使用者，承认使用的场合为工作中。', '无需修改。', row)
+      : unsupported('需核对是否为逾半数 AI 使用者以及工作场合。');
+  }
+  if (articleQuote.includes('研究者管这叫“潜在认知成本”')) {
+    const row = findLedger(/认知债务[^\n]*cognitive debt/i);
+    return row ? verdict(group, 'CONTRADICTED', '台账记载研究使用“认知债务（cognitive debt）”。', '将引语改为研究术语。', row)
+      : unsupported('未取得研究使用的原术语。');
+  }
+  if (articleQuote.includes(groupQuote)) {
+    const row = findLedger(/54人/);
+    if (!row) return unsupported('未取得研究人数及分组依据。');
+    if (findLedger(/三组[^\n]*搜索引擎组[^\n]*纯脑组/)) {
+      return verdict(group, 'CONTRADICTED', '台账写明 54 人分成三组，成稿遗漏搜索引擎组。', '补写搜索引擎组。', row);
+    }
+    return { ...verdict(group, 'UNSUPPORTED', '台账确认研究有 54 名参与者，缺少研究分组原文。', '核对实际分组。', row),
+      partial: true, uncoveredPoint: groupGap, gapQuote: groupQuote,
+      supplementQuery: scenarios.C015 };
+  }
+  assert.ok(articleQuote.includes('78%的员工'), `Unexpected replay claim: ${articleQuote}`);
+  return replayJudgment({ ...group, evidence: evidence.flatMap(row => row.text ? [{ ...row, text: row.text }] : []) });
+}
+
+class LedgerReplayProvider extends ModelProviderBase {
+  readonly inputs: ModelInput[] = [];
+  constructor(readonly claims: ReturnType<typeof fixtureClaims>, readonly tamper = false) {
+    super('fixed-fact-ledger-replay', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' });
+  }
+
+  protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+    const input = JSON.parse(request.messages[1]!.content) as ModelInput;
+    this.inputs.push(input);
+    if (input.factPhase === 'extract') {
+      assert.ok(this.claims.every(claim => input.body?.includes(claim.articleQuote)));
+    }
+    const output = input.factPhase === 'extract' ? { claims: this.claims, noFactualClaimsReason: '' } : {
+      judgments: input.claims!.map((group, index, groups) => {
+        const judgment = readGroup(group);
+        return this.tamper && index === 0 ? { ...judgment, evidenceIds: [groups[1]?.evidence[0]?.id ?? 'E012'] } : judgment;
+      })
+    };
+    yield { type: 'text_delta', delta: JSON.stringify(output) };
+    yield { type: 'completed', finishReason: 'stop' };
+  }
+}
+
+function editCopy(replay: Replay, edit: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(replay.storage.databasePath);
+  try { edit(db); } finally { db.close(); }
+}
+
+function removeSearchReceipts(replay: Replay, pattern?: RegExp) {
+  const calls = new Set(searchOriginals(replay.storage, replay.sourceRunId).filter(row => !pattern || pattern.test(row.text)).map(row => row.sourceCallId));
+  assert.ok(calls.size > 0);
+  editCopy(replay, db => {
+    const remove = db.prepare("DELETE FROM events WHERE run_id=? AND type='tool.completed' AND json_extract(payload_json,'$.result.callId')=?");
+    for (const call of calls) assert.equal(remove.run(replay.sourceRunId, call).changes, 1);
+  });
+  const remaining = searchOriginals(replay.storage, replay.sourceRunId);
+  if (pattern) assert.ok(remaining.length > 0 && !remaining.some(row => pattern.test(row.text)));
+  else assert.deepEqual(remaining, []);
+}
+
+type Setup = {
+  ids: HistoricalId[];
+  enabled?: boolean;
+  allowance?: { maxModelRequests: number; maxToolCalls: number };
+  tamper?: boolean;
+  edit?: (replay: Replay, historical: FactPreparation) => void;
+  search?: (query: string, replay: Replay) => { title: string; url: string; content: string }[];
+};
+
+async function run(t: TestContext, setup: Setup) {
+  const replay = copyFactReplay();
+  t.after(() => replay.cleanup());
+  const { storage, projectId, sessionId } = replay;
+  const historical = sourcePreparation(replay);
+  setup.edit?.(replay, historical);
+  const ledgerContent = storage.getArtifactVersion(historical.evidenceVersionId)!.content;
+  const ledger = JSON.parse(ledgerContent) as Ledger;
+  const queries: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const { query } = JSON.parse(String(init?.body)) as { query: string };
+    queries.push(query);
+    assert.ok(setup.search, `Unexpected search request: ${query}`);
+    return Response.json({ results: setup.search(query, replay) });
+  });
+  const provider = new LedgerReplayProvider(fixtureClaims(replay, historical, setup.ids), setup.tamper);
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: () => ({
+    parallelEnabled: false, tavilyEnabled: setup.enabled ?? true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'offline-fixture'
+  }) });
+  const entry = app.enterFactCheck({ mode: 'recheck', projectId, sessionId, model: 'offline', parameters: {},
+    ...(setup.allowance && { budget: { ...setup.allowance, maxRetriesPerRequest: 0, maxMajorRevisions: 0 } }),
+    operationId: 'ledger-replay-recheck', expectedProjectRevision: storage.inspectProject(projectId)!.revision });
+  assert.ok(entry?.handle);
+  const result = await entry.handle.result;
+  const events = storage.listRunEvents(entry.run.id);
+  const completed = (name: string) => events.flatMap(event => {
+    const receipt = event.payload.result as { toolName?: string; ok?: boolean; result: unknown } | undefined;
+    return event.type === 'tool.completed' && receipt?.toolName === name && receipt?.ok ? [receipt.result] : [];
+  });
+  const submissions = completed('submit_fact_check') as { snapshotId: string }[];
+  const search = events.filter(event => event.type === 'tool.requested' && event.payload.toolName === 'search_fact_sources');
+  const snapshots = events.filter(e => e.type === 'request.dispatch_attempted').map(e => {
+    assert.equal(typeof e.payload.snapshotId, 'string');
+    const snapshot = storage.getRequestSnapshot(e.payload.snapshotId as string)!;
+    assert.equal(snapshot.runId, entry.run.id);
+    return snapshot.request;
+  });
+  const inputs = snapshots.map(request => JSON.parse(request.messages[1]!.content) as ModelInput);
+  assert.deepEqual(inputs, provider.inputs);
+  const unusedLedgerQuote = JSON.stringify(ledger.claims.find(row => row.evidence_id === 'E002')!.source_quote).slice(1, -1);
+  for (const request of snapshots) {
+    assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+    assert.equal(request.tools?.length ?? 0, 0);
+    assert.ok(request.messages.reduce((length, message) => length + message.content.length, 0) <= 20_000);
+    assert.ok(request.messages.every(message => !message.content.includes(ledgerContent) && !message.content.includes(unusedLedgerQuote)));
+  }
+  assert.ok(inputs.every(input => input.evidenceVersionId === historical.evidenceVersionId));
+  const snapshotId = submissions[0]?.snapshotId;
+  const assessment = snapshotId ? storage.getFactCheckAssessment(snapshotId) : null;
+  const imported = completed('import_fact_source_rows') as { cacheHit: boolean; quotaCharged: boolean; rows: Evidence[] }[];
+  assert.ok(imported.every(receipt => receipt.cacheHit && !receipt.quotaCharged && receipt.rows.every(row => row.sourceRunId === replay.sourceRunId)));
+  const charged = events.filter(event => event.type === 'search.attempt_started').length;
+  t.diagnostic(JSON.stringify({ modelRequests: snapshots.length, modelInputCharacters: snapshots.map(r => r.messages.reduce((n, m) => n + m.content.length, 0)),
+    searchToolCalls: search.length, searched: queries, charged, reports: submissions.length }));
+  if (!setup.tamper) {
+    assert.equal(result.ok, true, JSON.stringify(events.slice(-5).map(event => [event.type, event.payload.error ?? event.payload.stopReason])));
+    assert.equal(submissions.length, 1);
+    assert.ok(assessment);
+    assert.equal(assessment.payload.claims.length, setup.ids.length);
+  }
+  return { replay, runId: entry.run.id, queries, events, search, charged, inputs, ledger, assessment, submissions, imported,
+    prepared: completed('prepare_fact_check')[0] as FactPreparation };
+}
+
+function assertLedgerGroup(group: Group, ledger: Ledger, id: string) {
+  assert.equal(group.route, 'ledger', group.articleQuote);
+  assert.deepEqual(group.evidence.map(row => [row.id, row.ledgerId]), [[id, id]]);
+  const expected = ledger.claims.find(row => row.evidence_id === id)!;
+  const [actual] = group.evidence;
+  for (const key of ['claim_text', 'source_quote', 'use_boundary'] as const) assert.equal(actual?.[key], expected[key]);
+  assert.ok(!actual?.sourceCallId && !actual?.sourceRunId);
+}
+
+function assertImportedWindows(replay: Replay, group: Group) {
+  const originals = searchOriginals(replay.storage, replay.sourceRunId);
+  assert.ok(group.evidence.length > 0 && group.evidence.length <= 4);
+  for (const evidence of group.evidence) {
+    assert.equal(evidence.ledgerId, undefined);
+    assert.equal(evidence.sourceRunId, replay.sourceRunId);
+    const original = originals.find(row => row.sourceCallId === evidence.sourceCallId && row.resultNumber === evidence.resultNumber);
+    assert.ok(original && evidence.text && original.url === evidence.url && typeof evidence.start === 'number');
+    assert.equal(original.text.slice(evidence.start, evidence.start + evidence.text.length), evidence.text);
+  }
+}
+
+test('real replay mixes five ledger comparisons and three external claims in one judgment', replayOptions, async t => {
+  const ids = ['C005', 'C012', 'C013', 'C015', 'C016', 'C008', 'C006', 'C014'] as const;
+  const { replay, inputs, ledger, assessment, queries, search, charged, prepared, imported } = await run(t, { ids: [...ids] });
+  assert.deepEqual(inputs.map(input => input.factPhase), ['extract', 'verify']);
+  const groups = inputs[1]!.claims!;
+  assert.equal(groups.length, ids.length);
+  const saved = assessment!.payload.claims;
+  const ledgerIds = ['E011', 'E012', 'E013', 'E003', 'E003'];
+  for (const [index, ledgerId] of ledgerIds.entries()) {
+    assertLedgerGroup(groups[index]!, ledger, ledgerId);
+    assert.deepEqual(prepared.claims[index]?.matchedEvidenceIds, [ledgerId]);
+    assert.equal(saved[index]?.matchedEvidenceId, ledgerId);
+    assert.equal(saved[index]?.verificationMethod, 'material_comparison');
+    assert.deepEqual(saved[index]?.verificationRecordIds, []);
+  }
+  for (const [index, group] of groups.slice(5).entries()) {
+    assert.equal(group.route, 'external');
+    assert.deepEqual(prepared.claims[index + 5]?.matchedEvidenceIds, []);
+    assertImportedWindows(replay, group);
+    assert.equal(saved[index + 5]?.matchedEvidenceId, null);
+    assert.equal(saved[index + 5]?.verificationMethod, 'external_source');
+    assert.ok(saved[index + 5]?.verificationRecordIds?.length);
+  }
+  assert.ok(imported.length > 0);
+  assert.ok(imported.every(receipt => receipt.rows.every(row => groups.slice(5).some(group => group.claimId === row.claimId))));
+  assert.deepEqual(saved.map(claim => claim.status), ['SUPPORTED', 'CONTRADICTED', 'SUPPORTED', 'CONTRADICTED', 'CONTRADICTED',
+    'SUPPORTED', 'CONTRADICTED', 'CONTRADICTED'], JSON.stringify(groups.slice(5).map(group => [group.articleQuote, group.evidence.map(row => row.sourceCallId)])));
+  assert.match(saved[1]!.evidenceSummary, /知识工作者/);
+  assert.match(saved[3]!.evidenceSummary, /遗漏搜索引擎组/);
+  assert.match(saved[4]!.evidenceSummary, /认知债务/);
+  assert.deepEqual(search, []);
+  assert.deepEqual(queries, []);
+  assert.equal(charged, 0);
+});
+
+test('withdrawing search receipts leaves both incorrectly suggested E011 claims unsupported', replayOptions, async t => {
+  const { inputs, prepared, assessment, queries, search } = await run(t, {
+    ids: ['C008', 'C006'], enabled: false, edit: replay => removeSearchReceipts(replay)
+  });
+  assert.deepEqual(inputs.map(input => input.factPhase), ['extract', 'verify']);
+  assert.deepEqual(inputs[1]!.claims!.map(group => [group.route, group.evidence]), [['external', []], ['external', []]]);
+  assert.deepEqual(prepared.claims.map(claim => claim.matchedEvidenceIds), [[], []]);
+  assert.deepEqual(assessment!.payload.claims.map(claim => [claim.status, claim.matchedEvidenceId, claim.verificationRecordIds]),
+    [['UNSUPPORTED', null, []], ['UNSUPPORTED', null, []]]);
+  assert.deepEqual(search, []);
+  assert.deepEqual(queries, []);
+});
+
+for (const useCache of [false, true]) test(`removing MIT grouping language leaves a partial ledger finding (${useCache ? 'old grouping excerpt available' : 'old grouping excerpts withdrawn'})`, replayOptions, async t => {
+  const { replay, inputs, ledger, assessment, queries, search } = await run(t, { ids: ['C015'], enabled: false, edit(replay, historical) {
+    const content = replay.storage.getArtifactVersion(historical.evidenceVersionId)!.content;
+    const changed = JSON.parse(content) as Ledger;
+    const row = changed.claims.find(item => item.evidence_id === 'E003')!;
+    assert.match(row.claim_text, /54人分三组写作（LLM组、搜索引擎组、纯脑组）/);
+    assert.match(row.source_quote, /Brain-only participants[^.]+Search Engine users[^.]+LLM users/i);
+    row.claim_text = row.claim_text.replace(/54人分三组写作（LLM组、搜索引擎组、纯脑组）/u, '54人参与写作')
+      .replace(/，第四阶段仅18人；EEG显示[^；]+；[^；]+；[^。]+。/u, '，第四阶段仅18人。');
+    row.source_quote = row.source_quote.replace(/: Brain-only participants[^.]+\./i, '.').replace(/ In session 4,[\s\S]+$/u, '');
+    assert.match(row.claim_text, /MIT媒体实验室.*54人.*认知债务/u);
+    assert.doesNotMatch([row.claim_text, row.source_quote, row.use_boundary].join('\n'), /三组|搜索引擎组|纯脑组|LLM组|brain-only|search engine users|LLM users/i);
+    const updated = JSON.stringify(changed);
+    editCopy(replay, db => assert.equal(db.prepare('UPDATE artifact_versions SET content=?, content_hash=? WHERE id=?')
+      .run(updated, contentHash(updated), historical.evidenceVersionId).changes, 1));
+    if (!useCache) removeSearchReceipts(replay, /(?:brain[- ]only|cognitive debt|MIT Media Lab|Your Brain on ChatGPT|three groups)/i);
+  } });
+  assert.deepEqual(inputs.map(input => input.factPhase), useCache ? ['extract', 'verify', 'verify'] : ['extract', 'verify'],
+    JSON.stringify(inputs[2]?.claims?.map(group => group.evidence.map(row => [row.sourceCallId, row.resultNumber, row.text?.slice(0, 140)]))));
+  assertLedgerGroup(inputs[1]!.claims![0]!, ledger, 'E003');
+  const saved = assessment!.payload.claims[0]!;
+  assert.equal(saved.supportScope, 'partial');
+  assert.equal(saved.matchedEvidenceId, 'E003');
+  assert.deepEqual(saved.ledgerComparison, { verificationMethod: 'material_comparison', evidenceIds: ['E003'], status: 'UNSUPPORTED',
+    summary: '台账确认研究有 54 名参与者，缺少研究分组原文。', uncoveredPoint: groupGap });
+  assert.match(saved.evidenceSummary, /54 名参与者.*缺少研究分组/);
+  if (useCache) {
+    const [gap] = inputs[2]!.claims!;
+    assert.ok(gap);
+    assert.deepEqual([gap.route, gap.articleQuote, gap.claimText], ['gap', groupQuote, groupGap]);
+    assert.ok(gap.evidence.some(row => groupEvidence.test(row.text ?? '')));
+    assertImportedWindows(replay, gap);
+    assert.equal(saved.status, 'CONTRADICTED');
+    assert.equal(saved.verificationMethod, 'external_source');
+    assert.equal(saved.externalGap?.status, 'CONTRADICTED');
+    assert.deepEqual(saved.externalGap?.verificationRecordIds, saved.verificationRecordIds);
+  } else {
+    assert.equal(saved.status, 'UNSUPPORTED');
+    assert.equal(saved.verificationMethod, 'material_comparison');
+    assert.deepEqual(saved.verificationRecordIds, []);
+  }
+  assert.deepEqual(search, []);
+  assert.deepEqual(queries, []);
+});
+
+for (const mode of ['cache', 'live', 'no-results'] as const) test(`only the missing March 1 filing date is supplemented (${mode})`, replayOptions, async t => {
+  let original: ReturnType<typeof searchOriginals>[number] | undefined;
+  const state = await run(t, {
+    ids: ['C001'],
+    edit(replay) {
+      const rows = searchOriginals(replay.storage, replay.sourceRunId);
+      original = rows.find(row => dateEvidence.test(row.text));
+      assert.ok(original, 'The fixture must include an actual March 1 filing excerpt');
+      if (mode !== 'cache') removeSearchReceipts(replay, marchFirst);
+    },
+    ...(mode === 'cache' ? {} : { search(query: string) {
+      assert.equal(query, dateQuery);
+      if (mode === 'no-results') return [];
+      return [{ title: 'Mata v. Avianca, Inc.', url: original!.url, content: original!.text }];
+    } })
+  });
+  const { replay, inputs, ledger, assessment, queries, search, charged, events } = state;
+  assert.deepEqual(inputs.map(input => input.factPhase), mode === 'no-results' ? ['extract', 'verify'] : ['extract', 'verify', 'verify']);
+  const first = inputs[1]!.claims![0]!;
+  assertLedgerGroup(first, ledger, 'E011');
+  const firstJudgment = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'record_fact_judgment');
+  const firstVerdict = (firstJudgment?.payload.arguments as { judgments: TestVerdict[] }).judgments[0]!;
+  assert.deepEqual([firstVerdict.status, firstVerdict.partial, firstVerdict.evidenceIds, firstVerdict.gapQuote, firstVerdict.uncoveredPoint, firstVerdict.supplementQuery],
+    ['UNSUPPORTED', true, ['E011'], dateQuote, dateGap, dateQuery]);
+  assert.match(firstVerdict.summary, /六个不存在的判例/);
+  const expectedQueries = mode === 'cache' ? [] : [dateQuery];
+  assert.deepEqual(queries, expectedQueries);
+  assert.deepEqual(search.map(event => event.payload.arguments), expectedQueries.map(query => ({ query, claimIds: [first.claimId] })));
+  assert.equal(charged, expectedQueries.length);
+  const saved = assessment!.payload.claims[0]!;
+  assert.equal(saved.claimId, first.claimId);
+  assert.equal(saved.matchedEvidenceId, 'E011');
+  assert.deepEqual(saved.ledgerComparison, { verificationMethod: 'material_comparison', evidenceIds: ['E011'], status: 'UNSUPPORTED',
+    summary: firstVerdict.summary, uncoveredPoint: dateGap });
+  assert.deepEqual([saved.externalGap?.point, saved.externalGap?.articleQuote, saved.externalGap?.status, saved.externalGap?.verificationRecordIds],
+    [dateGap, dateQuote, mode === 'no-results' ? 'UNSUPPORTED' : 'SUPPORTED', saved.verificationRecordIds]);
+  assert.match(saved.evidenceSummary, /六个不存在的判例/);
+  if (mode === 'no-results') {
+    assert.equal(saved.status, 'UNSUPPORTED');
+    assert.equal(saved.supportScope, 'partial');
+    assert.equal(saved.verificationMethod, 'material_comparison');
+    assert.match(saved.evidenceSummary, /(?:未|没有|查不到|无法).{0,24}(?:来源|日期|3 月 1 日)|(?:日期|3 月 1 日).{0,24}(?:未|没有|查不到|无法)/);
+    assert.deepEqual(saved.verificationRecordIds, []);
+  } else {
+    const [gap] = inputs[2]!.claims!;
+    assert.equal(inputs[2]!.claims!.length, 1);
+    assert.ok(gap);
+    assert.deepEqual([gap.claimId, gap.articleQuote, gap.claimText, gap.route], [first.claimId, dateQuote, dateGap, 'gap']);
+    assert.ok(gap.evidence.every(row => !row.ledgerId));
+    const used = gap.evidence.find(row => dateEvidence.test(row.text ?? ''));
+    assert.ok(used?.url);
+    if (mode === 'cache') assertImportedWindows(replay, gap);
+    else assert.equal(used.sourceRunId, state.runId);
+    assert.equal(saved.status, 'SUPPORTED');
+    assert.equal(saved.supportScope, 'full');
+    assert.equal(saved.verificationMethod, 'external_source');
+    assert.match(saved.evidenceSummary, /3 月 1 日提交/);
+    assert.ok(saved.sourceReference?.includes(ledger.claims.find(row => row.evidence_id === 'E011')!.source_url));
+    assert.ok(saved.sourceReference?.includes(used.url));
+    assert.ok(saved.verificationRecordIds?.length);
+    assert.ok(saved.verificationRecordIds.every(callId => events.some(event => event.type === 'tool.completed' && event.payload.callId === callId)));
+    // An existing call ID from the same run still cannot be substituted for the delivered date window.
+    assert.throws(() => validateFixedFactSubmission(replay.storage, replay.projectId, state.runId, state.prepared,
+      [{ ...saved, verificationRecordIds: [String(firstJudgment?.payload.callId)] }]), /来源|判断/);
+  }
+});
+
+for (const allowance of [{ maxModelRequests: 2, maxToolCalls: 20 }, { maxModelRequests: 4, maxToolCalls: 3 }]) {
+  test(`the filing-date cache cannot spend the last submission allowance (${JSON.stringify(allowance)})`, replayOptions, async t => {
+    const state = await run(t, { ids: ['C001'], allowance });
+    assert.equal(state.inputs.length, 2);
+    assert.equal(state.imported.length, 0);
+    assert.deepEqual(state.queries, []);
+    const [claim] = state.assessment!.payload.claims;
+    assert.equal(claim?.supportScope, 'partial');
+    assert.equal(claim.ledgerComparison?.evidenceIds[0], 'E011');
+    assert.equal(claim.externalGap?.point, dateGap);
+  });
+}
+
+test('an existing ledger number sent only to another claim is rejected at judgment', replayOptions, async t => {
+  const { inputs, ledger, events, submissions, queries } = await run(t, { ids: ['C005', 'C012'], tamper: true });
+  assertLedgerGroup(inputs[1]!.claims![0]!, ledger, 'E011');
+  assertLedgerGroup(inputs[1]!.claims![1]!, ledger, 'E012');
+  const failure = events.find(event => event.type === 'tool.failed' && (event.payload.result as { toolName?: string })?.toolName === 'record_fact_judgment');
+  assert.ok(failure, JSON.stringify(events.map(event => [event.type, event.payload.toolName, event.payload.error ?? event.payload.stopReason]).slice(-25)));
+  assert.match(JSON.stringify(failure.payload.result), /FACT_EVIDENCE_GROUP_INVALID/);
+  assert.deepEqual(submissions, []);
+  assert.deepEqual(queries, []);
+});

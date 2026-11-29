@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ConversationStreamPreview, type LiveConversationActivity } from './conversation-stream.js';
 import { deliveredInlineMaterialIds } from './material-context.js';
 import { projectRevisionComparisons, type RevisionComparisonView } from './revision-comparison.js';
-import { factMaterialContext, factReviewPrompt, factReviewTools, projectFactHistory, projectFactToolResult, createFactContextTools, factPreparation, factExtractionArtifacts, factVerificationArtifacts, factSubmissionError, factRecordCatalog, factSourcePassages } from './fact-context.js';
+import { createFixedFactCheck } from './fixed-fact-check.js';
 import { validateFactSearchDecision, FACT_SEARCH_DECISION_REQUIRED, type FactSearchDecision } from './fact-search-recovery.js';
 import { pendingWorkflowHandoffs, recordHandoffFailure, isWorkflowHandoffSourceCommitted } from './workflow-handoff.js';
 import { finalLockedTitle } from '../../writing-core/src/index.js';
@@ -10,10 +10,11 @@ import { finalLockedTitle } from '../../writing-core/src/index.js';
 import { createFactSearchTools, type FactSearchConfiguration } from './fact-search.js';
 import { enabledSearchProviders } from '../../writing-core/src/search-providers.js';
 import { createOutlineSupplement } from './research-supplement.js';
-import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
+import { createSavedOutlineReader } from './prewriting.js';
 import { createAuthorWebTool, authorizedAuthorWebUrls, AUTHOR_WEB_INSTRUCTIONS, type AuthorWebFetcher } from './author-web.js';
 import {
   AgentRuntime,
+  RUN_PLAN_VERSION,
   FinalOutputContinuationRequiredError,
   type AgentRunHandle,
   type AgentRunResult,
@@ -29,6 +30,8 @@ import type {
   SessionRecord,
   SessionStore,
 } from "../../runtime/session/src/index.js";
+import type { FactCheckHandoffInput, FactCheckHandoffResult } from '../../storage/src/fact-check-handoff.js';
+import type { WorkspaceStorage } from '../../storage/src/index.js';
 import {
   ToolRegistry,
   ToolExecutionFault,
@@ -43,7 +46,9 @@ import {
 import {
   createFactCheckOnlyTools,
   createWritingWorkflowTools,
+  hasPendingFixedFactAssignment,
   pendingStageCheckpoint,
+  recoverFactSubmission,
   stageMarker,
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
@@ -144,6 +149,9 @@ export interface WritingApplicationStorage extends StoragePort, SessionStore {
   getProjectEventSequence?(projectId: string): number;
   listSessions(projectId: string): SessionRecord[];
   listRuns(projectId: string, sessionId?: string): RunRecord[];
+  resolveFactCheckHandoff: WorkspaceStorage['resolveFactCheckHandoff'];
+  settleFactCheckHandoffs: WorkspaceStorage['settleFactCheckHandoffs'];
+  recordFactSubmissionRecovery: WorkspaceStorage['recordFactSubmissionRecovery'];
 }
 
 export interface WritingApplicationServiceOptions {
@@ -192,6 +200,19 @@ export interface ResumeFactCheckInput extends RunFactCheckInput {
   readonly runId: string;
   readonly operationId: string;
   readonly decision: "resume" | "retry_unknown";
+}
+
+type FactCheckEntryInput = RunFactCheckInput & Pick<FactCheckHandoffInput, 'mode' | 'runId' | 'titleContinuation'> & {
+  readonly operationId: string;
+  readonly decision?: ResumeFactCheckInput['decision'];
+  readonly factSearchDecision?: FactSearchDecision;
+  readonly requireModelConfiguration?: () => void;
+};
+
+interface FactCheckEntry {
+  readonly run: RunRecord;
+  readonly handle?: FactCheckRunHandle;
+  readonly assessmentId?: string;
 }
 
 export interface StartConversationTurnInput {
@@ -281,7 +302,7 @@ export interface WritingProjectProjection {
   } | null;
   readonly bodyVersions: readonly ArtifactVersion[];
   readonly bodyVersionCount: number;
-  readonly workflowArtifacts: readonly ArtifactVersion[];
+  readonly workflowArtifacts: readonly (ArtifactVersion & { readonly displayContent?: string })[];
   readonly revisionComparisons?: readonly RevisionComparisonView[];
   readonly revisionProposals: readonly RevisionProposal[];
   readonly blockLocks: readonly BodyBlockLock[];
@@ -336,6 +357,7 @@ function eventsSinceLatestResume(events: readonly RuntimeEvent[]): readonly Runt
   }
   return events.slice(resumeBoundary);
 }
+
 
 function completedCurrentMaterialReadIds(
   events: readonly RuntimeEvent[],
@@ -606,11 +628,14 @@ export class WritingApplicationService {
             if (!handoff.checkpointRunId || !isPublicationSelectionCurrent(this.#storage, project.id))
               throw new ApplicationServiceError('PUBLICATION_SELECTION_REQUIRED', '请确认当前稿件使用的标题。');
             const lastBody = this.#storage.listArtifactVersions(project.id, 'body', 'main').findLast(a => a.actor.kind === 'agent' && a.actor.runId === handoff.checkpointRunId);
-            if (lastBody && lastBody.id !== project.latestBodyVersionId) {
-              handle = this.startFactCheck(input);
-              this.cancelDraft({ projectId: project.id, runId: handoff.checkpointRunId,
-                operationId: `${handoff.operationId}:retire-title-wait`, reason: 'current_body_fact_check_started' });
-            } else handle = this.resumeDraft({ ...input, runId: handoff.checkpointRunId, decision: 'resume', userInstruction: '标题已确认，请继续核查当前稿件' });
+            const entry = this.enterFactCheck({ ...input, mode: 'continue', runId: handoff.checkpointRunId,
+              titleContinuation: lastBody !== undefined && lastBody.id !== project.latestBodyVersionId });
+            if (entry) {
+              started.push({ sourceId: handoff.id, runId: entry.run.id });
+              void entry.handle?.result.catch(() => undefined);
+              continue;
+            }
+            handle = this.resumeDraft({ ...input, runId: handoff.checkpointRunId, decision: 'resume', userInstruction: '标题已确认，请继续核查当前稿件' });
           } else if (handoff.action === 'fact_check') handle = this.startFactCheck(input);
           else handle = this.startDraft(input);
           started.push({ sourceId: handoff.id, runId: handle.runId });
@@ -1130,6 +1155,7 @@ export class WritingApplicationService {
       if (this.#ownedExecutingRuns().some(handle => handle.projectId === projectId)) return;
       try {
         this.#storage.recoverProjectRuns(projectId);
+        this.#storage.settleFactCheckHandoffs(projectId);
         this.#projectReadIssues.delete(projectId);
       } catch (error) { this.recordProjectReadFailure(projectId, error, '恢复运行'); }
     } else if (issue?.stage === '恢复待处理操作') {
@@ -1214,7 +1240,8 @@ export class WritingApplicationService {
       );
     }
     const events = this.#storage.listEvents(projectId);
-    const workflowArtifacts: ArtifactVersion[] = [];
+    const workflowArtifacts: WritingProjectProjection['workflowArtifacts'][number][] = [];
+    const readOutline = createSavedOutlineReader(this.#storage, projectId);
     const factAssessments = [...new Set(events.filter(event => event.type === 'fact.assessment_recorded')
       .map(event => event.payload.snapshotId).filter((id): id is string => typeof id === 'string'))]
       .map(id => this.#storage.getFactCheckAssessment(id))
@@ -1239,7 +1266,8 @@ export class WritingApplicationService {
       const version = this.#storage.getArtifactVersion(versionId);
       if (version === null || version.projectId !== projectId) continue;
       projectedArtifactVersionIds.add(versionId);
-      workflowArtifacts.push(version);
+      const displayContent = version.kind === 'outline' ? readOutline(version) : undefined;
+      workflowArtifacts.push(displayContent !== undefined && displayContent !== version.content ? { ...version, displayContent } : version);
     }
     return {
       project,
@@ -1302,7 +1330,10 @@ export class WritingApplicationService {
     return this.#storage.listProjects().flatMap((project) => {
       if (!this.tryProjectProjection(project.id)) return [];
       try {
-        return this.#storage.recoverProjectRuns(project.id).map(run => ({ ...run, projectId: project.id }));
+        const recovered = this.#storage.recoverProjectRuns(project.id);
+        this.#storage.settleFactCheckHandoffs(project.id);
+        return recovered.filter(run => this.#storage.getRun(run.runId)?.status !== 'cancelled')
+          .map(run => ({ ...run, projectId: project.id }));
       } catch (error) {
         this.recordProjectReadFailure(project.id, error, '恢复运行');
         return [];
@@ -1370,10 +1401,7 @@ export class WritingApplicationService {
     }
     const capabilities = provider.capabilitiesFor(input.model);
     if (!this.#resolveModel && capabilities.tools !== "supported") {
-      throw new ApplicationServiceError(
-        "MODEL_TOOLS_UNVERIFIED",
-        "Selected model has not been verified for tool calling",
-      );
+      throw new ApplicationServiceError("MODEL_TOOLS_UNVERIFIED", "Selected model has not been verified for tool calling");
     }
 
     const recoveringRunId = recovery
@@ -1526,7 +1554,8 @@ export class WritingApplicationService {
       factInstruction: [latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join('\n\n'),
       materialIds: briefVersion.brief.materialIds,
       recoverPendingAssignment: recoveringRunId !== null && !input.userInstruction?.trim() &&
-        (('decision' in input && input.decision === 'retry_unknown') || ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(this.#storage.getRun(recoveringRunId)?.stopReason ?? '')),
+        (('decision' in input && input.decision === 'retry_unknown') || hasPendingFixedFactAssignment(recoveringEvents) ||
+          ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(this.#storage.getRun(recoveringRunId)?.stopReason ?? '')),
     });
     const tools = ToolRegistry.create([
       ...createBuiltinReadTools({
@@ -1658,6 +1687,7 @@ export class WritingApplicationService {
       input: {
         projectId,
         purpose: "writing-pack:draft",
+        factCheckProtocol: 'fixed-v1',
         model: input.model,
         systemPrompt: prompt.systemPrompt,
         userMessage: assembledUserMessage,
@@ -1739,14 +1769,54 @@ export class WritingApplicationService {
     return this.#startFactCheck(input);
   }
 
-  resumeFactCheck(input: ResumeFactCheckInput): FactCheckRunHandle {
-    return this.#startFactCheck(input, input);
+  enterFactCheck(input: FactCheckEntryInput): FactCheckEntry | null {
+    const projectId = requireProjectId(input.projectId);
+    const sessionId = input.sessionId ?? (input.runId ? this.#storage.getRun(input.runId)?.sessionId : undefined);
+    if (!sessionId) return null;
+    const handoff: FactCheckHandoffInput = { projectId, sessionId, operationId: input.operationId, mode: input.mode,
+      expectedProjectRevision: input.expectedProjectRevision, titleConfirmed: isPublicationSelectionCurrent(this.#storage, projectId),
+      retryUnknown: input.decision === 'retry_unknown',
+      ...(input.runId === undefined ? {} : { runId: input.runId }),
+      ...(input.titleContinuation === undefined ? {} : { titleContinuation: input.titleContinuation }) };
+    const selection = this.#storage.resolveFactCheckHandoff(handoff);
+    if (selection.kind === 'unrelated') return null;
+    if (selection.kind === 'target') return this.#useFactCheckTarget(input, selection);
+    input.requireModelConfiguration?.();
+    return this.#startFactCheck({ ...input, sessionId }, undefined, handoff);
   }
 
-  #startFactCheck(input: RunFactCheckInput, resume?: ResumeFactCheckInput): FactCheckRunHandle {
+  #useFactCheckTarget(input: FactCheckEntryInput, selection: Extract<FactCheckHandoffResult, { kind: 'target' }>): FactCheckEntry {
+    const { run, assessmentId } = selection;
+    const result = { run, ...(assessmentId === undefined ? {} : { assessmentId }) };
+    const independent = this.#storage.listRunEvents(run.id).some(event => event.type === 'run.started' && event.payload.purpose === 'writing-pack:fact-check');
+    const recoverRuntime = independent && ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status) && (input.mode !== 'recheck' || assessmentId);
+    if (assessmentId && !recoverRuntime && run.status !== 'running' && run.status !== 'cancelled') {
+      recoverFactSubmission(this.#storage, run.projectId, run.id, `${input.operationId}:fact-receipt`);
+    }
+    this.#storage.settleFactCheckHandoffs(run.projectId);
+    if (!recoverRuntime) return result;
+    const decision = input.decision ?? 'resume';
+    if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && decision !== 'retry_unknown') {
+      throw new ApplicationServiceError('UNKNOWN_OUTCOME_REQUIRES_CONFIRMATION', 'The previous model result is unknown');
+    }
+    if (!assessmentId) input.requireModelConfiguration?.();
+    const resumeInput = { ...input, sessionId: run.sessionId };
+    const handle = this.#startFactCheck(resumeInput, { ...resumeInput, runId: run.id, decision });
+    return { ...result, handle, run: this.#storage.getRun(handle.runId)! };
+  }
+
+  resumeFactCheck(input: ResumeFactCheckInput): FactCheckRunHandle {
+    const entry = this.enterFactCheck({ ...input, mode: 'resume' });
+    if (entry?.handle) return entry.handle;
+    throw new ApplicationServiceError(entry ? 'RUN_NOT_RESUMABLE' : 'RUN_SCOPE_INVALID', 'The fact-check run is not in a recoverable state');
+  }
+
+  #startFactCheck(input: RunFactCheckInput, resume?: ResumeFactCheckInput): FactCheckRunHandle;
+  #startFactCheck(input: FactCheckEntryInput, resume: undefined, handoff: FactCheckHandoffInput): FactCheckEntry;
+  #startFactCheck(input: RunFactCheckInput | FactCheckEntryInput, resume?: ResumeFactCheckInput, handoff?: FactCheckHandoffInput): FactCheckRunHandle | FactCheckEntry {
     const projectId = requireProjectId(input.projectId);
     if (
-      this.#hasExecutingRun(projectId, resume?.runId)
+      !handoff && this.#hasExecutingRun(projectId, resume?.runId)
     ) {
       throw new ApplicationServiceError(
         "RUN_ALREADY_ACTIVE",
@@ -1800,21 +1870,12 @@ export class WritingApplicationService {
         "A model provider is required to run fact checking",
       );
     }
-    const capabilities = provider.capabilitiesFor(input.model);
-    if (!this.#resolveModel && capabilities.tools !== "supported") {
-      throw new ApplicationServiceError(
-        "MODEL_TOOLS_UNVERIFIED",
-        "Selected model has not been verified for tool calling",
-      );
-    }
     const factSearch = createFactSearchTools({ storage: this.#storage, configuration: this.#factSearchConfiguration });
     const workflow = createFactCheckOnlyTools({ storage: this.#storage, projectId });
     const currentBrief = project.currentBriefVersionId ? this.#storage.getWritingBriefVersion(project.currentBriefVersionId)?.brief : null;
     if ((currentBrief?.interactionMode === 'co_creation' || (project.currentTitleVersionId && this.#storage.getArtifactVersion(project.currentTitleVersionId)?.reason === 'author-publication-selection')) && !isPublicationSelectionCurrent(this.#storage, projectId)) {
       throw new ApplicationServiceError('PUBLICATION_SELECTION_REQUIRED', '请先在主对话选择或确认发布标题，再核查最终标题与正文。');
     }
-    const materials = this.#storage.listMaterials(projectId).filter(material => !currentBrief || currentBrief.materialIds.includes(material.id));
-    const { materialCatalog } = factMaterialContext(materials);
     const factBinding = () => {
       const current = this.#storage.inspectProject(projectId);
       if (current?.latestBodyVersionId !== body.id || current.currentEvidenceVersionId !== evidence.id) return null;
@@ -1823,50 +1884,19 @@ export class WritingApplicationService {
       return { body, evidence, titleVersionId: current.currentTitleVersionId, finalTitle: publication?.finalTitle, distributionCopy: publication?.distributionCopy ?? undefined,
         generatedTitleContent: title?.reason === 'workflow:fact-check-title' ? title.content : undefined };
     };
-    const tools = ToolRegistry.create([
-      ...createFactContextTools(this.#storage, projectId, factBinding),
-      ...createBuiltinReadTools({ materials: this.#storage, versions: this.#storage }).filter(tool => tool.name === "read_material"),
-      ...(factSearch.enabled() ? [...factSearch.definitions, createFactSourceTool({ storage: this.#storage, projectId,
-        searchEnabled: factSearch.enabled, isDiscoveredSource: factSearch.isDiscoveredSource }) as unknown as ToolDefinition<never, JsonValue>] : []),
-      ...workflow.definitions,
-    ]);
+    const fixed = createFixedFactCheck(this.#storage, projectId, factBinding, factSearch, false);
+    const tools = ToolRegistry.create([...fixed.definitions, ...factSearch.definitions, ...workflow.definitions]);
     const runtime = new AgentRuntime({
       provider,
       ...(this.#resolveModel === undefined ? {} : { resolveModel: this.#resolveModel }),
       tools,
       sessions: this.#storage,
       onModelStream: this.#streamPreview.observe,
-      requestPolicy: runId => {
-        const binding = factBinding(), prepared = factPreparation(this.#storage, runId, binding);
-        return { actor: prepared ? 'fact_check' : 'fact_extract', scopeId: `fact-check-only:${body.id}:${evidence.id}:${binding?.titleVersionId}:${prepared?.preparationId ?? 'extract'}`,
-          ...(prepared ? {} : { lightReasoning: true, disableConfiguredThinking: true }),
-          systemPrompt: factReviewPrompt(prepared ? 'verify' : 'extract', factSearch.enabled()),
-          progressKey: JSON.stringify({ ...factInput, factPhase: prepared ? 'verify' : 'extract',
-            artifacts: prepared ? factVerificationArtifacts([body, evidence], prepared) : factExtractionArtifacts([body, evidence]),
-            selectedPublication: selectedPublicationContext(this.#storage, projectId),
-            ...(prepared ? { preparedClaims: prepared.claims, noFactualClaimsReason: prepared.noFactualClaimsReason } : {}) }),
-          userMessage: JSON.stringify({ ...factInput, artifacts: prepared ? factVerificationArtifacts([body, evidence], prepared) : factExtractionArtifacts([body, evidence]),
-            selectedPublication: selectedPublicationContext(this.#storage, projectId), factPhase: prepared ? 'verify' : 'extract',
-            ...(prepared ? { materialCatalog, preparedClaims: prepared.claims, noFactualClaimsReason: prepared.noFactualClaimsReason,
-              savedSourceRecords: factRecordCatalog(this.#storage, runId, prepared.preparationId),
-              savedSourcePassages: factSourcePassages(this.#storage, runId, evidence, prepared, materials) } : {}), searchBudget: factSearch.progress(runId) }),
-          allowedTools: factReviewTools(prepared !== null, factSearch.budget(runId), factSearch.enabled(), materials.length > 0),
-          authorizeTool: call => {
-            if (call.name !== 'read_material') return true;
-            const args = call.arguments as { materialId: string; contentVersionId: string };
-            return materials.some(material => material.id === args.materialId && material.contentVersionId === args.contentVersionId);
-          },
-          projectHistory: projectFactHistory,
-          toolFailureLoopKey: factToolFailureLoopKey,
-          projectToolResult: (message, context) => projectFactToolResult(message, context, prepared ? {
-            versionId: prepared.evidenceVersionId, evidenceIds: prepared.claims.flatMap(c => c.matchedEvidenceIds) } : undefined), expectedBodyVersionId: body.id,
-          toolChoice: 'required',
-          toolValidationError: call => call.name === 'submit_fact_check' ? factSubmissionError(prepared, call.arguments)
-            : call.name === 'search_fact_sources' && factSearch.budget(runId).retryQuery && (call.arguments as { query?: string }).query?.trim() !== factSearch.budget(runId).retryQuery
-              ? { code: 'SEARCH_RETRY_QUERY_REQUIRED', message: '用户选择重试原检索词，不改写查询。', retryable: false, details: { query: factSearch.budget(runId).retryQuery } } : null };
+      requestPolicy: runId => workflow.factSubmissionRecoveryPolicy(runId) ?? fixed.policy(runId),
+      completeBeforeRequest: runId => {
+        const saved = workflow.factSubmission(runId);
+        return saved?.receipt ? { content: "事实核查结果已保存，请查看逐条结论与下一步操作。", artifactVersionId: saved.snapshot.bodyVersionId } : null;
       },
-      pauseBeforeRequest: factSearch.pause,
-      pauseAfterTool: result => factSearch.pause(result.runId),
       completeAfterTool: result => result.ok && result.toolName === 'submit_fact_check'
         ? { content: '事实核查结果已保存，请查看逐条结论与下一步操作。', artifactVersionId: body.id } : null,
       ...(this.#idFactory === undefined ? {} : { idFactory: this.#idFactory }),
@@ -1884,13 +1914,8 @@ export class WritingApplicationService {
         },
       },
     });
-    const systemPrompt = factReviewPrompt('extract', factSearch.enabled());
-    const factInput = {
-      task: "recheck_current_article", bodyVersionId: body.id,
-      evidenceVersionId: evidence.id,
-      artifacts: factExtractionArtifacts([body, evidence]),
-      selectedPublication: selectedPublicationContext(this.#storage, projectId),
-    };
+    const systemPrompt = '核查当前稿件';
+    const factInput = { bodyVersionId: body.id, evidenceVersionId: evidence.id };
     const runtimeInput: AgentRunInput = {
       projectId,
       purpose: "writing-pack:fact-check",
@@ -1903,14 +1928,12 @@ export class WritingApplicationService {
       displayInstruction: "重新核查当前稿件",
       ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
       ...(recoveredRun ? { sessionId: recoveredRun.sessionId } : input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-      ...(input.budget ? { budget: input.budget } : factSearch.automatic() ? {
-        budget: { maxModelRequests: Math.max(26, factSearch.configuredTarget() + 16), maxToolCalls: Math.max(34, factSearch.configuredTarget() + 24),
-          maxRetriesPerRequest: 2, maxMajorRevisions: 0 },
-      } : {}),
+      budget: input.budget ?? { maxModelRequests: 4, maxToolCalls: 18, maxRetriesPerRequest: 1, maxMajorRevisions: 0 },
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
     if (resume) {
-      const searchDecision = validateFactSearchDecision(this.#storage, resume.runId, resume.factSearchDecision, factSearch.enabled());
+      const searchDecision = workflow.factSubmission(resume.runId) ? undefined
+        : validateFactSearchDecision(this.#storage, resume.runId, resume.factSearchDecision, factSearch.enabled());
       try {
         this.#storage.resumeRun({ projectId, runId: resume.runId, operationId: resume.operationId,
           decision: resume.decision, refreshLoopAllowance: true,
@@ -1923,7 +1946,19 @@ export class WritingApplicationService {
         );
       }
     }
-    const handle = resume ? runtime.resume(runtimeInput, resume.runId) : runtime.start(runtimeInput);
+    let started: RunRecord | undefined;
+    if (handoff) {
+      const selection = this.#storage.resolveFactCheckHandoff(handoff, { projectId, sessionId: handoff.sessionId,
+        runId: this.#idFactory?.() ?? randomUUID(), operationId: handoff.operationId, planVersion: RUN_PLAN_VERSION,
+        purpose: runtimeInput.purpose, expectedBodyVersionId: body.id,
+        ...(runtimeInput.displayInstruction === undefined ? {} : { displayInstruction: runtimeInput.displayInstruction }),
+        ...(runtimeInput.budget === undefined ? {} : { budget: runtimeInput.budget }) });
+      if (selection.kind !== 'target') throw new ApplicationServiceError('RUN_NOT_RESUMABLE', 'The fact-check handoff is no longer available');
+      if (!selection.created) return this.#useFactCheckTarget(input as FactCheckEntryInput, selection);
+      this.#storage.settleFactCheckHandoffs(projectId);
+      started = selection.run;
+    }
+    const handle = resume || started ? runtime.resume(runtimeInput, resume?.runId ?? started!.id) : runtime.start(runtimeInput);
     const result = handle.result.then((runResult): FactCheckRunResult => ({
       ...runResult,
       publicationReady:
@@ -1935,13 +1970,14 @@ export class WritingApplicationService {
         this.#activeRuns.delete(handle.runId);
       }
     }).catch(() => undefined);
-    return {
+    const factHandle: FactCheckRunHandle = {
       projectId: handle.projectId,
       sessionId: handle.sessionId,
       runId: handle.runId,
       result,
       cancel: (operationId, reason = "user_stop") => handle.cancel(reason, operationId),
     };
+    return started ? { run: started, handle: factHandle } : factHandle;
   }
 
   async runFactCheck(input: RunFactCheckInput): Promise<FactCheckRunResult> {
@@ -2013,7 +2049,9 @@ export class WritingApplicationService {
         } } : {}),
         refreshLoopAllowance: true,
         ...(searchDecision ? { factSearchDecision: searchDecision } : {}),
-        preservePendingAssignment: ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(run.stopReason ?? '') && !input.userInstruction?.trim(),
+        preservePendingAssignment: !input.userInstruction?.trim() &&
+          (hasPendingFixedFactAssignment(this.#storage.listRunEvents(run.id)) ||
+            ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(run.stopReason ?? '')),
         projectId,
         runId: input.runId,
         operationId: input.operationId,

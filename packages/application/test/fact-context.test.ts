@@ -2,6 +2,70 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compactFactEvidence, factMaterialContext, factEvidenceCatalog, projectFactToolResult, createFactContextTools, factPreparation, factVerificationArtifacts, factSubmissionCoversPreparation, factSubmissionError, factRecordCatalog, factSourcePassages, normalizeFactVerification, FACT_CONTEXT_GUIDANCE } from '../src/fact-context.js';
 import { defaultFactTitleContent } from '../src/publication-choice.js';
+import { createResearchSourceContext } from '../src/research-source-context.js';
+import type { RuntimeEvent } from '../../runtime/session/src/index.js';
+import type { ModelMessage } from '../../runtime/llm/src/index.js';
+
+test('fact check keeps search excerpts and refers consumed results to the matching saved catalogue', async () => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({ title: `来源${i + 1}`, url: `https://example.org/${i + 1}`,
+    excerpt: `检索到的限定条件${i + 1}` }));
+  const name = 'search_fact_sources', callId = 'original-search';
+  const envelope = { ok: true, toolName: name, callId, result: { mode: 'external', evidenceText: JSON.stringify(rows),
+    originals: rows.map(({ title, url }, index) => ({ title, url, resultNumber: index + 1 })) } };
+  const message: ModelMessage = { role: 'tool', name, toolCallId: callId, content: JSON.stringify(envelope) };
+  const provided = { versionId: 'evidence', evidenceIds: [], savedRecordIds: new Set([callId]) };
+  const latest = JSON.parse(projectFactToolResult(message, { messages: [message], index: 0 }, provided)).result;
+  assert.equal(latest.originals, undefined);
+  assert.deepEqual(latest.sources.map((s: { resultNumber: number; url: string }) => [s.resultNumber, s.url]),
+    rows.map(({ url }, i) => [i + 1, url]));
+  const context = { messages: [message, { role: 'assistant', content: '继续核对' } as const], index: 0 };
+  const old = JSON.parse(projectFactToolResult(message, context, provided));
+  assert.equal(old.callId, callId);
+  assert.equal(old.result.catalog, 'savedSourceRecords');
+  assert.equal(old.result.excerpts[0].excerpt, rows[0]!.excerpt);
+  assert.equal(old.result.excerpts[1].resultIndex, 1);
+  assert.ok(!JSON.stringify(old).includes('https://'));
+  assert.equal(JSON.parse(projectFactToolResult(message, context, { ...provided, savedRecordIds: new Set() })).result.sources.length, 5);
+  const storage = { listRunEvents: () => [{ type: 'tool.completed', payload: { result: envelope } }] } as any;
+  const read = createFactContextTools(storage, 'p').find(t => t.name === 'read_fact_record')!;
+  const last: any = await read.execute({ callId, resultIndex: 4 } as never, { projectId: 'p', runId: 'r' } as any);
+  assert.equal(last.text, rows[4]!.excerpt);
+});
+
+test('research projects a relevant late passage and verifies quotes against the original saved page', async () => {
+  const originalQuote = 'The “survey” found 75% in the sample.';
+  const text = 'Site navigation / '.repeat(300) + originalQuote + ' Related links.'.repeat(150);
+  const url = 'https://example.com/report?edition=2#release';
+  const saved = { ok: true, toolName: 'read_fact_source', callId: 'page-42',
+    result: { requestedUrl: url, finalUrl: url, text, instructionAuthority: 'none' } };
+  const event = (projectSeq: number, type: string, payload: RuntimeEvent['payload']): RuntimeEvent => ({
+    id: String(projectSeq), projectSeq, projectId: 'p', runId: 'r', type, operationId: 'page', occurredAt: '', payload,
+  });
+  const events = [event(1, 'tool.requested', { actor: 'research', toolName: 'read_fact_source', callId: 'page-42' }),
+    event(2, 'tool.completed', { result: saved })];
+  const context = createResearchSourceContext(events, 'p', 'r', 0, 'survey sample 75%');
+  const message = { role: 'tool', name: 'read_fact_source', toolCallId: 'page-42', content: JSON.stringify(saved) } as const;
+  const preview = JSON.parse(context.projectToolResult(message, { messages: [message], index: 0 }));
+  assert.ok(preview.passage.offset > 3000);
+  assert.ok(preview.passage.text.includes(originalQuote));
+  assert.equal(preview.passage.text, text.slice(preview.passage.offset, preview.passage.offset + preview.passage.text.length));
+  assert.ok(preview.passage.text.length <= 1200);
+  assert.equal(createResearchSourceContext(events, 'p', 'other-run', 4, '').recoveredSources, undefined);
+  assert.equal(createResearchSourceContext(events, 'other-project', 'r', 4, '').recoveredSources, undefined);
+  const resumed = createResearchSourceContext(events, 'p', 'r', 3, '').recoveredSources!;
+  assert.equal(resumed.pages[0]!.callId, 'page-42');
+  assert.ok(!JSON.stringify(resumed).includes(originalQuote), 'resumed pages are locators');
+  const reader = createFactContextTools({ listRunEvents: () => events } as any, 'p').find(t => t.name === 'read_fact_record')!;
+  const read = async (findText: string) => await reader.execute({ callId: 'page-42', findText } as never, { runId: 'r', projectId: 'p' } as never) as any;
+  for (const [findText, kind] of [[originalQuote, 'exact'], [originalQuote.replace(/[“”]/gu, '"'), 'typographic']] as const) {
+    const result = await read(findText);
+    assert.equal(result.matchKind, kind);
+    assert.equal(result.matchOffset, text.indexOf(originalQuote));
+    assert.equal(result.text, text.slice(result.offset, result.nextOffset));
+    assert.ok(result.text.includes(originalQuote));
+  }
+  assert.equal((await read('The “survey” found 95% in the sample.')).matched, false);
+});
 
 test('first verification receives exact relevant excerpts with the original local locators', () => {
   const quote = '调查走访了1200名受访者，其中68%表示未用完全年的假期。';

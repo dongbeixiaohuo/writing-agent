@@ -61,10 +61,10 @@ function comparisonExcerpt(original: string, revised: string) {
 /** Workflow mocks don't perform semantic extraction. The extraction contract
  * itself is covered by fact-context and the claim-first integration test. */
 export function factPreparationFixtureEvents(request: ModelRequest): ProviderStreamEvent[] | null {
-  if (request.tools?.length !== 1 || request.tools[0]?.name !== 'prepare_fact_check') return null;
-  return [{ type: 'tool_call_delta', index: 0, id: `prepare-${request.requestId}`, name: 'prepare_fact_check',
-    argumentsDelta: JSON.stringify({ claims: [], noFactualClaimsReason: '此工作流测试使用已授权的个人感受，不模拟事实语义判断。' }) },
-    { type: 'completed', finishReason: 'tool_calls' }];
+  const phase = collaborationState(request)?.factPhase;
+  if (!phase || request.tools?.length) return null;
+  const response = phase === 'extract' ? { claims: [], noFactualClaimsReason: '此工作流测试只写作者感受。' } : { judgments: [] };
+  return [{ type:'text_delta', delta:JSON.stringify(response) }, { type:'completed', finishReason:'stop' }];
 }
 
 /** Adapt synthetic responses to the actual policy of the current request. */
@@ -133,6 +133,7 @@ export function readingFixture(content: string) {
 }
 
 export interface CollaborationFixtureState {
+  factPhase?: 'extract' | 'verify';
   actor: string; stage: string | null; nextStage: string | null; ready: boolean; finished: boolean;
   inputVersionIds: string[]; completedStages: string[];
   unreadArtifactVersionIds: string[];
@@ -141,6 +142,7 @@ export interface CollaborationFixtureState {
   editorialPlanRequired?: boolean;
   prewritingRequired?: boolean;
   readerValueRequired?: boolean;
+  factCheck?: { status: string };
   reviewFindingsRequired?: boolean;
   reviewClosure?: { findings: BoundReviewFinding[]; reviewVersionIds: string[]; reportVersionIds: string[]; evidenceIds: string[] };
   revisionReturn?: { reportId: string; bodyVersionId: string };
@@ -153,6 +155,11 @@ export function collaborationState(request: ModelRequest): CollaborationFixtureS
       inputVersionIds:[body.bodyVersionId], completedStages:[], unreadArtifactVersionIds:[], materials:[] };
   }
   const message = request.messages.find((item) => item.role === "user")?.content ?? "";
+  if (message.startsWith('{"factPhase":')) {
+    const state = JSON.parse(message);
+    return { ...state, actor: state.factPhase==='extract'?'fact_extract':'fact_check', stage:'fact_check', nextStage:'fact_check',
+      ready:true, finished:false, inputVersionIds:[state.bodyVersionId,state.evidenceVersionId], completedStages:[], unreadArtifactVersionIds:[], materials:[] };
+  }
   const raw = message.split("\nCOLLABORATION_STATE=")[1];
   return raw === undefined ? null : { completedStages: [], unreadArtifactVersionIds: [], materials: [], ...JSON.parse(raw) } as CollaborationFixtureState;
 }

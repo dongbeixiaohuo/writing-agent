@@ -37,6 +37,9 @@ export function stageActiveDurations(events: readonly TimingEvent[], runId: stri
       if (stage && Number.isFinite(time)) pending.set(event.operationId, { stage, start: time })
     } else if (/^(request|tool)\.(completed|failed|outcome_unknown)$/u.test(event.type)) {
       close(event.operationId, time)
+      if (event.type === 'tool.completed' && typeof event.payload.recoveryOfOperationId === 'string') {
+        close(event.payload.recoveryOfOperationId, time)
+      }
     } else if (/^run\.(paused|waiting_user|failed|interrupted|cancelled|completed|budget_exhausted)$/u.test(event.type)) {
       for (const id of pending.keys()) close(id, time)
     } else if (event.type === 'run.resumed') {

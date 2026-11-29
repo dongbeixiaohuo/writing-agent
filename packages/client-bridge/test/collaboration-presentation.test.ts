@@ -209,10 +209,46 @@ test('legacy checkpoint without a visible artifact still asks a readable questio
   try {
     f.event('run.waiting_user', 'legacy-wait', { stopReason: 'CO_CREATION_CHECKPOINT', stage: 'outline', nextStage: 'draft' });
     const timeline = (await f.snapshot()).timelineBySession.session!;
-    const question = timeline.find(item => item.kind === 'message' && item.body.includes('这个方向可以吗？'));
+    const question = timeline.find(item => item.kind === 'message' && item.body.includes('要按这份安排写初稿吗？'));
     assert.ok(question?.kind === 'message');
     assert.doesNotMatch(question.body, /已保存|本阶段成果/);
     assert.equal(timeline.filter(item => item.kind === 'tool' && item.audience === 'conversation' && item.label === '等待你的确认').length, 0);
+  } finally { f.close(); }
+});
+
+test('a saved outline checkpoint reopens the narrative plan bound to its own version', async () => {
+  const f = await fixture();
+  try {
+    const question = '用过 AI 之后，还能回到原来的判断标准吗？';
+    const save = (operationId: string, kind: 'outline' | 'report', logicalKey: string, content: string) => {
+      const saved = f.storage.commitArtifactVersion({ projectId: 'project', operationId,
+        expectedProjectRevision: f.storage.inspectProject('project')!.revision, kind, logicalKey,
+        baseVersionId: f.storage.listArtifactVersions('project', kind, logicalKey).at(-1)?.id ?? null, content,
+        reason: kind === 'outline' ? 'workflow:outline' : logicalKey, actor: { kind: 'agent', id: 'outline', runId: 'run' } });
+      assert.ok(saved.ok);
+      return saved.result.versionId;
+    };
+    const id = save('result:artifact', 'outline', 'main', question + '\n\n');
+    const report = (outlineVersionId: string, heading: string) => JSON.stringify({ schemaVersion: 'prewriting-v1', outlineVersionId,
+      assessment: { decision: 'ready', promise: question, reason: '已选定', readerPayoff: '理解判断标准的变化。',
+        queries: [], questions: [], readingRoute: { question, moments: [] },
+        narrativePlan: { questionToAnswer: question, openingSituation: '从提交法庭文件写起。',
+          analysisSections: [{ heading, readerGain: '看清谁核对过引文。' }], ending: { focus: '交付前回到原文核对。' } } } });
+    save('result:prewriting', 'report', 'prewriting-assessment', report(id, '假判例进了法庭'));
+    save('another:prewriting', 'report', 'prewriting-assessment', report('another-version', '另一次提纲'));
+    f.event('tool.completed', 'result', { result: { ok: true, toolName: 'submit_writing_stage',
+      result: { stage: 'outline', artifactVersionId: id } } });
+    f.event('run.waiting_user', 'wait', { stopReason: 'CO_CREATION_CHECKPOINT', stage: 'outline', nextStage: 'draft' });
+    const snapshot = await f.snapshot();
+    const view = snapshot.materialProcessWorkspace.outline!;
+    const card = snapshot.timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'outline');
+    assert.ok(card?.kind === 'message' && card.body.includes(view.content));
+    assert.match(view.content, /## 开头[\s\S]*假判例进了法庭[\s\S]*看清谁核对过引文[\s\S]*## 结尾/u);
+    assert.doesNotMatch(view.content, /另一次提纲/u);
+    assert.equal(f.storage.getArtifactVersion(id)?.content, question + '\n\n');
+    const revised = save('edit:artifact', 'outline', 'main', '作者自己改过的提纲');
+    save('edit:prewriting', 'report', 'prewriting-assessment', report(revised, '旧安排'));
+    assert.equal((await f.snapshot()).materialProcessWorkspace.outline?.content, '作者自己改过的提纲');
   } finally { f.close(); }
 });
 

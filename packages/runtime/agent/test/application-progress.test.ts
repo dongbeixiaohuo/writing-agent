@@ -147,26 +147,29 @@ for (const stopReason of ['TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED'] as cons
   });
 }
 
-it('bounds repeated source reads through the real fact policy despite new receipt IDs in its source catalog', async t => {
+it('keeps model-initiated source reads out of the fixed fact check even when the provider asks repeatedly', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'runtime-real-fact-context-'));
   const storage = openWorkspaceStorage({ workspacePath: directory });
   const requests: ModelRequest[] = [];
   const url = 'https://8.8.8.8/synthetic-source';
   let fetches = 0;
-  // Replace the network boundary only; the application policy, source cache,
-  // durable receipts and fact-record catalog all run their real code.
   t.mock.method(SecureWebFetcher.prototype, 'fetchText', async () => {
     fetches++;
-    return { finalUrl: url, redirectCount: 0, contentType: 'text/plain', bodyHash: 'synthetic',
-      content: { text: '用于测试的来源原文。', trustLabel: 'external_untrusted', instructionAuthority: 'none', activeContentRemoved: false, truncated: false, totalChars: 11 } };
+    throw new Error('fixed judgment must not open a model-supplied URL');
   });
   class Provider extends ModelProviderBase {
     constructor() { super('real-fact', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
     protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
       requests.push(structuredClone(request));
-      const preparation = request.tools?.some(tool => tool.name === 'prepare_fact_check');
-      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: preparation ? 'prepare_fact_check' : 'read_fact_source',
-        argumentsDelta: JSON.stringify(preparation ? { claims: [], noFactualClaimsReason: '合成的个人感受，无外部事实。' } : { url }) };
+      const input = JSON.parse(request.messages.find(message => message.role === 'user')!.content);
+      if (input.factPhase === 'extract') {
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [], noFactualClaimsReason: '合成的个人感受，无外部事实。' }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      assert.equal(input.factPhase, 'verify');
+      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'read_fact_source',
+        argumentsDelta: JSON.stringify({ url }) };
       yield { type: 'completed', finishReason: 'tool_calls' };
     }
   }
@@ -181,17 +184,14 @@ it('bounds repeated source reads through the real fact policy despite new receip
       factSearchConfiguration: () => ({ parallelEnabled: true, tavilyEnabled: false }) });
     const result = await app.runFactCheck({ projectId: 'p', expectedProjectRevision: storage.inspectProject('p')!.revision, model: 'm', parameters: {},
       budget: { maxModelRequests: 12, maxToolCalls: 12, maxRetriesPerRequest: 0, maxMajorRevisions: 0 } });
-    const states = requests.map(request => JSON.parse(request.messages[1]!.content.split('\n程序检测到')[0]!));
-    const resultHashes = storage.listRunEvents(result.runId).flatMap(event => {
-      const envelope = event.payload.result as { toolName?: string; result?: unknown } | undefined;
-      return event.type === 'tool.completed' && envelope?.toolName === 'read_fact_source'
-        ? [contentHash(JSON.stringify(envelope.result))] : [];
-    });
-    t.diagnostic(JSON.stringify({ requests: requests.length, fetches, sourceCatalogSizes: states.map(state => state.savedSourceRecords?.length ?? null),
-      historyLengths: requests.map(request => request.messages.length), distinctCachedResults: new Set(resultHashes.slice(1)).size }));
-    assert.equal(new Set(resultHashes.slice(1)).size, 1, 'after the first cache-hit marker, subsequent successful source results are identical');
+    assert.equal(fetches, 0);
+    assert.ok(requests.every(request => !request.tools?.length));
+    assert.ok(requests.length >= 2 && requests.length < 12);
+    assert.equal(storage.listRunEvents(result.runId).some(event => {
+      const receipt = event.payload.result as { toolName?: string; ok?: boolean } | undefined;
+      return event.type === 'tool.completed' && receipt?.toolName === 'read_fact_source' && receipt.ok;
+    }), false);
     assert.equal(result.ok, false);
-    if (!result.ok) assert.equal(result.error.code, 'TOOL_NO_PROGRESS');
-    assert.ok(requests.length < 12, 'changing call IDs in receipt catalogs must not bypass the loop guard');
+    if (!result.ok) assert.equal(result.error.code, 'MODEL_RESPONSE_INVALID');
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
 });

@@ -307,6 +307,11 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
   }
 
   if (technicalName === 'read_fact_source') {
+    if (code === 'FACT_SOURCE_URL_MISMATCH') return {
+      title: '所选搜索结果与附带的网址不一致',
+      detail: '助手选中了本轮的一条搜索结果，但同时提交了另一个网址。App 在打开网页前发现了冲突。',
+      remediation: '让助手核对要读的来源，再用对应的搜索编号和结果序号打开。',
+    }
     if (code === 'FACT_SOURCE_RESULT_NOT_FOUND') return {
       title: '没找到选中的搜索结果',
       detail: '这个编号和本轮已保存的搜索结果对不上。',
