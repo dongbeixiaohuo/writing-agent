@@ -70,13 +70,18 @@ export interface StageOutputPreview {
   readonly stage: import('../../../writing-core/src/public-stage-output.js').PublicStageOutput;
 }
 
+export interface ResearchModelInterruption {
+  readonly scopeId: string;
+  readonly code: string;
+}
+
 export interface AgentRuntimeOptions {
   readonly onModelStream?: (input: { projectId: string; sessionId: string; runId: string; requestId: string; actor?: string; lifecycle?: 'started' | 'finished'; textAudience?: 'conversation'; outputPreview?: StageOutputPreview; parallelTextProgress?: { readonly requests:number; readonly completed:number; readonly failed:number; readonly total:number }; event: ModelEvent | null }) => void;
   readonly provider: ModelProvider;
   readonly resolveModel?: ModelRouteResolver;
   readonly tools: ToolRegistry;
   readonly sessions: SessionStore;
-  readonly requestPolicy?: (runId: string) => AgentRequestPolicy;
+  readonly requestPolicy?: (runId: string, researchInterruption?: ResearchModelInterruption) => AgentRequestPolicy;
   readonly idFactory?: () => string;
   readonly createPermissionGrant?: (
     input: CreateToolPermissionGrantInput,
@@ -115,6 +120,10 @@ export interface AgentRequestPolicy {
   readonly actor?: string;
   /** Limits actual provider dispatches, including retries across restarts, for this fact-check binding. */
   readonly fixedFactBinding?: string;
+  /** Absolute deadline and local fallback on model failure for bounded research. */
+  readonly researchDeadlineAt?: number;
+  /** Absolute deadline for material-only research with its existing error handling. */
+  readonly materialResearchDeadlineAt?: number;
   readonly textAudience?: 'conversation';
   /** Application-authorized public deliverable, not model reasoning or tool authority. */
   readonly outputPreview?: StageOutputPreview;
@@ -256,7 +265,19 @@ interface CollectedModelAttempt {
     | null;
   readonly usage: TokenUsage | null;
   readonly error: ModelError | null;
+  readonly researchDeadlineExceeded?: true;
 }
+
+const researchDeadlineFailure: AgentRunError = {
+  code: 'RESEARCH_DEADLINE_EXCEEDED',
+  message: 'Research model request reached the stage deadline',
+  retryable: false,
+};
+const researchBudgetFailure: AgentRunError = {
+  code: 'BUDGET_EXHAUSTED',
+  message: 'The remaining run budget is reserved for workflow completion',
+  retryable: false,
+};
 
 function requireText(value: string, field: string): string {
   const normalized = value.trim();
@@ -760,6 +781,7 @@ export class AgentRuntime {
     actor?: string,
     outputPreview?: StageOutputPreview,
     observe = true,
+    researchDeadlineAt?: number,
   ): Promise<CollectedModelAttempt> {
     let text = "";
     const completedToolCalls: CompletedToolCall[] = [];
@@ -776,54 +798,101 @@ export class AgentRuntime {
       lastContentMs: null,
       contentEvents: 0,
     };
+    const deadlineController = researchDeadlineAt === undefined ? undefined : new AbortController();
+    const signal = deadlineController ? AbortSignal.any([active.controller.signal, deadlineController.signal]) : request.signal;
+    const providerRequest = deadlineController
+      ? Object.defineProperty({ ...request }, 'signal', { value: signal, enumerable: false })
+      : request;
+    const expireIfDue = (): boolean => {
+      if (researchDeadlineAt === undefined || Date.now() < researchDeadlineAt) return false;
+      deadlineController?.abort(researchDeadlineFailure.code);
+      return true;
+    };
     const preview = (event: ModelEvent | null, lifecycle?: 'started' | 'finished'): void => {
       if (!observe || active.controller.signal.aborted || this.#sessions.getRun(active.runId)?.status !== 'running') return;
       // Presentation must not affect model execution, persistence or cancellation.
-      try { this.#onModelStream?.({ projectId: active.projectId, sessionId: active.sessionId, runId: active.runId, requestId: request.requestId, ...(actor ? { actor } : {}), ...(!request.signal?.aborted && lifecycle ? { lifecycle } : {}), ...(textAudience ? { textAudience } : {}), ...(outputPreview ? { outputPreview } : {}), event: request.signal?.aborted ? null : event }); } catch { /* optional observer */ }
+      try { this.#onModelStream?.({ projectId: active.projectId, sessionId: active.sessionId, runId: active.runId, requestId: request.requestId, ...(actor ? { actor } : {}), ...(!signal?.aborted && lifecycle ? { lifecycle } : {}), ...(textAudience ? { textAudience } : {}), ...(outputPreview ? { outputPreview } : {}), event: signal?.aborted ? null : event }); } catch { /* optional observer */ }
+    };
+    let stopWaiting: (() => void) | undefined;
+    const consume = async (): Promise<void> => {
+      // Check again immediately before calling the provider. Snapshot writes and
+      // presentation callbacks may have used the last of the stage's time.
+      if (signal?.aborted || expireIfDue()) return;
+      try {
+        for await (const event of provider.stream(providerRequest)) {
+          if (signal?.aborted || expireIfDue() || active.controller.signal.aborted || this.#sessions.getRun(active.runId)?.status !== 'running') break;
+          const elapsed = Math.round(performance.now() - began);
+          if (event.type === 'response_activity' && event.phase === 'headers') stream.headersMs ??= elapsed;
+          if (event.type === 'response_activity' && event.phase === 'reasoning') {
+            stream.firstReasoningMs ??= elapsed; stream.lastReasoningMs = elapsed; stream.reasoningEvents++;
+          }
+          if ((event.type === 'response_activity' && event.phase === 'content') || (event.type === 'text_delta' && event.delta.length > 0)
+            || (event.type === 'tool_call_delta' && event.argumentsDelta.length > 0)) {
+            stream.firstContentMs ??= elapsed; stream.lastContentMs = elapsed; stream.contentEvents++;
+          }
+          preview(event);
+          switch (event.type) {
+            case "text_delta":
+              text += event.delta;
+              break;
+            case "tool_call_complete":
+              completedToolCalls.push(event.call);
+              break;
+            case "usage":
+              usage = event.usage;
+              break;
+            case "completed":
+              finishReason = event.finishReason;
+              break;
+            case "error":
+              error = event.error;
+              break;
+            case "tool_call_delta":
+              break;
+          }
+          if (stopWaiting && (event.type === 'completed' || event.type === 'error')) {
+            // The terminal event is authoritative even when adapter cleanup
+            // needs more time to close its iterator.
+            stopWaiting();
+            break;
+          }
+        }
+      } catch {
+        if (!signal?.aborted) error = {
+          code: "UNKNOWN_PROVIDER_ERROR",
+          message: "Model provider failed after dispatch",
+          retryable: false,
+        };
+      }
     };
     preview(null, 'started');
-    try {
-      for await (const event of provider.stream(request)) {
-        if (active.controller.signal.aborted || this.#sessions.getRun(active.runId)?.status !== 'running') break;
-        const elapsed = Math.round(performance.now() - began);
-        if (event.type === 'response_activity' && event.phase === 'headers') stream.headersMs ??= elapsed;
-        if (event.type === 'response_activity' && event.phase === 'reasoning') {
-          stream.firstReasoningMs ??= elapsed; stream.lastReasoningMs = elapsed; stream.reasoningEvents++;
-        }
-        if ((event.type === 'response_activity' && event.phase === 'content') || (event.type === 'text_delta' && event.delta.length > 0)
-          || (event.type === 'tool_call_delta' && event.argumentsDelta.length > 0)) {
-          stream.firstContentMs ??= elapsed; stream.lastContentMs = elapsed; stream.contentEvents++;
-        }
-        preview(event);
-        switch (event.type) {
-          case "text_delta":
-            text += event.delta;
-            break;
-          case "tool_call_complete":
-            completedToolCalls.push(event.call);
-            break;
-          case "usage":
-            usage = event.usage;
-            break;
-          case "completed":
-            finishReason = event.finishReason;
-            break;
-          case "error":
-            error = event.error;
-            break;
-          case "tool_call_delta":
-            break;
-        }
-      }
-    } catch {
-      error = {
-        code: "UNKNOWN_PROVIDER_ERROR",
-        message: "Model provider failed after dispatch",
-        retryable: false,
+    if (researchDeadlineAt !== undefined && signal) {
+      const deadlineAt = researchDeadlineAt;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stopped = new Promise<void>(resolve => { stopWaiting = resolve; });
+      const stop = () => stopWaiting?.();
+      const schedule = () => {
+        if (!expireIfDue()) timer = setTimeout(schedule, Math.min(deadlineAt - Date.now(), 2 ** 31 - 1));
       };
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        if (!signal.aborted) {
+          schedule();
+          // A provider that ignores AbortSignal can neither hold the stage
+          // open past its deadline nor publish events or tools after it.
+          await Promise.race([consume(), stopped]);
+          if (!signal.aborted) expireIfDue();
+        }
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+      }
+    } else {
+      await consume();
     }
-    finally { preview(null, !error && finishReason !== null ? 'finished' : undefined); }
-    return { text, completedToolCalls, finishReason, usage, error, stream };
+    preview(null, !error && finishReason !== null ? 'finished' : undefined);
+    return { text, completedToolCalls, finishReason, usage, error, stream,
+      ...(deadlineController?.signal.aborted ? { researchDeadlineExceeded: true } : {}) };
   }
 
   async #collectParallelText(input: AgentRunInput, active: ActiveRun, policy: AgentRequestPolicy): Promise<
@@ -1004,6 +1073,11 @@ export class AgentRuntime {
     const successfulReadCounts = new Map<string, { count: number; requestId: string }>();
     let remindProgress = false;
     const failedLocalScopes = new Set<string>();
+    let interruption: { context: ResearchModelInterruption; failure: AgentRunError } | undefined;
+    const interruptResearch = (scopeId: string, failure: AgentRunError): void => {
+      interruption = { context: { scopeId, code: failure.code }, failure };
+    };
+    const refreshPolicy = () => this.#requestPolicy?.(runId, interruption?.context);
 
     executionLoop: for (;;) {
       if (this.#sessions.getRun(runId)?.status === "cancelled") {
@@ -1021,11 +1095,12 @@ export class AgentRuntime {
       let requestId = this.#idFactory();
       let policy: AgentRequestPolicy | undefined;
       try {
-        policy = this.#requestPolicy?.(runId);
+        policy = refreshPolicy();
       } catch (error) {
         if (!(error instanceof ToolExecutionFault)) throw error;
         return this.#failRun(active, error.code, error.message, error.retryable);
       }
+      if (policy?.actor !== undefined && policy.actor !== 'research') interruption = undefined;
       if (policy?.factSearchBatch) {
         const stopped = await this.#runFactSearchBatch(active, input, policy, policy.factSearchBatch, permissionGrant);
         if (stopped) return stopped;
@@ -1034,20 +1109,53 @@ export class AgentRuntime {
       const jsonTextOutput = policy?.textOutputTool?.format === 'json_object';
       const outputPreview = jsonTextOutput ? undefined : policy?.outputPreview;
       const localTool = policy?.localTool && !failedLocalScopes.has(policy.scopeId) ? policy.localTool : undefined;
+      const deadlineAt = policy?.researchDeadlineAt ?? policy?.materialResearchDeadlineAt;
+      const research = !localTool && policy && deadlineAt !== undefined
+        ? { scopeId: policy.scopeId, deadlineAt, strict: policy.researchDeadlineAt !== undefined } : undefined;
+      if (!localTool && interruption && policy?.scopeId === interruption.context.scopeId) {
+        const { code, message, retryable } = interruption.failure;
+        return this.#failRun(active, code, message, retryable);
+      }
+      const researchDeadlinePassed = () => research !== undefined && !(Date.now() < research.deadlineAt);
+      if (research && researchDeadlinePassed()) {
+        interruptResearch(research.scopeId, researchDeadlineFailure);
+        continue executionLoop;
+      }
+      const priorEvents = localTool ? undefined : this.#sessions.listRunEvents(runId);
+      const policyTools = policy?.modelTools ?? policy?.allowedTools;
+      const submission = policy?.submissionWithinBudget && policyTools?.includes(policy.submissionWithinBudget.tool)
+        ? policy.submissionWithinBudget : undefined;
+      const run = submission || research?.strict ? this.#sessions.getRun(runId)! : undefined;
+      const used = run ? loopBudgetUsage(run, priorEvents ?? this.#sessions.listRunEvents(runId)) : undefined;
+      let remainingToolCalls = run && used ? run.budget.maxToolCalls - used.toolCalls : Infinity;
+      let remainingModelRequests = run && used ? run.budget.maxModelRequests - used.modelRequests : Infinity;
+      const reserved = submission?.followingStep ? 2 : 1;
+      // A rejected research result can spend one tool slot before the local save.
+      if (research?.strict && (remainingModelRequests < reserved || remainingToolCalls <= reserved)) {
+        interruptResearch(research.scopeId, researchBudgetFailure);
+        continue executionLoop;
+      }
       let binding: { readonly provider: ModelProvider; readonly model: string } | null = null;
       if (!localTool) {
         try {
           binding = this.#modelBinding(input, policy?.actor);
         } catch (error) {
           const failure = failureFromRouteResolver(error);
+          if (research?.strict) {
+            interruptResearch(research.scopeId, failure);
+            continue executionLoop;
+          }
           return this.#failRun(active, failure.code, failure.message, failure.retryable);
         }
       }
-      const priorEvents = binding ? this.#sessions.listRunEvents(runId) : undefined;
       const previousDelay = priorEvents?.findLast(event =>
         event.type === 'run.waiting_user' && event.payload.stopReason === 'PROVIDER_RETRY_DEFERRED');
       if (binding && previousDelay?.payload.provider === binding.provider.id && previousDelay.payload.model === binding.model &&
           typeof previousDelay.payload.retryNotBefore === 'number' && previousDelay.payload.retryNotBefore > Date.now()) {
+        if (research?.strict) {
+          interruptResearch(research.scopeId, { code: 'PROVIDER_RETRY_DEFERRED', message: 'Research model is still under a provider retry delay', retryable: false });
+          continue executionLoop;
+        }
         return this.#deferProviderRetry(active, { provider: binding.provider.id, model: binding.model,
           retryNotBefore: previousDelay.payload.retryNotBefore,
           ...(typeof previousDelay.payload.retryAfterMs === 'number' ? { retryAfterMs: previousDelay.payload.retryAfterMs } : {}) });
@@ -1077,14 +1185,6 @@ export class AgentRuntime {
         messages[1] = { role: 'user', content: `${messages[1]!.content}\n程序检测到重复获取了完全相同的信息，当前任务没有进展。不要再次读取同一内容或重复确认 ready；使用已获得的信息执行下一步，确有必要信息缺口时提交具体问题。再次重复将暂停本轮。` };
         remindProgress = false;
       }
-      const policyTools = policy?.modelTools ?? policy?.allowedTools;
-      const submission = policy?.submissionWithinBudget && policyTools?.includes(policy.submissionWithinBudget.tool)
-        ? policy.submissionWithinBudget : undefined;
-      const run = submission ? this.#sessions.getRun(runId)! : undefined;
-      const used = run ? loopBudgetUsage(run, priorEvents ?? this.#sessions.listRunEvents(runId)) : undefined;
-      let remainingToolCalls = run && used ? run.budget.maxToolCalls - used.toolCalls : Infinity;
-      let remainingModelRequests = run && used ? run.budget.maxModelRequests - used.modelRequests : Infinity;
-      const reserved = submission?.followingStep ? 2 : 1;
       const submissionOnly = !!submission && (remainingToolCalls <= reserved || remainingModelRequests <= reserved);
       const offeredTools = submissionOnly ? [submission.tool] : policyTools;
       const toolSchemas = this.#tools.schemaSnapshots().filter((tool) => offeredTools === undefined || offeredTools.includes(tool.name));
@@ -1102,6 +1202,10 @@ export class AgentRuntime {
       // bypass the tool-calling requirement, while text-only reader children
       // remain valid on models without tools.
       if (binding && tools.length > 0 && binding.provider.capabilitiesFor(binding.model).tools !== 'supported') {
+        if (research?.strict) {
+          interruptResearch(research.scopeId, { code: 'MODEL_TOOLS_UNVERIFIED', message: 'Selected research model has not been verified for tool calling', retryable: false });
+          continue executionLoop;
+        }
         return this.#failRun(active, 'MODEL_TOOLS_UNVERIFIED', 'Selected model has not been verified for tool calling', false);
       }
       // A truncation recovery escalates the output cap once (x2, capped);
@@ -1133,6 +1237,7 @@ export class AgentRuntime {
       });
       let snapshotId: string | null;
       let attempt: CollectedModelAttempt | null = null;
+      let parsedResearchTextOutput: CompletedToolCall | undefined;
       if (localTool) {
         const previous = this.#sessions.listRunEvents(runId).findLast(event => event.type === 'request.completed');
         snapshotId = typeof previous?.payload.snapshotId === 'string' ? previous.payload.snapshotId : null;
@@ -1151,14 +1256,17 @@ export class AgentRuntime {
         try {
           providerSnapshot = binding.provider.snapshotRequest(request);
         } catch (error) {
-          return this.#failRun(
-            active,
-            "REQUEST_ASSEMBLY_FAILED",
-            error instanceof Error
-              ? error.message
-              : "Model request could not be assembled",
-            false,
-          );
+          const failure = { code: 'REQUEST_ASSEMBLY_FAILED', retryable: false,
+            message: error instanceof Error ? error.message : 'Model request could not be assembled' };
+          if (research?.strict) {
+            interruptResearch(research.scopeId, failure);
+            continue executionLoop;
+          }
+          return this.#failRun(active, failure.code, failure.message, failure.retryable);
+        }
+        if (research && researchDeadlinePassed()) {
+          interruptResearch(research.scopeId, researchDeadlineFailure);
+          continue executionLoop;
         }
         snapshotId = this.#idFactory();
         try {
@@ -1191,6 +1299,10 @@ export class AgentRuntime {
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
             return this.#cancelledResult(active);
           }
+          if (research && researchDeadlinePassed()) {
+            interruptResearch(research.scopeId, researchDeadlineFailure);
+            continue executionLoop;
+          }
           const operationId = this.#idFactory();
           if (policy?.fixedFactBinding && this.#sessions.listRunEvents(runId).filter(event =>
             event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === policy.fixedFactBinding).length >= MAX_FIXED_FACT_MODEL_REQUESTS) {
@@ -1210,6 +1322,7 @@ export class AgentRuntime {
             runId,
             eventType: "request.dispatch_attempted",
             eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), ...(policy?.fixedFactBinding ? { fixedFactBinding:policy.fixedFactBinding } : {}),
+              ...(research ? { researchScopeId: research.scopeId, researchDeadlineAt: research.deadlineAt } : {}),
               requestId, snapshotId, attemptIndex, outputRecoveryAttempt },
             budgetUse: {
               modelRequests: 1,
@@ -1220,38 +1333,63 @@ export class AgentRuntime {
           if (!dispatched.dispatched) return this.#budgetResult(active);
           remainingModelRequests--;
 
-          attempt = await this.#collectModelAttempt(request, binding.provider, active, jsonTextOutput ? undefined : policy?.textAudience, policy?.actor, outputPreview);
+          attempt = await this.#collectModelAttempt(request, binding.provider, active, jsonTextOutput ? undefined : policy?.textAudience, policy?.actor, outputPreview, true, research?.deadlineAt);
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
             return this.#cancelledResult(active);
           }
-          if (attempt.error !== null) {
+          const modelError = attempt.error;
+          let failure = modelError ? failureFromModel(modelError) : null;
+          if (research) {
+            if (attempt.researchDeadlineExceeded || researchDeadlinePassed()) {
+              failure = researchDeadlineFailure;
+            } else if (research.strict && failure === null) {
+              if (attempt.finishReason === null) {
+                failure = { code: 'MODEL_TERMINAL_MISSING', message: 'Model stream ended without a terminal event', retryable: false };
+              } else if ((attempt.finishReason === 'stop' && !policy?.textOutputTool) ||
+                  (attempt.finishReason === 'tool_calls' && attempt.completedToolCalls.length === 0)) {
+                failure = { code: 'MODEL_REQUIRED_TOOL_MISSING', message: 'Research model did not submit an operation', retryable: true };
+              } else if (attempt.finishReason !== 'stop' && attempt.finishReason !== 'tool_calls') {
+                failure = { code: `MODEL_${attempt.finishReason.toUpperCase()}`, message: `Model stopped with ${attempt.finishReason}`, retryable: false };
+              } else if (attempt.finishReason === 'stop' && policy?.textOutputTool) {
+                const plannedCall = textOutputCall(policy.textOutputTool, attempt.text, requestId);
+                if (typeof plannedCall === 'string') {
+                  failure = { code: plannedCall, message: 'Research model output failed local validation', retryable: false };
+                } else {
+                  parsedResearchTextOutput = plannedCall;
+                }
+              }
+            }
+          }
+          if (failure !== null) {
+            const researchFallback = research && (research.strict || failure.code === researchDeadlineFailure.code) ? research : undefined;
             const run = this.#sessions.getRun(runId)!;
             // A complete new response is safe to request: this batch has not
             // executed any tool. Never concatenate partial JSON or raise an
             // explicit token ceiling, and never exceed the existing run budget.
-            const recoverOutput = attempt.error.code === "MODEL_OUTPUT_TRUNCATED"
+            const recoverOutput = !researchFallback && modelError?.code === "MODEL_OUTPUT_TRUNCATED"
               && outputRecoveryCount < 1 && loopBudgetUsage(run, this.#sessions.listRunEvents(runId)).modelRequests < run.budget.maxModelRequests
               && attemptIndex + outputRecoveryAttempt < run.budget.maxRetriesPerRequest;
             const eventPayload = {
               requestId,
               snapshotId,
               attemptIndex,
-              error: failureFromModel(attempt.error),
+              error: failure,
               stream: attempt.stream,
-              ...(attempt.error.transport === undefined ? {} : { transport: attempt.error.transport }),
-              ...(attempt.error.status === undefined ? {} : { providerHttpStatus: attempt.error.status }),
-              ...(attempt.error.providerDetail === undefined ? {} : { providerDetail: attempt.error.providerDetail }),
+              ...(researchFallback ? { researchDeadlineAt: researchFallback.deadlineAt, researchInterruption: { scopeId: researchFallback.scopeId, code: failure.code } } : {}),
+              ...(modelError?.transport === undefined ? {} : { transport: modelError.transport }),
+              ...(modelError?.status === undefined ? {} : { providerHttpStatus: modelError.status }),
+              ...(modelError?.providerDetail === undefined ? {} : { providerDetail: modelError.providerDetail }),
               ...(providerSnapshot.outputTokenLimit === undefined ? {} : { outputTokenLimit: providerSnapshot.outputTokenLimit }),
-              ...(attempt.error.providerRequestId === undefined ? {} : { providerRequestId: attempt.error.providerRequestId }),
-              ...(attempt.error.code === "MODEL_OUTPUT_TRUNCATED" ? {
+              ...(modelError?.providerRequestId === undefined ? {} : { providerRequestId: modelError.providerRequestId }),
+              ...(modelError?.code === "MODEL_OUTPUT_TRUNCATED" ? {
                 partialTextLength: attempt.text.length, partialTextHash: contentHash(attempt.text),
               } : {}),
               ...(recoverOutput ? { recovery: { kind: "output_truncation", attempt: outputRecoveryCount + 1,
                 nextOutputTokenLimit: (() => { const current = providerSnapshot.outputTokenLimit?.value ?? input.parameters.maxOutputTokens ?? null; return current === null ? null : Math.min(current * 2, 65536); })() } } : {}),
-              ...(attempt.error.toolSchemaFeedback === undefined ? {} : { toolSchemaFeedback: attempt.error.toolSchemaFeedback }),
+              ...(modelError?.toolSchemaFeedback === undefined ? {} : { toolSchemaFeedback: modelError.toolSchemaFeedback }),
               ...usagePayload(attempt.usage),
             };
-            if (isUnknownExternalModelOutcome(attempt.error)) {
+            if (!researchFallback && modelError && isUnknownExternalModelOutcome(modelError)) {
               this.#sessions.settleRuntimeOperation({
                 operationId,
                 projectId,
@@ -1259,7 +1397,7 @@ export class AgentRuntime {
                 state: "unknown_outcome",
                 eventType: "request.outcome_unknown",
                 eventPayload,
-                error: jsonValue(failureFromModel(attempt.error)),
+                error: jsonValue(failure),
                 tokenUsage: attempt.usage,
               });
               return this.#unknownOutcomeResult(active);
@@ -1271,9 +1409,15 @@ export class AgentRuntime {
               state: "failed",
               eventType: "request.failed",
               eventPayload,
-              error: jsonValue(failureFromModel(attempt.error)),
+              error: jsonValue(failure),
               tokenUsage: attempt.usage,
             });
+            if (researchFallback) {
+              // Model output has no authority to mutate sources or artifacts
+              // until the tool pipeline accepts a complete call.
+              interruptResearch(researchFallback.scopeId, failure);
+              continue executionLoop;
+            }
             if (recoverOutput) {
               outputRecoveryCount += 1;
               pendingOutputRecoveryAttempt = attemptIndex + outputRecoveryAttempt + 1;
@@ -1282,34 +1426,34 @@ export class AgentRuntime {
               messages.push({ role: "user", content: "上次回复达到单次输出长度上限而被截断，本批工具全部未执行，残缺文本没有保存。请重新完整提交当前任务结果，不续接残缺JSON，不重复已完成的阶段。保持要求的正文、研究和事实完整；工具内容直接放入参数，不先在聊天中重复全文，省略重复过程说明。不要为了精简删掉必要事实或伪称任务完成；真实业务缺口仍按原规则提问。" });
               continue executionLoop;
             }
-            if (attempt.error.code === "MODEL_RESPONSE_INVALID" && attempt.error.toolSchemaFeedback !== undefined) {
+            if (modelError?.code === "MODEL_RESPONSE_INVALID" && modelError.toolSchemaFeedback !== undefined) {
               schemaCorrectionCount += 1;
               if (schemaCorrectionCount <= 2) {
-                const toolUnavailable = attempt.error.toolSchemaFeedback.issues.some(issue => issue.rule === 'allowed_tools');
+                const toolUnavailable = modelError.toolSchemaFeedback.issues.some(issue => issue.rule === 'allowed_tools');
                 // Correct within this actor's existing scope/budget. Do not ask
                 // for another prose answer before the corrected tool submission.
                 requireToolOnContinuation = true;
-                const invalidJson = attempt.error.toolSchemaFeedback.issues.some(issue => issue.rule === 'json_syntax');
+                const invalidJson = modelError.toolSchemaFeedback.issues.some(issue => issue.rule === 'json_syntax');
                 messages.push({ role: "user", content: toolUnavailable
-                  ? `本批工具全部未执行。请求了当前任务未开放的工具，请按当前状态先完成必要读取和信息检查，仅使用 allowedTools 中的工具，不得跳过前提或越权。校验反馈：${canonicalJson(attempt.error.toolSchemaFeedback)}`
+                  ? `本批工具全部未执行。请求了当前任务未开放的工具，请按当前状态先完成必要读取和信息检查，仅使用 allowedTools 中的工具，不得跳过前提或越权。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}`
                   : invalidJson
-                  ? `本批工具全部未执行。工具参数不是合法 JSON；请直接重新调用同一工具，提交完整参数（不是差异补丁）。字符串内的双引号、反斜杠和换行必须正确转义，不加 Markdown 代码围栏、注释或尾逗号。不要在聊天中重写或重复全文，不拼接上次残缺参数，不新增用户确认或授权。校验反馈：${canonicalJson(attempt.error.toolSchemaFeedback)}`
-                  : `本次响应的工具参数未通过schema校验，整批工具均未执行。请修正后重新提交完整工具参数（不是差异补丁），保留全部内容及每项所有 required 字段，只更正错误，不删除主张或改用其他工具绕过。校验反馈：${canonicalJson(attempt.error.toolSchemaFeedback)}` });
+                  ? `本批工具全部未执行。工具参数不是合法 JSON；请直接重新调用同一工具，提交完整参数（不是差异补丁）。字符串内的双引号、反斜杠和换行必须正确转义，不加 Markdown 代码围栏、注释或尾逗号。不要在聊天中重写或重复全文，不拼接上次残缺参数，不新增用户确认或授权。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}`
+                  : `本次响应的工具参数未通过schema校验，整批工具均未执行。请修正后重新提交完整工具参数（不是差异补丁），保留全部内容及每项所有 required 字段，只更正错误，不删除主张或改用其他工具绕过。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}` });
                 continue executionLoop;
               }
             }
-            if (isSafeModelRetry(attempt.error)) {
-              const retryDelay = attempt.error.retryAfterMs ?? 0;
+            if (modelError && isSafeModelRetry(modelError)) {
+              const retryDelay = modelError.retryAfterMs ?? 0;
               if (!Number.isFinite(retryDelay) || retryDelay < 0 || retryDelay > MAX_INTERACTIVE_RETRY_WAIT_MS) {
                 const retryNotBefore = Date.now() + Math.ceil(retryDelay);
                 const validDate = Number.isSafeInteger(retryNotBefore) && retryNotBefore <= 8_640_000_000_000_000 && retryDelay >= 0;
                 return this.#deferProviderRetry(active, { provider: binding.provider.id, model: binding.model,
-                  providerCode: attempt.error.code,
+                  providerCode: modelError.code,
                   ...(Number.isSafeInteger(Math.ceil(retryDelay)) && retryDelay >= 0 ? { retryAfterMs: retryDelay } : {}),
                   ...(validDate ? { retryNotBefore } : { invalidRetryAfter: true }) });
               }
               await this.#waitBeforeRetry(
-                retryDelay,
+                research ? Math.min(retryDelay, Math.max(0, research.deadlineAt - Date.now())) : retryDelay,
                 active.controller.signal,
               );
               if (this.#sessions.getRun(runId)?.status === "cancelled") {
@@ -1322,12 +1466,7 @@ export class AgentRuntime {
               attemptIndex += 1;
               continue;
             }
-            return this.#failRun(
-              active,
-              attempt.error.code,
-              attempt.error.message,
-              attempt.error.retryable,
-            );
+            return this.#failRun(active, failure.code, failure.message, failure.retryable);
           }
           if (attempt.finishReason === null) {
             this.#sessions.settleRuntimeOperation({
@@ -1404,7 +1543,8 @@ export class AgentRuntime {
       if (policy?.fixedFactBinding && !localTool && attempt.completedToolCalls.length) {
         return this.#failRun(active, 'FACT_TEXT_RESPONSE_REQUIRED', '核查模型返回了未提供的工具调用，请检查该角色的模型设置。', true);
       }
-      const localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined ? textOutputCall(textOutputTool, attempt.text, requestId) : null;
+      const localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined
+        ? parsedResearchTextOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
         const stopped = rejectTextOutput(policy?.actor, localCall, attempt.text);
@@ -1428,11 +1568,19 @@ export class AgentRuntime {
           if (this.#sessions.getRun(runId)?.status === "cancelled") {
             return this.#cancelledResult(active);
           }
+          if (research && researchDeadlinePassed()) {
+            interruptResearch(research.scopeId, researchDeadlineFailure);
+            continue executionLoop;
+          }
+          if (research?.strict && remainingToolCalls <= reserved) {
+            interruptResearch(research.scopeId, researchBudgetFailure);
+            continue executionLoop;
+          }
           // A completed read can close collection in the middle of a provider batch.
           // A new scope builds fresh history; discard the unstarted tail before charging any calls.
           if (submission && call !== calls[0]) {
             try {
-              if (this.#requestPolicy?.(runId).scopeId !== policy?.scopeId) continue executionLoop;
+              if (refreshPolicy()?.scopeId !== policy?.scopeId) continue executionLoop;
             } catch (error) {
               if (!(error instanceof ToolExecutionFault)) throw error;
               return this.#failRun(active, error.code, error.message, error.retryable);
@@ -1482,7 +1630,7 @@ export class AgentRuntime {
           remainingToolCalls--;
           let currentPolicy: AgentRequestPolicy | undefined;
           try {
-            currentPolicy = this.#requestPolicy?.(runId);
+            currentPolicy = refreshPolicy();
           } catch (error) {
             if (!(error instanceof ToolExecutionFault)) throw error;
             const failure = { code: error.code, message: error.message, retryable: error.retryable, details: error.details };
@@ -1532,17 +1680,24 @@ export class AgentRuntime {
             });
             return this.#unknownOutcomeResult(active);
           }
+          const rejectedResearchSubmission = research?.strict && !result.ok && (harnessTextOutput || call.name === submission?.tool)
+            ? result.error : null;
           this.#sessions.settleRuntimeOperation({
             operationId,
             projectId,
             runId,
             state: result.ok ? "completed" : "failed",
             eventType: result.ok ? "tool.completed" : "tool.failed",
-            eventPayload: { requestId, callId: call.id, ...recovery, result },
+            eventPayload: { requestId, callId: call.id, ...recovery, result,
+              ...(research && rejectedResearchSubmission ? { researchInterruption: { scopeId: research.scopeId, code: rejectedResearchSubmission.code } } : {}) },
             ...(result.ok
               ? { result: jsonValue(result) }
               : { error: jsonValue(result) }),
           });
+          if (research && rejectedResearchSubmission) {
+            interruptResearch(research.scopeId, rejectedResearchSubmission);
+            continue executionLoop;
+          }
           if (localTool && policy && !result.ok) {
             if (localTool.failurePauseReason) {
               this.#sessions.pauseRun({ projectId, runId, operationId: this.#idFactory(), reason: localTool.failurePauseReason,

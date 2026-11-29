@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { it } from 'node:test';
+import { setImmediate as immediate } from 'node:timers/promises';
+import { createToolPermissionGrant, ToolRegistry } from '../../runtime/tools/src/index.js';
+import { openWorkspaceStorage } from '../../storage/src/index.js';
+import type { ArtifactVersion } from '../../writing-core/src/index.js';
+import { createFactSearchTools, RESEARCH_BATCH_SEARCH_ORIGIN, resolveSavedNumberedSearchResult } from '../src/fact-search.js';
+import { executeResearchBatch } from '../src/research-batch.js';
+import { researchReadings } from '../src/research-readings.js';
+
+const run = { projectId: 'p', runId: 'r' };
+const permissionGrant = createToolPermissionGrant({ ...run, permissions: ['network:https:read'] });
+const quote = '来自本轮真实保存的测试摘录，可以按原字引用。';
+const source = 'https://example.org/research';
+const response = () => Response.json({ results: [{ url: source, title: '公开资料', content: quote }] });
+type Storage = ReturnType<typeof openWorkspaceStorage>;
+
+function fixture(toolCalls = 12) {
+  const workspacePath = mkdtempSync(join(tmpdir(), 'writing-research-batch-'));
+  let storage = openWorkspaceStorage({ workspacePath });
+  storage.createProject({ projectId: 'p', operationId: 'create', name: '公开资料检索', mode: 'quick', actor: { kind: 'user', id: 'test' } });
+  storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'research' });
+  storage.startRun({ ...run, sessionId: 's', planVersion: 'test', budget: { maxModelRequests: 8, maxToolCalls: toolCalls,
+    maxRetriesPerRequest: 0, maxMajorRevisions: 0 } });
+  return {
+    get storage() { return storage; },
+    restart() {
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath });
+      storage.recoverProjectRuns(run.projectId);
+      storage.resumeRun({ ...run, operationId: 'resume', decision: 'resume' });
+    },
+    close() { storage.close(); rmSync(workspacePath, { recursive: true, force: true }); },
+  };
+}
+
+function makeSearch(storage: Storage, fetch: typeof globalThis.fetch, researchSearchLimit = 10) {
+  return createFactSearchTools({ purpose: 'research', storage, fetch,
+    configuration: () => ({ parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', researchSearchLimit,
+      getTavilyKey: async () => 'synthetic-key' }) });
+}
+
+function context(operationId = 'batch', abortSignal = new AbortController().signal) {
+  return { ...run, operationId, abortSignal, expectedBodyVersionId: null, permissionGrant };
+}
+
+it('runs independent keywords concurrently, keeps the fast receipt at deadline, and does not resend the slow keyword', async () => {
+  const f = fixture();
+  try {
+    const requested: string[] = [];
+    let finishFast!: () => void;
+    let finishSlow!: () => void;
+    const bothStarted = new Promise<void>(resolve => { finishFast = resolve; });
+    const slow = new Promise<void>(resolve => { finishSlow = resolve; });
+    const search = makeSearch(f.storage, async (_url, init) => {
+      const { query } = JSON.parse(String(init?.body)) as { query: string };
+      requested.push(query);
+      if (requested.length === 2) finishFast();
+      await (query === 'slow' ? slow : bothStarted);
+      return response();
+    });
+    const result = await executeResearchBatch({ storage: f.storage, search, queries: ['public fact', ' ＰＵＢＬＩＣ　ＦＡＣＴ ', 'slow'],
+      deadlineAt: Date.now() + 350 }, context());
+    assert.deepEqual(requested, ['public fact', 'slow'], 'the fast request waited for the slow request to start');
+    const [fast, delayed] = result.searches;
+    assert.equal(fast?.status, 'completed');
+    assert.equal(delayed?.status, 'failed');
+    assert.equal(delayed?.reason, 'SEARCH_BATCH_DEADLINE');
+    assert.equal(delayed?.quotaCharged, true);
+    finishSlow();
+    await immediate();
+    const events = f.storage.listRunEvents(run.runId);
+    assert.equal(events.filter(event => event.type === 'tool.completed').length, 1);
+    assert.equal(events.filter(event => event.type === 'tool.failed').length, 1);
+    assert.equal(resolveSavedNumberedSearchResult(events, fast?.searchCallId, 1)?.excerpt, quote);
+    const research: ArtifactVersion = { id: 'evidence-v1', artifactId: 'evidence', projectId: run.projectId, kind: 'evidence', logicalKey: 'main',
+      content: JSON.stringify({ claims: [{ source_url: source, source_quote: quote, verification_status: 'search_excerpt' }] }),
+      contentHash: 'fixture', actor: { kind: 'agent', id: 'writing-pack/researcher', runId: run.runId }, parentVersionIds: [],
+      reason: 'workflow:research', requestSnapshotId: null, createdEventSeq: 100, operationId: 'ledger', createdAt: '2026-11-29' };
+    assert.equal(researchReadings(f.storage, run.projectId, research)[0]?.text, quote);
+    f.restart();
+    const coldSearch = makeSearch(f.storage, async () => { throw new Error('should not send'); });
+    const retried = await executeResearchBatch({ storage: f.storage, search: coldSearch,
+      queries: ['PUBLIC FACT', 'slow'] }, context('retried'));
+    assert.deepEqual(retried.searches.map(result => [result.status, result.searchCallId, result.quotaCharged]), [
+      ['reused', fast?.searchCallId, false], ['skipped', delayed?.searchCallId, false],
+    ]);
+    assert.equal(coldSearch.budget(run.runId).used, 2);
+  } finally { f.close(); }
+});
+
+it('preserves the configured search cap and two tool calls for the following local receipts', async () => {
+  for (const [toolCalls, limit, reason] of [[6, 2, 'SEARCH_LIMIT_REACHED'], [4, 10, 'TOOL_BUDGET_EXHAUSTED']] as const) {
+    const f = fixture(toolCalls);
+    try {
+      let sent = 0;
+      const search = makeSearch(f.storage, async () => { sent++; return response(); }, limit);
+      const result = await executeResearchBatch({ storage: f.storage, search, queries: ['one', 'two', 'three', 'four'] }, context());
+      assert.equal(sent, 2);
+      assert.deepEqual(result.searches.map(entry => entry.status), ['completed', 'completed', 'skipped', 'skipped']);
+      assert.deepEqual(result.searches.slice(2).map(entry => entry.reason), [reason, reason]);
+      assert.equal(f.storage.getRun(run.runId)?.usage.toolCalls, 2);
+    } finally { f.close(); }
+  }
+});
+
+it('caps a batch at four new keywords even with more available search quota', async () => {
+  const f = fixture();
+  try {
+    let sent = 0;
+    const search = makeSearch(f.storage, async () => { sent++; return response(); });
+    const result = await executeResearchBatch({ storage: f.storage, search, queries: ['one', 'two', 'three', 'four', 'five'] }, context());
+    assert.equal(sent, 4);
+    assert.equal(result.searches[4]?.reason, 'SEARCH_BATCH_LIMIT_REACHED');
+  } finally { f.close(); }
+});
+
+it('reuses a successful existing single-query tool receipt with its original binding', async () => {
+  const f = fixture();
+  try {
+    const search = makeSearch(f.storage, async () => response());
+    const registry = ToolRegistry.create(search.definitions);
+    const call = { id: 'call_legacy', name: 'search_research_sources', arguments: { query: 'public fact' },
+      rawArguments: '{"query":"public fact"}' };
+    const request = { ...run, operationId: 'legacy' };
+    f.storage.recordRunEvent({ ...request, type: 'tool.requested',
+      payload: { actor: 'research', callId: call.id, toolName: call.name, arguments: call.arguments } });
+    const result = await registry.execute(call, context(request.operationId));
+    assert.equal(result.ok, true);
+    f.storage.recordRunEvent({ ...request, type: 'tool.completed', payload: { result } });
+    const batch = await executeResearchBatch({ storage: f.storage, queries: ['PUBLIC　FACT'],
+      search: makeSearch(f.storage, async () => assert.fail('The old result should be reused')) }, context());
+    assert.equal(batch.searches[0]?.status, 'reused');
+    assert.equal(batch.searches[0]?.searchCallId, call.id);
+    assert.equal(batch.searches[0]?.originals?.[0]?.excerpt, quote);
+    assert.equal(f.storage.getRun(run.runId)?.usage.toolCalls, 0);
+  } finally { f.close(); }
+});
+
+it('never resends a paid keyword recovered without a terminal receipt', async () => {
+  const f = fixture();
+  try {
+    const input = { actor: 'research', origin: RESEARCH_BATCH_SEARCH_ORIGIN, requestId: 'batch',
+      callId: 'call_crashed', toolName: 'search_research_sources', arguments: { query: 'paid keyword' } };
+    f.storage.prepareRuntimeOperation({ ...run, operationId: 'paid', kind: 'tool_call', effect: 'read_only', input });
+    f.storage.dispatchRuntimeOperation({ ...run, operationId: 'paid', eventType: 'tool.requested', eventPayload: input, budgetUse: { toolCalls: 1 } });
+    f.storage.recordRunEvent({ ...run, operationId: 'paid', type: 'search.attempt_started',
+      payload: { query: 'paid keyword', ordinal: 1, queryDispatched: true } });
+    f.restart();
+    let sent = 0;
+    const search = makeSearch(f.storage, async () => { sent++; return response(); }, 1);
+    const result = await executeResearchBatch({ storage: f.storage, search, queries: ['PAID KEYWORD', 'new'] }, context());
+    assert.equal(result.searches[0]?.reason, 'SEARCH_OUTCOME_UNKNOWN');
+    assert.equal(result.searches[0]?.searchCallId, 'call_crashed');
+    assert.equal(result.searches[1]?.reason, 'SEARCH_LIMIT_REACHED');
+    assert.equal(search.budget(run.runId).used, 1);
+    assert.equal(sent, 0);
+  } finally { f.close(); }
+});
+
+it('retains already saved evidence after a user stop and ignores late successes', async () => {
+  const f = fixture();
+  try {
+    let releaseSlow!: () => void;
+    const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const search = makeSearch(f.storage, async (_url, init) => {
+      if (JSON.parse(String(init?.body)).query === 'slow') await slow;
+      return response();
+    });
+    const controller = new AbortController();
+    const result = executeResearchBatch({ storage: f.storage, search, queries: ['fast', 'slow'] }, context('batch', controller.signal));
+    const cancelled = assert.rejects(result, { code: 'ABORTED' });
+    while (!f.storage.listRunEvents(run.runId).some(event => event.type === 'tool.completed')) await immediate();
+    f.storage.cancelRun({ ...run, operationId: 'cancel', reason: 'manual stop' });
+    controller.abort();
+    await cancelled;
+    const events = f.storage.listRunEvents(run.runId);
+    releaseSlow();
+    await immediate();
+    assert.deepEqual(f.storage.listRunEvents(run.runId), events);
+    assert.equal(events.filter(event => event.type === 'tool.completed').length, 1);
+  } finally { f.close(); }
+});
+
+it('honors explicit per-keyword permission without prompting again after a denial', async () => {
+  const f = fixture();
+  try {
+    const approvals: string[] = [];
+    const sent: string[] = [];
+    const makeManualSearch = () => createFactSearchTools({ purpose: 'research', storage: f.storage, fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)).query);
+      return response();
+    }, configuration: () => ({ parallelEnabled: false, tavilyEnabled: true, getTavilyKey: async () => 'synthetic',
+      authorizeQuery: async ({ query }) => { approvals.push(query); return query === 'approved'; } }) });
+    const result = await executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
+      queries: ['approved', 'denied', 'unrequested'] }, context());
+    assert.deepEqual(approvals, ['approved', 'denied']);
+    assert.deepEqual(sent, ['approved']);
+    assert.deepEqual(result.searches.map(item => item.status), ['completed', 'failed', 'failed']);
+    f.restart();
+    const retried = await executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
+      queries: ['another keyword'] }, context('retried'));
+    assert.equal(retried.searches[0]?.reason, 'SEARCH_NOT_AUTHORIZED');
+    assert.deepEqual(approvals, ['approved', 'denied']);
+  } finally { f.close(); }
+});
+
+it('records approval interrupted by the batch deadline without retrying the dialog on resume', async () => {
+  const f = fixture();
+  try {
+    let approvals = 0;
+    const makeManualSearch = () => createFactSearchTools({ purpose: 'research', storage: f.storage,
+      fetch: async () => assert.fail('no approved query'), configuration: () => ({
+        parallelEnabled: false, tavilyEnabled: true, getTavilyKey: async () => 'synthetic',
+        authorizeQuery: () => { approvals++; return new Promise(() => {}); },
+      }) });
+    const result = await executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
+      queries: ['first', 'second'], deadlineAt: Date.now() + 350 }, context());
+    assert.equal(result.searches[0]?.reason, 'SEARCH_APPROVAL_TIMEOUT');
+    assert.equal(result.searches[0]?.quotaCharged, false);
+    f.restart();
+    const retried = await executeResearchBatch({ storage: f.storage, search: makeManualSearch(),
+      queries: ['another keyword'] }, context('retried'));
+    assert.equal(retried.searches[0]?.reason, 'SEARCH_APPROVAL_TIMEOUT');
+    assert.equal(approvals, 1);
+  } finally { f.close(); }
+});

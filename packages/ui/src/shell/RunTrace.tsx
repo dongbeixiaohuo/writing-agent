@@ -19,6 +19,7 @@ const ACTOR: Readonly<Record<string, string>> = {
 }
 
 const TOOL_LABEL: Readonly<Record<string, string>> = {
+  plan_research_queries: '确定资料检索词', run_research_searches: '并行检索资料', select_research_materials: '选取写作素材',
   search_research_sources: '补查研究资料',
   search_fact_sources: '搜索事实来源', read_fact_source: '阅读事实来源原文', read_material: '读取参考材料',
   read_artifact_version: '读取历史版本', assess_writing_readiness: '检查写作信息', director_decide: '导演调度',

@@ -4,7 +4,7 @@ import type {
   SearchSettingsView,
 } from '../../../client-bridge/src/desktop-bridge.ts'
 import css from './WritingAgentShell.module.css'
-import { DEFAULT_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT, type SearchLimits } from '../../../writing-core/src/search-limits.ts'
+import { DEFAULT_SEARCH_LIMIT, MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_RESEARCH_BATCH_QUERIES, type SearchLimits } from '../../../writing-core/src/search-limits.ts'
 import { enabledSearchProviders, searchProviderName, type SearchProvider, type SearchProviderFlags } from '../../../writing-core/src/search-providers.ts'
 import {
   searchSettingsInput,
@@ -153,11 +153,11 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
         <legend>查询次数</legend>
         {([['researchSearchLimit', '写前研究'], ['supplementSearchLimit', '写前补查'], ['searchLimit', '终稿事实核查']] as const).map(([key, label]) =>
           <label className={css.formField} key={key}><span>{label}</span><input aria-label={label} type="number"
-            min={MIN_SEARCH_LIMIT} max={MAX_SEARCH_LIMIT} step={1} disabled={busy}
-            value={Number.isNaN(settings[key]) ? '' : settings[key] ?? DEFAULT_SEARCH_LIMIT}
-            onChange={event => update({ [key]: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
+            min={MIN_SEARCH_LIMIT} max={key === 'researchSearchLimit' ? MAX_RESEARCH_BATCH_QUERIES : MAX_SEARCH_LIMIT} step={1} disabled={busy}
+            value={Number.isNaN(settings[key]) ? '' : Math.min(settings[key] ?? DEFAULT_SEARCH_LIMIT, key === 'researchSearchLimit' ? MAX_RESEARCH_BATCH_QUERIES : MAX_SEARCH_LIMIT)}
+            onChange={event => update({ [key]: event.target.value === '' ? NaN : Math.min(Number(event.target.value), key === 'researchSearchLimit' ? MAX_RESEARCH_BATCH_QUERIES : MAX_SEARCH_LIMIT) })} /></label>
         )}
-        <small className={css.settingHint}>写前研究达到设定的独立查询次数，或已尝试打开 12 次原文，就用已有材料提交研究台账。材料够用时可以提前提交。写前补查的次数供安排批次。缓存、重复词和重试不增加独立查询数。</small>
+        <small className={css.settingHint}>写前研究最多并行查 4 个词，已有材料够用时可少查。90 秒内用已有摘录交台账，未查到的内容记入备注。写前补查的次数供安排批次。缓存、重复词和重试不增加独立查询数。</small>
       </fieldset>
       <p className={css.settingHint}>查询已发出但没有结果或响应超时，仍记为一次实际查询。服务回退和 Parallel 握手产生的额外 HTTP 请求不增加独立次数。单 HTTP 最多 20 秒、单服务最多 30 秒、整次检索含回退最多 60 秒。</p>
       <p className={css.settingHint}>启用搜索后，写作任务可以自动发送公开检索词。请勿将私人或客户机密作为检索内容。具体检索词、服务、耗时与结果可在运行记录查看。关闭全部服务后，任务仅使用已有材料与模型复核。公开 HTTP 和 HTTPS 来源均可读取。已保存的历史核查结果不会自动更新。</p>

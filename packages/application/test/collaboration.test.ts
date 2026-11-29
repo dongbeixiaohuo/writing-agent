@@ -105,6 +105,34 @@ export class CollaborationProvider extends ModelProviderBase {
   }
 }
 
+type ResearchState = NonNullable<ReturnType<typeof collaborationState>>;
+
+class LightResearchProvider extends CollaborationProvider {
+  researchRequests: ModelRequest[] = [];
+  constructor(private readonly respond: (state: ResearchState, request: ModelRequest) => ProviderStreamEvent[]) { super(); }
+  protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+    const state = collaborationState(request);
+    if (!state?.researchPhase) { yield* super.providerStream(request); return; }
+    this.requests.push(request);
+    this.researchRequests.push(request);
+    yield* this.respond(state, request);
+  }
+}
+
+function researchJson(output: object): ProviderStreamEvent[] {
+  return [{ type: 'text_delta', delta: JSON.stringify(output) }, { type: 'completed', finishReason: 'stop' }];
+}
+
+function tavilyResearch(researchSearchLimit = 4) {
+  return { parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services' as const,
+    researchSearchLimit, getTavilyKey: async () => 'synthetic' };
+}
+
+function researchPhases(provider: LightResearchProvider) {
+  for (const request of provider.researchRequests) assert.deepEqual(request.tools ?? [], []);
+  return provider.researchRequests.map(request => collaborationState(request)!.researchPhase);
+}
+
 for (const interruptedCommit of [false, true]) for (const action of ['resume_checkpoint', 'full_writing', 'fact_check', 'continue_title'] as const) it(`recovers persisted ${action} after process replacement without duplicate handoff (commit interrupted=${interruptedCommit})`, async () => {
   class HandoffProvider extends CollaborationProvider {
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
@@ -186,182 +214,145 @@ for (const interruptedCommit of [false, true]) for (const action of ['resume_che
   } finally { bridge?.dispose(); f.close(); }
 });
 
-for (const parallelEnabled of [false, true]) it(`full workflow keeps research and final searches separate and scopes source reading (enabled=${parallelEnabled})`, async () => {
-  const provider = new CollaborationProvider();
+for (const parallelEnabled of [false, true]) it(`full workflow keeps research and final searches separate (enabled=${parallelEnabled})`, async () => {
+  const provider = new LightResearchProvider(() => researchJson({ queries: [] }));
   const f = setup(provider);
   try {
     const app = new WritingApplicationService({ storage: f.storage, provider,
       factSearchConfiguration: () => ({ parallelEnabled, tavilyEnabled: false }) });
     const result = await app.runDraft(f.input);
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(researchPhases(provider), parallelEnabled ? ['plan'] : []);
     const checks = provider.requests.filter(request => collaborationState(request)?.stage === 'fact_check');
     assert.ok(checks.length > 0);
     for (const request of provider.requests) {
-      assert.equal(request.tools?.some(tool => tool.name === 'search_fact_sources') ?? false, false);
-      assert.equal(request.tools?.some(tool => tool.name === 'read_fact_source') ?? false,
-        parallelEnabled && collaborationState(request)?.stage === 'research');
-      assert.equal(request.tools?.some(tool => tool.name === 'search_research_sources') ?? false,
-        parallelEnabled && collaborationState(request)?.stage === 'research');
+      assert.ok(!request.tools?.some(tool => ['search_fact_sources', 'search_research_sources', 'read_fact_source'].includes(tool.name)));
     }
-    const verification = checks.find(request => (collaborationState(request) as any)?.factPhase === 'verify')!;
+    const verification = checks.find(request => collaborationState(request)?.factPhase === 'verify')!;
     assert.equal(verification.tools?.length ?? 0, 0);
     assert.equal(verification.messages.length, 2);
+    assert.ok(!f.storage.listRunEvents(result.runId).some(event => event.type === 'search.attempt_started'));
   } finally { f.close(); }
 });
 
-it('optional front research uses configured Tavily before the outline without forcing a final search', async () => {
-  class ResearchProvider extends CollaborationProvider {
-    searches = 0;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research' && this.searches < 2) {
-        this.searches++; this.requests.push(request);
-        assert.ok(request.tools?.some(t => t.name === 'search_research_sources'));
-        yield { type: 'tool_call_delta', index: 0, id: `front-search-${this.searches}`, name: 'search_research_sources', argumentsDelta: JSON.stringify({ query: `主题关键公开背景 ${this.searches}` }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      if (collaborationState(request)?.actor === 'research' && this.searches > 0) {
-        assert.ok(request.messages.some(m => m.role === 'tool' && m.content.includes('公开背景摘录')));
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new ResearchProvider(), f = setup(provider);
+it('optional front research batches configured Tavily queries before selecting material without forcing a final search', { timeout: 10000 }, async () => {
+  const queries = ['主题关键公开背景一', '主题关键公开背景二'];
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries })
+    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是公开背景。', boundary: '只按摘录记载。' }], gaps: [] }));
+  const f = setup(provider);
   const original = globalThis.fetch;
-  let queries = 0;
-  globalThis.fetch = async () => { queries++; return Response.json({ results: [{ url: 'https://example.com/fact', content: '公开背景摘录' }] }); };
+  const sent: string[] = [];
+  let active = 0, peak = 0;
+  let release!: () => void;
+  const bothStarted = new Promise<void>(resolve => { release = resolve; });
+  globalThis.fetch = async (_url, init) => {
+    const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+    sent.push(query);
+    active++;
+    peak = Math.max(peak, active);
+    if (active === 2) release();
+    await bothStarted;
+    active--;
+    const number = queries.indexOf(query) + 1;
+    return Response.json({ results: [{ title: '公开背景', url: 'https://example.com/fact/' + number, content: '公开背景摘录 ' + number }] });
+  };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
-      parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic' }) });
+    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
     const result = await app.runDraft(f.input);
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(queries, 2);
-    assert.equal(f.storage.listRunEvents(result.runId).filter(e => e.type === 'tool.requested' && e.payload.toolName === 'search_research_sources').length, 2);
-    const verify=provider.requests.find(r=>collaborationState(r)?.factPhase==='verify');
-    assert.ok(verify);
-    assert.equal(f.storage.listRunEvents(result.runId).filter(e=>e.type==='tool.requested' && e.payload.toolName==='search_fact_sources').length,0);
-  } finally { globalThis.fetch = original; f.close(); }
+    assert.deepEqual(sent.slice().sort(), queries.slice().sort());
+    assert.equal(peak, 2);
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1')?.text, '公开背景摘录 2');
+    const events = f.storage.listRunEvents(result.runId);
+    const batch = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'run_research_searches');
+    assert.ok(batch);
+    const calls = events.filter(event => event.type === 'tool.requested' && event.payload.toolName === 'search_research_sources');
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(event => event.payload.parentOperationId === batch.operationId));
+    assert.ok(provider.requests.some(request => collaborationState(request)?.factPhase === 'verify'));
+    assert.ok(!events.some(event => event.type === 'tool.requested' && event.payload.toolName === 'search_fact_sources'));
+  } finally { release(); globalThis.fetch = original; f.close(); }
 });
 
-it('closes an oversized research batch at the query limit and saves a ledger from the actual excerpts', async () => {
+it('normalizes an oversized research plan, honors the search limit, and saves the unaltered selected excerpt', async () => {
   const quote = '原始访谈记录了团队交接时具体核对的两件事。';
-  let sent = 0, submitted = 0;
-  class ResearchBatch extends CollaborationProvider {
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor !== 'research') { yield* super.providerStream(request); return; }
-      if (!sent) {
-        for (let index = 0; index < 6; index++) {
-          yield { type: 'tool_call_delta', index, id: 'batch-' + index, name: 'search_research_sources',
-            argumentsDelta: JSON.stringify({ query: '团队交接实例 ' + index }) };
-        }
-      } else {
-        assert.deepEqual(request.tools?.map(t => t.name), ['submit_writing_stage']);
-        const instructions = request.messages[0]!.content;
-        assert.match(instructions, /submit_writing_stage/);
-        assert.match(instructions, /editorialPlan/);
-        assert.doesNotMatch(instructions, /search_research_sources|read_fact_source|read_fact_record/);
-        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-        assert.equal(state.externalSearchEnabled, false);
-        assert.equal(state.researchSearchBudget.canSearch, false);
-        const row = state.submissionExcerpts.find((e: { text: string }) => e.text === quote);
-        assert.equal(row.kind, 'search_excerpt');
-        submitted++;
-        yield { type: 'tool_call_delta', index: 0, id: 'research-submit', name: 'submit_writing_stage',
-          argumentsDelta: JSON.stringify({ stage: 'research', content: { claims: [{ evidence_id: 'E042',
-            source_title: '交接访谈', source_publisher: '测试', accessed_at: '2026-11-29', source_url: row.url,
-            claim_type: 'other', claim_text: quote, source_quote: row.text, reliability: 'medium',
-            verification_status: 'search_excerpt', use_boundary: '仅见搜索摘录。' }], notes: '缺少完整原文。',
-            editorialPlan: editorialPlanFixture(['E042']) } }) };
-      }
-      yield { type: 'completed', finishReason: 'tool_calls' };
-    }
-  }
-  const provider = new ResearchBatch(), f = setup(provider, 'co_creation');
+  const queries = ['案例一', '案例二', '案例三', '案例四', '案例五'].map(item => '团队交接 ' + item);
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan'
+    ? researchJson({ queries: [queries[0], ...queries] })
+    : researchJson({ selections: [{ id: 'Q2R1', point: '访谈描述团队交接。', boundary: '只使用访谈摘录。' }], gaps: ['缺少完整原文。'] }));
+  const f = setup(provider, 'co_creation');
   const original = globalThis.fetch;
-  globalThis.fetch = async () => Response.json({ results: [{ url: 'https://example.org/interview/' + ++sent, content: quote }] });
+  const sent: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+    sent.push(query);
+    return Response.json({ results: [{ title: '交接访谈', url: 'https://example.org/interview/' + (queries.indexOf(query) + 1), content: quote }] });
+  };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
-      parallelEnabled: false, tavilyEnabled: true, researchSearchLimit: 2,
-      authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic' }) });
+    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch(2) });
     const run = await app.runDraft(f.input);
-    assert.equal(sent, 2);
-    assert.equal(submitted, 1);
+    assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
     assert.equal(f.storage.getRun(run.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(run));
     const events = f.storage.listRunEvents(run.runId);
-    assert.equal(events.filter(e => e.type === 'tool.requested' && e.payload.toolName === 'search_research_sources').length, 2);
+    const plan = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'plan_research_queries');
+    assert.deepEqual((plan?.payload.result as any)?.result.queries, queries.slice(0, 4));
+    const batch = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'run_research_searches');
+    const searches = (batch?.payload.result as any)?.result.searches as { query: string; status: string; quotaCharged: boolean }[];
+    assert.deepEqual(searches.map(search => [search.query, search.status, search.quotaCharged]),
+      queries.slice(0, 4).map((query, index) => [query, index < 2 ? 'completed' : 'skipped', index < 2]));
     const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
-    assert.equal(JSON.parse(saved.content).claims.find((row: { evidence_id: string }) => row.evidence_id === 'E042')?.source_quote, quote);
+    const ledger = JSON.parse(saved.content);
+    assert.equal(ledger.claims.length, 1);
+    assert.equal(ledger.claims[0].source_quote, quote);
+    assert.equal(ledger.claims[0].source_url, 'https://example.org/interview/2');
+    assert.equal(ledger.claims[0].verification_status, 'search_excerpt');
+    assert.match(ledger.notes, /缺少完整原文/u);
   } finally { globalThis.fetch = original; f.close(); }
 });
 
-it('resumes research from saved numbered sources and reads an exact quote without another search', async () => {
+it('keeps saved numbered excerpts when selection times out and resumes writing without searching again', async () => {
   const quote = 'The report calls this “a limited sample”.';
   const url = 'https://example.com/report?edition=2';
-  let step = 0;
-  let resumed = false;
-  const resumeActors: string[] = [];
-  class ResumingResearcher extends CollaborationProvider {
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const current = collaborationState(request);
-      if (resumed && current) resumeActors.push(current.actor);
-      if (resumed && current?.actor === 'research' && !current.ready) {
-        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-        assert.equal(state.savedResearchSources.searches[0].searchCallId, 'saved-search');
-        assert.ok(request.tools?.some(t => t.name === 'read_fact_record'));
-        assert.ok(request.tools?.some(t => t.name === 'assess_writing_readiness'));
-        yield { type: 'tool_call_delta', index: 0, id: 'recheck-research-inputs', name: 'assess_writing_readiness',
-          argumentsDelta: JSON.stringify({ status: 'ready', reason: '已核对当前研究材料。', questions: [] }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      if (current?.actor === 'research') {
-        step++;
-        if (step === 1) {
-          yield { type: 'tool_call_delta', index: 0, id: 'saved-search', name: 'search_research_sources', argumentsDelta: '{"query":"sample report"}' };
-        } else if (step === 2) {
-          yield { type: 'error', error: { code: 'TIMEOUT', message: 'fixture timeout after search', retryable: true } }; return;
-        } else if (step === 3) {
-          const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-          assert.deepEqual(state.savedResearchSources.searches[0].originals[1], { resultNumber: 2, title: 'Report', url });
-          assert.equal(state.savedResearchSources.searches[0].searchCallId, 'saved-search');
-          assert.ok(!request.tools?.some(t => t.name === 'search_research_sources'));
-          assert.ok(request.tools?.some(t => t.name === 'read_fact_record'));
-          yield { type: 'tool_call_delta', index: 0, id: 'local-read', name: 'read_fact_record',
-            argumentsDelta: JSON.stringify({ callId: 'saved-search', resultNumber: 2, findText: '"a limited sample"' }) };
-        } else {
-          const read = request.messages.find(m => m.role === 'tool' && m.name === 'read_fact_record')!;
-          const result = JSON.parse(read.content).result;
-          assert.equal(result.matchKind, 'typographic');
-          assert.ok(result.text.includes(quote));
-          assert.equal(result.source.url, url);
-          assert.ok(request.tools?.some(t => t.name === 'search_research_sources'), 'a new gap can still be researched after using the saved records');
-          yield* super.providerStream(request); return;
-        }
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new ResumingResearcher(), f = setup(provider, 'co_creation');
-  const originalFetch = globalThis.fetch;
-  let queries = 0;
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries: ['sample report'] })
+    : [{ type: 'error', error: { code: 'TIMEOUT', message: 'fixture timeout after search', retryable: true } }]);
+  const f = setup(provider, 'co_creation');
+  const original = globalThis.fetch;
+  let requests = 0;
   globalThis.fetch = async () => {
-    queries++;
-    return Response.json({ results: [{ title: 'Index', url: 'https://example.com/', content: 'Index.' },
-      { title: 'Report', url, content: 'Introduction. '.repeat(70) + quote }] });
+    requests++;
+    return Response.json({ results: [{ title: 'Report', url, content: 'Introduction. ' + quote }] });
   };
-  const open = () => new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
-    parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'synthetic',
-  }) });
+  const open = () => new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
   try {
     const first = await open().runDraft(f.input);
-    assert.equal(first.ok, false);
-    resumed = true;
-    const result = await open().resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-research', decision: 'retry_unknown',
-      expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
-    assert.equal(resumeActors[0], 'research');
-    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(result));
-    assert.ok(step >= 4);
-    assert.equal(queries, 1);
-  } finally { globalThis.fetch = originalFetch; f.close(); }
+    const events = f.storage.listRunEvents(first.runId);
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    const interrupted = events.find(event => event.type === 'request.failed' && (event.payload.error as any)?.code === 'TIMEOUT');
+    assert.ok(interrupted?.payload.researchInterruption);
+    assert.ok(!events.some(event => event.type === 'request.outcome_unknown'));
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(first));
+    assert.equal(events.findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
+    const artifact = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    const reportKey = `workflow:${first.runId}:research`;
+    const researchReports = f.storage.listArtifactVersions('p', 'report', reportKey).map(version => version.id);
+    assert.equal(researchReports.length, 1);
+    const ledger = JSON.parse(artifact.content);
+    assert.equal(ledger.claims[0].source_url, url);
+    assert.ok(ledger.claims[0].source_quote.includes(quote));
+    assert.equal(ledger.claims[0].verification_status, 'search_excerpt');
+    assert.ok(!provider.researchRequests[1]!.messages.some(message => message.role === 'tool'));
+
+    const result = await open().resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId,
+      operationId: 'resume-after-research-fallback', decision: 'resume', userInstruction: '继续',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
+    assert.equal(f.storage.listRunEvents(result.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'draft');
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(requests, 1);
+    assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, artifact.id);
+    assert.deepEqual(f.storage.listArtifactVersions('p', 'report', reportKey).map(version => version.id), researchReports);
+  } finally { globalThis.fetch = original; f.close(); }
 });
 
 function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation') {
@@ -863,33 +854,32 @@ it('fact judgment omits the writing packet and all reader tools', async () => {
   } finally { f.close(); }
 });
 
-it('lets research inspect source pages while retaining URL authorization and the existing search budget', async () => {
-  class SourceReader extends CollaborationProvider {
-    attempted = false;
-    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (collaborationState(request)?.actor === 'research' && !this.attempted) {
-        this.attempted = true;
-        assert.ok(request.tools?.some(t => t.name === 'read_fact_source'));
-        assert.ok(request.tools?.some(t => t.name === 'search_research_sources'));
-        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'read_fact_source',
-          argumentsDelta: JSON.stringify({ url: 'https://example.com/not-in-sources' }) };
-        yield { type: 'completed', finishReason: 'tool_calls' }; return;
-      }
-      yield* super.providerStream(request);
-    }
-  }
-  const provider = new SourceReader(), f = setup(provider, 'co_creation');
+it('keeps unapproved source-page requests out of network research and saves supplied materials', async () => {
+  const unauthorizedUrl = 'https://example.com/not-in-sources';
+  const provider = new LightResearchProvider((_state, request) => [
+    { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'read_fact_source', argumentsDelta: JSON.stringify({ url: unauthorizedUrl }) },
+    { type: 'completed', finishReason: 'tool_calls' },
+  ]);
+  const supplied = '团队在会议之后核对原始记录，并只保留了能归属的观察。';
+  const f = setup(provider, 'co_creation', 1, 'quick', supplied);
+  const original = globalThis.fetch;
+  const outbound: string[] = [];
+  globalThis.fetch = async url => { outbound.push(String(url)); return Response.json({ results: [] }); };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider: withIntentFixture(provider),
-      factSearchConfiguration: () => ({ parallelEnabled: true, tavilyEnabled: false }) });
+    const app = new WritingApplicationService({ storage: f.storage, provider,
+      factSearchConfiguration: () => tavilyResearch() });
     const result = await app.runDraft(f.input);
+    assert.deepEqual(researchPhases(provider), ['plan']);
+    assert.deepEqual(outbound, []);
     assert.equal(f.storage.getRun(result.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(result));
-    assert.ok(f.storage.listRunEvents(result.runId).some(e => e.type === 'tool.failed' &&
-      (e.payload.result as any).error.code === 'FACT_SOURCE_NOT_IN_LEDGER'), 'unknown URLs must be rejected before network access');
-    const research = provider.requests.find(r => collaborationState(r)?.stage === 'research')!;
-    assert.equal((collaborationState(research) as any).researchSearchBudget.used, 0);
-    assert.equal((collaborationState(research) as any).researchSearchBudget.target, undefined);
-  } finally { f.close(); }
+    const events = f.storage.listRunEvents(result.runId);
+    assert.ok(events.some(e => e.type === 'request.failed' && (e.payload.error as any)?.code === 'MODEL_RESPONSE_INVALID'));
+    assert.ok(!events.some(e => e.type === 'tool.requested' && e.payload.toolName === 'read_fact_source'));
+    assert.ok(!events.some(e => e.type === 'search.attempt_started'));
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.currentEvidenceVersionId!)!;
+    assert.equal(JSON.parse(saved.content).claims[0].source_quote, supplied);
+    assert.doesNotMatch(saved.content, /not-in-sources/u);
+  } finally { globalThis.fetch = original; f.close(); }
 });
 
 it('projects evidence and original sources for non-blind downstream experts, with on-demand source access', async () => {
