@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
+import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './fact-search.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
@@ -54,7 +54,7 @@ export function hasBonusCalculationDetails(text: string) {
 
 /** Keep the passages the researcher actually read. A claim table is an index,
  * not a replacement for the people, sequence and detail in the source. */
-export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, projectId: string, research: ArtifactVersion | null,
+export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & Partial<Pick<StoragePort, 'getArtifactVersion'>>, projectId: string, research: ArtifactVersion | null,
   materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false,
   responseArticles: readonly SourceArticleMaterial[] = []) {
   const responseReadings = fitResearchReadings(responseArticles.filter(material => material.projectId === projectId).flatMap(material => {
@@ -69,17 +69,37 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
   try { ledger = object(JSON.parse(research.content)); } catch { return responseReadings; }
   const sourceRows = (Array.isArray(ledger?.sources) ? ledger.sources : []).map(object);
   const claims = (Array.isArray(ledger?.claims) ? ledger.claims : []).map(object);
+  // Only a program-bound parent of this evidence version may supply older search receipts.
+  // Same-run supplements already have those receipts in their event prefix.
+  let version: ArtifactVersion = research;
+  let baseId = ledger?.supplementBaseVersionId;
+  const cutoffs = new Map([[research.actor.runId, research.createdEventSeq]]);
+  let retainedIds: Set<unknown> | undefined;
+  while (typeof baseId === 'string' && version.parentVersionIds.includes(baseId)) {
+    const parent = storage.getArtifactVersion?.(baseId);
+    if (!parent || parent.kind !== 'evidence' || parent.projectId !== projectId || parent.createdEventSeq >= version.createdEventSeq ||
+        parent.actor.kind !== 'agent' || parent.actor.id !== 'writing-pack/researcher') break;
+    const parentLedger = JSON.parse(parent.content);
+    retainedIds ??= new Set(parentLedger.claims.map((row: { evidence_id: string }) => row.evidence_id));
+    if (!cutoffs.has(parent.actor.runId)) cutoffs.set(parent.actor.runId, parent.createdEventSeq);
+    version = parent;
+    baseId = parentLedger.supplementBaseVersionId;
+  }
+  if (retainedIds) {
+    // Place the newly selected evidence for this specific gap before background when fitting the packet.
+    claims.sort((a, b) => Number(retainedIds.has(a?.evidence_id)) - Number(retainedIds.has(b?.evidence_id)));
+  }
   const urls = new Set([...sourceRows, ...claims]
     .map(row => row?.source_url).filter((url): url is string => typeof url === 'string').map(sourceKey));
-  const runId = research.actor.runId;
-  const events = storage.listRunEvents(runId).filter(e => e.projectId === projectId &&
-    e.runId === runId && e.projectSeq < research.createdEventSeq);
+  const events = [...cutoffs].flatMap(([runId, before]) => storage.listRunEvents(runId)
+    .filter(e => e.projectId === projectId && e.runId === runId && e.projectSeq < before));
+  if (cutoffs.size > 1) events.sort((a, b) => a.projectSeq - b.projectSeq);
   const requests = new Map(events.filter(e => e.type === 'tool.requested' && e.payload.actor === 'research' &&
     e.payload.toolName === 'read_fact_source').map(e => [e.operationId, e]));
   const requestedUrls = new Map([...requests].map(([operationId, request]) => {
     const args = object(request.payload.arguments);
     const url = args?.searchCallId !== undefined || args?.resultNumber !== undefined
-      ? resolveSavedNumberedSearchResult(events.filter(event => event.projectSeq < request.projectSeq), args.searchCallId, args.resultNumber)?.url
+      ? resolveSavedNumberedSearchResult(events.filter(event => event.runId === request.runId && event.projectSeq < request.projectSeq), args.searchCallId, args.resultNumber)?.url
       : typeof args?.url === 'string' ? args.url : undefined;
     return [operationId, url];
   }));
@@ -115,7 +135,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     if (event.type !== 'tool.completed') continue;
     const request = requests.get(event.operationId), envelope = object(event.payload.result), result = object(envelope?.result);
     const url = requestedUrls.get(event.operationId);
-    if (!request || envelope?.ok !== true || envelope.toolName !== 'read_fact_source' || envelope.runId !== runId ||
+    if (!request || envelope?.ok !== true || envelope.toolName !== 'read_fact_source' || envelope.runId !== event.runId || request.runId !== event.runId ||
         envelope.operationId !== event.operationId || envelope.callId !== event.payload.callId || request.payload.callId !== event.payload.callId ||
         request.payload.requestId !== event.payload.requestId || request.projectSeq >= event.projectSeq ||
         typeof url !== 'string' || seen.has(sourceKey(url)) || result?.requestedUrl !== url ||

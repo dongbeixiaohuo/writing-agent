@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseEvidenceLedger } from '../../writing-core/src/index.js';
+import { canonicalJson, parseEvidenceLedger, type ArtifactVersion } from '../../writing-core/src/index.js';
 import { EDITORIAL_PLAN_JSON_SCHEMA, parseEditorialPlan, repairEditorialPlan, type EditorialPlan } from './editorial-plan.js';
 
 const text = { type: 'string', minLength: 1 } as const;
@@ -110,9 +110,57 @@ function usableCounterclaims(value: unknown) {
   });
 }
 
-export function researchCounterclaimContext(content: string | undefined) {
-  const counterclaims = usableCounterclaims(content ? readResearch(content)?.counterclaims : undefined);
-  return counterclaims.length ? { counterclaims, counterclaimGuidance: COUNTERCLAIM_GUIDANCE } : {};
+export function researchWritingContext(content: string | undefined) {
+  const ledger = content ? readResearch(content) : null;
+  const counterclaims = usableCounterclaims(ledger?.counterclaims);
+  return {
+    ...(counterclaims.length ? { counterclaims, counterclaimGuidance: COUNTERCLAIM_GUIDANCE } : {}),
+    ...(typeof ledger?.supplementNotes === 'string' ? { supplementNotes: ledger.supplementNotes.slice(0, 2000) } : {}),
+  };
+}
+
+/** The two submissions have separate ID namespaces. Original IDs, quotes and use boundaries stay bound. */
+export function mergeResearchSupplement(base: Pick<ArtifactVersion, 'id' | 'content'>, prepared: string) {
+  type Row = { evidence_id: string; source_url?: string | null; source_quote: string; claim_text: string; use_boundary: string };
+  type Ledger = { claims: Row[]; notes?: string; editorialPlan?: EditorialPlan; counterclaims?: unknown[] };
+  const original: Ledger = JSON.parse(base.content);
+  const delta: Ledger = JSON.parse(prepared);
+  const claims = [...original.claims];
+  const identity = ({ evidence_id, ...row }: Row) => canonicalJson(row);
+  const byContent = new Map(claims.map(row => [identity(row), row.evidence_id]));
+  const occupied = new Set(claims.map(row => row.evidence_id));
+  const reserved = new Set(delta.claims.map(row => row.evidence_id));
+  const ids = new Map<string, string>();
+  let ordinal = 1;
+  for (const row of delta.claims) {
+    const key = identity(row);
+    let id = byContent.get(key);
+    if (!id) {
+      id = row.evidence_id;
+      if (occupied.has(id)) {
+        do { id = 'E' + String(ordinal++).padStart(3, '0'); } while (occupied.has(id) || reserved.has(id));
+      }
+      claims.push({ ...row, evidence_id: id });
+      occupied.add(id);
+      byContent.set(key, id);
+    }
+    ids.set(row.evidence_id, id);
+  }
+  const plan = original.editorialPlan ?? delta.editorialPlan;
+  let editorialPlan: EditorialPlan | undefined;
+  if (plan) {
+    const decisions = new Map((delta.editorialPlan?.materialDecisions ?? []).map(d => [ids.get(d.evidenceId)!, d]));
+    for (const d of original.editorialPlan?.materialDecisions ?? []) decisions.set(d.evidenceId, d);
+    editorialPlan = { ...plan, materialDecisions: claims.map(row => ({ ...(decisions.get(row.evidence_id) ??
+      { decision: 'omit' as const, reason: '留作可回读的资料。' }), evidenceId: row.evidence_id })),
+      angles: original.editorialPlan ? plan.angles : plan.angles.map(a => ({ ...a,
+        supportingEvidenceIds: [...new Set(a.supportingEvidenceIds.map(id => ids.get(id)!))] })) };
+  }
+  const counterclaims = [...new Map([...(original.counterclaims ?? []), ...(delta.counterclaims ?? [])]
+    .map(row => [canonicalJson(row), row])).values()];
+  return JSON.stringify({ ...original, claims, ...(editorialPlan ? { editorialPlan } : {}),
+    ...(counterclaims.length ? { counterclaims } : {}), supplementBaseVersionId: base.id, supplementNotes: delta.notes ?? '',
+    notes: [original.notes, delta.notes].filter(Boolean).join('\n') });
 }
 
 export function prepareResearchEvidence(content: string, options: { requirePlan: boolean; confirmedDirection: boolean }) {

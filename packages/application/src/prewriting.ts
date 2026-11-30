@@ -379,7 +379,7 @@ export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   'confirmedFocus 是这篇要回答的问题。把其中的 question 原样写进 readingRoute.question。用它检查选材、readerPayoff、过渡和结尾：如果一条材料主要解答的是另一个问题，只在能帮助回答原问题时用作例子。readerPayoff说清这篇能让读者多懂什么，不能另开题。transitionBridge仅把作者起点接到一条真正相关的书签（moment 从1起）；接不上时省略。',
   '在 narrativePlan 安排读者怎样进入并读懂这个问题。authorWords 中有作者自己给出的标题时，把最需要正面回答的情绪词或动词原样放进 core_keyword_from_title；没有明确题眼时省略该字段。questionToAnswer 写成正文要正面回答的具体问题，用确认方向里的机制解释这个处境，不用相邻的议题代替它。',
   '按公众号等平台的阅读节奏安排正文。较长且信息密的观点评论或说明分析，在 narrativePlan.analysisSections 填短标题和各节独有的读者收获，约两千字可用 3–4 节。每节讲一个新处境、发现或后果。叙事随笔顺着人物和动作走，按需留空。guideSteps 留给实用指南。遵守作者明确给的排法。',
-  'openingSituation 选最能带出本题矛盾的入口：一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。',
+  'openingSituation 选最能带出本题矛盾的入口：一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
   EVIDENCE_SELECTION,
   '选入多项研究时，interest 分别交代每项材料为原题带来的发现和读者能看清的差别。实验里的实际表现与调查里的自报感受分别讲清。选入一项已经说透的发现后，另一项如果只是换一份材料重复它，可以略去。',

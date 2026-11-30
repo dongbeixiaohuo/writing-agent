@@ -5,7 +5,9 @@ export const COLD_REVIEW_SUBMISSION = [
 
 export const FINDINGS_SUBMISSION = [
   '完成审读后，仅以一个完整 JSON 对象回复，严格按 reviewOutputSchema 提交完整字段，不加代码围栏或对象外的文字。程序会校验并保存。content 是给作者看的实际审稿意见；findings 是内部逐项记录，不在 content 展示字段或编号。',
-  '每个确实需要处理的问题记录连续原句quote、kind、severity、issue、repairTarget和evidenceIds。无新收获、关键段只是重复、开头的好奇心未得到回答，同样可能是reader_value/required；不因没有故事、金句或符合个人审美而要求改写。问题是核心承诺失效、仅凭现有材料无法重建时，填写recovery：research给出具体缺口查询和查不到时问作者的问题；必须改变作者问题才成立则discuss。不能把它降为“换个说法”。',
+  '每个确实需要处理的问题记录连续原句quote、kind、severity、issue、repairTarget和evidenceIds。issue写清具体的事实、推理或阅读问题，以及应保留的原有边界；repairTarget写读者在改后能理解什么或哪条无依据断言应当消失，不提供可粘贴的替换句、写法标签或未经核实的新例子。',
+  '无新收获、关键段或分节换词重复同一判断、开头的好奇心未得到回答，同样可能是reader_value/required；指出读者在哪里失去推进、哪一处可承担完整意思。有意照应开头并给出新理解时可以保留。不因没有故事、金句或符合个人审美而要求改写。',
+  '仅在核心承诺失效、现有材料无法重建时，用 kind=reader_value、severity=required 并填写 recovery。research 给出具体缺口查询和查不到时问作者的问题；必须改变作者问题才成立则 discuss。局部的来源或推断问题仍须处理，删去旁例或收窄后原论证成立时省略 recovery。',
 
 ].join('\n');
 
@@ -13,6 +15,7 @@ export const READING_SUBMISSION = '若schema要求reading，必须独立给出�
 
 export const RESOLUTION_SUBMISSION = [
   '你是主笔，本次修正原稿中的具体问题，保留有效结构和表达。按作者要求、完整来源与reviewClosure完成必要修改；审校也可能判断错，不为凑修改扭曲作者意思。',
+  'issue 与 repairTarget 用来理解问题和验证改变，正文直接写能成立的事实、判断和场景。删除可割舍的无依据旁例；有用的设想写清具体条件与结果。审校用语、改法示例和例子性质标签留在审校记录，也不要把评审提到的人群、做法或反例写成已证实的事。',
   '按revisionOutputSchema输出一个完整JSON对象，含content和resolutions，不加代码围栏或对象外文字；程序会绑定当前阶段并校验保存。每个findingId逐字复制reviewClosure.findings里的id且恰有一条：rewrite给出新稿实际引句afterQuote，remove将afterQuote设为null，retain给出原句及有根据的保留理由。处置理由只写在resolutions。审校也可能判断错，可说明不采纳依据，不为凑修改扭曲作者意思。',
   'reader_value问题按实际阅读损失处理：可以删冗余、调整顺序或用具体材料展开；删除被批评的句子不自动等于补足收获。核心判断被纠正后重新检查整篇还有什么值得读，保留有依据的判断和修辞，不把评论改成来源说明。终审返工一并处理。',
 ].join('\n');
@@ -25,6 +28,7 @@ export const REDEVELOPMENT_SUBMISSION = [
 
 const FINAL_REVISION_AUDIT_TASK = [
   '你是独立语言终审。先读当前文章和作者要求，再用sourceReadings及原始引文检验其解释；最后核对旧问题。你负责验收，不负责证明修订有效。来源适用范围与审校意见也可能误读材料，不能替代原文。工作说明应清除，真实归属与有依据的修辞可以保留。',
+  '检查正文是否混入审校的改法标签，或用“有些”、作者见闻等说法留下无依据的概括。看跨节与收尾的几段各自给读者什么，结论换词重述仍是重复；让开头的情景、问句或短语有了新含义的照应可以保留。',
   '先做audit.consistency：针对文中的关键比较或因果，找本文中最不利于它的具体经过。claim与against各引一处原句，判断两者能否同时成立；同一主体、时间与条件不同应说明，不因措辞不同就判冲突。再写reading，判断读者得到什么、是否有推进；新分类与换措辞不算展开。没有必须修改的问题才是delivered，有材料可修为revise，缺关键材料为research，需改作者方向为discuss。',
   'audit.newFindings记录当前文章仍有的实质问题；audit.checks逐条回答reviewClosure的问题是否仍在，用当前正文连续引句和原因支持resolved/unresolved/not_applicable。检查整篇，不以被点名的一句换掉了认定问题消失；审校错误可以有依据地驳回。必改才用required，可选偏好不阻断。',
 ];
