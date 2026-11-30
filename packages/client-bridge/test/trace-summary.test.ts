@@ -45,9 +45,9 @@ test('DeepSeek and same-run source-cache diagnostics identify service and avoide
 });
 
 test('parallel reader requests have distinct ordinary persona labels and preserve their individual failures', () => {
-  assert.equal(recordedActorLabel('review_reader_a'), '模拟读者 A · 匆忙路人');
-  assert.equal(recordedActorLabel('review_reader_b'), '模拟读者 B · 目标读者');
-  assert.equal(recordedActorLabel('review_reader_c'), '模拟读者 C · 懂行读者');
+  assert.equal(recordedActorLabel('review_reader_a'), '模拟读者 A');
+  assert.equal(recordedActorLabel('review_reader_b'), '模拟读者 B');
+  assert.equal(recordedActorLabel('review_reader_c'), '模拟读者 C');
   const step = runDiagnostics(projection([
     { type:'request.dispatch_attempted', operationId:'reader-c', payload:{actor:'review_reader_c', requestId:'c'} },
     { type:'request.failed', operationId:'reader-c', payload:{actor:'review_reader_c', error:{code:'PARALLEL_TASK_TIMEOUT'}} },

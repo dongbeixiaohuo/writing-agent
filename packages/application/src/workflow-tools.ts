@@ -1,3 +1,4 @@
+import { assertOutlineTranslations, untranslatedOutlinePassage } from './outline-language.js';
 import type {
   ArtifactKind,
   ArtifactVersion,
@@ -2093,6 +2094,7 @@ export function createWritingWorkflowTools(options: {
               ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
           if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
           if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
+          if (prewriting.decision === 'ready') assertOutlineTranslations(prewriting);
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }
         if (confirmedDirection && usesPublicSources(briefVersion?.brief)) {
@@ -2108,7 +2110,12 @@ export function createWritingWorkflowTools(options: {
             message: '提纲 Agent 发现文章的关键问题还没有讲清，正在安排补查或与你确认切口。' };
         }
       }
-      if (args.stage === 'outline' && sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
+      if (args.stage === 'outline') {
+        const untranslated = untranslatedOutlinePassage(content);
+        if (untranslated) throw new ToolExecutionFault('PREWRITING_INVALID',
+          `请把提纲中“${untranslated.slice(0, 80)}”这处文字译为简体中文后提交。逐字原文留在来源书签的 quote 中。`, true);
+        if (sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
+      }
       if (args.stage === "central_revision") {
         assertReviewsBoundToDraft(storage, context, mode);
         if (editorialRecovery(context.runId)) throw new ToolExecutionFault('EDITORIAL_RECOVERY_REQUIRED', 'The core promise needs research or author discussion before rewriting; do not submit a cosmetic repair.');

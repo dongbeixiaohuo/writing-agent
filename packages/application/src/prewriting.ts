@@ -2,12 +2,15 @@ import { z } from 'zod';
 import { MAX_SEARCH_LIMIT } from '../../writing-core/src/search-limits.js';
 import type { ArtifactVersion, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
 import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
+import { needsOutlineTranslation } from './outline-language.js';
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 const ids = z.array(z.string().regex(/^E[0-9]{3,}$/u)).max(12);
 const ReadingRouteSchema = z.strictObject({
   question: text(300),
-  moments: z.array(z.strictObject({ sourceUrl: text(2000), quote: text(1200), interest: text(300),
+  questionZh: text(600).optional().describe('确认的问题是外文时，用简体中文译出供作者阅读；question 保留已确认的原话。'),
+  moments: z.array(z.strictObject({ sourceUrl: text(2000), quote: text(1200).describe('用于定位的连续原文，保留材料原语言。'), interest: text(300),
+    quoteZh: text(2400).optional().describe('所选原文的完整简体中文译文。原文已是简体中文时可省略。'),
     supportedClaim: text(300).optional().describe('用这个片段作论据时，写出原文能直接支持的一句话，保留对象、任务和条件。'),
   })).max(6),
 });
@@ -147,29 +150,30 @@ export function validateReadingRoute(plan: PrewritingAssessment, sources: readon
 }
 
 function bookmarkText(route: NonNullable<PrewritingAssessment['readingRoute']>): string {
-  return route.moments.map(m => [`> ${m.quote}`, m.interest,
+  return route.moments.map(m => [m.quoteZh && m.quoteZh !== m.quote ? `> 译文：${m.quoteZh}` : `> ${m.quote}`, m.interest,
     ...(m.supportedClaim && m.supportedClaim !== m.interest ? [`这段材料能支持的判断：${m.supportedClaim}`] : []),
   ].join('\n\n')).join('\n\n');
 }
 
 export function prewritingContent(plan: PrewritingAssessment, legacyContent: string): string {
-  if (plan.guideSteps?.length && plan.readingRoute) return [
-    plan.readingRoute.question,
+  const route = plan.readingRoute;
+  const question = route?.questionZh && needsOutlineTranslation(route.question) ? route.questionZh : route?.question;
+  if (plan.guideSteps?.length && route) return [
+    question,
     ...plan.guideSteps.map(({ heading, action }) => `## ${heading}\n\n${action}`),
   ].join('\n\n');
-  if (plan.readingRoute) {
-    const route = plan.readingRoute;
+  if (route) {
     const narrative = plan.narrativePlan;
     if (narrative) return [
-      route.question,
-      ...(narrative.questionToAnswer === route.question ? [] : [`## 文章主线\n\n${narrative.questionToAnswer}`]),
+      question,
+      ...([route.question, question].includes(narrative.questionToAnswer) ? [] : [`## 文章主线\n\n${narrative.questionToAnswer}`]),
       `## 开头\n\n${narrative.openingSituation}`,
       ...(narrative.analysisSections ?? []).map(section => `## ${section.heading}\n\n${section.readerGain}`),
       `## 结尾\n\n${narrative.ending.focus}`,
       ...(route.moments.length ? [`## 选用的原文片段\n\n${bookmarkText(route)}`] : []),
     ].join('\n\n');
-    if (route.moments.length) return `${route.question}\n\n${bookmarkText(route)}`;
-    return `${route.question}\n\n目前只确定了写作方向，还没有具体的展开安排。`;
+    if (route.moments.length) return `${question}\n\n${bookmarkText(route)}`;
+    return `${question}\n\n目前只确定了写作方向，还没有具体的展开安排。`;
   }
   if (plan.decision !== 'ready' || !plan.readerValue?.approaches) return legacyContent;
   return [plan.readerValue.development, ...plan.sections.map(section => `## ${section.heading}\n\n${section.readerGain}`)].join('\n\n');
@@ -294,7 +298,8 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
       ? '看清老板怎么谈分配、员工怎么问自己的待遇，为什么同样在乎钱会被用两套标准评价。'
       : acceptsAuthorQuestion ? result.readerPayoff : direction,
     reason: '沿作者确认的方向，使用当前可用材料。',
-    readingRoute: { question: direction, moments }, premises: [], sections: [], queries: [], questions: [],
+    readingRoute: { question: direction, ...(acceptsAuthorQuestion && result.readingRoute?.questionZh
+      ? { questionZh: result.readingRoute.questionZh } : {}), moments }, premises: [], sections: [], queries: [], questions: [],
     ...(narrativePlan ? { narrativePlan: { ...narrativePlan,
       core_keyword_from_title: titleKeyword && authorTitle?.includes(titleKeyword) ? titleKeyword : undefined } } : {}),
     ...(workplaceBridge ? { transitionBridge: { moment: workplaceBridge,

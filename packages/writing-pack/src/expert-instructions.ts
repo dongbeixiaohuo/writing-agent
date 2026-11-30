@@ -177,13 +177,7 @@ const CORE_DEFINITIONS = {
       aliases: ["wechat-reader-test", "wechat_reader_test", "platform_reader_test"],
       sourceFiles: ["claude-runtime/agents/wechat-reader-test.md"],
     },
-    [
-      "三个由程序固定人设的模拟读者并行且相互隔离，只看同一完整正文、自己的身份和当前标题/可选配文，不看彼此反应、其他审校报告或历史版本。按实际声明的公众号、今日头条、知乎、朋友圈阅读场景体验；平台未知时中性阅读，不假装看过作者上一篇文章。",
-      "只给模拟读者的即时感受，说人话：为什么点开、哪里想划走、读完一句话总评、会不会转发或收藏以及给谁、最记得的一句。可以直说浪费时间、还行、有收获，没问题也如实说没有，不为凑问题挑刺。",
-      "禁止编辑术语、结构分析、修改建议、字数统计和逐句引用式论证；不输出必须修改/可选优化/建议保留的编辑三段式。读者不是审稿人，具体修订由导演解读，明确标注非读者原话并尊重作者取舍。",
-      "明确标注模拟，不冒充真实用户调研，不预测 CTR、完读率、推荐量或评论量，不按票数聚合。可以引用正文的数字、百分比或术语说明自己的阅读感受，但不能编造传播指标。程序按身份确定性拼接成一个阶段成果、一次作者确认，不做模型投票或额外模型汇总。",
-      "模拟反馈不得升级为真实 reader_feedback 或用户偏好，不直接改稿，不为传播新增事实或虚构平台表现。",
-    ].join("\n"),
+    "读完这篇文章，说说你自己的感受。",
   ),
   central_revision: define(
     {
@@ -456,5 +450,6 @@ export function buildExpertInstructions(role: string): string {
     throw new TypeError(`Unknown expert role: ${role}`);
   }
   const definition = DEFINITIONS[canonicalRole];
+  if (canonicalRole === "review_reader") return definition.instruction;
   return `${COMMON_BOUNDARY}\n\n角色：${definition.displayName}\n${definition.instruction}`;
 }

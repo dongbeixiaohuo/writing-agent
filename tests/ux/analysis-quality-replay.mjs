@@ -89,6 +89,7 @@ async function main() {
   assert.equal(headings.length, 4);
   const bookmark = assessment.readingRoute.moments.find(m => m.quote.includes('completion rate'));
   assert.ok(bookmark);
+  bookmark.quoteZh = '研究发现，大语言模型与人类的表现差距很大。得分最高的 Gemini 2.5 Pro 平均完成率为 40%，人类为 95%。社会理解任务尤其困难，表现最好的模型成功率为 10%，人类为 100%。';
   bookmark.supportedClaim = '这组机器人任务中模型的平均完成率低于人类。';
   sections[1].readerGain = '从机器人基准看特定任务的实测差距。另从方案由谁决定、谁签字分析人在工作中的处境。';
   const base = fixture(analysis, assessment);

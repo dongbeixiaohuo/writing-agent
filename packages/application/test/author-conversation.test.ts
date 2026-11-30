@@ -18,6 +18,7 @@ import { verifyAuthorFactRevision } from '../src/author-fact-revision.js';
 import { ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { prepareResearchEvidence } from '../src/research-evidence.js';
 import { parseBodyDocument } from '../../writing-core/src/index.js';
+import { readerSimulationFixtureIdentity } from './collaboration-fixture.js';
 
 class AuthorProvider extends ModelProviderBase {
   requests: ModelRequest[] = [];
@@ -111,12 +112,18 @@ it('retests current body and selected title with three isolated concurrent reade
   class RetestProvider extends AuthorProvider {
     active = 0; peak = 0;
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (request.messages[0]?.content.startsWith('READER_SIMULATION_V1=')) {
+      const reader = readerSimulationFixtureIdentity(request);
+      if (reader) {
         this.requests.push(structuredClone(request));
         this.peak = Math.max(this.peak, ++this.active);
         await new Promise(resolve => setTimeout(resolve, 10));
         this.active--;
-        yield { type: 'text_delta', delta: JSON.stringify({ whyOpen: '标题让我好奇', leaveAt: '没有', verdict: '还行，有收获', shareOrSave: '留着再读', memorableLine: '第一段保留' }) };
+        const reactions = {
+          a: '第一段读得很快。\n\n第二段让我想起上周等车时的心情。',
+          b: '读完想起了同事提过的 contentHash，我还没弄明白那个词。',
+          c: '我到最后才明白为什么要给自己留一点安静。',
+        };
+        yield { type: 'text_delta', delta: reactions[reader.id] };
         yield { type: 'completed', finishReason: 'stop' }; return;
       }
       yield* super.providerStream(request);
@@ -135,20 +142,23 @@ it('retests current body and selected title with three isolated concurrent reade
     const before = f.storage.getFactCheckStatus('p');
     const result = await f.service.startAuthorTurn(input('按当前成稿和最终标题，重新模拟读者反应，不改正文')).result;
     assert.equal(result.ok, true, JSON.stringify(result));
-    const requests = provider.requests.filter(r => r.messages[0]?.content.startsWith('READER_SIMULATION_V1='));
+    const requests = provider.requests.filter(readerSimulationFixtureIdentity);
     assert.equal(requests.length, 3);
     assert.equal(provider.peak, 3);
     for (const request of requests) {
-      assert.equal(request.messages.length, 2);
-      assert.match(request.messages[1]!.content, /第二段有点长/);
-      assert.match(request.messages[1]!.content, /给自己留一点安静/);
-      assert.doesNotMatch(request.messages[1]!.content, /还行，有收获|证据台账/);
+      assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+      assert.equal(request.messages[1]!.content, '# 给自己留一点安静\n\n第一段保留。\n\n第二段有点长，需要调整。');
+      assert.doesNotMatch(JSON.stringify(request.messages), /contentHash|证据台账|READER_|versionId/u);
       assert.equal(request.tools?.length ?? 0, 0);
     }
     const report = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${result.runId}`).at(-1)!.content);
     assert.equal(report.role, 'review_reader');
     assert.deepEqual(report.readerRetestBinding, { bodyVersionId: bodyId, titleVersionId: titleId });
-    assert.match(report.reply, /模拟读者 A|模拟读者 B|模拟读者 C/);
+    assert.match(report.reply, /模拟读者 A · 陈悦[\s\S]*模拟读者 B · 周远[\s\S]*模拟读者 C · 林秋/u);
+    assert.match(report.reply, /> 第一段读得很快。\n> \n> 第二段让我想起上周等车时的心情。/u);
+    assert.match(report.reply, /contentHash/u);
+    const history = authorConversationHistory(f.storage, 'p', result.sessionId);
+    assert.ok(history.some(item => item.role === 'assistant' && item.content === report.reply));
     assert.match(report.reply, /正文未自动改动/);
     assert.doesNotMatch(report.reply, /交给修订主笔|2\/3|必须修改/);
     assert.deepEqual(f.storage.getFactCheckStatus('p'), before);
@@ -162,9 +172,9 @@ it('does not save reader retest reactions for a title changed while readers were
   class ChangingTitleProvider extends AuthorProvider {
     changed = false;
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      if (request.messages[0]?.content.startsWith('READER_SIMULATION_V1=')) {
+      if (readerSimulationFixtureIdentity(request)) {
         if (!this.changed) { this.changed = true; replaceTitle(); }
-        yield { type: 'text_delta', delta: JSON.stringify({ whyOpen: '想读', leaveAt: '没有', verdict: '还行', shareOrSave: '不转', memorableLine: '安静' }) };
+        yield { type: 'text_delta', delta: '开头很近，像是我会遇见的人。' };
         yield { type: 'completed', finishReason: 'stop' }; return;
       }
       yield* super.providerStream(request);

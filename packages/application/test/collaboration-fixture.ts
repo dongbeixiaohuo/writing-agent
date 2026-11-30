@@ -1,4 +1,5 @@
 import type { ModelRequest, ProviderStreamEvent } from "../../runtime/llm/src/index.js";
+import { SIMULATED_READERS } from '../src/reader-simulation.js';
 import { isPublicStageOutput } from '../../writing-core/src/public-stage-output.js';
 import { expandResearchEvidence } from '../src/research-evidence.js';
 import type { BoundReviewFinding } from '../src/review-closure.js';
@@ -147,14 +148,14 @@ export interface CollaborationFixtureState {
   factCheck?: { status: string };
   reviewFindingsRequired?: boolean;
   reviewClosure?: { findings: BoundReviewFinding[]; reviewVersionIds: string[]; reportVersionIds: string[]; evidenceIds: string[] };
+  revisionReviews?: { stage: string; versionId: string; bodyVersionId: string; content: string }[];
   revisionReturn?: { reportId: string; bodyVersionId: string };
   revisionComparison?: { originalVersionId: string; revisedVersionId: string; allowedSelectionIds: string[] };
 }
 export function collaborationState(request: ModelRequest): CollaborationFixtureState | null {
-  if (request.messages[0]?.content.startsWith('READER_SIMULATION_V1=')) {
-    const body = JSON.parse(request.messages[1]!.content.slice('READER_ARTICLE='.length));
+  if (readerSimulationFixtureIdentity(request)) {
     return { actor:'review_reader', stage:'review_reader', nextStage:'central_revision', ready:true, finished:false,
-      inputVersionIds:[body.bodyVersionId], completedStages:[], unreadArtifactVersionIds:[], materials:[] };
+      inputVersionIds:[], completedStages:[], unreadArtifactVersionIds:[], materials:[] };
   }
   const message = request.messages.find((item) => item.role === "user")?.content ?? "";
   if (message.startsWith('{"factPhase":')) {
@@ -167,10 +168,13 @@ export function collaborationState(request: ModelRequest): CollaborationFixtureS
 }
 /** Fixed ordinary reactions, not old editor-report fixtures. Production request
  * isolation/parallelism/persistence is tested through the real runtime. */
+export function readerSimulationFixtureIdentity(request: ModelRequest) {
+  return SIMULATED_READERS.find(reader => request.messages[0]?.content.startsWith(reader.introduction));
+}
+
 export function readerSimulationFixtureEvents(request: ModelRequest): ProviderStreamEvent[] | null {
-  const id = request.messages[0]?.content.match(/^READER_SIMULATION_V1=([abc])/u)?.[1];
-  return id ? [{ type:'text_delta', delta:JSON.stringify({ whyOpen:'标题让我好奇', leaveAt:'没有特别想划走的地方',
-    verdict:`SECRET_OPINION_review_reader_${id}：还行，有收获`, shareOrSave:'想留着再读', memorableLine:'我喜欢这样的安静' }) },
+  const reader = readerSimulationFixtureIdentity(request);
+  return reader ? [{ type:'text_delta', delta:`SECRET_OPINION_review_reader_${reader.id}：最后一句想起来的时候，心里安静了一会儿。` },
     { type:'completed', finishReason:'stop' }] : null;
 }
 /** Scripted director for deterministic tests only; production always calls its provider. */
