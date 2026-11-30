@@ -1,3 +1,4 @@
+import { assertOutlineTranslations, untranslatedOutlinePassage } from '../src/outline-language.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -61,6 +62,44 @@ it('selects source bookmarks without requiring an essay, chapter obligations or 
   const personal = { ...plan, readingRoute: { ...plan.readingRoute!, moments: [] } };
   validateReadingRoute(personal, []); // A personal essay may have author words but no external source.
   assert.throws(() => validateReadingRoute(personal, [{ url: 'https://example.org/source', text: '原文' }]), /actual moment/);
+});
+
+it('shows the translation to the author and keeps the exact bookmark for checking the source', () => {
+  const quote = '取り組みを開始した2020年時点で1人しかいなかった匠は15人まで増え、5年で匠を育てるという目標は達成したとしている。';
+  const quoteZh = '据介绍，项目于2020年启动时只有1人达到匠人级，如今已有15人。项目方称，5年培养出匠人的目标已经实现。';
+  const moment = { sourceUrl: 'https://example.org/industry', quote, quoteZh, interest: '比较原来的培养周期和项目方报告的结果。' };
+  const selection = { decision: 'ready', promise: '看懂技能怎样传给新人。', readerPayoff: '分清企业目标和实际报告。',
+    reason: '有来源。', queries: [], questions: [], readingRoute: { question: '新人要学多久？', moments: [moment] } };
+  assert.ok(new Ajv().validate(READING_SELECTION_JSON_SCHEMA, selection));
+  const plan = parsePrewriting(selection, JSON.stringify(ledger), '', true);
+  assert.doesNotThrow(() => assertOutlineTranslations(plan));
+  const shown = prewritingContent(plan, '');
+  assert.ok(shown.includes(quoteZh));
+  assert.ok(!shown.includes(quote));
+  assert.equal(untranslatedOutlinePassage(shown), undefined);
+  assert.equal(untranslatedOutlinePassage('MONOist 报道中提到了 AI 和 SOP。'), undefined);
+  const writer = draftWritingPlan(plan);
+  assert.ok('readingRoute' in writer);
+  assert.deepEqual(writer.readingRoute.moments[0], { sourceUrl: moment.sourceUrl, quote });
+  const foreignTopic = { ...plan, readingRoute: { ...selection.readingRoute, question: 'How long does it take?' } };
+  assert.throws(() => assertOutlineTranslations(foreignTopic), /questionZh/u);
+  const localizedTopic = { ...foreignTopic, readingRoute: { ...foreignTopic.readingRoute, questionZh: '学到匠人级要多久？' } };
+  assert.doesNotThrow(() => assertOutlineTranslations(localizedTopic));
+  assert.ok(prewritingContent(localizedTopic, '').startsWith('学到匠人级要多久？'));
+  const retainedTopic = draftWritingPlan(localizedTopic);
+  assert.ok('readingRoute' in retainedTopic);
+  assert.equal(retainedTopic.readingRoute.question, foreignTopic.readingRoute.question);
+  validateReadingRoute(plan, [{ url: moment.sourceUrl, text: quote }]);
+  assert.throws(() => validateReadingRoute(plan, [{ url: moment.sourceUrl, text: quoteZh }]), /exact passage/u);
+  for (const original of [quote, 'The programme trained fifteen specialists.', 'ارتفع عدد الخبراء إلى خمسة عشر.']) {
+    for (const missingOrUntranslated of [undefined, original]) {
+      const bad = { ...plan, readingRoute: { ...selection.readingRoute, moments: [moment, {
+        sourceUrl: moment.sourceUrl, interest: moment.interest, quote: original,
+        ...(missingOrUntranslated ? { quoteZh: missingOrUntranslated } : {}),
+      }] } };
+      assert.throws(() => assertOutlineTranslations(bad), /moments\[1\]\.quoteZh/u);
+    }
+  }
 });
 
 it('assigns source assessment to research and fact checking instead of the article', () => {
@@ -366,6 +405,8 @@ it('does not retroactively impose prewriting on an already saved legacy research
     const outlineContext = { ...context, operationId: 'continued-outline' };
     current.approveReadiness(outlineContext, '沿用已有研究。');
     const continueSubmit: any = current.definitions.find(t => t.name === 'submit_writing_stage');
+    assert.throws(() => continueSubmit.execute({ stage: 'outline', content: '# 人物比较\n\nThe programme took five years.' }, outlineContext), /译为简体中文/u);
+    assert.equal(storage.listArtifactVersions('p', 'outline', 'main').length, 0);
     continueSubmit.execute({ stage: 'outline', content: outline }, outlineContext);
     assert.equal(current.progress('r').nextStage, 'draft');
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }

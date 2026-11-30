@@ -123,6 +123,7 @@ import type {
 } from "../../writing-core/src/index.js";
 import { StyleSelectionInputSchema, styleContext, type StyleSelectionInput, type StyleSelectionSnapshot } from '../../writing-core/src/style-package.js';
 import type { StyleProfile } from '../../writing-core/src/style-profile.js';
+import { ReaderLibraryCommandSchema, type ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
 import { projectStyleSelection, saveProjectStyleSelection } from './style-selection.js';
 
 export class ApplicationServiceError extends Error {
@@ -143,6 +144,7 @@ export interface ProjectReadIssue { code: string; message: string; stage: string
 
 export interface WritingApplicationStorage extends StoragePort, SessionStore {
   styleProfiles?(): { get(id: string): StyleProfile };
+  readerGroups?(): ReturnType<WorkspaceStorage['readerGroups']>;
   listProjects(): ProjectInspection[];
   recordProjectReadFailure?(projectId: string, diagnostic: ProjectReadIssue): void;
   exportProjectRecovery?(projectId: string, diagnostic?: ProjectReadIssue | null): string;
@@ -662,6 +664,14 @@ export class WritingApplicationService {
       }
       throw error;
     }
+  }
+
+  readerLibrary(input: unknown): ReaderLibraryResult {
+    const parsed = ReaderLibraryCommandSchema.safeParse(input);
+    if (!parsed.success) throw new Error('READER_GROUP_INPUT_INVALID');
+    const store = this.#storage.readerGroups?.();
+    if (!store) throw new Error('READER_LIBRARY_UNAVAILABLE');
+    return store.execute(parsed.data);
   }
 
   resolveStyleSelection(input: StyleSelectionInput): StyleSelectionSnapshot | null {

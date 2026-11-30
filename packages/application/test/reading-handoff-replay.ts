@@ -54,6 +54,7 @@ interface PostDraftReplay {
   factAnswer?(request: ModelRequest): unknown;
   inspectRun?(storage: ReturnType<typeof openWorkspaceStorage>, sessionId: string, workspacePath: string): Promise<void>;
   sectionAnchors?(request: ModelRequest): string[];
+  publicationAnswer?(request: ModelRequest): Record<string, unknown>;
   reviewExcerpt?: ReviewExcerptSelection;
   stopAfterCentralRevision?: boolean;
   answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown>;
@@ -193,7 +194,8 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         }
         if (postDraft && state.stage === 'review_publish') {
           yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'review_publish',
-            content: '发布审校已读同一初稿；发布说明应保留正文中的适用边界。', findings: [] })!;
+            ...(postDraft.publicationAnswer?.(request) ??
+              { content: '发布审校已读同一初稿；发布说明应保留正文中的适用边界。', findings: [] }) })!;
           return;
         }
         if (state.actor === 'director') {

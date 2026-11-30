@@ -1,3 +1,4 @@
+import { assertOutlineTranslations, untranslatedOutlinePassage } from './outline-language.js';
 import type {
   ArtifactKind,
   ArtifactVersion,
@@ -33,7 +34,7 @@ type WorkflowStorage = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRe
 type ContentStage = Exclude<WritingWorkflowStage, "fact_check">;
 import { canonicalJson, contentHash, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
 import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext } from './publication-choice.js';
-import { COMPACT_RESEARCH_SCHEMA, prepareResearchEvidence } from './research-evidence.js';
+import { COMPACT_RESEARCH_SCHEMA, mergeResearchSupplement, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
 import { validateFixedFactSubmission } from './fixed-fact-check.js';
 import { ledgerEntries, matchesLedgerEntry, type LedgerEntry } from './fact-ledger-comparison.js';
@@ -441,6 +442,24 @@ export function isReadOnlyRevisionAudit(storage: WorkflowStorage, projectId: str
 export function stageArtifact(storage: StoragePort, projectId: string, runId: string, stage: WritingWorkflowStage): ArtifactVersion | null {
   const payload = markerPayload(stageMarker(storage, projectId, runId, stage));
   return payload ? storage.getArtifactVersion(payload.artifactVersionId) : null;
+}
+
+/** Bind a supplement to the research actually invalidated by this run, including after restart. */
+export function researchRework(storage: StoragePort, projectId: string, runId: string) {
+  const invalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
+  if (invalidation?.reason !== 'workflow-rework:research' || invalidation.actor.kind !== 'agent' ||
+      invalidation.actor.runId !== runId) return null;
+  const data = JSON.parse(invalidation.content);
+  const marker = storage.listArtifactVersions(projectId, 'report', markerKey(runId, 'research'))
+    .findLast(item => item.createdEventSeq < invalidation.createdEventSeq && data.markerIds.includes(item.id));
+  const binding = markerPayload(marker ?? null);
+  if (binding?.stage !== 'research' || binding.runId !== runId) return null;
+  const base = storage.getArtifactVersion(binding.artifactVersionId);
+  if (base?.projectId !== projectId || base.kind !== 'evidence') return null;
+  const returned = data.prewritingReturnId && storage.getArtifactVersion(data.prewritingReturnId);
+  const gap = data.editorialRecovery ?? (returned?.projectId === projectId ? JSON.parse(returned.content).assessment : null);
+  const queries: string[] = Array.isArray(gap?.queries) ? gap.queries.filter((q: unknown) => typeof q === 'string') : [];
+  return { base, queries, reason: typeof gap?.reason === 'string' ? gap.reason : '' };
 }
 
 function continuationContextStages(
@@ -1489,7 +1508,7 @@ export function createWritingWorkflowTools(options: {
     if (!pending && !['review_publish', 'review_reader', 'central_revision'].includes(nextStageForRun(runId) ?? '')) return null;
     const data = pending ? JSON.parse(pending.content) : null;
     const unresolved = new Set<string>(data?.audit.checks.filter((check: { verdict: string }) => check.verdict === 'unresolved').map((check: { findingId: string }) => check.findingId) ?? []);
-    const relevant = closure.findings.filter(f => f.severity === 'required' && f.recovery &&
+    const relevant = closure.findings.filter(f => f.kind === 'reader_value' && f.severity === 'required' && f.recovery &&
       storage.getArtifactVersion(f.reviewVersionId)?.reason !== 'workflow:review_editor' &&
       (!pending || f.reviewVersionId === pending.id || unresolved.has(f.id)));
     if (!relevant.length) return null;
@@ -2058,10 +2077,18 @@ export function createWritingWorkflowTools(options: {
           throw new ToolExecutionFault('RESEARCH_CONTENT_INVALID',
             'submit_writing_stage.content 的研究台账不是完整 JSON 对象。请保留原证据编号和条目，修正格式后重新提交。', true);
         }
-        if (options.requireEditorialPlan && !confirmedDirection && adjustment.planStatus === 'skipped') {
+        const supplement = researchRework(storage, projectId, context.runId);
+        content = supplement ? mergeResearchSupplement(supplement.base, prepared) : prepared;
+        if (supplement) {
+          const current = storage.inspectProject(projectId)?.currentEvidenceVersionId;
+          const existing = current ? storage.getArtifactVersion(current) : null;
+          if (current !== supplement.base.id && existing?.operationId !== `${context.operationId}:artifact`) {
+            throw new ToolExecutionFault('RESEARCH_BASE_CHANGED', '原台账已由其他操作更新，不能把补查写入另一版材料。');
+          }
+        }
+        if (options.requireEditorialPlan && !confirmedDirection && adjustment.planStatus === 'skipped' && !JSON.parse(content).editorialPlan) {
           throw new ToolExecutionFault('EDITORIAL_PLAN_INVALID', 'There is no confirmed writing direction and no usable editorial plan.', true);
         }
-        content = prepared;
         if (adjustment.omittedClaims || adjustment.omittedCounterclaims || adjustment.normalizedClaimIds || adjustment.planStatus || adjustment.discardedLegacyMetadata) {
           researchAdjustment = adjustment;
         }
@@ -2093,6 +2120,7 @@ export function createWritingWorkflowTools(options: {
               ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
           if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
           if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
+          if (prewriting.decision === 'ready') assertOutlineTranslations(prewriting);
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }
         if (confirmedDirection && usesPublicSources(briefVersion?.brief)) {
@@ -2108,7 +2136,12 @@ export function createWritingWorkflowTools(options: {
             message: '提纲 Agent 发现文章的关键问题还没有讲清，正在安排补查或与你确认切口。' };
         }
       }
-      if (args.stage === 'outline' && sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
+      if (args.stage === 'outline') {
+        const untranslated = untranslatedOutlinePassage(content);
+        if (untranslated) throw new ToolExecutionFault('PREWRITING_INVALID',
+          `请把提纲中“${untranslated.slice(0, 80)}”这处文字译为简体中文后提交。逐字原文留在来源书签的 quote 中。`, true);
+        if (sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
+      }
       if (args.stage === "central_revision") {
         assertReviewsBoundToDraft(storage, context, mode);
         if (editorialRecovery(context.runId)) throw new ToolExecutionFault('EDITORIAL_RECOVERY_REQUIRED', 'The core promise needs research or author discussion before rewriting; do not submit a cosmetic repair.');

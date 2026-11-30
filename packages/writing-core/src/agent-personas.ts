@@ -6,7 +6,7 @@ export const agentPersonas = {
   writer: '主笔周一稿',
   editor: '编辑挑刺姐',
   publisher: '发布编辑陆把关',
-  readers: '模拟读者三人组',
+  readers: '读者三人组',
   'final-review': '终审林顺句',
   title: '标题策划何起名',
   'fact-check': '核查员查有据',

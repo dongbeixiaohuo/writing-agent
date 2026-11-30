@@ -88,6 +88,8 @@ describe("project naming", () => {
     const database = new DatabaseSync(databasePath);
     try {
       database.exec(`
+        DROP TABLE project_reader_groups;
+        DROP TABLE reader_groups;
         DROP TABLE style_profiles;
         ALTER TABLE projects DROP COLUMN name_source;
         DELETE FROM schema_migrations;

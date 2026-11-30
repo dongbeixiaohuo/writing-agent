@@ -370,7 +370,7 @@ test('one finding can fix the same inference in the body and ending without wide
       if (stage === 'review_editor') return { findings: [{ ...finding, quote: anchor,
         issue: '知道“工资范围”仍然无法推出奖金，因为奖金另算。' }] };
       if (stage === 'central_revision') {
-        assert.match(request.messages[0]!.content, /同一个不成立判断/u);
+        assert.match(request.messages[0]!.content, /找最早的推断和后来再用它的正文/u);
         assert.deepEqual(state.paragraphScope.directParagraphIds, ['p3']);
         assert.deepEqual(state.paragraphScope.endingParagraphIds, ['p6']);
         assert.deepEqual(state.relatedEndingCandidates, [{ findingId: state.revisionFeedback.findings[0].id,
@@ -401,7 +401,7 @@ test('a finding anchored in the close can repair the original inference before t
         issue: '报表没对上就判断交接有问题，读者会查错方向。' }] };
       if (stage === 'central_revision') {
         assert.match(request.messages[0]!.content, /原地收窄归因/u);
-        assert.match(request.messages[0]!.content, /约80–120字/u);
+        assert.match(request.messages[0]!.content, /把重复的整段删掉或将独有内容合到一处/u);
         assert.match(message, /即使不在 directParagraphIds/u);
         assert.deepEqual(state.paragraphScope.directParagraphIds, ['p7']);
         assert.deepEqual(state.precedingBody, [{ id: 'p2', text: opening }, { id: 'p4', text: early }]);
@@ -434,7 +434,7 @@ test('a rule outside the last two paragraphs narrows in place without importing 
       assert.deepEqual(state.paragraphScope.endingParagraphIds, ['p4', 'p5', 'p6', 'p7']);
       assert.equal(state.revisionFeedback.findings[0].originQuote, undefined);
       assert.deepEqual(state.firsthandMaterialIds, []);
-      assert.match(request.messages[0]!.content, /revisionFeedback.*留在审校记录/u);
+      assert.match(request.messages[0]!.content, /revisionFeedback.*不能抄写或改述成正文/u);
       assert.match(request.messages[0]!.content, /适用的对象直接写进原句.*仍可写进正文/u);
       assert.match(request.messages[0]!.content, /短期观察.*不能通过换主语、写成作者感受.*保留同一个结论/u);
       assert.match(request.messages[0]!.content, /没有 originQuote.*完整原句.*kind=sentence/u);
@@ -662,7 +662,7 @@ test('final lint can remove a research note and clean an ending using only the b
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
       if (stage === 'review_editor') return { findings: [] };
       if (stage === 'central_revision') {
-        assert.match(request.messages[0]!.content, /末两段留给读者收束/u);
+        assert.match(request.messages[0]!.content, /通读最后一节.*多给了一个后果、选择或感受/u);
         return { reviewEdits: patch([], state.baseBodyVersionId) };
       }
       assert.equal(state.body, article);
@@ -807,6 +807,100 @@ test('mixed review findings identify exactly which edit needs a sentence or a pa
     article.replace(first, narrow.replacement).replace(instruction, action.replacement));
 });
 
+test('the saved workshop example is deleted without copying review labels, and the ending retains one purposeful echo', async () => {
+  // Excerpts from the saved draft and publication report for 《智力和肉身分离》.
+  const example = '一个反过来的例子也能说明问题。有些老师傅带徒弟，头几个月不让上手，只让在旁边看，看的就是条件——什么料配什么火，什么天该多醒一会儿。徒弟看多了，自己动手时碰到不对劲，会停下来想。这个过程慢，可慢出来的那部分，恰恰是屏幕给不了的。';
+  const exampleQuote = example.slice(0, example.indexOf('徒弟看多了'));
+  const lead = '设想一间车间或后厨。老师傅二十年的手感被拍成视频、标成数据，喂进模型。新人站在屏幕前，照着提示一步步走，出来的活和师傅的轨迹差不多，旁人看了说，有了八成。可眼前这批活的材料换了批次，或者前道工序送来的结果偏了一点，或者设备今天状态不太对。新人照着屏幕做出了相似的轨迹，然后呢——继续、返工，还是停下？';
+  const condition = '但师傅动手的时候，眼睛还在看别的东西：材料的颜色和手感，气味对不对，设备有没有轻微异响，前道送来的东西今天是不是偏湿偏硬。这些不在动作里，在判断的条件里。';
+  const modelClaim = '模型学会了轨迹，没学会在什么条件下该偏离轨迹。';
+  const authority = '剩下那两成常被说成“手感”“火候”“经验”。这些词没错，但太笼统，笼统到没法判断它归谁。拆开来看，它更像一种收尾权：活做到最后，发现不对劲，谁来决定放行、返工还是停下。';
+  const repeatEarlier = '这个决定有三层。第一层是发现不对劲，靠的是对材料、设备、前序结果的敏感。第二层是知道怎么调，靠的是处理过足够多的异常，脑子里有对照。第三层是承担调错的后果——返工的成本、报废的损失、交期延误的责任。';
+  const practical = '第二，老师傅纠错算不算贡献。新人对屏幕做，做偏了，师傅过来调一把。这一调，调的是模型没覆盖到的那部分。问题是，这一调有没有被计入师傅的工作？如果他的纠错只是口头指点，不被记录、不被计价、不被算作生产环节的一部分，那他就像挂在系统边上的补丁，随用随取，用完不认。时间长了，没人愿意当补丁。';
+  const recap = '这三个问题不玄，都是车间和后厨里能具体回答的。异常教没教，纠错算没算，责任分没分。答案在，两成就是他的；答案不在，八成就是全部了。';
+  const repeatLater = '拿走数据，不等于买走判断。老师傅的手感被拍成视频、标成数据，丢掉的只是那部分可以标准化、可以重复的动作。真正决定活能不能交的，是遇到不对劲时谁说了算。';
+  const quiet = '如果年轻人做完八成像，碰上的所有不对劲都只能去找系统要答案，那手艺就是从师傅身上被抽走的——只是抽得比较安静，安静到旁人以为他还在。';
+  const end = '传承完成的标志，不是新人能复现几成，而是第一次碰到不对劲的活时，那个判断权还在不在场。在场，就还是师傅的东西。不在场，八成就是全部。';
+  const title = '# 智力和肉身分离';
+  const headings = ['## “八成像”不是一条验收线', '## 动作能被拍，判断带着条件', '## 最后两成，本质上是收尾权', '## 还属于他，要看他还握有什么'];
+  const article = [title, headings[0], lead, headings[1], condition, modelClaim, example,
+    headings[2], authority, repeatEarlier, headings[3], practical, recap, repeatLater, quiet, end].join('\n\n');
+  const leakedLabel = '示意性的带法';
+  const narrowed = '如果录进去的只有一切正常时的动作，就不能从那段记录里学到遇到异常该怎么处理。';
+  const decision = '看出哪批料有异样是一回事，决定这批料能不能往下走是另一回事。新人能不能按停、谁来复核、谁认返工的成本和交期变化，要看现场把决定和责任交给了谁。';
+  const closing = '回到开头那批换了批次的料。继续、返工，还是停下？如果新人只能从屏幕上找一个默认答案，师傅的手艺就是这样被抽走的：抽得比较安静，安静到旁人以为他还在。';
+  const archivedExample = '一个示意性的带法也能说明问题：有的师傅带徒弟，头几个月不让上手，只让在旁边看，看的就是条件——什么料配什么火，什么批次该多等一会儿。';
+  const cut = (quote: string) => ({ kind: 'context', quote, replacement: '', reason: '保留前文已足够的交代。' });
+  const finalPatches = [cut(repeatEarlier), cut(recap), cut(repeatLater),
+    { kind: 'context', quote: quiet, replacement: closing, reason: '回到开场的材料批次，兑现问题的后果。' }, cut(end)];
+  const expected = [title, headings[0], lead, headings[1], condition, narrowed, headings[2], decision,
+    headings[3], practical, closing];
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
+    publicationAnswer(request) {
+      const instructions = request.messages[0]!.content;
+      assert.match(instructions, /局部可删.*省略 recovery/u);
+      assert.match(instructions, /repairTarget写读者.*不提供可粘贴的替换句、写法标签/u);
+      assert.match(instructions, /分节换词重复同一判断.*有意照应开头/u);
+      return { content: `请把带徒弟段落写成“${leakedLabel}”。结尾需要推进。`, findings: [
+        { quote: exampleQuote, kind: 'inference', severity: 'required', evidenceIds: [],
+          issue: '带徒的时间与做法读起来是外部事实；稿件没有来源或亲历授权，删掉这段不影响条件变化的论证。',
+          repairTarget: `给这个例子标口径：写成“${leakedLabel}”，或标注为你亲眼见过的一种做法。` },
+        { quote: end, kind: 'reader_value', severity: 'suggestion', evidenceIds: [],
+          issue: '最后四段把异常和判断权重新说了一遍，读者已经在前几节得到这个判断。',
+          repairTarget: '只留一个结尾，交付开场换批次时的后果。' },
+      ] };
+    },
+    answer(request, stage) {
+      const instructions = request.messages[0]!.content;
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') {
+        return { findings: [{ ...diagnosis, quote: modelClaim, issue: '训练数据的覆盖范围在这里没有交代。' },
+          { ...diagnosis, quote: authority, issue: '这一段混淆了识别异常的经验与现场叫停、放行的权力。' }] };
+      }
+      if (stage === 'central_revision') {
+        assert.doesNotMatch(request.messages[1]!.content, /示意性的带法/u);
+        assert.match(instructions, /未经证实的旁例若删后论证仍成立/u);
+        assert.match(instructions, /谁能决定暂停、复核或继续/u);
+        const ids = new Map<string, string>(state.revisionFeedback.findings.map((item: { quote: string; id: string }) => [item.quote, item.id]));
+        assert.ok(ids.has(exampleQuote));
+        const repeat = state.paragraphScope.paragraphs.find((item: { text: string }) => item.text === repeatLater);
+        return { reviewEdits: patch([
+          { findingId: ids.get(modelClaim), kind: 'sentence', replacement: narrowed },
+          { findingId: ids.get(authority), kind: 'paragraph', replacement: decision,
+            relatedEdits: [{ paragraphId: repeat.id, quote: repeatLater, replacement: '',
+              reason: '这一段隔着第四节重新给出相同的判断，已在第三节说清。' }] },
+          { findingId: ids.get(exampleQuote), kind: 'paragraph', replacement: '' },
+        ], state.baseBodyVersionId) };
+      }
+      assert.match(instructions, /审校标签.*清掉|清掉.*审校标签/u);
+      assert.match(instructions, /通读结尾.*同一个判断.*有新含义的呼应/u);
+      assert.match(instructions, /跨节.*待删改的段落分别提交/u);
+      assert.ok(state.body.includes(narrowed));
+      assert.ok(state.body.includes(decision));
+      assert.doesNotMatch(state.body, /示意性的带法|头几个月不让上手/u);
+      assert.ok(!state.body.includes(repeatLater));
+      return { lintEdits: patch(finalPatches.filter(edit => edit.quote !== repeatLater), state.baseBodyVersionId) };
+    },
+  });
+  assert.deepEqual(articleParagraphs(replay.finalBody!).map(item => item.text), expected);
+  assert.deepEqual(replay.publicQueries, []);
+  assert.equal(replay.finalBody!.match(/继续、返工，还是停下？/gu)?.length, 2);
+  const archived = article.replace(example, archivedExample).replace(modelClaim, narrowed).replace(authority, decision);
+  const terminal = applyLintEdits(archived, 'body', patch([cut(archivedExample), ...finalPatches]), []);
+  assert.deepEqual(terminal.appliedIndexes, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(articleParagraphs(terminal.content).map(item => item.text), expected);
+  for (const unsafe of [cut(headings[1]!), cut('头几个月不让上手')]) {
+    assert.deepEqual(rejectedIndexes(applyLintEdits(archived, 'body', patch([unsafe]), [])), [1]);
+  }
+  const refrain = '这一回，轮到站在机台前的人亲眼看看这批料究竟还能不能往下走。';
+  const question = '屏幕还在往下播。' + refrain;
+  const answer = refrain + '他抬手停了传送带。';
+  const framedClose = [title, question, recap, answer].join('\n\n');
+  const trimmedClose = applyLintEdits(framedClose, 'body', patch([cut(recap)]), []);
+  assert.deepEqual(trimmedClose.appliedIndexes, [1]);
+  assert.deepEqual(articleParagraphs(trimmedClose.content).map(item => item.text), [title, question, answer]);
+});
+
 for (const severity of ['required', 'suggestion', null] as const) test(`the saved article goes through only targeted review and lint (${severity ?? 'no finding'})`, async () => {
   const noEdits = severity !== 'required';
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body,
@@ -820,9 +914,8 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         return { findings: severity ? [{ ...diagnosis, severity }] : [] };
       }
       if (stage === 'central_revision') {
-        assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_publish', 'review_reader']);
-        assert.match(state.revisionReviews[0].content, /发布说明应保留正文中的适用边界/u);
-        assert.match(state.revisionReviews[1].content, /模拟读者 A/u);
+        assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_reader']);
+        assert.match(state.revisionReviews[0].content, /模拟读者 A/u);
         const target = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === claim);
         assert.deepEqual(state.paragraphScope.directParagraphIds, severity ? [target.id] : []);
         assert.deepEqual(state.sources, sources);

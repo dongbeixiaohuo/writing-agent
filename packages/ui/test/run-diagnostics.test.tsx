@@ -180,10 +180,10 @@ test('task history shows one canonical stage table and actual usage, with other 
     'research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review', 'fact_check',
   ])
   assert.match(html, /2\/9 阶段已保存/u)
-  assert.equal(html.match(/模拟读者三人组/gu)?.length, 1)
+  assert.equal(html.match(/读者三人组/gu)?.length, 1)
   assert.match(html, /标题策划何起名/u)
   assert.match(html, /核查员查有据/u)
-  assert.match(html, /模拟读者三人组<\/td><td>9 秒<\/td><td>2<\/td><td>1<\/td><td>1,200<small[^>]*>缺报 1 次/u)
+  assert.match(html, /读者三人组<\/td><td>9 秒<\/td><td>2<\/td><td>1<\/td><td>1,200<small[^>]*>缺报 1 次/u)
   assert.match(html, /data-stage-id="fact_check".*?<td>0<\/td><\/tr>/u)
   assert.match(html, /用量明细/u)
   assert.match(html, /aria-expanded="false"/u)
@@ -196,7 +196,7 @@ test('task history shows one canonical stage table and actual usage, with other 
 test('stage inspector only includes its recorded steps and retains the reader perspective', () => {
   const record = stagedRun()
   const html = renderToStaticMarkup(<RunTrace records={[record]} scope={{ stepIds: ['reader'], includeLive: false }} />)
-  assert.match(html, /模拟读者三人组 · B · 目标读者.*试读独有输入.*试读独有结果/u)
+  assert.match(html, /读者三人组 · B · 目标读者.*试读独有输入.*试读独有结果/u)
   assert.doesNotMatch(html, /标题独有输入|核查独有输入|未归属独有输入/u)
 })
 

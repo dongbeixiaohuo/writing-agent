@@ -10,6 +10,7 @@ export const PanelIcon = (props: IconProps) => <IconBase {...props}><rect x="1.2
 export const PlusIcon = (props: IconProps) => <IconBase {...props}><path d="M8 2.5v11M2.5 8h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /></IconBase>
 export const SearchIcon = (props: IconProps) => <IconBase {...props}><circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.3" /><path d="m10.5 10.5 3 3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></IconBase>
 export const FolderIcon = (props: IconProps) => <IconBase {...props}><path d="M1.5 4.5h5l1.3 1.6h6.7v6.8H1.5V4.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" /><path d="M1.8 4.5V3.1h4.1l1.2 1.4" stroke="currentColor" strokeWidth="1.3" /></IconBase>
+export const ReadersIcon = (props: IconProps) => <IconBase {...props}><g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round"><circle cx="6" cy="5" r="2.4" /><path d="M1.6 13c.2-2.9 1.7-4.4 4.4-4.4s4.2 1.5 4.4 4.4M10 3a2.3 2.3 0 0 1 0 4.4m1 1.4c2 .4 3.1 1.8 3.4 4.2" /></g></IconBase>
 export const ConversationIcon = (props: IconProps) => (
   <IconBase {...props}>
     <path d="M5.5 1.65h5c2.65 0 4.3 1.85 4.3 4.4v2.2c0 2.55-1.65 4.25-4.3 4.25H5.55L2.1 14.6l.65-2.95C1.75 10.9 1.2 9.7 1.2 8.25v-2.2c0-2.55 1.65-4.4 4.3-4.4Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />

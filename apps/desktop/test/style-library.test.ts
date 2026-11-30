@@ -20,6 +20,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { CURRENT_SCHEMA_VERSION } from '../../../packages/storage/src/schema.js';
 import { zipSync, strToU8 } from 'fflate';
 import { DesktopApplicationHost } from '../src/application-host.js';
 import { loadDesktopProviderProfile, markDesktopProviderVerified } from '../src/provider-profile.js';
@@ -223,10 +224,15 @@ test('schema 8 migration installs a persistent library; readonly storage refuses
   const root = mkdtempSync(join(tmpdir(), 'wa-style-schema-'));
   let storage = openWorkspaceStorage({ workspacePath: root }); const path = storage.databasePath; storage.close();
   const db = new DatabaseSync(path);
-  db.exec('DROP TABLE style_profiles; DELETE FROM schema_migrations WHERE version=9; PRAGMA user_version=8;'); db.close();
+  db.exec(`DROP TABLE project_reader_groups;
+    DROP TABLE reader_groups;
+    DROP TABLE style_profiles;
+    DELETE FROM schema_migrations WHERE version > 8;
+    PRAGMA user_version = 8;`);
+  db.close();
   try {
     const migrated = await migrateWorkspaceStorage({ workspacePath: root });
-    assert.equal(migrated.toVersion, 9);
+    assert.equal(migrated.toVersion, CURRENT_SCHEMA_VERSION);
     storage = openWorkspaceStorage({ workspacePath: root });
     const saved = storage.styleProfiles().save(null, null, fixture); storage.close();
     storage = openWorkspaceStorage({ workspacePath: root, readOnly: true });

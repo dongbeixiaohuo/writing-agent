@@ -42,7 +42,7 @@ describe("expert instruction migration", () => {
       assert.match(instruction, /指代不明.*重复.*没有新增信息/u, role);
     }
     assert.doesNotMatch(buildExpertInstructions('review_reader'), /可以质疑.*提纲.*文风/u);
-    assert.match(buildExpertInstructions('review_reader'), /禁止编辑术语.*修改建议/u);
+    assert.equal(buildExpertInstructions('review_reader'), '读完这篇文章，说说你自己的感受。');
   });
 
   it('prioritizes removing repetition over a director-generated word-count target', () => {
@@ -137,11 +137,12 @@ describe("expert instruction migration", () => {
 
     for (const role of Object.keys(EXPERT_INSTRUCTION_CATALOG)) {
       const instruction = buildExpertInstructions(role);
+      assert.doesNotMatch(instruction, forbiddenHostDependencies, role);
+      if (role === 'review_reader') continue; // A simulated reader receives a personal invitation.
       assert.match(instruction, /只补充.*专业判断/u);
       assert.match(instruction, /输出 schema.*提交格式.*工具协议/u);
       assert.match(instruction, /scoped context/u);
       assert.match(instruction, /不声称已经联网.*生成图片.*外部操作/u);
-      assert.doesNotMatch(instruction, forbiddenHostDependencies, role);
     }
   });
 
@@ -149,17 +150,10 @@ describe("expert instruction migration", () => {
     const editor = buildExpertInstructions("review_editor");
     const publish = buildExpertInstructions("review_publish");
     const reader = buildExpertInstructions("review_reader");
-    assert.match(reader, /模拟读者.*即时感受/u);
-    assert.match(reader, /点开.*划走.*读完.*转发/u);
     assert.match(buildExpertInstructions('fact_check'), /易错.*存疑[\s\S]*第一人称亲历叙事[\s\S]*不生成 C 编号/u);
     assert.match(editor, /写作工艺.*结构.*作者声音/u);
     assert.doesNotMatch(editor, /CTR|完读率/u);
     assert.match(publish, /读者价值.*全文承诺.*发布风险/u);
-    assert.match(reader, /公众号.*今日头条.*知乎.*平台未知/u);
-    assert.match(reader, /并行.*相互隔离/u);
-    assert.match(reader, /禁止编辑术语.*修改建议/u);
-    assert.match(reader, /不冒充真实用户调研/u);
-    assert.match(reader, /不得升级为真实 reader_feedback/u);
     assert.doesNotMatch(reader, /提出可讨论的调整建议|每个判断引用/u);
     assert.equal(new Set([editor, publish, reader]).size, 3);
 

@@ -6,6 +6,7 @@ interface PendingCreation {
   operationId: string
   text: string
   styleSelection?: BridgeCommandOptions['styleSelection']
+  readerGroupId?: string
 }
 
 // Chromium can lose a just-written draft when the desktop process is killed.
@@ -90,6 +91,7 @@ export function useConversationCreation(bridge: ClientBridge, snapshot: BridgeSn
     busy.current = true
     try {
       const result = await bridge.startConversation(record.text, { operationId: record.operationId,
+        ...(record.readerGroupId ? { readerGroupId: record.readerGroupId } : {}),
         ...(record.styleSelection !== undefined ? { styleSelection: record.styleSelection } : {}) })
       await forget(record.operationId)
       return result
@@ -104,6 +106,7 @@ export function useConversationCreation(bridge: ClientBridge, snapshot: BridgeSn
     if (snapshot.mode !== 'application') return bridge.startConversation(text, options)
     if (!ready || busy.current) throw Error('PROJECT_CREATE_CHECK_PENDING')
     const record: PendingCreation = { operationId: crypto.randomUUID(), text,
+      ...(options?.readerGroupId ? { readerGroupId: options.readerGroupId } : {}),
       ...(options?.styleSelection !== undefined ? { styleSelection: options.styleSelection } : {}) }
     try {
       const previous = await receipt(workspace, { reserve: record })

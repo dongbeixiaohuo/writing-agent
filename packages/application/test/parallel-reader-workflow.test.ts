@@ -8,7 +8,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { ImmediateWorkflowProvider } from '../../client-bridge/test/helpers/workflow-provider.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
 import { WritingApplicationService } from '../src/index.js';
-import { readerSimulationFixtureEvents } from './collaboration-fixture.js';
+import { collaborationState, readerSimulationFixtureEvents, readerSimulationFixtureIdentity } from './collaboration-fixture.js';
 import { withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
 
 class ReadersProvider extends ImmediateWorkflowProvider {
@@ -26,8 +26,15 @@ class ReadersProvider extends ImmediateWorkflowProvider {
   }
   protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(structuredClone(request));
-    const reaction = readerSimulationFixtureEvents(request);
+    if (request.messages[0]?.content.includes('以写作导演的身份与作者讨论已保存的模拟读者感受')) {
+      yield { type: 'text_delta', delta: '林秋提到那些比例读起来有点绕。我觉得可以保留数字，先说明它们之间的关系。' };
+      yield { type: 'completed', finishReason: 'stop' };
+      return;
+    }
+    const customIndex = customReaders.findIndex(reader => reader.prompt === request.messages[0]?.content);
+    const reaction = customIndex >= 0 ? [{ type:'text_delta' as const, delta:`自定义感受 ${customIndex}` }, { type:'completed' as const, finishReason:'stop' as const }] : readerSimulationFixtureEvents(request);
     if (!reaction) { yield* super.providerStream(request); return; }
+    const isReaderC = readerSimulationFixtureIdentity(request)?.id === 'c';
     this.active++; this.peak = Math.max(this.peak, this.active);
     if (this.active === 3) { this.markReady(); if (!this.hold) this.release(); }
     let abort!: () => void;
@@ -37,14 +44,12 @@ class ReadersProvider extends ImmediateWorkflowProvider {
     });
     try {
       await Promise.race([this.gate, cancelled]);
-      if (this.failure === 'all' || this.failure === 'c' && request.messages[0]!.content.startsWith('READER_SIMULATION_V1=c')) {
+      if (this.failure === 'all' || this.failure === 'c' && isReaderC) {
         this.failed = true;
         yield { type:'error', error:{ code:'NETWORK_ERROR', message:'test unavailable', retryable:true } };
       } else {
-        // A complete reaction may quote the article's figures. It must survive
-        // parsing, parallel aggregation, persistence and a later resume.
-        for (const event of reaction) yield event.type === 'text_delta' && request.messages[0]!.content.startsWith('READER_SIMULATION_V1=c')
-          ? {...event, delta:JSON.stringify({...JSON.parse(event.delta), leaveAt:'第二部分的68%、24%读着有点绕，我停下来想了想。'})} : event;
+        for (const event of reaction) yield event.type === 'text_delta' && isReaderC
+          ? { ...event, delta: '第二部分的68%、24%读着有点绕，我停下来想了想。\n\n最后一句我倒挺喜欢。' } : event;
       }
     } finally { request.signal!.removeEventListener('abort', abort); this.active--; }
   }
@@ -81,6 +86,36 @@ async function reachReader(f: ReturnType<typeof setup>) {
 }
 const report = (f:ReturnType<typeof setup>, runId:string) => f.storage.listArtifactVersions('p', 'report', `workflow:${runId}:review_reader`);
 
+const customReaders = [
+  { name:'小王（教师）', prompt:'你是小王，一位教师。请直接谈感受。' },
+  { name:'小李（司机）', prompt:'你是小李，一位司机。请直接谈感受。' },
+  { name:'小张（护士）', prompt:'你是小张，一位护士。请直接谈感受。' },
+];
+function selectCustom(f: ReturnType<typeof setup>) {
+  const group = f.storage.readerGroups().execute({action:'save', group:{name:'自定义', readers:customReaders}}).groups[1]!;
+  f.storage.readerGroups().select('p', group.id);
+}
+
+it('dispatches the selected group to three isolated requests in the normal workflow', {timeout:15000}, async () => {
+  const provider = new ReadersProvider(), f = setup(provider);
+  try {
+    selectCustom(f);
+    const {first, handle} = await reachReader(f);
+    await handle.result;
+    const requests = provider.requests.filter(request => customReaders.some(reader => reader.prompt === request.messages[0]?.content));
+    assert.equal(requests.length, 3);
+    assert.equal(new Set(requests.map(request => request.requestId)).size, 3);
+    for (const request of requests) {
+      assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+      assert.doesNotMatch(JSON.stringify(request.messages), /自定义感受/u);
+    }
+    const marker = JSON.parse(report(f, first.runId)[0]!.content);
+    const content = JSON.parse(f.storage.getArtifactVersion(marker.artifactVersionId)!.content).content;
+    for (const reader of customReaders) assert.ok(content.includes(reader.name));
+    assert.doesNotMatch(content, /陈悦|周远|林秋/u);
+  } finally { provider.release(); f.close(); }
+});
+
 for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolated parallel reader stage and one checkpoint (failure=${failure})`, {timeout:15000}, async () => {
   const provider = new ReadersProvider(failure, true), f = setup(provider);
   try {
@@ -89,30 +124,46 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     const activity = f.app.getLiveActivity('p', first.sessionId, first.runId)!;
     assert.equal(activity.actor, 'review_reader');
     assert.match(activity.workPreview!.text, /已完成 0 \/ 3/);
-    assert.equal(f.app.getLiveReply('p', first.sessionId, first.runId), null, 'internal child JSON is not conversation prose');
+    assert.equal(f.app.getLiveReply('p', first.sessionId, first.runId), null, 'individual responses wait for the merged report');
     provider.release();
     const result = await handle.result;
     assert.equal(result.ok, false);
     if (!result.ok) assert.equal(result.error.code, 'USER_CONFIRMATION_REQUIRED', JSON.stringify(result));
     assert.equal(provider.peak, 3);
-    const children = provider.requests.filter(r => r.messages[0]?.content.startsWith('READER_SIMULATION_V1='));
+    const children = provider.requests.filter(readerSimulationFixtureIdentity);
     assert.equal(children.length, 3);
+    assert.equal(new Set(children.map(request => readerSimulationFixtureIdentity(request)!.name)).size, 3);
     const body = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!;
     for (const request of children) {
-      assert.equal(request.messages.length, 2); assert.equal(request.tools?.length ?? 0, 0);
-      const data = JSON.parse(request.messages[1]!.content.slice('READER_ARTICLE='.length));
-      assert.equal(data.article, body.content);
-      assert.equal(data.bodyVersionId, body.id);
-      assert.doesNotMatch(JSON.stringify(request.messages), /SECRET_OPINION|COLLABORATION_STATE|证据台账|结构清楚/);
-      assert.match(request.messages[0]!.content, /微信公众号/);
+      assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+      assert.equal(request.tools?.length ?? 0, 0);
+      assert.equal(request.messages[1]!.content, body.content);
+      assert.doesNotMatch(JSON.stringify(request.messages), /SECRET_OPINION|COLLABORATION_STATE|证据台账|结构清楚|READER_|bodyVersionId|微信公众号/u);
     }
     const saved = report(f, first.runId);
     assert.equal(saved.length, 1);
     const marker = JSON.parse(saved[0]!.content);
     const artifact = f.storage.getArtifactVersion(marker.artifactVersionId)!;
-    assert.match(artifact.content, /模拟读者 A.*模拟读者 B.*模拟读者 C/s);
-    assert.equal(JSON.parse(artifact.content).runId, first.runId);
-    assert.equal(JSON.parse(artifact.content).bodyVersionId, body.id);
+    const recordedReview = JSON.parse(artifact.content);
+    assert.match(recordedReview.content, /模拟读者 A · 陈悦.*模拟读者 B · 周远.*模拟读者 C · 林秋/su);
+    assert.equal(recordedReview.runId, first.runId);
+    assert.equal(recordedReview.bodyVersionId, body.id);
+    const requestsById = new Map(children.map(request => [request.requestId, request]));
+    const snapshots = f.storage.listRequestSnapshots(first.runId).filter(snapshot => requestsById.has(snapshot.request.requestId));
+    assert.equal(snapshots.length, 3);
+    for (const snapshot of snapshots) {
+      assert.deepEqual(snapshot.request.messages, requestsById.get(snapshot.request.requestId)!.messages);
+      assert.deepEqual(snapshot.toolSchemas, []);
+    }
+    const childEvents = f.storage.listRunEvents(first.runId).filter(event =>
+      ['request.completed', 'request.failed'].includes(event.type) && requestsById.has(String(event.payload.requestId)));
+    assert.equal(childEvents.length, 3);
+    for (const event of childEvents) {
+      if (event.type === 'request.completed') {
+        const original = String(event.payload.responseText);
+        assert.ok(recordedReview.content.includes(original.split('\n').map(line => `> ${line}`).join('\n')));
+      }
+    }
     assert.doesNotMatch(artifact.content, /必须修改|可选优化|建议保留|2\/3|多数读者/);
     if (failure === 'c') assert.match(artifact.content, /反馈未完成/);
     else {
@@ -123,10 +174,26 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     assert.equal(waits.length, 1);
     assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
     assert.equal(f.app.getLiveActivity('p', first.sessionId, first.runId), null);
+    if (failure === 'none') {
+      const discussion = await f.app.startAuthorTurn({ projectId: 'p', sessionId: first.sessionId, model: 'mock',
+        parameters: {}, userInstruction: '先聊聊林秋看到数字时的感受，先别改稿。' }).result;
+      assert.equal(discussion.ok, true, JSON.stringify(discussion));
+      const request = provider.requests.find(item => item.messages[0]?.content.includes('以写作导演的身份与作者讨论已保存的模拟读者感受'))!;
+      assert.match(request.messages[0]!.content, /ACTOR=director/u);
+      assert.match(request.messages[1]!.content, /第二部分的68%、24%读着有点绕/u);
+      const turn = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${discussion.runId}`).at(-1)!.content);
+      assert.equal(turn.role, 'director');
+      assert.match(turn.reply, /林秋提到那些比例读起来有点绕/u);
+      assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body.id);
+      assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
+    }
     const restarted = new WritingApplicationService({storage:f.storage, provider:withIntentFixture(provider)});
     await f.resume(first.runId, 'approve-readers-after-restart', restarted).result;
-    assert.equal(provider.requests.filter(r => r.messages[0]?.content.startsWith('READER_SIMULATION_V1=')).length, 3);
+    assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 3);
     assert.equal(report(f, first.runId).length, 1);
+    const revisionRequests = provider.requests.map(collaborationState).filter(state => state?.actor === 'central_revision');
+    assert.ok(revisionRequests.some(state => state?.revisionReviews?.some(review =>
+      review.stage === 'review_reader' && review.bodyVersionId === body.id && review.content === recordedReview.content)));
     const events = f.storage.listRunEvents(first.runId);
     const revision = events.find(e => e.type === 'tool.completed' &&
       (e.payload.result as any)?.result?.collaboration?.stage === 'central_revision');
@@ -165,7 +232,7 @@ it('a manual edit during reading cannot save a reader review bound to the obsole
     const result = await handle.result;
     assert.equal(result.ok, false);
     assert.equal(report(f, first.runId).length, 0);
-    assert.equal(provider.requests.filter(r=>r.messages[0]?.content.startsWith('READER_SIMULATION_V1=')).length, 3, 'save rejection must not rerun all readers');
+    assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 3, 'save rejection must not rerun all readers');
     assert.match(f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content, /保留作者新版本/);
   } finally { provider.release(); f.close(); }
 });
@@ -191,7 +258,7 @@ it('all missing readers fail without an empty report; explicit retry resumes onl
     const retry = await f.app.resumeDraft({...f.input, expectedProjectRevision:f.storage.inspectProject('p')!.revision,
       runId:first.runId, operationId:'explicit-retry', decision:'resume'}).result;
     assert.equal(retry.ok, false);
-    assert.equal(provider.requests.filter(r=>r.messages[0]?.content.startsWith('READER_SIMULATION_V1=')).length, 6);
+    assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 6);
     assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_editor`).map(a=>a.id), before);
     assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_publish`).map(a=>a.id), publicationBefore);
   } finally { f.close(); }

@@ -8,6 +8,7 @@ import {
   ApplicationServiceError,
   WritingApplicationService,
 } from "../../../packages/application/src/index.js";
+import { SIMULATED_READERS } from "../../../packages/application/src/reader-simulation.js";
 import {
   ModelProviderBase,
   type ModelProvider,
@@ -90,10 +91,15 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
   protected async *providerStream(
     request: ModelRequest,
   ): AsyncIterable<ProviderStreamEvent> {
-    if (/^READER_SIMULATION_V1=[abc]/u.test(request.messages[0]?.content ?? '')) {
+    const reader = SIMULATED_READERS.find(item => request.messages[0]?.content.startsWith(item.introduction));
+    if (reader) {
       // Explicit offline simulation, not a real audience or model evaluation.
-      yield { type:'text_delta', delta:JSON.stringify({whyOpen:'主题让我好奇', leaveAt:'没有特别想划走的地方',
-        verdict:'还行，能读懂', shareOrSave:'可能留着再读', memorableLine:'没有特别记住的一句'}) };
+      const reactions = {
+        a: '读到开头那个场景我就停下来看了。像是我随手点开也能读懂的故事。',
+        b: '看完还在想，当事人碰上这种事的时候，心里到底怎么过的。',
+        c: '有些地方还是离我的日常远了点，不过最后读着挺安静的。',
+      };
+      yield { type:'text_delta', delta:reactions[reader.id] };
       yield { type:'completed', finishReason:'stop' }; return;
     }
     const userMessage = request.messages.find(message => message.role === 'user')?.content ?? '';

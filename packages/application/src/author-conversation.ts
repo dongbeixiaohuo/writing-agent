@@ -98,8 +98,14 @@ export function startAuthorConversation(options: {
   const recentHistory = pendingReview ? history.slice(-30) : recentAuthorConversationHistory(storage, project.id, input.sessionId);
   const pendingPublicationSelection = storage.listRuns(project.id, input.sessionId).some(run => run.status === 'waiting_user' &&
     isPublicationSelectionWait(storage.listRunEvents(run.id).filter(event => event.type === 'run.waiting_user').at(-1)?.payload));
-  let assignment: { role: string; task: string; id: string } | null = pendingReview
-    ? { role: pendingReview.stage, task: `围绕你已提交的这份审校回应作者意见：${input.userInstruction}。只讨论和更新本轮建议，不交接下一位，不声称已改正文。已明确的保留、拒绝和范围不要重复询问；作者只保留一处，不代表拒绝所有其他建议。“先沟通，不进入下一位”表示这次讨论不推进，不是永久取消流程。直接解释问题、列出本轮意见如何调整，最多3个短点，不复述完整报告。不要求作者确认“是否保存本轮回复”，不要写“你回某个字我再保存”；本轮回复应立即respond_author保存。不要自行追加确认问题，程序会在回复末尾统一询问是否认可并进入下一位。`, id: `review-discussion:${pendingReview.runId}` } : null;
+  const discussingReaderReactions = pendingReview?.stage === 'review_reader';
+  let assignment: { role: string; task: string; id: string } | null = pendingReview ? {
+    role: discussingReaderReactions ? 'director' : pendingReview.stage,
+    task: discussingReaderReactions
+      ? '以写作导演的身份与作者讨论已保存的模拟读者感受。引用时标清是哪位读者的原话，你自己的解读另说。回应作者这次的问题，保留作者已明确的取舍。'
+      : `围绕你已提交的这份审校回应作者意见：${input.userInstruction}。只讨论和更新本轮建议，不交接下一位，不声称已改正文。已明确的保留、拒绝和范围不要重复询问；作者只保留一处，不代表拒绝所有其他建议。“先沟通，不进入下一位”表示这次讨论不推进，不是永久取消流程。直接解释问题、列出本轮意见如何调整，最多3个短点，不复述完整报告。不要求作者确认“是否保存本轮回复”，不要写“你回某个字我再保存”；本轮回复应立即respond_author保存。不要自行追加确认问题，程序会在回复末尾统一询问是否认可并进入下一位。`,
+    id: `review-discussion:${pendingReview.runId}`,
+  } : null;
   let response: { reply: string; artifactVersionId: string } | null = null;
   let selectionIndex: number | null = null;
   let requiresTitleCandidates = false, requiresIllustrationPlan = false, requiresIllustrationConfirmation = false;
@@ -122,7 +128,10 @@ export function startAuthorConversation(options: {
       // Replace only a redundant generic handoff question, never substantive
       // review questions or findings. One program-owned question names the recipient.
       const discussion = reply.trim().replace(/(?:要不要|是否|可以)(?:继续|进入|交给)(?:下一位(?:专家)?|下一步)[？?]$/u, '').trim();
-      reply = `${discussion}\n\n**这一轮的意见这样调整可以吗？你可以继续讨论；明确认可后才交给${next}。**`;
+      const question = discussingReaderReactions
+        ? '你可以继续讨论想采纳哪些感受。你确认后，我会把你的取舍交给修订主笔。'
+        : `这一轮的意见这样调整可以吗？你可以继续讨论；明确认可后才交给${next}。`;
+      reply = `${discussion}\n\n**${question}**`;
     }
     if (response) throw new ToolExecutionFault('AUTHOR_ALREADY_RESPONDED', 'Only one response per turn');
     if (requestedAction === null && !pendingReview) {
@@ -140,7 +149,7 @@ export function startAuthorConversation(options: {
         reply = '这组标题先保留。你想用哪一个？告诉我序号、标题或描述你喜欢的那个即可，也可以继续调整。确认标题后再继续核查，正文不重写。';
       }
     }
-    if (!/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者审校、事实核查），不要求用户填写它们。');
+    if (!readerRetestBinding && !/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者审校、事实核查），不要求用户填写它们。');
     const saved = value(storage.commitArtifactVersion({ operationId: context.operationId, projectId: project.id,
       expectedProjectRevision: storage.inspectProject(project.id)!.revision, kind: 'report', logicalKey: `author-turn:${context.runId}`,
       baseVersionId: null, content: JSON.stringify({ reply, role: assignment?.role ?? 'director', task: assignment?.task ?? input.userInstruction,
@@ -486,13 +495,13 @@ export function startAuthorConversation(options: {
       const mayPropose = ['draft', 'central_revision', 'language_review', 'title', 'opening'].includes(role);
       const mandatoryTool = requiredCommand();
       if (!pendingReview && role === 'review_reader' && body) {
+        const readerGroup = storage.getSelectedReaderGroup?.(project.id);
         return {
-          scopeId: `reader-retest:${runId}:${body.versionId}`, actor: 'review_reader',
+          scopeId: `reader-retest:${runId}:${body.versionId}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}`, actor: 'review_reader',
           systemPrompt: '作者要求按当前成稿重测，由程序独立分发三个模拟读者。', userMessage: '只阅读绑定的完整正文和当前标题。',
           allowedTools: ['respond_author'], modelTools: [], expectedBodyVersionId: body.versionId,
           textOutputTool: { name: 'respond_author', arguments: {}, contentArgument: 'reply' },
-          parallelTextTasks: createReaderTextTasks({ article: bodyArticleBaseline(body.content), bodyVersionId: body.versionId,
-            platform: brief?.platform ?? '', audience: brief?.audience ?? '', standalone: true,
+          parallelTextTasks: createReaderTextTasks({ article: bodyArticleBaseline(body.content), standalone: true, readerGroup,
             ...(publicationContext?.finalTitle ? { title: publicationContext.finalTitle } : {}),
             ...(publicationContext?.distributionCopy ? { distributionCopy: publicationContext.distributionCopy } : {}) }),
           authorizeTool: call => call.name === 'respond_author' && response === null,

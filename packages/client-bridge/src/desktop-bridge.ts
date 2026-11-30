@@ -1,6 +1,7 @@
 import { assertMessageOwner, messageOwner } from './message-owner.js';
 import type { SearchProvider, SearchProviderFlags } from '../../writing-core/src/search-providers.js';
 import type { GroupModelSelection } from './model-groups.js';
+import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
   type BridgeCommandOptions,
@@ -19,6 +20,7 @@ import {
 
 export type DesktopRpcMethod =
   | 'styleLibrary'
+  | 'readerLibrary'
   | 'searchStatus'
   | 'configureSearch'
   | 'testSearchConnection'
@@ -70,6 +72,7 @@ export type DesktopRpcMethod =
 
 export const DESKTOP_RPC_METHODS = Object.freeze([
   'styleLibrary',
+  'readerLibrary',
   'searchStatus',
   'configureSearch',
   'testSearchConnection',
@@ -298,6 +301,7 @@ export interface DesktopHostConfiguration {
   exportProjectRecovery?(projectId: string): Promise<{ cancelled: boolean; fileName?: string }>;
   repairProjectFromBackup?(projectId: string): Promise<{ cancelled: boolean; message?: string }>;
   styleLibrary?(command: import('../../writing-core/src/style-profile.js').StyleLibraryCommand): Promise<import('../../writing-core/src/style-profile.js').StyleLibraryResult>;
+  readerLibrary?(command: ReaderLibraryCommand): Promise<ReaderLibraryResult>;
   searchStatus?(): Promise<SearchSettingsView>;
   configureSearch?(input: SearchSettingsInput): Promise<SearchSettingsView>;
   testSearchConnection?(provider: SearchProvider): Promise<SearchSettingsView>;
@@ -436,6 +440,10 @@ export class DesktopClientBridge implements ClientBridge {
     return await this.#invoke('getRunTraceDetail', input) as RunTraceDetail;
   }
 
+  async readerLibrary(command: ReaderLibraryCommand): Promise<ReaderLibraryResult> {
+    return await this.#invoke('readerLibrary', command) as ReaderLibraryResult;
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.#ensureLive();
     this.#listeners.add(listener);
@@ -519,6 +527,7 @@ export class DesktopClientBridge implements ClientBridge {
     const result = record(await this.#invoke("startConversation", text, {
       operationId: options.operationId ?? this.#operationIdFactory(),
       ...(options.styleSelection === undefined ? {} : { styleSelection: options.styleSelection }),
+      ...(options.readerGroupId === undefined ? {} : { readerGroupId: options.readerGroupId }),
     }));
     if (typeof result.runId !== "string") throw new Error("DESKTOP_BRIDGE_RESPONSE_INVALID");
     return { runId: result.runId };
@@ -541,7 +550,9 @@ export class DesktopClientBridge implements ClientBridge {
     const result = record(await this.#invoke(
       "sendMessage",
       text,
-      { owner, operationId: options.operationId ?? this.#operationIdFactory(), ...(options.styleSelection === undefined ? {} : { styleSelection: options.styleSelection }) },
+      { owner, operationId: options.operationId ?? this.#operationIdFactory(),
+        ...(options.styleSelection === undefined ? {} : { styleSelection: options.styleSelection }),
+        ...(options.readerGroupId === undefined ? {} : { readerGroupId: options.readerGroupId }) },
     ));
     if (typeof result.runId !== "string") {
       throw new Error("DESKTOP_BRIDGE_RESPONSE_INVALID");

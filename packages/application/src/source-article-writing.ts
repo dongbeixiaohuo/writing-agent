@@ -1,3 +1,4 @@
+import { needsOutlineTranslation } from './outline-language.js';
 import { isWechatUrl } from '../../runtime/tools/src/index.js';
 import type { MaterialRecord, WritingBrief } from '../../writing-core/src/index.js';
 import type { PrewritingAssessment } from './prewriting.js';
@@ -26,8 +27,10 @@ export function sourceArticleUseInstructions(use: SourceArticleUse | undefined, 
 
 export function sourceArticleOutlineNote(use: SourceArticleUse, articles: ReturnType<typeof sourceArticleReferences>) {
   if (use === 'inspiration') return '## 参考文章的用途\n\n只作创作灵感。按选题独立展开，实际引用或转述原文内容时注明出处。';
-  const titles = articles.flatMap(article => article.title ? [`《${article.title}》`] : []);
-  return `## 参考文章的用途\n\n围绕原文回应${titles.length ? `，首次介绍时写出篇名${titles.join('、')}` : ''}。区分原文所述与本文判断。`;
+  const titles = articles.flatMap(article => article.title && !needsOutlineTranslation(article.title)
+    ? [`《${article.title}》`] : []);
+  const attribution = titles.length ? `首次介绍时写出篇名${titles.join('、')}` : '首次介绍时用中文交代所回应的文章及出处';
+  return `## 参考文章的用途\n\n围绕原文回应，${attribution}。区分原文所述与本文判断。`;
 }
 
 // Match instructions to start from the source, even if the rest of the plan is independent.

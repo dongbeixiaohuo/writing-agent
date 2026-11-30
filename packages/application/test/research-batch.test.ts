@@ -9,6 +9,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { createFactSearchTools, RESEARCH_BATCH_SEARCH_ORIGIN, resolveSavedNumberedSearchResult } from '../src/fact-search.js';
 import { executeResearchBatch } from '../src/research-batch.js';
+import { lightResearchPolicy } from '../src/light-research.js';
+import { mergeResearchSupplement } from '../src/research-evidence.js';
 import { researchReadings } from '../src/research-readings.js';
 
 const run = { projectId: 'p', runId: 'r' };
@@ -46,6 +48,35 @@ function makeSearch(storage: Storage, fetch: typeof globalThis.fetch, researchSe
 function context(operationId = 'batch', abortSignal = new AbortController().signal) {
   return { ...run, operationId, abortSignal, expectedBodyVersionId: null, permissionGrant };
 }
+
+it('research rework searches only the bound gap and keeps both the old and supplementary source identities', async () => {
+  const f = fixture();
+  try {
+    const gap = '纠错是否计入带教工时';
+    const sent: string[] = [];
+    const search = makeSearch(f.storage, async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)).query);
+      return response();
+    });
+    const events = f.storage.listRunEvents(run.runId);
+    const policy = lightResearchPolicy({ storage: f.storage, events, assignment: events[0]!, expectedBodyVersionId: null,
+      ready: true, unreadArtifacts: [], topic: '车间的技能传承', task: '补查一个工时问题。', directionFixed: true,
+      materials: [], search, supplement: { base: { content: '{"claims":[]}' }, queries: [gap], reason: '没有工时记录' } });
+    assert.equal(policy.localTool?.name, 'run_research_searches');
+    const batch = policy.localTool!.arguments as { queries: string[]; deadlineAt: number };
+    const receipts = await executeResearchBatch({ storage: f.storage, search, ...batch }, context());
+    assert.deepEqual(sent, [gap]);
+    assert.equal(receipts.searches[0]?.quotaCharged, true);
+    const old = { evidence_id: 'E042', source_url: 'https://example.org/old', source_quote: '老师傅检查工具轨迹。', claim_text: '旧案例。' };
+    const base = { id: 'previous', content: JSON.stringify({ claims: [old], notes: '限原案例。' }) };
+    const next = { ...old, source_url: source, source_quote: quote, claim_text: '本次所补工时材料。' };
+    const supplement = JSON.stringify({ claims: [next, { ...old, evidence_id: 'E001' }], notes: '仅限该记录。' });
+    const merged = JSON.parse(mergeResearchSupplement(base, supplement));
+    assert.deepEqual(merged.claims, [old, { ...next, evidence_id: 'E002' }]);
+    assert.equal(merged.supplementNotes, '仅限该记录。');
+    assert.equal(mergeResearchSupplement(base, supplement), JSON.stringify(merged));
+  } finally { f.close(); }
+});
 
 it('runs independent keywords concurrently, keeps the fast receipt at deadline, and does not resend the slow keyword', { timeout: 10_000 }, async t => {
   const f = fixture();

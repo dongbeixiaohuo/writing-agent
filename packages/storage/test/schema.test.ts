@@ -42,6 +42,8 @@ describe("workspace SQLite schema", () => {
       const expectedTables = [
         "schema_migrations",
         "projects",
+        "reader_groups",
+        "project_reader_groups",
         "operations",
         "sessions",
         "runs",

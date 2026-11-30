@@ -157,3 +157,22 @@ it('carries an explicitly marked unopened excerpt only when its exact URL and qu
   assert.deepEqual(get(original, { verification_status: 'user_provided' }), []);
   assert.deepEqual(get(original, {}, events.map(event => ({ ...event, runId: 'another-run' }))), []);
 });
+
+it('reads carried excerpts only from receipts predating the bound parent evidence', () => {
+  const old = { evidence_id: 'E042', source_url: url, source_quote: '原运行已经保存了师傅手艺的报道摘录。', verification_status: 'search_excerpt' };
+  const extra = { ...old, evidence_id: 'E001', source_url: url + '/pay', source_quote: '补核资料里有单独记录带教工时的原文。' };
+  const parent = { ...research, content: JSON.stringify({ claims: [old] }) };
+  const child: ArtifactVersion = { ...research, id: 'supplement', parentVersionIds: [parent.id],
+    actor: { kind: 'agent', id: 'writing-pack/researcher', runId: 'later' }, createdEventSeq: 300,
+    content: JSON.stringify({ claims: [old, extra], supplementBaseVersionId: parent.id }) };
+  function receipt(runId: string, seq: number, row: typeof old): RuntimeEvent {
+    return { id: String(seq), projectSeq: seq, runId, projectId: 'p', operationId: 'op' + seq, occurredAt: '2026-11-30', type: 'tool.completed', payload: {
+      result: { ok: true, callId: 'call' + seq, toolName: 'search_research_sources', result: {
+        mode: 'external', evidenceText: JSON.stringify([{ url: row.source_url, excerpt: row.source_quote }]) } } } };
+  }
+  const get = (source: ArtifactVersion, oldSeq: number) => researchReadings({ getArtifactVersion: id => id === parent.id ? parent : null,
+    listRunEvents: id => id === 'r' ? [receipt(id, oldSeq, old)] : [receipt(id, 200, extra)] }, 'p', source).map(r => r.text);
+  assert.deepEqual(get(child, 20), [extra.source_quote, old.source_quote]);
+  assert.deepEqual(get(child, 150), [extra.source_quote]);
+  assert.deepEqual(get({ ...child, parentVersionIds: [] }, 20), [extra.source_quote]);
+});

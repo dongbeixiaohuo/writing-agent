@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, relative, resolve, sep } from "node:path";
 import { StyleSelectionInputSchema } from "../../writing-core/src/style-package.js";
+import { READER_LIBRARY_MESSAGES, ReaderGroupIdSchema, ReaderLibraryCommandSchema } from '../../writing-core/src/reader-group.js';
 
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
@@ -194,6 +195,13 @@ function styleSelectionOption(body: Record<string, unknown>): Pick<BridgeCommand
     throw new LocalWebRequestError(400, 'INVALID_REQUEST', 'styleSelection needs a style ID and positive version, or null to clear it');
   }
   return { styleSelection: selection.data };
+}
+
+function readerGroupOption(body: Record<string, unknown>): Pick<BridgeCommandOptions, 'readerGroupId'> {
+  if (body.readerGroupId === undefined) return {};
+  const groupId = ReaderGroupIdSchema.safeParse(body.readerGroupId);
+  if (!groupId.success) throw new LocalWebRequestError(400, 'READER_GROUP_INPUT_INVALID', '请选择有效的读者组。');
+  return { readerGroupId: groupId.data };
 }
 
 function projectMaterials(value: Record<string, unknown>): CreateProjectInput["materials"] {
@@ -558,6 +566,13 @@ export async function startLocalWebHost(
     }
 
     assertGeneration(bridge, body);
+    if (route === '/api/v6/command/reader-library') {
+      if (!bridge.readerLibrary) throw new LocalWebRequestError(501, 'READER_LIBRARY_UNAVAILABLE', READER_LIBRARY_MESSAGES.READER_LIBRARY_UNAVAILABLE);
+      const command = ReaderLibraryCommandSchema.safeParse(body.command);
+      if (!command.success) throw new LocalWebRequestError(400, 'READER_GROUP_INPUT_INVALID', READER_LIBRARY_MESSAGES.READER_GROUP_INPUT_INVALID);
+      json(response, 200, { result: await bridge.readerLibrary(command.data) });
+      return;
+    }
     if (route === '/api/v6/trace/detail') {
       const result = await bridge.getRunTraceDetail({ projectId: requiredString(body, 'projectId', 512),
         sessionId: requiredString(body, 'sessionId', 512), runId: requiredString(body, 'runId', 512), stepId: requiredString(body, 'stepId', 512) });
@@ -720,6 +735,7 @@ export async function startLocalWebHost(
         ...(suppliedOwner === undefined ? {} : { owner: suppliedOwner as { workspaceId: string; projectId: string; sessionId: string } }),
         operationId,
         ...styleSelectionOption(body),
+        ...readerGroupOption(body),
       });
       json(response, 200, { result, snapshot: bridge.getSnapshot() });
       return;
@@ -727,7 +743,7 @@ export async function startLocalWebHost(
     if (route === "/api/v6/command/start-conversation" || route === "/api/v6/command/confirm-conversation") {
       const options = { operationId: requiredString(body, "operationId", 512) };
       const result = route.endsWith("/start-conversation")
-        ? await bridge.startConversation(requiredString(body, "text", 20_000), { ...options, ...styleSelectionOption(body) })
+        ? await bridge.startConversation(requiredString(body, "text", 20_000), { ...options, ...styleSelectionOption(body), ...readerGroupOption(body) })
         : await bridge.confirmConversation(requiredString(body, "proposalVersionId", 512), options);
       json(response, 200, { result, snapshot: bridge.getSnapshot() });
       return;
@@ -948,14 +964,13 @@ export async function startLocalWebHost(
           status: response.statusCode,
         });
       } catch (error) {
+        const code = bridgeCode(error);
         const failure =
           error instanceof LocalWebRequestError
             ? error
-            : new LocalWebRequestError(
-                bridgeCode(error) === 'DRAFT_OWNER_CHANGED' ? 409 : 500,
-                bridgeCode(error),
-                "Local bridge request failed",
-              );
+            : code === 'READER_GROUP_NOT_FOUND' || code === 'READER_GROUP_BUILTIN_READ_ONLY'
+              ? new LocalWebRequestError(code === 'READER_GROUP_NOT_FOUND' ? 404 : 409, code, READER_LIBRARY_MESSAGES[code])
+              : new LocalWebRequestError(code === 'DRAFT_OWNER_CHANGED' ? 409 : 500, code, 'Local bridge request failed');
         const body: JsonError = {
           error: { code: failure.code, message: failure.message },
         };

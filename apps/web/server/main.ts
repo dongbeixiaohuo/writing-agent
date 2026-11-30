@@ -15,7 +15,7 @@ import {
   parseProviderConfig,
 } from "../../../packages/runtime/provider-config/src/index.js";
 import { AuthorizedPathPolicy } from "../../../packages/runtime/tools/src/index.js";
-import { openWorkspaceStorage } from "../../../packages/storage/src/index.js";
+import { migrateWorkspaceStorage, openWorkspaceStorage, StorageOpenError } from "../../../packages/storage/src/index.js";
 
 function option(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -31,6 +31,16 @@ function requiredOption(args: readonly string[], name: string): string {
 
 function workspaceId(path: string): string {
   return `workspace-${createHash("sha256").update(path, "utf8").digest("hex").slice(0, 16)}`;
+}
+
+async function openLocalWorkspace(workspacePath: string) {
+  try {
+    return openWorkspaceStorage({ workspacePath });
+  } catch (error) {
+    if (!(error instanceof StorageOpenError) || error.code !== 'SCHEMA_MIGRATION_REQUIRED') throw error;
+    await migrateWorkspaceStorage({ workspacePath });
+    return openWorkspaceStorage({ workspacePath });
+  }
 }
 
 async function main(): Promise<number> {
@@ -54,7 +64,7 @@ async function main(): Promise<number> {
     providerConfig,
     createDefaultCredentialBroker(),
   );
-  const storage = openWorkspaceStorage({ workspacePath });
+  const storage = await openLocalWorkspace(workspacePath);
   const service = new WritingApplicationService({ storage, provider });
   const recovery = new LocalSettingsRecovery(join(workspacePath, ".writing-agent", "logs", "settings-recovery.jsonl"));
   const uiSettingsPersistence = createFileUiSettingsPersistence({

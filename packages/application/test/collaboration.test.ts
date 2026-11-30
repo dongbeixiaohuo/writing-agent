@@ -10,7 +10,7 @@ import { WritingApplicationService } from "../src/index.js";
 import { collaborationState } from "./collaboration-fixture.js";
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
-import { directorFixtureTurn, editorialPlanFixture, factPreparationFixtureEvents, publicStageFixtureEvents, readerSimulationFixtureEvents, revisionComparisonFixture, readingFixture } from './collaboration-fixture.js';
+import { directorFixtureTurn, editorialPlanFixture, factPreparationFixtureEvents, publicStageFixtureEvents, readerSimulationFixtureEvents, readerSimulationFixtureIdentity, revisionComparisonFixture, readingFixture } from './collaboration-fixture.js';
 import type { ReviewFinding } from '../src/review-closure.js';
 import { intentFixtureEvents, withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
 import { createWritingWorkflowTools } from '../src/workflow-tools.js';
@@ -1013,7 +1013,7 @@ it('keeps director dispatch lean while specialists still receive the complete ve
       const s: any = collaborationState(provider.requests.find(r => collaborationState(r)?.actor === actor)!);
       assert.match(s.artifacts.find((a: any) => a.kind === 'body').content, /我喜欢这样的安静/);
     }
-    const readers = provider.requests.filter(r => r.messages[0]?.content.startsWith('READER_SIMULATION_V1='));
+    const readers = provider.requests.filter(readerSimulationFixtureIdentity);
     assert.equal(readers.length, 3);
     for (const reader of readers) {
       assert.match(reader.messages[1]!.content, /我喜欢这样的安静/);
@@ -3374,11 +3374,11 @@ it("uses real director decisions and independent same-draft reviews before compl
     const result = await f.app.runDraft(f.input);
     assert.equal(result.ok, true, JSON.stringify(result));
     const editor = provider.requests.find((request) => collaborationState(request)?.actor === 'review_editor')!;
-    const reader = provider.requests.find((request) => request.messages[0]?.content.startsWith('READER_SIMULATION_V1='))!;
+    const reader = provider.requests.find(readerSimulationFixtureIdentity)!;
     assert.ok(editor); assert.ok(reader);
     for (const request of provider.requests) {
       const role = collaborationState(request)?.actor;
-      if (role === 'review_reader') assert.match(request.messages[0]!.content, /模拟反应.*不是真实用户调研/u);
+      if (role === 'review_reader') assert.match(request.messages[0]!.content, /你叫.*岁，.*\n读完这篇文章，说说你自己的感受。$/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
       else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
@@ -3424,12 +3424,16 @@ it("uses real director decisions and independent same-draft reviews before compl
     const savedRequests = f.storage.listRequestSnapshots(result.runId);
     const savedReader = savedRequests.find((snapshot) => collaborationState(snapshot.request)?.stage === "review_reader")!;
     assert.ok(savedReader);
-    assert.match(savedReader.request.messages[1]!.content, /READER_ARTICLE=/u);
+    assert.match(savedReader.request.messages[1]!.content, /我喜欢这样的安静/u);
     assert.equal(JSON.stringify(savedReader.request.messages).includes("SECRET_OPINION_review_editor"), false);
     assert.deepEqual(savedReader.toolSchemas, []);
     assert.equal(savedReader.request.tools?.length ?? 0, 0);
     const savedEditor = savedRequests.find((snapshot) => collaborationState(snapshot.request)?.stage === "review_editor")!;
-    assert.ok(collaborationState(savedEditor.request)?.inputVersionIds.includes(collaborationState(savedReader.request)!.inputVersionIds[0]!));
+    const readerMarker = f.storage.listArtifactVersions(f.input.projectId, 'report', `workflow:${result.runId}:review_reader`).at(-1);
+    assert.ok(readerMarker);
+    const review = f.storage.getArtifactVersion(JSON.parse(readerMarker.content).artifactVersionId);
+    assert.ok(review);
+    assert.ok(collaborationState(savedEditor.request)?.inputVersionIds.includes(JSON.parse(review.content).bodyVersionId));
     assert.equal(f.storage.getRun(result.runId)?.status, "completed");
   } finally { f.close(); }
 });
