@@ -6,6 +6,8 @@ import { sourceArticleReferences, type SourceArticleMaterial } from './source-ar
 
 const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
+// Also identifies the same timeout receipts in existing ledgers.
+export const UNSELECTED_RESEARCH_BOUNDARY = '尚未经资料员选材，只作线索。';
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -25,6 +27,7 @@ export interface ResearchReading {
   sourceTitle?: string;
   publishedDate?: string;
   useBoundary?: string;
+  candidateOnly?: true;
   supplementEvidence?: { kind: 'documented_rule' | 'calculation_example' | 'reported_context'; useBoundary: string };
 }
 
@@ -86,7 +89,8 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
     const quote = claim?.source_quote;
     const kind = claim?.claim_type;
     return typeof url === 'string' && typeof quote === 'string' && quote.trim().length >= 12 ? [{
-      url, quote, action: kind === 'action_step' || kind === 'complaint_procedure', caseReport: kind === 'case_report',
+      url, quote, boundary: typeof claim?.use_boundary === 'string' ? claim.use_boundary.trim() : '',
+      action: kind === 'action_step' || kind === 'complaint_procedure', caseReport: kind === 'case_report',
       searchExcerpt: claim?.verification_status === 'search_excerpt',
     }] : [];
   });
@@ -141,7 +145,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
       truncated: text.length !== material.content.length, instructionAuthority: 'none' });
     seen.add(sourceKey(url)); remaining -= text.length;
   }
-  const savedExcerpt = ({ url, quote, action, searchExcerpt }: typeof quotes[number], limit: number): ResearchReading | undefined => {
+  const savedExcerpt = ({ url, quote, action, searchExcerpt, boundary }: typeof quotes[number], limit: number): ResearchReading | undefined => {
     const explicitlyBound = searchExcerpt && searched.find(source => source.url === url && source.excerpt.includes(quote));
     const source = explicitlyBound || fromSearch(url, quote);
     if (!source || passages.some(reading => sameArticle(reading.url, source.url))) return;
@@ -158,9 +162,10 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'>, p
       truncated: true, instructionAuthority: 'none', sourceType: 'search_excerpt',
       ...(source.title ? { sourceTitle: source.title.slice(0, 200) } : {}),
       ...(source.publishedDate ? { publishedDate: source.publishedDate.slice(0, 100) } : {}),
-      useBoundary: action && preferActionExcerpts
+      ...(boundary.endsWith(UNSELECTED_RESEARCH_BOUNDARY) ? { candidateOnly: true as const } : {}),
+      useBoundary: [action && preferActionExcerpts
         ? '本轮留存的搜索摘录，未独立打开原文。只使用摘录明确记载的公开入口、材料和适用范围，不补写界面路径或受理承诺。'
-        : '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。' };
+        : '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。', boundary].filter(Boolean).join('\n') };
   };
   if (preferActionExcerpts) {
     // A source for the actual step can take one slot from previously read background.

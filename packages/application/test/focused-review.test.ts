@@ -676,6 +676,74 @@ test('final lint can remove a research note and clean an ending using only the b
   assert.equal(replay.finalBody, expected);
 });
 
+test('one responsibility finding leaves the legal scope and the employee’s action in their own adjacent paragraphs', async () => {
+  // Condensed from the saved persuasion finding and body of 《智力脱离肉身》.
+  const openingScene = '不妨设想这样一个下午。你只改几句话，就能按下发送，却不确定自己敢不敢拿这段承诺去跟客户交代。';
+  const responsibility = '归给谁？归给在“目标谁设、权限谁授、约束谁能施”这三件事上居于主导的人。';
+  const legal = '智能体不是法律主体，它的行为必须归到人身上。' + responsibility;
+  const work = '你要对结果负责，前提是你手里得有目标、权限和约束。如果你只是坐在一个被设定好的流程里，改几句措辞、点一下发送，出了事却要你担——那不是负责，是背锅。';
+  const returnToScene = '回到那个下午。你打开原始数据重新对了一遍，把那段承诺换成自己敢签字的版本。发完你补了一封邮件，说明哪几处是你改的、为什么改。';
+  const payoff = '你对目标、权限和约束有话说，并且能从自己参与创造的价值里分到应得的那一份。';
+  const article = ['# 智力脱离肉身以后', openingScene, '## 谁负责', legal, work, '## 回到那个下午', returnToScene, payoff].join('\n\n');
+  const attribution = '智能体不是法律主体。追问谁控制了它，可以看目标谁设、权限谁授、约束谁能施。';
+  const execution = '你可能改不了目标，但发出方案前，该核的数字仍要核，发现风险也要提醒。如果你只能改几句措辞、点一下发送，出了事却要你担全部后果，那就是背锅。';
+  const revised = article.replace(legal, attribution).replace(work, execution);
+  const leanClosing = '回到那个下午。你把数字和原始数据对了一遍，改掉那段自己兑现不了的承诺，这才按下发送。';
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [{ ...diagnosis, quote: responsibility,
+        issue: '控制力只是归责线索。即使没有主导权，执行者仍可能有核验与警示的责任。' }] };
+      const instructions = request.messages[0]!.content;
+      if (stage === 'central_revision') {
+        assert.deepEqual(state.revisionNeighbors, [{ paragraphId: 'p4', previousParagraphId: null, nextParagraphId: 'p5' }]);
+        assert.match(instructions, /同一条意见涉及相邻段落.*完整的限定只放在一处/u);
+        assert.match(instructions, /各段原有的判断.*作者的主论点/u);
+        return { reviewEdits: patch([{ findingId: state.revisionFeedback.findings[0].id, kind: 'paragraph', replacement: attribution,
+          relatedEdits: [{ paragraphId: 'p5', quote: work, replacement: execution, reason: '把核验责任留给实际操作的段落。' }],
+        }], state.baseBodyVersionId) };
+      }
+      assert.equal(state.body, revised);
+      assert.match(instructions, /收尾的假设场景.*具体工作目的/u);
+      assert.match(instructions, /收件人.*仅在别处出现过/u);
+      assert.match(instructions, /有参与权变成有主导权/u);
+      return { lintEdits: patch([{ kind: 'context', quote: returnToScene, replacement: leanClosing,
+        reason: '改准发出的方案已有工作目的，删掉缺少独立作用的补发邮件。' }], state.baseBodyVersionId) };
+    },
+  });
+  assert.equal(replay.finalBody, revised.replace(returnToScene, leanClosing));
+  assert.equal(replay.bodyVersions.at(-1)?.content, replay.finalBody);
+  assert.ok(replay.finalBody?.includes(payoff));
+  assert.deepEqual(replay.publicQueries, []);
+});
+
+test('a focused revision corrects a new full-sentence repeat without rejecting a distinct application', () => {
+  const original = '所有责任都归给设定目标的人。';
+  const continuation = '改几点措辞，方案就能发出去。';
+  const finding = [{ id: 'responsibility', quote: original }];
+  const article = [title, original, continuation, '## 收尾', '别动这一段。'].join('\n\n');
+  const scope = '追问流程中的控制责任时，先看哪一方能决定目标、权限和约束。';
+  const edit = { findingId: 'responsibility', kind: 'paragraph', replacement: scope };
+  const related = { paragraphId: 'p3', quote: continuation, reason: '把适用范围接到实际工作。' };
+  const duplicate = patch([{ ...edit, relatedEdits: [{ ...related, replacement: scope + '数字仍要对一遍。' }] }]);
+  assert.throws(() => applyReviewEdits(article, 'body', duplicate, finding, []), {
+    code: 'REVIEW_EDITS_INVALID', message: /p2.*p3.*相同/u,
+  });
+  assert.equal(applyReviewEdits(article, 'body', duplicate, finding, [], true).content,
+    article.replace(original, scope).replace(continuation, scope + '数字仍要对一遍。'));
+  const action = '即使目标定好了，发出方案之前，数字仍要对一遍。';
+  assert.equal(applyReviewEdits(article, 'body', patch([{ ...edit, relatedEdits: [{ ...related, replacement: action }] }]),
+    finding, []).content, article.replace(original, scope).replace(continuation, action));
+});
+
+test('lint can make a recipient explicit when the scenario already specifies a reporting obligation', () => {
+  const groundedEnding = [title, '## 假设', '假如合同要求把承诺的改动报备给项目负责人，你发完方案就要留一封记录。'].join('\n\n');
+  const positive = applyLintEdits(groundedEnding, 'body', patch([{ kind: 'wording', quote: '留一封记录',
+    replacement: '给项目负责人发邮件，写明改动内容和理由', reason: '对上本句明示的报备要求。' }]), sources);
+  assert.deepEqual(positive.appliedIndexes, [1]);
+  assert.match(positive.content, /给项目负责人发邮件，写明改动内容和理由/u);
+});
+
 test('a changed instruction reaches the action sentence and its section heading without removing a necessary qualification', async () => {
   const heading = '## 先问报价软件三个问题';
   const advice = '用它之前，先问生成这份报价的软件是哪几项让总价变高了。请它解释一遍，就能知道自己该付多少钱。';
@@ -709,7 +777,7 @@ test('a changed instruction reaches the action sentence and its section heading 
     },
   });
   assert.match(revisionPrompt, /原来的操作句/u);
-  assert.match(lintPrompt, /谁.*什么时候.*向谁/u);
+  assert.match(lintPrompt, /核对执行人当时.*做什么。确需找人时才核对要找谁/u);
   assert.match(lintPrompt, /反驳.*误解/u);
   assert.equal(replay.finalBody, [title, opening, '## ' + newHeading, revisedAdvice, next, limit].join('\n\n'));
   assert.deepEqual(replay.publicQueries, []);

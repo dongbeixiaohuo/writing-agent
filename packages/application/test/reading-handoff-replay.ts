@@ -6,7 +6,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { AgentRuntime } from '../../runtime/agent/src/index.js';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { ToolExecutionFault, ToolRegistry, type ToolDefinition } from '../../runtime/tools/src/index.js';
-import type { JsonValue, WritingBrief } from '../../writing-core/src/index.js';
+import type { JsonValue, MaterialRecord, WritingBrief } from '../../writing-core/src/index.js';
+import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import type { StyleSelectionSnapshot } from '../../writing-core/src/style-package.js';
 import { createWritingCollaboration } from '../src/collaboration.js';
 import { createFactSearchTools } from '../src/fact-search.js';
@@ -33,6 +34,7 @@ export interface ReadingHandoffFixture {
   model?: string;
   parameters?: ModelRequest['parameters'];
   savedDraft?: string;
+  archivedResearch?: { searchReceipts: RuntimeEvent[]; webMaterials: MaterialRecord[] };
   recordedResearch?: {
     queries: ReadonlyMap<string, ReplaySearchHit[]>;
     followupQueries: string[];
@@ -48,6 +50,7 @@ export interface ReadingHandoffFixture {
 
 interface PostDraftReplay {
   body: string;
+  sectionAnchors?(request: ModelRequest): string[];
   reviewExcerpt?: ReviewExcerptSelection;
   stopAfterCentralRevision?: boolean;
   answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown>;
@@ -84,6 +87,13 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         trustLabel: 'user_provided_untrusted', permissionScope: 'project_only', content, actor }).ok);
       return materialId;
     });
+    for (const material of fixture.archivedResearch?.webMaterials ?? []) {
+      assert.ok(storage.importMaterial({ projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision,
+        materialId: material.id, operationId: material.id, displayName: material.displayName, sourceKind: material.sourceKind,
+        sourceReference: material.sourceReference, role: material.role, trustLabel: material.trustLabel,
+        permissionScope: material.permissionScope, content: material.content, actor }).ok);
+      materialIds.push(material.id);
+    }
     assert.ok(storage.saveWritingBrief({ projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision, baseVersionId: null,
       operationId: 'brief', actor, brief: { ...fixture.brief, materialIds, interactionMode: 'autonomous',
         authorAuthorization: { ...fixture.brief.authorAuthorization, firsthandMaterialIds: [] } } }).ok);
@@ -138,6 +148,12 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
       }); }
       protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
         const state = stateOf(request);
+        if (state.sectionLayoutRepair) {
+          assert.ok(postDraft?.sectionAnchors, 'Unexpected section layout repair');
+          yield { type: 'text_delta', delta: JSON.stringify({ sectionAnchorParagraphIds: postDraft.sectionAnchors(request) }) };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
         if (state.stage === 'draft') {
           draftRequest = structuredClone(request);
           if (postDraft || fixture.savedDraft) {
@@ -164,7 +180,15 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         } else if (state.stage === 'research') {
           const runId = storage.listRuns(projectId)[0]!.id;
           if (!readingsReplayed) {
-            for (const [index, reading] of (fixture.recordedResearch?.readings ?? [fixture.firstReading]).entries()) {
+            for (const receipt of fixture.archivedResearch?.searchReceipts ?? []) {
+              assert.equal(receipt.type, 'tool.completed');
+              const result = receipt.payload.result;
+              assert.ok(result && typeof result === 'object' && 'toolName' in result &&
+                result.toolName === 'search_research_sources' && 'ok' in result && result.ok === true);
+              storage.recordRunEvent({ projectId, runId, operationId: receipt.operationId, type: 'tool.completed',
+                payload: { ...receipt.payload, runId, result: { ...result, runId, operationId: receipt.operationId } } });
+            }
+            for (const [index, reading] of (fixture.recordedResearch?.readings ?? (fixture.archivedResearch ? [] : [fixture.firstReading])).entries()) {
               const operationId = `recorded-reading-${index}`;
               const record = { projectId, runId, operationId };
               storage.recordRunEvent({ ...record, type: 'tool.requested', payload: { actor: 'research', toolName: 'read_fact_source',
@@ -226,7 +250,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     const bodyVersions = storage.listArtifactVersions(projectId, 'body', 'main');
     const completedStages = workflow.progress(handle.runId).completedStages;
     if (postDraft) {
-      assert.equal(bodyVersions[0]?.content, postDraft.body);
+      if (!postDraft.sectionAnchors) assert.equal(bodyVersions[0]?.content, postDraft.body);
       assert.ok(completedStages.includes(postDraft.stopAfterCentralRevision ? 'central_revision' : 'language_review'),
         JSON.stringify({ result, lastEvents: storage.listRunEvents(handle.runId).slice(-8) }));
     } else if (fixture.savedDraft) {
@@ -236,6 +260,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     const recorded = storage.listRequestSnapshots(handle.runId).find(snapshot => snapshot.requestId === draftRequest!.requestId)!;
     assert.ok(recorded);
     return { draftRequest, recorded, publicQueries, sourceReads, outlineRequests, reviewRequests, bodyVersions, completedStages,
+      savedOutline: storage.listArtifactVersions(projectId, 'outline', 'main').at(-1)?.content,
       runEvents: storage.listRunEvents(handle.runId),
       finalBody: latestBody ? storage.getArtifactVersion(latestBody)?.content : undefined };
   } finally {

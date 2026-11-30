@@ -49,6 +49,14 @@ it('selects source bookmarks without requiring an essay, chapter obligations or 
   assert.deepEqual(draftWritingPlan(plan), { promise: selection.promise, readerPayoff: selection.readerPayoff, readingRoute: { question: selection.readingRoute.question,
     moments: [{ sourceUrl: 'https://example.org/source', quote: '希望安排家人居住在附近。' }] } });
   assert.doesNotMatch(JSON.stringify(draftWritingPlan(plan)), /看各人如何回应/u, 'editorial interest notes stay out of the writer input');
+  const scoped = { ...selection, readingRoute: { ...selection.readingRoute, moments: [{
+    ...selection.readingRoute.moments[0]!, supportedClaim: '当事人希望家人住在附近。',
+  }] } };
+  assert.ok(new Ajv().compile(READING_SELECTION_JSON_SCHEMA)(scoped));
+  const projected = draftWritingPlan(parsePrewriting(scoped, JSON.stringify(ledger), '选材完成。', true));
+  assert.ok('readingRoute' in projected);
+  assert.deepEqual(projected.readingRoute.moments[0], { sourceUrl: selection.readingRoute.moments[0]!.sourceUrl,
+    quote: ledger.claims[0]!.source_quote, supportedClaim: '当事人希望家人住在附近。' });
   assert.throws(() => validateReadingRoute(plan, [{ url: 'https://example.org/source', text: '另一段原文' }]), /exact passage/);
   const personal = { ...plan, readingRoute: { ...plan.readingRoute!, moments: [] } };
   validateReadingRoute(personal, []); // A personal essay may have author words but no external source.

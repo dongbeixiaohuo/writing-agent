@@ -140,7 +140,7 @@ it('carries an explicitly marked unopened excerpt only when its exact URL and qu
     id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
     payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
       result: { mode: 'external', evidenceText: JSON.stringify([{ url: original, excerpt: quote }]) } } } }];
-  const claim = { source_id: 'S1', source_quote: quote, verification_status: 'search_excerpt' };
+  const claim = { source_id: 'S1', source_quote: quote, verification_status: 'search_excerpt', use_boundary: '限该次实验任务。' };
   const get = (sourceUrl: string, overrides: Partial<typeof claim> = {}, rows = events) =>
     researchReadings({ listRunEvents: () => rows }, 'p', { ...research,
       content: JSON.stringify({ sources: [{ source_id: 'S1', source_url: sourceUrl }], claims: [{ ...claim, ...overrides }] }) });
@@ -148,6 +148,9 @@ it('carries an explicitly marked unopened excerpt only when its exact URL and qu
   assert.equal(reading?.url, original);
   assert.equal(reading?.text, quote);
   assert.equal(reading?.sourceType, 'search_excerpt');
+  assert.match(reading?.useBoundary ?? '', /限该次实验任务。/u);
+  assert.equal(reading?.candidateOnly, undefined);
+  assert.equal(get(original, { use_boundary: '仅见搜索摘录，未核对网页全文。尚未经资料员选材，只作线索。' })[0]?.candidateOnly, true);
   assert.match(reading?.useBoundary ?? '', /未独立打开原文/u);
   assert.deepEqual(get(original, { source_quote: '这是搜索摘录中没有的句子。' }), []);
   assert.deepEqual(get(url), [], 'a nearby URL without the saved query does not authorize an unopened excerpt');
