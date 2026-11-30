@@ -304,6 +304,8 @@ export interface WritingProjectProjection {
   readonly bodyVersions: readonly ArtifactVersion[];
   readonly bodyVersionCount: number;
   readonly workflowArtifacts: readonly (ArtifactVersion & { readonly displayContent?: string })[];
+  /** Stage actually approved in each author conversation, from its saved intent receipt. */
+  readonly authorApprovedStages?: Readonly<Record<string, { stage: string; occurredAt: string }>>;
   readonly revisionComparisons?: readonly RevisionComparisonView[];
   readonly revisionProposals: readonly RevisionProposal[];
   readonly blockLocks: readonly BodyBlockLock[];
@@ -1215,6 +1217,7 @@ export class WritingApplicationService {
       .map(id => this.#storage.getFactCheckAssessment(id))
       .filter((assessment): assessment is PersistedFactAssessment => assessment !== null && assessment.projectId === projectId);
     const projectedArtifactVersionIds = new Set<string>();
+    const authorApprovedStages: Record<string, { stage: string; occurredAt: string }> = {};
     for (const event of events) {
       if (
         event.type !== "artifact.version_committed" &&
@@ -1224,6 +1227,19 @@ export class WritingApplicationService {
       }
       const kind = event.payload.kind;
       const versionId = event.payload.versionId;
+      if (kind === 'report' && event.actor.kind === 'agent' && typeof versionId === 'string' &&
+        event.payload.logicalKey === `author-intent:${event.actor.runId}`) {
+        const version = this.#storage.getArtifactVersion(versionId);
+        if (version?.projectId === projectId) {
+          try {
+            const data = JSON.parse(version.content);
+            if (data?.intent === 'approve_checkpoint' && data.sourceRunId === event.actor.runId &&
+              typeof data.checkpoint?.stage === 'string') {
+              authorApprovedStages[event.actor.runId] = { stage: data.checkpoint.stage, occurredAt: version.createdAt };
+            }
+          } catch { /* Unreadable historical receipts cannot identify a stage. */ }
+        }
+      }
       if (
         (kind !== "evidence" && kind !== "outline" && kind !== "review") ||
         typeof versionId !== "string" ||
@@ -1267,6 +1283,7 @@ export class WritingApplicationService {
       bodyVersions,
       bodyVersionCount: bodyVersions.length,
       workflowArtifacts,
+      authorApprovedStages,
       revisionComparisons: projectRevisionComparisons(this.#storage, projectId, events, bodyVersions),
       revisionProposals: this.#storage.listRevisionProposals(projectId),
       blockLocks: this.#storage.listBodyBlockLocks(projectId),

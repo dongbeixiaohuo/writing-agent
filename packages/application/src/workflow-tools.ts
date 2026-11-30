@@ -108,6 +108,7 @@ export interface WritingWorkflowTools {
   revisionCandidates(runId: string): { original: ArtifactVersion; revised: ArtifactVersion; allowOriginal: boolean } | null;
   pendingCheckpoint(runId: string): { stage: string; nextStage: string; markerId: string; requiredArtifactVersionIds: string[] } | null;
   recoverConfirmedBody(runId: string): string | null;
+  assertReviewsBoundToDraft(runId: string): void;
   recoverLanguageReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   recoverCentralRevision(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   reviewClosure(runId: string): ReviewClosure | null;
@@ -149,6 +150,7 @@ const CO_CREATION_CHECKPOINT_STAGES = new Set<ContentStage>([
   "central_revision",
   "language_review",
 ]);
+const ADDITIONAL_REVIEW_STAGES = ['review_publish', 'review_reader'] as const;
 
 function value<T>(result: MutationResult<T>): T {
   if (result.ok) return result.result;
@@ -183,7 +185,7 @@ function expectedStage(
   runId: string,
   mode: ProjectMode,
 ): WritingWorkflowStage | null {
-  return workflowStagesForRun(storage, projectId, runId, mode).find(
+  return workflowStageSequence(mode).find(
     (stage) => stageMarker(storage, projectId, runId, stage) === null || (stage === "fact_check" && storage.getFactCheckStatus(projectId).status !== "passed"),
   ) ?? null;
 }
@@ -429,14 +431,6 @@ export function usesFocusedReview(storage: StoragePort, projectId: string, runId
     .some(marker => markerPayload(marker)?.focusedReview === true);
 }
 
-/** One cold read owns prose revision. Extra publication/simulated reviews do
- * not become competing authors in the reading-first chain. Legacy runs keep
- * their original sequence; final publication verification remains separate. */
-export function workflowStagesForRun(storage: StoragePort, projectId: string, runId: string, mode: ProjectMode) {
-  return workflowStageSequence(mode).filter(stage => !isReadingFirstRun(storage, projectId, runId) ||
-    !['review_publish', 'review_reader'].includes(stage));
-}
-
 /** Carry markers point at the original stage contract. A restart must not
  * silently turn a read-only audit into a second writer. */
 export function isReadOnlyRevisionAudit(storage: WorkflowStorage, projectId: string, runId: string): boolean {
@@ -514,7 +508,7 @@ function continuationContextArtifacts(
 
 function draftVersionForReview(
   storage: StoragePort,
-  context: ToolExecutionContext,
+  context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   requireCurrentDraft = true,
 ): string {
   const draftMarker = markerPayload(
@@ -565,20 +559,19 @@ function reviewEnvelopeContent(
 
 function assertReviewsBoundToDraft(
   storage: StoragePort,
-  context: ToolExecutionContext,
+  context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   mode: ProjectMode,
 ): void {
   // Review reports remain bound to their original draft. A later authorized
   // central rework reads the current body; its write is guarded by assignment CAS.
   const draftVersionId = draftVersionForReview(storage, context, false);
-  const reviewStages = workflowStagesForRun(storage, context.projectId, context.runId, mode).filter(
+  const reviewStages = workflowStageSequence(mode).filter(
     (stage): stage is Extract<ContentStage, `review_${string}`> =>
       stage.startsWith("review_"),
   );
   for (const stage of reviewStages) {
-    const marker = markerPayload(
-      stageMarker(storage, context.projectId, context.runId, stage),
-    );
+    const stageReceipt = stageMarker(storage, context.projectId, context.runId, stage);
+    const marker = markerPayload(stageReceipt);
     const review = marker === null
       ? null
       : storage.getArtifactVersion(marker.artifactVersionId);
@@ -591,9 +584,13 @@ function assertReviewsBoundToDraft(
     try {
       const envelope = JSON.parse(review.content) as Partial<WritingReviewEnvelope>;
       if (
+        marker?.runId !== context.runId ||
+        marker.stage !== stage ||
+        review.projectId !== context.projectId ||
         envelope.schemaVersion !== "writing-review-v1" ||
         envelope.reviewType !== stage ||
         typeof envelope.runId !== "string" ||
+        envelope.runId !== markerPayload(stageMarkerLineage(storage, stageReceipt).at(-1) ?? null)?.runId ||
         review.actor.kind !== "agent" ||
         review.actor.runId !== envelope.runId ||
         review.logicalKey !== `${stage}:${envelope.runId}` ||
@@ -984,7 +981,7 @@ export function pendingStageCheckpoint(storage: WorkflowStorage, projectId: stri
   const project = storage.inspectProject(projectId)!;
   const brief = project.currentBriefVersionId && storage.getWritingBriefVersion(project.currentBriefVersionId)?.brief;
   if (!brief || brief.interactionMode !== 'co_creation') return null;
-  const sequence = workflowStagesForRun(storage, projectId, runId, project.mode);
+  const sequence = workflowStageSequence(project.mode);
   for (const [index, stage] of sequence.entries()) {
     const marker = stageMarker(storage, projectId, runId, stage);
     if (!marker) break;
@@ -1003,7 +1000,7 @@ function seedCarriedStageMarkers(
 ): void {
   const run = storage.getRun(runId);
   if (run === null) return;
-  let sequence = workflowStagesForRun(storage, projectId, runId, mode);
+  const sequence = workflowStageSequence(mode);
   // Own progress (or an earlier seeding) already exists: nothing to carry.
   if (sequence.some((stage) => stageMarker(storage, projectId, runId, stage) !== null)) return;
   const source = storage
@@ -1016,7 +1013,6 @@ function seedCarriedStageMarkers(
     .find((candidate) =>
       sequence.some((stage) => stageMarker(storage, projectId, candidate.id, stage) !== null));
   if (source === undefined) return;
-  sequence = workflowStagesForRun(storage, projectId, source.id, mode);
   const inheritedRework = carriedRework(storage, projectId, source.id)?.payload ?? null;
   let explicitRework: CarriedReworkPayload | null = null;
   for (const stage of sequence) {
@@ -1400,7 +1396,7 @@ export function createWritingWorkflowTools(options: {
   function reviewClosure(runId: string, owners?: Set<string>): ReviewClosure | null {
     const evidence = stageArtifact(storage, projectId, runId, 'research');
     const evidenceIds = evidenceIdsFromLedger(evidence?.content ?? '');
-    const reviews = (['review_editor', 'review_publish'] as const).filter(stage => !isReadingFirstRun(storage, projectId, runId) || stage === 'review_editor').map(stage => stageArtifact(storage, projectId, runId, stage))
+    const reviews = (['review_editor', 'review_publish'] as const).map(stage => stageArtifact(storage, projectId, runId, stage))
       .filter((review): review is ArtifactVersion => review !== null);
     const findings: BoundReviewFinding[] = [];
     let structured = false;
@@ -1770,7 +1766,7 @@ export function createWritingWorkflowTools(options: {
       title: project.currentTitleVersionId,
       evidence: project.currentEvidenceVersionId,
       materials: storage.listMaterials(projectId).filter(m => requiredMaterialIds.includes(m.id)).map(m => [m.id, m.contentVersionId]),
-      stages: workflowStagesForRun(storage, projectId, runId, mode).map(stage => stageMarker(storage, projectId, runId, stage)?.id ?? null),
+      stages: workflowStageSequence(mode).map(stage => stageMarker(storage, projectId, runId, stage)?.id ?? null),
       rework: storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1)?.id ?? null,
     });
   };
@@ -2408,7 +2404,7 @@ export function createWritingWorkflowTools(options: {
     seedCarryOnce(runId);
     if (factCheckOnly) return null;
     const existing = recoveredBodyVersionId(runId);
-    const sequence = workflowStagesForRun(storage, projectId, runId, mode);
+    const sequence = workflowStageSequence(mode);
     const candidates = sequence.flatMap(stage => {
       const marker = stageMarker(storage, projectId, runId, stage);
       if (!marker) return [];
@@ -2500,6 +2496,7 @@ export function createWritingWorkflowTools(options: {
     pendingPrewritingReturn,
     revisionCandidates,
     reviewClosure,
+    assertReviewsBoundToDraft: runId => assertReviewsBoundToDraft(storage, { projectId, runId }, mode),
     revisionWork,
     reviewExcerpt,
     reviewFindingsRequired,
@@ -2544,7 +2541,7 @@ export function createWritingWorkflowTools(options: {
       const revisionReturn = stage === 'central_revision' ? pendingRevisionReturn(context.runId) : null;
       const prewritingReturn = stage === 'research' ? pendingPrewritingReturn(context.runId) : null;
       const editorial = ['research', 'outline'].includes(stage) ? editorialRecovery(context.runId) : null;
-      const sequence = workflowStagesForRun(storage, projectId, context.runId, mode);
+      const sequence = workflowStageSequence(mode);
       const affected = sequence.slice(sequence.indexOf(stage));
       const markerIds = affected.flatMap((item) => {
         const marker = stageMarker(storage, projectId, context.runId, item);
@@ -2574,7 +2571,7 @@ export function createWritingWorkflowTools(options: {
       seedCarryOnce(runId);
       const sequence = factCheckOnly
         ? (["fact_check"] as const)
-        : workflowStagesForRun(storage, projectId, runId, mode);
+        : workflowStageSequence(mode);
       const completedStages = sequence.filter(
         (stage) => stageMarker(storage, projectId, runId, stage) !== null && (factCheckOnly || stage !== "fact_check" || storage.getFactCheckStatus(projectId).status === "passed"),
       );
@@ -2608,6 +2605,10 @@ export function createWritingWorkflowTools(options: {
             return closure ? [...closure.reviewVersionIds, ...closure.reportVersionIds].map(artifactVersionId => ({
               stage: 'central_revision' as const, artifactVersionId })) : [];
           })() : []),
+          ...(nextStage === 'central_revision' ? ADDITIONAL_REVIEW_STAGES.flatMap(stage => {
+            const version = stageArtifact(storage, projectId, runId, stage);
+            return version ? [{ stage, artifactVersionId: version.id }] : [];
+          }) : []),
           ...(nextStage === 'language_review' && revisionCandidates(runId) ? [{ stage: 'draft' as const,
             artifactVersionId: revisionCandidates(runId)!.original.id }] : []),
           ...initialContextIds(runId).map((artifactVersionId) => ({

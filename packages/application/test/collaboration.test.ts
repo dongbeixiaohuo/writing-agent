@@ -151,7 +151,7 @@ for (const interruptedCommit of [false, true]) for (const action of ['resume_che
   try {
     const first = await f.app.runDraft(f.input);
     if (action === 'continue_title') {
-      for (let index = 0; index < 6; index++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
+      for (let index = 0; index < 7; index++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
         ...f.input, runId: first.runId, operationId: `title-stage-${index}`, decision: 'resume', userInstruction: '继续',
         expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       assert.equal(f.storage.getRun(first.runId)?.stopReason, 'WRITING_INPUT_REQUIRED');
@@ -1862,7 +1862,9 @@ it(`recovers an unchanged central revision interrupted ${afterCommit ? 'after' :
     const marker = JSON.parse(markers[0]!.content);
     assert.equal(marker.artifactVersionId, bodies[0]!.id);
     assert.deepEqual(marker.resolutions, []);
-    assert.equal(marker.reviewVersionIds.length, 1);
+    const structuredReviewIds = ['review_editor', 'review_publish'].map(stage =>
+      f.storage.listArtifactVersions('p', 'review', `${stage}:${result.runId}`)[0]!.id).sort();
+    assert.deepEqual(marker.reviewVersionIds, structuredReviewIds);
     assert.equal(f.storage.getFactCheckStatus('p').snapshot?.bodyVersionId, bodies[1]!.id);
   } finally { f.close(); }
 });
@@ -2006,7 +2008,7 @@ it('co-creation language review rejects a return to the draft after the author c
   const f = setup(provider, 'co_creation');
   try {
     const first = await f.app.runDraft(f.input);
-    for (let checkpoint = 0; checkpoint < 5; checkpoint++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
+    for (let checkpoint = 0; checkpoint < 6; checkpoint++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
       ...f.input, runId: first.runId, operationId: `confirm-revision-${checkpoint}`, decision: 'resume', userInstruction: '继续',
       expectedProjectRevision: f.storage.inspectProject('p')!.revision,
     })).result;
@@ -2024,7 +2026,7 @@ it('co-creation language review rejects a return to the draft after the author c
 });
 
 for (const resumeStage of ['review_publish', 'language_review'] as const) {
-it(`resumes legacy ${resumeStage} with no editorial plan or manufactured comparison`, async () => {
+it(`resumes ${resumeStage} with no editorial plan or manufactured comparison`, async () => {
   const provider = new CollaborationProvider();
   const f = setup(provider, 'autonomous', 0, resumeStage === 'review_publish' ? 'deep' : 'quick');
   const runId = 'legacy-no-editorial-plan';
@@ -2041,9 +2043,10 @@ it(`resumes legacy ${resumeStage} with no editorial plan or manufactured compari
     };
     let draftId = '';
     let legacyEvidenceId = '';
-    const completed = ['research', 'outline', 'draft', 'review_editor', 'review_reader', 'central_revision'] as const;
-    for (const stage of resumeStage === 'review_publish' ? completed.slice(0, 4) : completed) {
-      const review = stage === 'review_editor' || stage === 'review_reader';
+    const completed = ['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision'] as const;
+    const savedStages = resumeStage === 'review_publish' ? completed.slice(0, 4) : completed;
+    for (const stage of savedStages) {
+      const review = stage.startsWith('review_');
       const kind = stage === 'research' ? 'evidence' : stage === 'outline' ? 'outline' : review ? 'review' : 'body';
       const content = stage === 'research' ? '{"claims":[],"notes":"旧流程，仅表达个人感受"}'
         : stage === 'outline' ? '# 旧提纲\n\n观察。'
@@ -2068,8 +2071,7 @@ it(`resumes legacy ${resumeStage} with no editorial plan or manufactured compari
     const language = provider.requests.find(request => collaborationState(request)?.actor === 'language_review')!;
     assert.equal(collaborationState(language)?.revisionComparison, undefined);
     assert.ok(!language.tools?.some(tool => tool.name === 'submit_writing_stage'), 'legacy request keeps prose delivery');
-    const completedStages = resumeStage === 'review_publish' ? completed.slice(0, 4) : completed;
-    assert.ok(!provider.requests.some(request => completedStages.some(stage => stage === collaborationState(request)?.actor)));
+    assert.ok(!provider.requests.some(request => savedStages.some(stage => stage === collaborationState(request)?.actor)));
     assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, legacyEvidenceId);
     assert.equal(f.storage.listArtifactVersions('p', 'report', `revision-comparison:${runId}`).length, 0);
   } finally { f.close(); }
@@ -2317,7 +2319,7 @@ for (const phrase of ['认同', '认可；', '我觉得你说的这些都挺对�
   const bridge = createApplicationBridge({ service: f.app, workspaceId: 'semantic-reader', model: { model: 'mock', parameters: {}, providerLabel: 'mock', credentialReference: 'test' } });
   try {
     const first = await f.app.runDraft(f.input);
-    for (let n = 0; n < 3; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId,
+    for (let n = 0; n < 4; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId,
       operationId: `semantic-prep-${n}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
     assert.equal(f.storage.listRunEvents(first.runId).filter(e => e.type === 'run.waiting_user').at(-1)?.payload.stage, 'review_reader');
     const savedReview = f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_reader`).map(v => v.id);
@@ -2462,7 +2464,7 @@ it('recovers a legacy missing language checkpoint without rerunning saved expert
   const provider = new CollaborationProvider(), f = setup(provider, 'co_creation');
   try {
     const first = await f.app.runDraft(f.input);
-    for (let n = 0; n < 5; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
+    for (let n = 0; n < 6; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, {
       ...f.input, runId: first.runId, operationId: `legacy-prep-${n}`, decision: 'resume', userInstruction: '可以',
       expectedProjectRevision: f.storage.inspectProject('p')!.revision,
     })).result;
@@ -2955,7 +2957,7 @@ it('continues a multi-confirmation workflow beyond its cumulative limit without 
   const input = { ...f.input, budget: { ...f.input.budget, maxModelRequests: 15 } };
   try {
     const run = await f.app.runDraft(input);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 7; i++) {
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...input, runId: run.runId, operationId: 'segment-' + i, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       assert.equal(f.storage.getRun(run.runId)!.status, 'waiting_user');
     }
@@ -2971,9 +2973,9 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
   try {
     const result = await f.app.runDraft(f.input);
     await bridge.selectSession('p', result.sessionId);
-    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '这三个模拟读者的感受，你怎么看？', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
+    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '发布审校的建议你认可吗？', '这三个模拟读者的感受，你怎么看？', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
       if (index > 0) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: result.runId, operationId: `inline-confirm-${index}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
-      if (index === 5) {
+      if (index === 6) {
         const listEvents = f.storage.listEvents.bind(f.storage);
         const terminal = listEvents('p').find(event => event.runId === result.runId && event.type === 'tool.completed' &&
           (event.payload.result as { result?: { stage?: string } })?.result?.stage === 'language_review');
@@ -2987,7 +2989,7 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
         const questions = timeline.filter(item => item.kind === 'message' && item.body.includes(phrase));
         assert.equal(questions.length, 1, JSON.stringify({ phrase, run: f.storage.getRun(result.runId)?.stopReason, waiting: f.storage.listRunEvents(result.runId).filter(e => e.type === 'run.waiting_user').map(e => e.payload) }));
         assert.ok(questions[0]?.kind === 'message' && questions[0].body.startsWith('**') && questions[0].body.includes('已保存**'), 'question belongs to the saved result, not an extra card or message');
-        if (index === 5) {
+        if (index === 6) {
           const comparisons = timeline.filter(item => item.kind === 'message' && item.body.startsWith('**修订对照**'));
           assert.equal(comparisons.length, 1);
           assert.ok(questions[0]?.kind === 'message' && questions[0].body.endsWith('**' + phrase + '确认后再继续标题与事实核查；需要调整可以直接说。**'));
@@ -3009,7 +3011,7 @@ it('reuses version-bound material reads across confirmations without exhausting 
     repeated = false;
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
       const state = collaborationState(request) as ReturnType<typeof collaborationState> & { materials: { materialId: string }[] };
-      if (['title', 'review_reader', 'review_editor', 'language_review'].includes(state!.actor)) { yield* super.providerStream(request); return; }
+      if (['title', 'review_reader', 'review_editor', 'review_publish', 'language_review'].includes(state!.actor)) { yield* super.providerStream(request); return; }
       const seen = new Set([...state!.materials.map(m => m.materialId), ...request.messages.flatMap(m => m.role === 'tool' && m.name === 'read_material' ? [JSON.parse(m.content).result?.materialId] : [])]);
       const unread = this.materials.filter(m => !seen.has(m.id));
       const reread = state!.actor === 'research' && !this.repeated;
@@ -3027,7 +3029,7 @@ it('reuses version-bound material reads across confirmations without exhausting 
   provider.materials = f.storage.listMaterials('p');
   try {
     const first = await f.app.runDraft(f.input);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 7; i++) {
       assert.equal(f.storage.getRun(first.runId)!.status, 'waiting_user', JSON.stringify(f.storage.listRunEvents(first.runId).slice(-3)));
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId, operationId: `material-resume-${i}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
     }
@@ -3253,7 +3255,7 @@ it('waits for co-author title selection before fact-checking and preserves that 
   const f = setup(provider, 'co_creation');
   try {
     const first = await f.app.runDraft(f.input);
-    for (let index = 0; index < 6; index++) {
+    for (let index = 0; index < 7; index++) {
       const project = f.storage.inspectProject('p')!;
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: project.revision, runId: first.runId, operationId: `continue-${index}`, decision: 'resume', userInstruction: '继续' })).result;
     }
@@ -3318,7 +3320,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
   const f = setup(provider, 'co_creation');
   try {
     const first = await f.app.runDraft(f.input);
-    for (let index = 0; index < 6; index++) {
+    for (let index = 0; index < 7; index++) {
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
         runId: first.runId, operationId: `missing-title-${index}`, decision: 'resume', userInstruction: '继续' })).result;
     }
@@ -3354,7 +3356,7 @@ it('continues the same waiting workflow after the user selects the publication t
   let bridge: ReturnType<typeof createApplicationBridge> | undefined;
   try {
     const first = await f.app.runDraft(f.input);
-    for (let n = 0; n < 6; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+    for (let n = 0; n < 7; n++) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
       runId: first.runId, operationId: `advance-${n}`, decision: 'resume', userInstruction: '继续' })).result;
     candidateId = getPublicationCandidates(f.storage, 'p')!.id;
     bridge = createApplicationBridge({ service: f.app, workspaceId: 'title-handoff', initialProjectId: 'p', model: { model: 'mock', parameters: {}, providerLabel: 'mock', credentialReference: 'test' }, pollIntervalMs: 10 });
@@ -3378,6 +3380,7 @@ it("uses real director decisions and independent same-draft reviews before compl
       const role = collaborationState(request)?.actor;
       if (role === 'review_reader') assert.match(request.messages[0]!.content, /模拟反应.*不是真实用户调研/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
+      else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
       else if (role === 'fact_check' || role === 'fact_extract') assert.match(request.messages[0]!.content, /事实核查员|写作助手.*提取/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
@@ -3396,7 +3399,7 @@ it("uses real director decisions and independent same-draft reviews before compl
     const revision = provider.requests.find((request) => request.messages[0]?.content.includes("ACTOR=central_revision"))!;
     assert.match(revision.messages[1]!.content, /taskInstruction.*综合独立意见/u);
     assert.equal(reader.tools?.some((tool) => tool.name === "director_decide") ?? false, false);
-    for (const request of provider.requests.filter((request) => !['director', 'outline', 'fact_check', 'fact_extract', 'review_editor', 'review_reader', 'language_review'].includes(collaborationState(request)?.actor ?? ''))) {
+    for (const request of provider.requests.filter((request) => !['director', 'outline', 'fact_check', 'fact_extract', 'review_editor', 'review_publish', 'review_reader', 'language_review'].includes(collaborationState(request)?.actor ?? ''))) {
       assert.match(request.messages[1]!.content, /taskInstruction/u);
       assert.match(request.messages[1]!.content, /expectedArtifact/u);
       assert.doesNotMatch(request.messages[0]!.content, /你是 Writing Agent 的主笔|并非已隔离|每个新开始或恢复的执行段/u);

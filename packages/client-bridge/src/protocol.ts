@@ -81,6 +81,18 @@ export interface WorkflowStageView {
   activeDurationMs?: number | null
 }
 
+export const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStageId, string>> = {
+  research: '研究与证据',
+  outline: '文章提纲',
+  draft: '完整初稿',
+  review_editor: '编辑审校',
+  review_publish: '发布审校',
+  review_reader: '模拟读者',
+  central_revision: '集中修订',
+  language_review: '语言终审',
+  fact_check: '事实核查',
+}
+
 export interface RunActivityMetrics {
   readonly roles: readonly string[]
   readonly activeDurationMs: number | null
@@ -94,6 +106,7 @@ export interface RunActivityMetrics {
 }
 
 export interface RunRecordView {
+  stageAction?: { stage: WritingWorkflowStageId | 'title'; label: string; occurredAt?: string }
   activity?: readonly TimelineItem[]
   diagnostics?: RunDiagnosticsView
   activityTotals?: RunActivityMetrics

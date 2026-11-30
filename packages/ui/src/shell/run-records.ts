@@ -43,7 +43,7 @@ export function runStopReasonLabel(reason: string): string {
   return labels[reason] ?? '这次运行已经停下。可以查看最后一步的说明，再回到对话决定是否重试'
 }
 
-export function runProgressSummary(run: RunRecordView): string {
+export function runProgressSummary(run: RunRecordView, { includeStageCounts = true } = {}): string {
   if (run.stopReason === 'current_body_fact_check_started' || run.stopReason === 'FACT_CHECK_BLOCKED') return runStopReasonLabel(run.stopReason);
   if (['STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED'].includes(run.stopReason ?? '')) return runStopReasonLabel(run.stopReason!);
   if (run.status === 'waiting_user' && run.waitingFor === 'publication_selection') return '等待你选择标题 · 确认后继续核查，正文不重写';
@@ -58,6 +58,7 @@ export function runProgressSummary(run: RunRecordView): string {
   }
   if (run.status === 'completed') {
     if (run.publicationReady) {
+      if (!includeStageCounts) return '当前稿件已通过事实核查，可正式导出'
       const saved = run.completedStages === run.totalStages
         ? `全部 ${run.totalStages} 个阶段已保存`
         : `已保存 ${run.completedStages}/${run.totalStages} 个阶段`
@@ -70,17 +71,16 @@ export function runProgressSummary(run: RunRecordView): string {
   }
   if (run.status === 'waiting_user' && run.stopReason === 'CO_CREATION_CHECKPOINT') {
     const next = run.stages.find(stage => stage.status === 'pending')
-    return next === undefined
-      ? `已保存 ${run.completedStages}/${run.totalStages} 个阶段 · 等待你的确认`
-      : `已保存 ${run.completedStages}/${run.totalStages} 个阶段 · 等待你确认后继续“${next.label}”`
+    const waiting = next === undefined ? '等待你的确认' : `等待你确认后继续“${next.label}”`
+    return includeStageCounts ? `已保存 ${run.completedStages}/${run.totalStages} 个阶段 · ${waiting}` : waiting
   }
   const current = run.stages.find(stage => stage.status === 'running')
   if (current !== undefined) {
-    return `已完成 ${run.completedStages}/${run.totalStages} · 正在处理：${current.label}`
+    return includeStageCounts ? `已完成 ${run.completedStages}/${run.totalStages} · 正在处理：${current.label}` : `正在处理“${current.label}”`
   }
   const failed = run.stages.find(stage => stage.status === 'failed')
   if (failed !== undefined) return `停在“${failed.label}”阶段：${failed.detail}`
-  if (run.totalStages > 0) return `已完成 ${run.completedStages}/${run.totalStages}`
+  if (run.totalStages > 0) return includeStageCounts ? `已完成 ${run.completedStages}/${run.totalStages}` : ''
   return run.stopReason === null ? '这次运行没有可用的阶段记录' : runStopReasonLabel(run.stopReason)
 }
 

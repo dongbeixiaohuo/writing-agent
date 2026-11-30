@@ -117,8 +117,8 @@ export function startAuthorConversation(options: {
       }
     }
     if (pendingReview && requestedAction === null) {
-      const next = pendingReview.stage === 'review_editor' ? project.mode === 'deep' ? '发布审校专家' : '读者审校专家'
-        : pendingReview.stage === 'review_publish' ? '读者审校专家' : '修订主笔';
+      const next = pendingReview.stage === 'review_editor' ? '发布审校专家'
+        : pendingReview.stage === 'review_publish' ? '模拟读者' : '修订主笔';
       // Replace only a redundant generic handoff question, never substantive
       // review questions or findings. One program-owned question names the recipient.
       const discussion = reply.trim().replace(/(?:要不要|是否|可以)(?:继续|进入|交给)(?:下一位(?:专家)?|下一步)[？?]$/u, '').trim();

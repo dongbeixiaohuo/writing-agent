@@ -199,17 +199,12 @@ class MaterialThenDraftProvider extends ModelProviderBase {
     const factSubmitted = toolMessages.some(
       (message) => message.role === "tool" && message.name === "submit_fact_check",
     );
-    const deepMode = request.messages.some(
-      (message) => message.role === "system" && message.content.includes("review_publish"),
-    );
     const stages: readonly (readonly [string, string])[] = [
       ["research", JSON.stringify({ claims: [], notes: "仅使用授权材料，未发现需要外部补证的数据。" })],
       ["outline", "# 结构\n\n1. 下班后的环境\n2. 身体重新感知\n3. 留给读者的方法"],
       ["draft", "# 一次安静的下班散步\n\n我沿着河边走了二十分钟，终于听见鞋底与路面的摩擦声。"],
       ["review_editor", "结构清楚；第二段需要更具体，禁止补造经历。"],
-      ...(deepMode
-        ? [["review_publish", "发布边界清楚；建议保留克制表达。"]] as const
-        : []),
+      ["review_publish", "发布边界清楚；建议保留克制表达。"],
       ["review_reader", "读者能理解方法，但开头可以更快进入现场。"],
       ["central_revision", "# 一次安静的下班散步\n\n下班后的河边，我走了二十分钟。鞋底与路面的摩擦声，让一天第一次慢下来。"],
       ["language_review", "# 一次安静的下班散步\n\n下班后的河边，我走了二十分钟。鞋底擦过路面的声音，让这一天第一次慢下来。"],
@@ -727,6 +722,7 @@ class CheckpointWorkflowProvider extends ModelProviderBase {
       outline: "# 共创提纲\n\n1. 场景\n2. 观察\n3. 收束",
       draft: "# 共创初稿\n\n这是等待用户确认的完整初稿。",
       review_editor: "必须修改：无。\n可选优化：补充节奏。\n建议保留：真实视角。",
+      review_publish: "发布审校：标题与正文一致，保留作者的适用边界。",
       review_reader: "必须修改：无。\n可选优化：开头更直接。\n建议保留：结尾。",
       central_revision: "# 共创修订稿\n\n这是经过独立审校后的集中修订稿。",
       language_review: "# 共创修订稿\n\n这是经过语言终审的共创稿件。",
@@ -1598,6 +1594,10 @@ describe("WritingApplicationService draft closure", () => {
       assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 0);
       const afterEditor = await resume("resume-after-editor");
       assert.equal(afterEditor.ok, false);
+      assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_publish');
+      assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 0);
+      const afterPublish = await resume("resume-after-publish");
+      assert.equal(afterPublish.ok, false);
       assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 1);
 
       await resume("resume-after-reviews");
@@ -1620,7 +1620,7 @@ describe("WritingApplicationService draft closure", () => {
         return typeof execution === "object" && execution !== null && !Array.isArray(execution) &&
           (execution as Readonly<Record<string, unknown>>).toolName === "read_artifact_version";
       });
-      assert.equal(restoredContextReads.length, 15, 'each confirmation restores currently bound inputs; the cold editor only needs its draft');
+      assert.equal(restoredContextReads.length, 18, 'each confirmation restores currently bound inputs; the cold editor only needs its draft');
       const repeatedMaterialReads = storage.listRunEvents(first.runId).filter((event) => {
         if (event.type !== "tool.completed") return false;
         const execution = event.payload.result;
@@ -1672,10 +1672,10 @@ describe("WritingApplicationService draft closure", () => {
       if (!result.ok) return;
       assert.equal(result.validationKind, "mock_verified");
       assert.equal(result.publicationReady, true);
-      assert.equal(result.modelRequestCount, 27, 'three parallel readers share the parent budget and completion is local');
-      assert.equal(result.toolCallCount, 27, 'includes the local fact judgment receipt before submission');
+      assert.equal(result.modelRequestCount, 30, 'publication review and three parallel readers share the parent budget and completion is local');
+      assert.equal(result.toolCallCount, 30, 'includes the local fact judgment receipt before submission');
       assert.notEqual(result.artifactVersionId, null);
-      assert.equal(provider.requests.length, 27);
+      assert.equal(provider.requests.length, 30);
       assert.equal(
         JSON.stringify(provider.requests[0]).includes("下班后我沿着河边"),
         true,
@@ -1698,7 +1698,7 @@ describe("WritingApplicationService draft closure", () => {
       assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${result.runId}`).length, 1);
       const draftVersionId = storage.listArtifactVersions("project-1", "body", "main")[0]?.id;
       assert.notEqual(draftVersionId, undefined);
-      for (const reviewStage of ["review_editor", "review_reader"] as const) {
+      for (const reviewStage of ["review_editor", "review_publish", "review_reader"] as const) {
         const review = storage.listArtifactVersions(
           "project-1",
           "review",
@@ -1714,7 +1714,7 @@ describe("WritingApplicationService draft closure", () => {
         assert.equal(envelope.schemaVersion, "writing-review-v1");
         assert.equal(envelope.reviewType, reviewStage);
         assert.equal(envelope.bodyVersionId, draftVersionId);
-        assert.match(envelope.content ?? "", /结构|读者/u);
+        assert.match(envelope.content ?? "", /结构|发布边界|读者/u);
       }
       assert.equal(storage.inspectProject("project-1")?.factGateStatus, "passed");
       const projection = service.getProjectProjection("project-1");
@@ -1728,7 +1728,7 @@ describe("WritingApplicationService draft closure", () => {
       );
       assert.equal(
         projection.workflowArtifacts.filter((artifact) => artifact.kind === "review").length,
-        2,
+        3,
       );
       assert.deepEqual(
         storage.listRunEvents(result.runId)
@@ -1743,6 +1743,8 @@ describe("WritingApplicationService draft closure", () => {
           "draft",
           "assess_writing_readiness",
           "review_editor",
+          "assess_writing_readiness",
+          "review_publish",
           "assess_writing_readiness",
           "review_reader",
           "assess_writing_readiness",

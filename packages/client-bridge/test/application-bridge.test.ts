@@ -1008,6 +1008,7 @@ describe("Application Service client bridge", () => {
           ["outline", "completed"],
           ["draft", "completed"],
           ["review_editor", "completed"],
+          ["review_publish", "completed"],
           ["review_reader", "completed"],
           ["central_revision", "completed"],
           ["language_review", "completed"],
@@ -1024,7 +1025,7 @@ describe("Application Service client bridge", () => {
       assert.match(process.outline?.content ?? "", /提纲/u);
       assert.deepEqual(
         process.reviews.map((review) => review.stage),
-        ["review_editor", "review_reader"],
+        ["review_editor", "review_publish", "review_reader"],
       );
       const draftVersionId = snapshot.revisionWorkspace.versions[0]?.id;
       assert.notEqual(draftVersionId, undefined);
@@ -1041,7 +1042,7 @@ describe("Application Service client bridge", () => {
       const latestProcess = bridge.getSnapshot().materialProcessWorkspace;
       assert.deepEqual(
         latestProcess.reviews.map((review) => review.stage),
-        ["review_editor", "review_reader"],
+        ["review_editor", "review_publish", "review_reader"],
       );
       assert.equal(
         latestProcess.reviews.every((review) => review.runId === second.runId),
@@ -1111,7 +1112,7 @@ describe("Application Service client bridge", () => {
       assert.notEqual(beforeEdit.revisionWorkspace.bodyVersionId, null);
       assert.equal(beforeEdit.runRecords.find(run => run.id === drafted.runId)?.publicationReady, true);
       const processReviewIds = beforeEdit.materialProcessWorkspace.reviews.map((review) => review.id);
-      assert.equal(processReviewIds.length, 2);
+      assert.equal(processReviewIds.length, 3);
       await bridge.saveBody(
         beforeEdit.revisionWorkspace.bodyVersionId!,
         "# Bridge 持久草稿\n\n这是用户修订后的本地感受。",

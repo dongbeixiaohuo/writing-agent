@@ -27,6 +27,7 @@ import {
 } from "../../writing-pack/src/index.js";
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
+  WORKFLOW_STAGE_LABELS,
   type BridgeCommandOptions,
   type BridgeHandshake,
   type BridgeSnapshot,
@@ -92,10 +93,11 @@ const ACTIVE_STATUSES = new Set<RunRecord["status"]>([
   "paused",
 ]);
 
-function successfulToolResult(payload: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> | null {
+function successfulToolResult(payload: Readonly<Record<string, unknown>>, toolName?: string): Readonly<Record<string, unknown>> | null {
   const envelope = payload.result;
   if (typeof envelope !== 'object' || envelope === null || Array.isArray(envelope)) return null;
   const value = envelope as Record<string, unknown>;
+  if (toolName !== undefined && value.toolName !== toolName) return null;
   return value.ok === true && typeof value.result === 'object' && value.result !== null && !Array.isArray(value.result)
     ? value.result as Record<string, unknown> : null;
 }
@@ -118,18 +120,6 @@ function directorHandoff(decision: Readonly<Record<string, unknown>>): string | 
     default: return null;
   }
 }
-
-const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStage, string>> = {
-  research: "研究与证据",
-  outline: "文章提纲",
-  draft: "完整初稿",
-  review_editor: "编辑审校",
-  review_publish: "发布审校",
-  review_reader: "模拟读者",
-  central_revision: "集中修订",
-  language_review: "语言终审",
-  fact_check: "事实核查",
-};
 
 // Author-facing labels for whichever expert wrote a conversation reply.
 const AUTHOR_ACTOR_LABELS: Readonly<Record<string, string>> = {
@@ -883,8 +873,19 @@ function runRecordView(
   const state = new Map<WorkflowStageView['id'], WorkflowStageView["status"]>();
   const carriedStages = new Set<WritingWorkflowStage>();
   const operationStages = new Map<string, WorkflowStageView['id']>();
-  const skippedStages = new Set<WritingWorkflowStage>();
+  const receipt = projection.authorApprovedStages?.[run.id];
+  const approval = recordedWorkflowStage(receipt?.stage);
+  let stageAction: RunRecordView['stageAction'] = receipt && approval && approval !== 'title'
+    ? { stage: approval, label: `作者已确认${WORKFLOW_STAGE_LABELS[approval]}`, occurredAt: receipt.occurredAt } : undefined;
   let passedFactSnapshotId: string | null = null;
+  const invalidate = (stages: readonly unknown[]) => {
+    for (const stage of planned) {
+      if (!stages.includes(stage)) continue;
+      state.set(stage, 'pending');
+      carriedStages.delete(stage);
+      if (stage === 'fact_check') passedFactSnapshotId = null;
+    }
+  };
 
   for (const event of projection.events) {
     if (event.type === 'artifact.version_committed' && event.payload.kind === 'report' &&
@@ -902,16 +903,14 @@ function runRecordView(
     }
     if (event.runId !== run.id) continue;
     if (event.type === 'tool.completed') {
+      if (purpose === 'writing-pack:author-conversation') {
+        const result = successfulToolResult(event.payload, 'choose_publication');
+        if (typeof result?.titleVersionId === 'string' && typeof result.title === 'string' && result.title)
+          stageAction = { stage: 'title', label: `选定标题「${result.title}」`, occurredAt: event.occurredAt };
+      }
       const collaboration = collaborationResult(event.payload);
       const invalidated = collaboration?.invalidatedStages ?? event.payload.invalidatedStages;
-      if (Array.isArray(invalidated)) {
-        for (const stage of planned) {
-          if (invalidated.includes(stage)) {
-            state.set(stage, 'pending');
-            carriedStages.delete(stage);
-          }
-        }
-      }
+      if (Array.isArray(invalidated)) invalidate(invalidated);
       const assigned = recordedWorkflowStage(collaboration?.stage);
       if (collaboration?.status === 'dispatched' && assigned === 'title' && planned.length > 1) state.set('title', 'running');
     }
@@ -947,38 +946,32 @@ function runRecordView(
       state.set(stage, stage === 'fact_check' && result?.status !== 'passed'
         ? 'failed'
         : mergeWorkflowStageStatus(state.get(stage), "completed"));
-      // Reading-first runs record the transition from editor straight to revision.
-      if (stage === 'review_editor' && result.nextStage === 'central_revision') {
-        skippedStages.add('review_publish');
-        skippedStages.add('review_reader');
-      } else if (stage === 'review_editor' && (result.nextStage === 'review_publish' || result.nextStage === 'review_reader')) {
-        skippedStages.clear();
-      }
     }
     if (event.type === "tool.failed" || event.type === "tool.outcome_unknown") {
       state.set(stage, mergeWorkflowStageStatus(state.get(stage), "failed"));
     }
   }
 
-  const sequence = planned.filter(stage => !skippedStages.has(stage) || state.get(stage) === 'completed');
-  const activity = runStageActivity(runEvents, run.id, sequence, planned.length > 1);
+  const activity = runStageActivity(runEvents, run.id, planned, planned.length > 1);
   const active = ACTIVE_STATUSES.has(run.status);
+  const ended = ['completed', 'cancelled', 'failed'].includes(run.status);
   const titleOrder = activity.stageWorkOrder.get('title') ?? activity.firstTitleOrder;
-  const withTitle: WorkflowStageView['id'][] = [...sequence];
+  const withTitle: WorkflowStageView['id'][] = [...planned];
   if (titleOrder !== undefined) {
-    const nextIndex = sequence.findIndex(stage => (activity.stageWorkOrder.get(stage) ?? (carriedStages.has(stage) ? -1 : Infinity)) > titleOrder);
-    withTitle.splice(nextIndex === -1 ? withTitle.length : nextIndex, 0, 'title');
+    const nextIndex = planned.findIndex(stage => (activity.stageWorkOrder.get(stage) ?? -1) > titleOrder);
+    const lastWorkedIndex = planned.findLastIndex(stage => activity.stageWorkOrder.has(stage) || carriedStages.has(stage));
+    withTitle.splice(nextIndex === -1 ? lastWorkedIndex + 1 : nextIndex, 0, 'title');
     if (!state.has('title')) state.set('title', active ? 'running' : run.status === 'failed' ? 'failed' : 'pending');
   }
   if (active && !withTitle.some(stage => state.get(stage) === "running")) {
     const next = withTitle.find((stage) => state.get(stage) !== "completed");
     if (next !== undefined) state.set(next, "running");
   }
-  const showStages = state.size > 0 || activity.stageWorkOrder.size > 0 || active;
+  const showStages = planned.length > 1 || state.size > 0 || activity.stageWorkOrder.size > 0 || active;
   const stages: WorkflowStageView[] = showStages
     ? withTitle.map((stage) => {
         const savedStatus = state.get(stage) ?? "pending";
-        const status = savedStatus === 'running' && run.status === 'failed' ? 'failed' : savedStatus;
+        const status = savedStatus === 'running' && ended ? 'failed' : savedStatus;
         const metrics = activity.stages.get(stage);
         return {
           id: stage,
@@ -993,8 +986,8 @@ function runRecordView(
               : status === "running"
                 ? "正在处理"
                 : status === "failed"
-                  ? stage === 'fact_check' ? '核查问题待处理；正文问题需返回集中修订后重新核查（返工）' : "此阶段执行失败"
-                  : "等待前序阶段",
+                  ? run.status === 'cancelled' ? '已停止' : stage === 'fact_check' ? '核查问题待处理；正文问题需返回集中修订后重新核查（返工）' : "未完成"
+                  : ended ? (activity.stageWorkOrder.has(stage) ? '未完成' : '未执行') : "等待前序阶段",
         };
       })
     : [];
@@ -1006,6 +999,7 @@ function runRecordView(
   const budgetUsage = loopBudgetUsage(run, runEvents);
   return {
     id: run.id,
+    ...(stageAction ? { stageAction } : {}),
     diagnostics: runDiagnostics(projection, run),
     ...(activity.total.traceStepIds.length > 0 ? { activityTotals: activity.total } : {}),
     ...(activity.unassigned.traceStepIds.length > 0 ? { unassignedActivity: activity.unassigned } : {}),

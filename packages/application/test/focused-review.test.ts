@@ -820,6 +820,9 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         return { findings: severity ? [{ ...diagnosis, severity }] : [] };
       }
       if (stage === 'central_revision') {
+        assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_publish', 'review_reader']);
+        assert.match(state.revisionReviews[0].content, /发布说明应保留正文中的适用边界/u);
+        assert.match(state.revisionReviews[1].content, /模拟读者 A/u);
         const target = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === claim);
         assert.deepEqual(state.paragraphScope.directParagraphIds, severity ? [target.id] : []);
         assert.deepEqual(state.sources, sources);
@@ -836,7 +839,7 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
       return { lintEdits: patch(noEdits ? [] : [{ ...wording, kind: 'wording' }], state.baseBodyVersionId) };
     },
   });
-  assert.deepEqual(replay.completedStages, ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review']);
+  assert.deepEqual(replay.completedStages, ['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review']);
   assert.equal(replay.reviewRequests.length, 3);
   assert.equal(replay.bodyVersions.length, noEdits ? 1 : 3);
   assert.equal(replay.finalBody, noEdits ? body : body.replace(claim, correction).replace(materialEdit.quote, materialEdit.replacement));

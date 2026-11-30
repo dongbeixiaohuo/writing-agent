@@ -194,7 +194,10 @@ export interface RunTraceProps {
   loadDetail?: ((runId: string, stepId: string) => Promise<RunTraceDetail>) | undefined
   analyzeFailure?: ((runId: string, stepId: string) => Promise<DesktopFailureAnalysisResult>) | undefined
   openFailureSettings?: (() => void) | undefined
-  scope?: { stepIds: readonly string[]; includeLive: boolean }
+  scope?: { stepIds: readonly string[]; includeLive: boolean } | {
+    stepIdsByRun: ReadonlyMap<string, readonly string[]>
+    liveRunId: string | null
+  }
   /** Test/SSR clock override; the interactive view refreshes once a second when omitted. */
   now?: number
 }
@@ -267,8 +270,9 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
     const steps = traceStepsWithLive(record, live)
     const segmentLabels = new Map(record.diagnostics?.segments.map(segment => [segment.id, segment.label]) ?? [])
     const latestPendingId = (live ? matchingLiveTraceStep(steps, live) : steps.findLast(step => step.status === 'pending'))?.id
-    const scopedIds = scope ? new Set(scope.stepIds) : null
-    return steps.filter(step => !scope || scopedIds?.has(step.id) || (scope.includeLive && step.segmentId === `live:${record.id}`))
+    const scopedIds = scope ? new Set('stepIdsByRun' in scope ? scope.stepIdsByRun.get(record.id) : scope.stepIds) : null
+    const includeLive = scope && ('stepIdsByRun' in scope ? scope.liveRunId === record.id : scope.includeLive)
+    return steps.filter(step => !scopedIds || scopedIds.has(step.id) || (includeLive && step.segmentId === `live:${record.id}`))
       .map(step => ({ record, live, step, latestPendingId, segmentLabel: segmentLabels.get(step.segmentId) ?? '执行段未记录', key: selectionKey(record.id, step.id) }))
   }).map((entry, order) => ({ ...entry, order }))
     .sort((left, right) => Date.parse(left.step.occurredAt) - Date.parse(right.step.occurredAt) || left.order - right.order),

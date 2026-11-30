@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { openWorkspaceStorage } from '../../packages/storage/src/index.js';
+import { WritingApplicationService } from '../../packages/application/src/index.js';
+import { createApplicationBridge } from '../../packages/client-bridge/src/application-bridge.js';
+import { taskRunHistory } from '../../packages/ui/src/shell/workflow-run-history.ts';
 import { replayReadingHandoff } from '../../packages/application/test/reading-handoff-replay.js';
 
 const dbPath = process.env.WA_REPLAY_DB;
@@ -15,6 +18,25 @@ const stateOf = request => JSON.parse(request.messages.findLast(m => m.content.i
   .content.split('\nCOLLABORATION_STATE=').at(-1));
 const h2 = body => [...body.matchAll(/^## (.+)$/gmu)].map(match => match[1]);
 const bodyParagraphs = body => body.split(/\r?\n\s*\r?\n/u).filter(p => !/^#+\s/u.test(p));
+
+function checkStageUsage(stages, events) {
+  const byId = new Map(events.map(e => [e.id, e]));
+  const ends = new Map(events.filter(e => /^(request|tool)\.(completed|failed|outcome_unknown)$/.test(e.type)).map(e => [e.operationId, e]));
+  for (const stage of stages) {
+    const starts = stage.slices.flatMap(slice => slice.stepIds.map(id => byId.get(id)));
+    const models = starts.filter(e => e.type === 'request.dispatch_attempted');
+    assert.equal(stage.usage.modelRequests, models.length);
+    assert.equal(stage.usage.toolCalls, starts.filter(e => e.type === 'tool.requested').length);
+    assert.equal(stage.usage.reportedTokens, models.reduce((sum, e) => sum + ends.get(e.operationId).payload.usage.totalTokens, 0));
+    const intervals = starts.map(e => [Date.parse(e.occurredAt), Date.parse(ends.get(e.operationId).occurredAt)]).sort((a, b) => a[0] - b[0]);
+    let duration = 0, lastEnd = 0;
+    for (const [start, end] of intervals) {
+      duration += Math.max(0, end - Math.max(lastEnd, start));
+      lastEnd = Math.max(lastEnd, end);
+    }
+    assert.equal(stage.usage.activeDurationMs, duration, stage.label);
+  }
+}
 
 function projectHistory(storage, name) {
   const project = storage.listProjects().find(p => p.name === name);
@@ -76,8 +98,37 @@ async function main() {
   const anchorTexts = starts.map(n => draftParas[n - 1]);
   const modelReceipts = [];
   let layoutRequests = 0;
+  let runRecords;
   const result = await replayReadingHandoff(base, 'missing', {
     body: originalDraft,
+    async inspectRun(storage, sessionId, workspacePath) {
+      const bridge = createApplicationBridge({ service: new WritingApplicationService({ storage }), workspaceId: 'nine-stage-replay',
+        initialProjectId: 'p', initialSessionId: sessionId, model: { model: 'offline', parameters: {}, credentialReference: null, providerLabel: 'offline' } });
+      try { runRecords = bridge.getSnapshot().runRecords; } finally { bridge.dispose(); }
+      if (process.env.WA_REPLAY_INSPECT_DIR) {
+        mkdirSync(process.env.WA_REPLAY_INSPECT_DIR);
+        const copyDirectory = join(process.env.WA_REPLAY_INSPECT_DIR, '.writing-agent');
+        mkdirSync(copyDirectory);
+        const copy = new DatabaseSync(join(workspacePath, '.writing-agent/workspace.sqlite3'), { readOnly: true });
+        try { await backup(copy, join(copyDirectory, 'workspace.sqlite3')); } finally { copy.close(); }
+      }
+    },
+    factAnswer(request) {
+      const input = JSON.parse(request.messages[1].content);
+      const articleQuote = '最高分的Gemini 2.5 Pro平均完成率只有40%，人类是95%。';
+      if (input.factPhase === 'extract') {
+        assert.ok(input.body.includes(articleQuote));
+        return { claims: [{ articleQuote, claimText: 'Butter-Bench 中模型和人类的平均完成率',
+          matchedEvidenceIds: ['E002'], location: 'body', suggestedQuery: 'Butter-Bench Gemini 40% humans 95%' }] };
+      }
+      assert.equal(input.claims.length, 1);
+      const [group] = input.claims;
+      const evidence = group.evidence.find(e => e.id === 'E002');
+      assert.match(evidence.source_quote, /40%/);
+      assert.match(evidence.source_quote, /95%/);
+      return { judgments: [{ claimId: group.claimId, status: 'SUPPORTED', important: true, partial: false,
+        evidenceIds: [evidence.id], summary: '台账原文给出的两项完成率相符。', action: '保留原句。' }] };
+    },
     sectionAnchors(request) {
       ++layoutRequests;
       const { sections, paragraphs } = stateOf(request).sectionLayoutRepair;
@@ -125,6 +176,34 @@ async function main() {
   assert.ok(writer.sourceReadings.find(r => r.url === bookmark.sourceUrl)?.candidateOnly);
   assert.equal(writer.writingPlan.readingRoute.moments.find(m => m.sourceUrl === bookmark.sourceUrl)?.supportedClaim, bookmark.supportedClaim);
   const [draft, revised, final] = result.bodyVersions;
+  const reviews = result.reviewArtifacts.map(artifact => {
+    const saved = JSON.parse(artifact.content);
+    const stage = saved.reviewType;
+    const receipts = result.runEvents.filter(e => e.type === 'tool.completed' && e.payload.result?.ok &&
+      e.payload.result.result?.artifactVersionId === artifact.id && e.payload.result.result?.stage === stage);
+    assert.equal(receipts.length, 1, stage);
+    assert.equal(saved.bodyVersionId, draft.id);
+    assert.ok(artifact.createdEventSeq < revised.createdEventSeq);
+    if (stage === 'review_reader') {
+      assert.match(saved.content, /模拟读者 A.*模拟读者 B.*模拟读者 C/s);
+      for (const actor of ['review_reader_a', 'review_reader_b', 'review_reader_c']) {
+        assert.ok(result.runEvents.some(e => e.type === 'request.dispatch_attempted' && e.payload.actor === actor), actor);
+      }
+    }
+    return { stage, artifactVersionId: artifact.id, bodyVersionId: saved.bodyVersionId, receiptId: receipts[0].id };
+  });
+  assert.deepEqual(reviews.map(review => review.stage), ['review_publish', 'review_reader']);
+  const history = taskRunHistory(runRecords, null, null);
+  checkStageUsage(history.stages, result.runEvents);
+  const stageTable = history.stages.map(s => ({ stage: s.id, status: s.status, models: s.usage.modelRequests,
+    tools: s.usage.toolCalls, reportedTokens: s.usage.reportedTokens }));
+  assert.equal(stageTable.length, 9);
+  assert.ok(stageTable.every(s => s.status === 'completed' && s.models > 0 && s.tools > 0 && s.reportedTokens > 0));
+  assert.ok(runRecords.some(r => r.publicationReady && r.completedStages === 9 && r.totalStages === 9));
+  const traces = [...history.stages.flatMap(s => s.slices), ...history.other].flatMap(s => s.stepIds);
+  assert.deepEqual(traces.toSorted(), runRecords.flatMap(r => r.diagnostics.trace.map(s => s.id)).toSorted());
+  const tokenReports = result.runEvents.filter(e => e.type === 'request.completed').map(e => e.payload.usage.totalTokens);
+  assert.equal(history.total.reportedTokens, tokenReports.reduce((a, b) => a + b, 0));
   assert.equal(result.bodyVersions.length, 3);
   assert.equal(result.finalBody, final.content);
   assert.equal(draft.content.replace(/^## [^\n]+\n\n/gmu, ''), originalDraft);
@@ -186,7 +265,7 @@ async function main() {
     layoutRequests, historicalBodyCharacters: analysis.final.length, searchReceipts: analysis.searchReceipts.length,
     selectedClaim: bookmark.supportedClaim, omittedLeadAbsent: true, networkCalls, controls, modelReceipts,
     saved: result.bodyVersions.map(v => ({ stage: v.reason, versionId: v.id, contentHash: v.contentHash })),
-    responsibility: paras.slice(9, 11), robot: paras.slice(4, 6) };
+    responsibility: paras.slice(9, 11), robot: paras.slice(4, 6), stageTable, reviews };
   writeFileSync(join(output, '回放记录.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ output, starts, layoutRequests, controls }));
 }
