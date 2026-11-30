@@ -1,6 +1,6 @@
 # Writing Agent 桌面发布门禁
 
-当前桌面版 **1.0.0-rc.131**。发布页提供 Windows x64 安装包、SHA256、构建提交与安装升级记录。[RC131 发布页](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.131)
+当前桌面版 **1.0.0-rc.132**。发布页提供 Windows x64 安装包、SHA256、构建提交与安装升级记录。[RC132 发布页](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.132)
 
 ## RC117 发布检查（2026-11-26）
 

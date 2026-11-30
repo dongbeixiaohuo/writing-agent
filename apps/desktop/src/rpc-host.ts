@@ -1,6 +1,7 @@
 import { UI_BRIDGE_PROTOCOL_VERSION, type ClientBridge } from "../../../packages/client-bridge/src/protocol.js";
 import { WORKFLOW_COMMAND_MESSAGES } from '../../../packages/client-bridge/src/workflow-errors.js';
 import { STYLE_SAMPLE_LIMIT_MESSAGE } from '../../../packages/writing-core/src/style-profile.js';
+import { READER_LIBRARY_MESSAGES } from '../../../packages/writing-core/src/reader-group.js';
 import type {
   DesktopRpcRequest,
   DesktopRpcResponse,
@@ -16,6 +17,7 @@ const publicMessages: Readonly<Record<string, string>> = {
   MODEL_GROUPS_INVALID: '分组模型配置无效，请重新选择。',
   MODEL_GROUP_UNAVAILABLE: '角色所在档位需要选择已验证的模型。请在模型设置中重新验证或更换模型。',
   STYLE_INPUT_INVALID: '风格资料格式不正确，请检查名称、样文数量和长度后重试。',
+  ...READER_LIBRARY_MESSAGES,
   STYLE_SAMPLE_LIMIT_EXCEEDED: STYLE_SAMPLE_LIMIT_MESSAGE,
   STYLE_SOURCE_URL_INVALID: '请输入 HTTP 或 HTTPS 链接，每行一个；请移除非链接文字后重试。',
   STYLE_SAMPLE_DUPLICATE: '同一篇样文已添加，请移除重复内容；重复样文不会提高置信度。',
@@ -154,6 +156,9 @@ export async function dispatchDesktopRpc(
       case "getRunTraceDetail":
         // Read-only inspection never resends the entire conversation snapshot.
         return { ok: true, result: await bridge.getRunTraceDetail(...request.args as Parameters<ClientBridge['getRunTraceDetail']>) };
+      case 'readerLibrary':
+        if (!bridge.readerLibrary) throw new Error('READER_LIBRARY_UNAVAILABLE');
+        return { ok: true, result: await bridge.readerLibrary(...request.args as Parameters<NonNullable<ClientBridge['readerLibrary']>>) };
       case "recheckProject":
         if (!bridge.recheckProject) throw new Error("PROJECT_RECOVERY_UNAVAILABLE");
         result = await bridge.recheckProject(...request.args as [string]);

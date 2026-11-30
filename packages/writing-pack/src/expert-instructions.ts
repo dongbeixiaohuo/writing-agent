@@ -1,3 +1,5 @@
+import { READER_INVITATION } from '../../writing-core/src/reader-group.js';
+
 export const CORE_EXPERT_ROLES = [
   "research",
   "outline",
@@ -177,7 +179,7 @@ const CORE_DEFINITIONS = {
       aliases: ["wechat-reader-test", "wechat_reader_test", "platform_reader_test"],
       sourceFiles: ["claude-runtime/agents/wechat-reader-test.md"],
     },
-    "读完这篇文章，说说你自己的感受。",
+    READER_INVITATION,
   ),
   central_revision: define(
     {

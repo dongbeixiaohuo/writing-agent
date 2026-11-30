@@ -9,6 +9,7 @@ import type {
 import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.js";
 import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
+import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
@@ -1706,6 +1707,11 @@ export class ApplicationClientBridge implements ClientBridge {
     );
   }
 
+  async readerLibrary(command: ReaderLibraryCommand) {
+    this.#ensureLive();
+    return this.#service.readerLibrary(command);
+  }
+
   async startConversation(text: string, options: BridgeCommandOptions = {}): Promise<{ runId: string }> {
     this.#ensureLive();
     const body = text.trim();
@@ -1713,7 +1719,11 @@ export class ApplicationClientBridge implements ClientBridge {
     if (body.length > 20_000) throw new Error('MESSAGE_TOO_LONG');
     const operationId = options.operationId ?? this.#operationIdFactory();
     const style = options.styleSelection;
-    const input = commandInput('conversation.start', [body, JSON.stringify(style ? { id: style.id, version: style.version } : null)]);
+    const readerSelection = ReaderGroupIdSchema.optional().safeParse(options.readerGroupId);
+    if (!readerSelection.success) throw new Error('READER_GROUP_INPUT_INVALID');
+    const readerGroupId = readerSelection.data;
+    const input = commandInput('conversation.start', [body, JSON.stringify(style ? { id: style.id, version: style.version } : null),
+      ...(readerGroupId === undefined ? [] : [readerGroupId])]);
     return this.#once(operationId, 'conversation.start', input, async () => {
       const projectId = `project:${operationId}`;
       const conversationInputHash = createHash('sha256').update(input).digest('hex');
@@ -1731,7 +1741,8 @@ export class ApplicationClientBridge implements ClientBridge {
       this.#requireModelConfiguration();
       if (options.styleSelection !== undefined) this.#service.resolveStyleSelection(options.styleSelection);
       mutationValue(this.#service.createProject({ operationId: `${operationId}:project`, projectId,
-        name: '新创作', nameSource: 'placeholder', conversationInputHash, mode: 'deep', actor: { kind: 'user', id: 'local-ui' } }));
+        name: '新创作', nameSource: 'placeholder', conversationInputHash, mode: 'deep', actor: { kind: 'user', id: 'local-ui' },
+        ...(readerGroupId === undefined ? {} : { readerGroupId }) }));
       if (options.styleSelection !== undefined) this.#service.selectProjectStyle(projectId, options.styleSelection, `${operationId}:style`);
       this.#replace(this.#buildSnapshot(projectId, null, this.#snapshot.generation + 1,
         this.#snapshot.revision + 1, this.#snapshot.settings, null), true);

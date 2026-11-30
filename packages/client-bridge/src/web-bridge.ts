@@ -1,4 +1,5 @@
 import { assertMessageOwner, messageOwner } from './message-owner.js';
+import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
   type BridgeCommandOptions,
@@ -266,6 +267,12 @@ export class WebClientBridge implements ClientBridge {
     return response.result as RunTraceDetail;
   }
 
+  async readerLibrary(command: ReaderLibraryCommand): Promise<ReaderLibraryResult> {
+    await this.#ensureHandshake();
+    const response = await this.#sessionRequest('/api/v6/command/reader-library', { command, generation: this.#snapshot.generation });
+    return response.result as ReaderLibraryResult;
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
     this.#schedulePoll(0);
@@ -385,7 +392,7 @@ export class WebClientBridge implements ClientBridge {
   }
 
   async startConversation(text: string, options: BridgeCommandOptions = {}): Promise<{ runId: string }> {
-    return this.#conversationCommand("start-conversation", { text, styleSelection: options.styleSelection }, options);
+    return this.#conversationCommand("start-conversation", { text, styleSelection: options.styleSelection, readerGroupId: options.readerGroupId }, options);
   }
 
   async confirmConversation(proposalVersionId: string, options: BridgeCommandOptions = {}): Promise<{ runId: string }> {
@@ -419,6 +426,7 @@ export class WebClientBridge implements ClientBridge {
       text,
       owner,
       styleSelection: options.styleSelection,
+      readerGroupId: options.readerGroupId,
     });
     this.#accept(responseSnapshot(response.snapshot));
     const result = responseRecord(response.result);

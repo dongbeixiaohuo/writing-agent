@@ -199,6 +199,18 @@ describe("Desktop renderer bridge", () => {
     bridge.dispose();
   });
 
+  it('sends reader-library commands and the selected reader group through desktop IPC', async () => {
+    const api = new FakeDesktopApi();
+    const bridge = new DesktopClientBridge(api, () => 'reader-command');
+    await bridge.handshake();
+    await bridge.readerLibrary({ action: 'selection', projectId: 'project-1' });
+    assert.equal(api.requests.at(-1)?.method, 'readerLibrary');
+    assert.deepEqual(api.requests.at(-1)?.args, [{ action: 'selection', projectId: 'project-1' }]);
+    await bridge.startConversation('聊聊今年的工作', { readerGroupId: 'local-readers' });
+    assert.deepEqual(api.requests.at(-1)?.args, ['聊聊今年的工作', { operationId: 'reader-command', readerGroupId: 'local-readers' }]);
+    bridge.dispose();
+  });
+
   it("ignores stale events and rejects another workspace", async () => {
     const api = new FakeDesktopApi();
     const bridge = new DesktopClientBridge(api);

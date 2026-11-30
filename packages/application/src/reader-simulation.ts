@@ -1,13 +1,13 @@
 import type { AgentRequestPolicy } from '../../runtime/agent/src/index.js';
-import { buildExpertInstructions } from '../../writing-pack/src/expert-instructions.js';
+import { DEFAULT_READER_GROUP, READER_INVITATION, type ReaderGroup } from '../../writing-core/src/reader-group.js';
 
-export const SIMULATED_READERS = [
-  { id: 'a', actor: 'review_reader_a', name: '陈悦', occupation: '门店运营', introduction: '你叫陈悦，28 岁，在商场做门店运营，平时坐地铁上下班，路上常用手机看文章。' },
-  { id: 'b', actor: 'review_reader_b', name: '周远', occupation: '物流调度', introduction: '你叫周远，37 岁，在一家物流公司做调度，工作中常要在司机、仓库和客户之间协调。' },
-  { id: 'c', actor: 'review_reader_c', name: '林秋', occupation: '社区图书馆工作人员', introduction: '你叫林秋，52 岁，在社区图书馆工作，家里有长辈需要照顾，平时既读报也看手机上的文章。' },
-] as const;
-
-const readerInvitation = buildExpertInstructions('review_reader');
+// Compatibility for existing fixture consumers; the core group is the sole prompt source.
+export const SIMULATED_READERS = DEFAULT_READER_GROUP.readers.map((reader, index) => {
+  const id = (['a', 'b', 'c'] as const)[index]!;
+  const [, name = reader.name, occupation = ''] = /^(.*?)（(.*?)）$/u.exec(reader.name) ?? [];
+  return { id, actor: `review_reader_${id}`, name, occupation,
+    introduction: reader.prompt.replace(`\n${READER_INVITATION}`, '') };
+});
 
 export function createReaderTextTasks(input: {
   article: string;
@@ -15,18 +15,23 @@ export function createReaderTextTasks(input: {
   distributionCopy?: string;
   confirmationRequired?: boolean;
   standalone?: boolean;
+  readerGroup?: ReaderGroup | undefined;
 }): NonNullable<AgentRequestPolicy['parallelTextTasks']> {
   // A confirmed publication title replaces the leading working heading for trial reading.
   const body = input.title ? input.article.replace(/^ {0,3}#[\t ]+[^\r\n]*(?:\r?\n|$)/u, '').trimStart() : input.article;
   const article = [input.title ? `# ${input.title}` : '', input.distributionCopy, body].filter(Boolean).join('\n\n');
+  const readers = (input.readerGroup ?? DEFAULT_READER_GROUP).readers.map((reader, index) => {
+    const id = ['a', 'b', 'c'][index]!;
+    return { ...reader, id, actor: `review_reader_${id}` };
+  });
   return {
     timeoutMs: 90000,
     maxOutputTokens: 2048,
-    tasks: SIMULATED_READERS.map(reader => ({
+    tasks: readers.map(reader => ({
       id: reader.id,
       actor: reader.actor,
       messages: [
-        { role: 'system', content: `${reader.introduction}\n${readerInvitation}` },
+        { role: 'system', content: reader.prompt },
         { role: 'user', content: article },
       ],
     })),
@@ -34,8 +39,8 @@ export function createReaderTextTasks(input: {
     combine: results => [
       '# 模拟读者反应',
       '以下是三位模拟读者各自读完同一篇文章的感受。',
-      ...SIMULATED_READERS.map(reader => {
-        const heading = `## 模拟读者 ${reader.id.toUpperCase()} · ${reader.name}（${reader.occupation}）`;
+      ...readers.map(reader => {
+        const heading = `## 模拟读者 ${reader.id.toUpperCase()} · ${reader.name}`;
         const result = results.find(item => item.id === reader.id);
         if (result?.ok) {
           const quote = result.text.trim().split(/\r\n|[\r\n]/u).map(line => `> ${line}`).join('\n');

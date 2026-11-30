@@ -44,12 +44,18 @@
 }
 
 .conversationRowFrame {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 2px;
   min-width: 0;
   padding: 2px 8px 2px 0;
 }
+
+.shell .historyScroll { overflow-y: auto; overscroll-behavior: contain; }
+.sidebarTools { border-top: 1px solid var(--dsw-alias-border-l3); margin-top: 10px; padding-top: 8px; }
+.shell .sidebarToolList { display: flex; flex-direction: column; }
+.shell .composerTools { flex-wrap: wrap; row-gap: 5px; }
 
 .conversationRow {
   display: flex;

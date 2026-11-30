@@ -31,7 +31,8 @@ class ReadersProvider extends ImmediateWorkflowProvider {
       yield { type: 'completed', finishReason: 'stop' };
       return;
     }
-    const reaction = readerSimulationFixtureEvents(request);
+    const customIndex = customReaders.findIndex(reader => reader.prompt === request.messages[0]?.content);
+    const reaction = customIndex >= 0 ? [{ type:'text_delta' as const, delta:`自定义感受 ${customIndex}` }, { type:'completed' as const, finishReason:'stop' as const }] : readerSimulationFixtureEvents(request);
     if (!reaction) { yield* super.providerStream(request); return; }
     const isReaderC = readerSimulationFixtureIdentity(request)?.id === 'c';
     this.active++; this.peak = Math.max(this.peak, this.active);
@@ -84,6 +85,36 @@ async function reachReader(f: ReturnType<typeof setup>) {
   return { first, handle:f.resume(first.runId, 'approve-publish') };
 }
 const report = (f:ReturnType<typeof setup>, runId:string) => f.storage.listArtifactVersions('p', 'report', `workflow:${runId}:review_reader`);
+
+const customReaders = [
+  { name:'小王（教师）', prompt:'你是小王，一位教师。请直接谈感受。' },
+  { name:'小李（司机）', prompt:'你是小李，一位司机。请直接谈感受。' },
+  { name:'小张（护士）', prompt:'你是小张，一位护士。请直接谈感受。' },
+];
+function selectCustom(f: ReturnType<typeof setup>) {
+  const group = f.storage.readerGroups().execute({action:'save', group:{name:'自定义', readers:customReaders}}).groups[1]!;
+  f.storage.readerGroups().select('p', group.id);
+}
+
+it('dispatches the selected group to three isolated requests in the normal workflow', {timeout:15000}, async () => {
+  const provider = new ReadersProvider(), f = setup(provider);
+  try {
+    selectCustom(f);
+    const {first, handle} = await reachReader(f);
+    await handle.result;
+    const requests = provider.requests.filter(request => customReaders.some(reader => reader.prompt === request.messages[0]?.content));
+    assert.equal(requests.length, 3);
+    assert.equal(new Set(requests.map(request => request.requestId)).size, 3);
+    for (const request of requests) {
+      assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+      assert.doesNotMatch(JSON.stringify(request.messages), /自定义感受/u);
+    }
+    const marker = JSON.parse(report(f, first.runId)[0]!.content);
+    const content = JSON.parse(f.storage.getArtifactVersion(marker.artifactVersionId)!.content).content;
+    for (const reader of customReaders) assert.ok(content.includes(reader.name));
+    assert.doesNotMatch(content, /陈悦|周远|林秋/u);
+  } finally { provider.release(); f.close(); }
+});
 
 for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolated parallel reader stage and one checkpoint (failure=${failure})`, {timeout:15000}, async () => {
   const provider = new ReadersProvider(failure, true), f = setup(provider);

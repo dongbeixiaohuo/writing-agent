@@ -11,11 +11,14 @@ import {
   StorageOpenError,
 } from "../src/index.js";
 import { CURRENT_SCHEMA_VERSION } from "../src/schema.js";
+import { DEFAULT_READER_GROUP } from '../../writing-core/src/reader-group.js';
 
 const actor = { kind: "runtime", id: "migration-test" } as const;
 
 function removeSchemaV7(database: DatabaseSync): void {
   database.exec(`
+    DROP TABLE project_reader_groups;
+    DROP TABLE reader_groups;
     DROP TABLE style_profiles;
     DROP INDEX exports_project_idx;
     DROP TABLE exports;
@@ -209,6 +212,36 @@ function downgradeFixtureToSchemaV3(databasePath: string): void {
 }
 
 describe("ordered workspace schema migration", () => {
+  it('gives projects from schema v9 the built-in readers', async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v9-reader-group-'));
+    const initial = openWorkspaceStorage({ workspacePath });
+    const databasePath = initial.databasePath;
+    try {
+      assert.equal(initial.createProject({ operationId: 'create-v9', projectId: 'v9-project', name: '旧会话', mode: 'deep', actor }).ok, true);
+    } finally { initial.close(); }
+
+    try {
+      const database = new DatabaseSync(databasePath);
+      try {
+        database.exec(`
+          DROP TABLE project_reader_groups;
+          DROP TABLE reader_groups;
+          DELETE FROM schema_migrations WHERE version > 9;
+          UPDATE projects SET schema_version = 9;
+          PRAGMA user_version = 9;
+        `);
+      } finally { database.close(); }
+
+      const migrated = await migrateWorkspaceStorage({ workspacePath });
+      assert.equal(migrated.backup?.schemaVersion, 9);
+      const storage = openWorkspaceStorage({ workspacePath });
+      try {
+        assert.equal(storage.inspectProject('v9-project')?.schemaVersion, CURRENT_SCHEMA_VERSION);
+        assert.deepEqual(storage.getSelectedReaderGroup('v9-project'), DEFAULT_READER_GROUP);
+      } finally { storage.close(); }
+    } finally { rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+
   it("backs up schema v1, verifies it, and preserves project data while adding runtime tables", async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), "writing-agent-migrate-"));
     const backupPath = join(workspacePath, "migration-backup-v1.sqlite3");

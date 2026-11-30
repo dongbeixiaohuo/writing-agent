@@ -789,11 +789,12 @@ export function createWritingCollaboration(options: {
       const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
       const brief = briefId ? storage.getWritingBriefVersion(briefId)?.brief : null;
       const publication = selectedPublicationContext(storage, projectId);
+      const readerGroup = storage.getSelectedReaderGroup?.(projectId);
       return {
-        scopeId:`review_reader:${assignment.decisionId}:${body.id}`, actor:'review_reader', systemPrompt:'模拟读者阶段，由程序隔离分发。', userMessage:'只阅读绑定正文。',
+        scopeId:`review_reader:${assignment.decisionId}:${body.id}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}`, actor:'review_reader', systemPrompt:'模拟读者阶段，由程序隔离分发。', userMessage:'只阅读绑定正文。',
         allowedTools:['submit_writing_stage'], modelTools:[], expectedBodyVersionId:body.id,
         textOutputTool:{ name:'submit_writing_stage', arguments:{ stage:'review_reader' }, contentArgument:'content' },
-        parallelTextTasks:createReaderTextTasks({ article:bodyArticleBaseline(body.content),
+        parallelTextTasks:createReaderTextTasks({ article:bodyArticleBaseline(body.content), readerGroup,
           confirmationRequired:brief?.interactionMode === 'co_creation',
           ...(publication?.finalTitle ? { title:publication.finalTitle } : {}),
           ...(publication?.distributionCopy ? { distributionCopy:publication.distributionCopy } : {}) }),

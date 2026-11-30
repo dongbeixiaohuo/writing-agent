@@ -70,6 +70,7 @@ import {
   MoonIcon,
   PanelIcon,
   PlusIcon,
+  ReadersIcon,
   SearchIcon,
   SettingsIcon,
   StopIcon,
@@ -95,6 +96,7 @@ import { ProviderSettings } from './ProviderSettings.tsx'
 import { SearchSettings } from './SearchSettings.tsx'
 import { StyleLibraryDialog, supportsStyleLibrary } from './StyleLibraryDialog.tsx'
 import { StylePicker } from './StylePicker.tsx'
+import { ReaderLibraryDialog, ReaderPicker, useReaderLibrary } from './ReaderLibrary.tsx'
 import type { StyleProfile } from '../../../writing-core/src/style-profile.js'
 import type { StyleSelectionInput } from '../../../writing-core/src/style-package.js'
 import {
@@ -426,7 +428,7 @@ interface ComposerSubmission {
   pendingDraft: string
 }
 
-function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration }: {
+function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration, readerLibrary, onOpenReaderLibrary }: {
   bridge: ClientBridge
   startConversation: ClientBridge['startConversation']
   hero?: boolean
@@ -441,6 +443,8 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   onStyleInserted?: () => void
   styleInsertion?: StyleProfile
   styleLibraryOpen?: boolean
+  readerLibrary: ReturnType<typeof useReaderLibrary>
+  onOpenReaderLibrary: () => void
   hostConfiguration?: DesktopHostConfiguration | undefined
 }) {
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot)
@@ -486,7 +490,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   }, [focusRequest])
 
   const submit = async (): Promise<void> => {
-    if (draftRef.current.trim().length === 0 || running || submittingRef.current || styleBusy || !writable) return
+    if (draftRef.current.trim().length === 0 || running || submittingRef.current || styleBusy || readerLibrary.pending || !writable) return
     const submittedDraft = draftRef.current
     const submittedOwner = ownerRef.current
     const editor = editorRef.current
@@ -495,7 +499,10 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
       setError(null)
       submittingRef.current = true
       setSubmitting(true)
-      if (newConversation || snapshot.selectedProjectId.length === 0) await startConversation(submittedDraft, styleSelection === undefined ? undefined : { styleSelection })
+      if (newConversation || snapshot.selectedProjectId.length === 0) await startConversation(submittedDraft, {
+        ...(styleSelection === undefined ? {} : { styleSelection }),
+        ...(bridge.readerLibrary ? { readerGroupId: readerLibrary.selectedId } : {}),
+      })
       else await bridge.sendMessage(submittedDraft, { owner: submittedOwner.owner })
       // A response can arrive after this editor unmounts and its draft is
       // reopened elsewhere. Compare with the latest saved text before clearing.
@@ -594,9 +601,10 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
           </div>
         </div>
         <div className={inputCss.row}>
-          <div className={inputCss.tools}>
+          <div className={clsx(inputCss.tools, css.composerTools)}>
             <span className={css.composerContext}>{newConversation || snapshot.brief?.confirmationStatus !== 'confirmed' ? '从一句想法开始，边聊边完善' : '可随时补充材料、调整方向或提出修改'}</span>
             {onOpenStyleLibrary && supportsStyleLibrary(hostConfiguration) && <StylePicker host={hostConfiguration} projectId={newConversation ? '' : snapshot.selectedProjectId} disabled={running || submitting || waitingForRecovery} onChange={setStyleSelection} onBusyChange={setStyleBusy} onManage={onOpenStyleLibrary} refreshKey={`${styleLibraryOpen}:${newConversation ? '' : JSON.stringify(snapshot.projectStyle)}`} requested={styleInsertion} onRequestedApplied={onStyleInserted} />}
+            {bridge.readerLibrary && <ReaderPicker library={readerLibrary} disabled={running || submitting || waitingForRecovery} onManage={onOpenReaderLibrary} />}
           </div>
           <div className={inputCss.trailing}>
             {!modelConfigured && <button className={css.secondaryAction} type="button" onClick={onConfigureModel}>设置分组模型</button>}
@@ -604,7 +612,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
               className={inputCss.primary}
               type="button"
               aria-label={running ? '停止生成' : submitting ? '正在启动写作' : '发送'}
-              disabled={!running && (submitting || styleBusy || !draftSendable || !writable)}
+              disabled={!running && (submitting || styleBusy || readerLibrary.pending || !draftSendable || !writable)}
               onClick={() => running ? void stop() : void submit()}
             >
               {running ? <StopIcon /> : <ArrowUpIcon />}
@@ -1094,6 +1102,9 @@ export function WritingAgentShell({
   const [styleComposerInsertion, setStyleComposerInsertion] = useState<StyleProfile | undefined>(undefined)
   const [hero, setHero] = useState(() => snapshot.selectedSessionId.length === 0)
   const [newConversationIntent, setNewConversationIntent] = useState(() => snapshot.selectedProjectId.length === 0)
+  const readerProjectId = newConversationIntent ? '' : snapshot.selectedProjectId
+  const readerLibrary = useReaderLibrary(bridge, snapshot.workspaceId, readerProjectId)
+  const [readerLibraryOpen, setReaderLibraryOpen] = useState(false)
   const creation = useConversationCreation(bridge, snapshot)
   const [activeTab, setActiveTab] = useState<'conversation' | 'runs'>('conversation')
   const loadTraceDetail = useCallback((runId: string, stepId: string) => bridge.getRunTraceDetail({
@@ -1359,7 +1370,7 @@ export function WritingAgentShell({
               </button>
             ))}
           </div>
-          <div className={sidebarCss.regionArea}>
+          <div className={clsx(sidebarCss.regionArea, css.historyScroll)} role="navigation" aria-label="历史会话">
             {!sidebarCollapsed && snapshot.projects.map(project => {
               const dateLabel = conversationDateLabel(project.updatedAt)
               return (
@@ -1404,12 +1415,15 @@ export function WritingAgentShell({
             {!sidebarCollapsed && navigationError !== null && <p className={css.navigationError} role="alert">{navigationError}</p>}
             {!sidebarCollapsed && projectActionNotice !== null && <p className={css.projectActionNotice} role="status">{projectActionNotice}</p>}
           </div>
-          <div className={sidebarCss.footArea}>
-            <div className={sidebarCss.settingsArea}>
-              {supportsStyleLibrary(hostConfiguration) && <button className={sidebarCss.panelRow} type="button" onClick={() => setStyleLibraryOpen(true)}>
+          <div className={clsx(sidebarCss.footArea, css.sidebarTools)}>
+            <div className={clsx(sidebarCss.settingsArea, css.sidebarToolList)}>
+              {bridge.readerLibrary && <button className={sidebarCss.panelRow} type="button" aria-label="读者库" title="读者库" onClick={() => setReaderLibraryOpen(true)}>
+                <span className={sidebarCss.panelGlyph}><ReadersIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>读者库</span>}
+              </button>}
+              {supportsStyleLibrary(hostConfiguration) && <button className={sidebarCss.panelRow} type="button" aria-label="风格库" title="风格库" onClick={() => setStyleLibraryOpen(true)}>
                 <span className={sidebarCss.panelGlyph}><EditIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>风格库</span>}
               </button>}
-              <button className={sidebarCss.panelRow} type="button" onClick={() => openSettings('general')}>
+              <button className={sidebarCss.panelRow} type="button" aria-label="设置" title="设置" onClick={() => openSettings('general')}>
                 <span className={sidebarCss.panelGlyph}><SettingsIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>设置</span>}
               </button>
             </div>
@@ -1507,7 +1521,7 @@ export function WritingAgentShell({
             setActiveTab('conversation')
             setHero(false)
             forceFollowLatest()
-          }} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
+          }} readerLibrary={readerLibrary} onOpenReaderLibrary={() => setReaderLibraryOpen(true)} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
           {!newConversationIntent && snapshot.brief !== null && <details className={css.optionalSetup}><summary>高级设置（可选）</summary>
             <p>可查看和调整这条会话的写作要求，也可以直接在对话中说明。</p>
             <button className={css.secondaryAction} type="button" onClick={() => setBriefEditOpen(true)}>查看写作设置</button>
@@ -1573,6 +1587,8 @@ export function WritingAgentShell({
             ]}
             onHandoffConsumed={() => setComposerHandoff(null)}
             onSubmitted={forceFollowLatest}
+            readerLibrary={readerLibrary}
+            onOpenReaderLibrary={() => setReaderLibraryOpen(true)}
             onConfigureModel={() => openSettings('models')}
             {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})}
             {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })}
@@ -1606,6 +1622,9 @@ export function WritingAgentShell({
       {styleLibraryOpen && supportsStyleLibrary(hostConfiguration) && <StyleLibraryDialog host={hostConfiguration} onClose={() => setStyleLibraryOpen(false)} onSelect={(profile: StyleProfile) => {
         setStyleComposerInsertion(profile)
       }} />}
+      {readerLibraryOpen && bridge.readerLibrary && <ReaderLibraryDialog key={readerProjectId} library={readerLibrary}
+        newProject={!readerProjectId} canSelect={!readerProjectId || (!snapshot.activeRunId && !viewingHistory && composerRecoveryMode(snapshot.recoverableRuns, snapshot.selectedSessionId) !== 'decision')}
+        onClose={() => setReaderLibraryOpen(false)} />}
       {deleteProjectTarget !== null && hostConfiguration !== undefined && <div className={appFrameCss.overlayLayer}><DeleteProjectDialog
         project={deleteProjectTarget}
         hostConfiguration={hostConfiguration}

@@ -495,12 +495,13 @@ export function startAuthorConversation(options: {
       const mayPropose = ['draft', 'central_revision', 'language_review', 'title', 'opening'].includes(role);
       const mandatoryTool = requiredCommand();
       if (!pendingReview && role === 'review_reader' && body) {
+        const readerGroup = storage.getSelectedReaderGroup?.(project.id);
         return {
-          scopeId: `reader-retest:${runId}:${body.versionId}`, actor: 'review_reader',
+          scopeId: `reader-retest:${runId}:${body.versionId}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}`, actor: 'review_reader',
           systemPrompt: '作者要求按当前成稿重测，由程序独立分发三个模拟读者。', userMessage: '只阅读绑定的完整正文和当前标题。',
           allowedTools: ['respond_author'], modelTools: [], expectedBodyVersionId: body.versionId,
           textOutputTool: { name: 'respond_author', arguments: {}, contentArgument: 'reply' },
-          parallelTextTasks: createReaderTextTasks({ article: bodyArticleBaseline(body.content), standalone: true,
+          parallelTextTasks: createReaderTextTasks({ article: bodyArticleBaseline(body.content), standalone: true, readerGroup,
             ...(publicationContext?.finalTitle ? { title: publicationContext.finalTitle } : {}),
             ...(publicationContext?.distributionCopy ? { distributionCopy: publicationContext.distributionCopy } : {}) }),
           authorizeTool: call => call.name === 'respond_author' && response === null,

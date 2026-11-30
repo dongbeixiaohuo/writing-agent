@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 import { Lexer, type Token } from "marked";
+import { ReaderGroupIdSchema, type ReaderGroup } from './reader-group.js';
 
 const NonEmptyIdSchema = z.string().trim().min(1);
 
@@ -290,6 +291,7 @@ export const CreateProjectCommandSchema = z.object({
   name: z.string().trim().min(1).max(60),
   nameSource: z.enum(["placeholder", "agent", "manual", "legacy"]).default("manual"),
   conversationInputHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  readerGroupId: ReaderGroupIdSchema.optional(),
   mode: ProjectModeSchema,
   actor: ActorSchema,
 });
@@ -729,6 +731,7 @@ export interface ExportRecord {
 }
 
 export interface StoragePort {
+  getSelectedReaderGroup?(projectId: string): ReaderGroup;
   close(): void;
   createProject(
     command: CreateProjectCommand,

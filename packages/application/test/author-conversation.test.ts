@@ -108,6 +108,40 @@ it('keeps inspiration for a stuck ending scoped to the saved article, without re
   } finally { f.close(); }
 });
 
+it('retests using the project selected reader group', async () => {
+  const readers = [{name:'老师', prompt:'我是老师，只讲读后感。'}, {name:'司机', prompt:'我是司机，只讲读后感。'}, {name:'护士', prompt:'我是护士，只讲读后感。'}];
+  class CustomRetestProvider extends AuthorProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const index = readers.findIndex(reader => reader.prompt === request.messages[0]?.content);
+      if (index >= 0) {
+        this.requests.push(structuredClone(request));
+        yield {type:'text_delta', delta:`感受 ${index}`};
+        yield {type:'completed', finishReason:'stop'};
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new CustomRetestProvider([{name:'delegate_author_expert', args:{role:'review_reader', task:'重新模拟读者'}}]);
+  const f = setup(provider);
+  try {
+    const group = f.storage.readerGroups().execute({action:'save', group:{name:'自定义', readers}}).groups[1]!;
+    f.storage.readerGroups().select('p', group.id);
+    const result = await f.service.startAuthorTurn(input('按当前成稿重新模拟读者反应')).result;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const requests = provider.requests.filter(request => readers.some(reader => reader.prompt === request.messages[0]?.content));
+    assert.equal(requests.length, 3);
+    assert.equal(new Set(requests.map(request => request.requestId)).size, 3);
+    for (const request of requests) {
+      assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+      assert.doesNotMatch(JSON.stringify(request.messages), /感受 [012]/u);
+    }
+    const saved = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${result.runId}`).at(-1)!.content);
+    for (const reader of readers) assert.ok(saved.reply.includes(reader.name));
+    assert.doesNotMatch(saved.reply, /陈悦|周远|林秋/u);
+  } finally { f.close(); }
+});
+
 it('retests current body and selected title with three isolated concurrent readers, without rerunning writing or fact checks', async () => {
   class RetestProvider extends AuthorProvider {
     active = 0; peak = 0;

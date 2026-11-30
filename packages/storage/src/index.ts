@@ -16,6 +16,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { backup as backupDatabase, DatabaseSync } from "node:sqlite";
 import { StyleProfileStore } from './style-profiles.js';
+import { ReaderGroupStore } from './reader-groups.js';
 
 import {
   AcceptRevisionProposalCommandSchema,
@@ -133,6 +134,7 @@ import {
   APPLICATION_ID,
   createSchema,
   CURRENT_SCHEMA_VERSION,
+  canMigrateSchema,
   migrateSchema,
 } from "./schema.js";
 
@@ -1355,6 +1357,14 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
 
   styleProfiles(): StyleProfileStore {
     return new StyleProfileStore(this.database, this.readOnly);
+  }
+
+  readerGroups(): ReaderGroupStore {
+    return new ReaderGroupStore(this.database, this.readOnly);
+  }
+
+  getSelectedReaderGroup(projectId: string) {
+    return this.readerGroups().selected(projectId);
   }
 
   private rollbackQuietly(): void {
@@ -2861,6 +2871,9 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             "A project with this ID already exists",
           );
         }
+        if (command.readerGroupId !== undefined && !this.readerGroups().get(command.readerGroupId)) {
+          return actionFailure('READER_GROUP_NOT_FOUND', 'The selected reader group is unavailable');
+        }
         this.database
           .prepare(
             `INSERT INTO projects(
@@ -2877,6 +2890,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             now,
             now,
           );
+        if (command.readerGroupId !== undefined) this.readerGroups().select(command.projectId, command.readerGroupId);
         this.insertEvent(
           command.projectId,
           1,
@@ -6098,16 +6112,7 @@ export async function migrateWorkspaceStorage(
         `Workspace schema ${fromVersion} is newer than supported schema ${CURRENT_SCHEMA_VERSION}`,
       );
     }
-    if (
-      fromVersion !== 1 &&
-      fromVersion !== 2 &&
-      fromVersion !== 3 &&
-      fromVersion !== 4 &&
-      fromVersion !== 5 &&
-      fromVersion !== 6 &&
-      fromVersion !== 7 &&
-      fromVersion !== 8
-    ) {
+    if (!canMigrateSchema(fromVersion)) {
       throw new StorageOpenError(
         "SCHEMA_MIGRATION_UNSUPPORTED",
         `No ordered migration is available from schema ${fromVersion}`,

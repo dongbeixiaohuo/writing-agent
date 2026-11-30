@@ -10,6 +10,7 @@ import { intentFixtureEvents } from "../../application/test/intent-fixture.js";
 import type { ModelRequest, ProviderStreamEvent } from "../../runtime/llm/src/index.js";
 import { openWorkspaceStorage } from "../../storage/src/index.js";
 import type { WritingBrief } from "../../writing-core/src/index.js";
+import { DEFAULT_READER_GROUP } from '../../writing-core/src/reader-group.js';
 import { createApplicationBridge } from "../src/application-bridge.js";
 import { startLocalWebHost } from "../src/local-web-host.js";
 import { UI_BRIDGE_PROTOCOL_VERSION } from "../src/protocol.js";
@@ -169,6 +170,88 @@ async function apiWithHost(
 }
 
 describe("secure local Web host", () => {
+  it('keeps distinct reader groups for two new conversations across a workspace restart', async () => {
+    const fixture = staticFixture();
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-web-readers-'));
+    let storage = openWorkspaceStorage({ workspacePath });
+    const provider = new class extends ImmediateWorkflowProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        const intent = intentFixtureEvents(request);
+        if (intent) { yield* intent; return; }
+        const tool = request.tools?.some(item => item.name === 'respond_author') ? 'respond_author' : 'respond_writing_intake';
+        const reply = '一起聊聊这个想法。';
+        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: tool,
+          argumentsDelta: JSON.stringify(tool === 'respond_author' ? { reply } : { reply, summary: '文章想法', questions: [] }) };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      }
+    }();
+    const model = { model: 'fixture', providerLabel: 'fixture', credentialReference: 'test', parameters: {} };
+    const host = await startLocalWebHost({ staticRoot: fixture.root, bridgeFactory: () => createApplicationBridge({
+      service: new WritingApplicationService({ storage, provider }), workspaceId: 'web-readers', model,
+    }) });
+    let hostClosed = false;
+    const bridge = createWebClientBridge({ baseUrl: host.origin, bootstrapCapability: (await loadBootstrap(host.origin)).token,
+      fetchImpl(input, init = {}) {
+        const headers = new Headers(init.headers);
+        headers.set('origin', host.origin);
+        return fetch(input, { ...init, headers });
+      },
+    });
+    const readers = DEFAULT_READER_GROUP.readers.map((_, index) => ({ name: `客户 ${index + 1}`, prompt: `以客户 ${index + 1} 的身份阅读并交流感受。` }));
+    try {
+      assert.ok(bridge.readerLibrary);
+      assert.deepEqual((await bridge.readerLibrary({ action: 'list' })).groups, [DEFAULT_READER_GROUP]);
+      await assert.rejects(bridge.readerLibrary({ action: 'save', group: { name: '空组', readers: [] } }), { code: 'READER_GROUP_INPUT_INVALID' });
+      await assert.rejects(bridge.readerLibrary({ action: 'delete', id: DEFAULT_READER_GROUP.id }), { code: 'READER_GROUP_BUILTIN_READ_ONLY' });
+      const { savedId: firstGroup } = await bridge.readerLibrary({ action: 'save', group: { name: '读者甲组', readers } });
+      const { savedId: secondGroup } = await bridge.readerLibrary({ action: 'save', group: { name: '读者乙组', readers } });
+      assert.ok(firstGroup && secondGroup && firstGroup !== secondGroup);
+
+      await assert.rejects(bridge.startConversation('这条不应创建项目', { readerGroupId: 'gone' }), { code: 'READER_GROUP_NOT_FOUND' });
+      assert.deepEqual(storage.listProjects(), []);
+
+      const sessions = [];
+      for (const [operationId, readerGroupId] of [['reader-first', firstGroup], ['reader-second', secondGroup]] as const) {
+        const receipt = await bridge.startConversation('聊聊城市公共空间', { operationId, readerGroupId });
+        const projectId = bridge.getSnapshot().selectedProjectId;
+        for (let attempt = 0; attempt < 200 && storage.getRun(receipt.runId)?.status !== 'completed'; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.equal(storage.getRun(receipt.runId)?.status, 'completed');
+        assert.equal((await bridge.readerLibrary({ action: 'selection', projectId })).selectedId, readerGroupId);
+        assert.deepEqual(await bridge.startConversation('聊聊城市公共空间', { operationId, readerGroupId }), receipt);
+        await assert.rejects(bridge.startConversation('聊聊城市公共空间', { operationId, readerGroupId: DEFAULT_READER_GROUP.id }), { code: 'IDEMPOTENCY_KEY_REUSED' });
+        sessions.push(projectId);
+      }
+      const [firstProject, secondProject] = sessions;
+      assert.ok(firstProject && secondProject);
+      const edited = readers.map((reader, index) => index === 0 ? { ...reader, prompt: '更新后，请说说你记住了哪一段。' } : reader);
+      await bridge.readerLibrary({ action: 'save', group: { id: firstGroup, name: '读者甲组更新', readers: edited } });
+      assert.deepEqual(storage.getSelectedReaderGroup(firstProject).readers, edited);
+
+      bridge.dispose();
+      await host.close();
+      hostClosed = true;
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath });
+      const service = new WritingApplicationService({ storage });
+      assert.equal(service.readerLibrary({ action: 'selection', projectId: firstProject }).selectedId, firstGroup);
+      assert.equal(service.readerLibrary({ action: 'selection', projectId: secondProject }).selectedId, secondGroup);
+      assert.deepEqual(storage.getSelectedReaderGroup(firstProject).readers, edited);
+      service.readerLibrary({ action: 'delete', id: firstGroup });
+      assert.equal(service.readerLibrary({ action: 'selection', projectId: firstProject }).selectedId, DEFAULT_READER_GROUP.id);
+      assert.equal(service.readerLibrary({ action: 'selection', projectId: secondProject }).selectedId, secondGroup);
+      service.readerLibrary({ action: 'select', projectId: firstProject, groupId: secondGroup });
+      assert.equal(storage.getSelectedReaderGroup(firstProject).id, secondGroup);
+    } finally {
+      bridge.dispose();
+      if (!hostClosed) await host.close();
+      storage.close();
+      fixture.cleanup();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   it("FH-07 preserves selected, cleared and omitted styles through Local Web conversation commands", async () => {
     const fixture = staticFixture();
     const workspacePath = mkdtempSync(join(tmpdir(), "wa-web-style-"));

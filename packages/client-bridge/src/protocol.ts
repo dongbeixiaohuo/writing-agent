@@ -515,6 +515,7 @@ export interface BridgeCommandOptions {
   operationId?: string
   /** Wire data only; the application validates and resolves the saved profile. */
   styleSelection?: { id: string; version: number } | null
+  readerGroupId?: string
 }
 
 export interface ResumeRunOptions extends BridgeCommandOptions {
@@ -563,7 +564,21 @@ export interface CreateProjectInput {
 
 export type UpdateBriefInput = Omit<CreateProjectInput, 'name' | 'mode' | 'materials'>
 
+interface BridgeReaderGroup {
+  readonly id: string
+  readonly name: string
+  readonly readers: readonly { name: string; prompt: string }[]
+}
+
+type BridgeReaderLibraryCommand =
+  | { action: 'list' }
+  | { action: 'selection'; projectId: string }
+  | { action: 'select'; projectId: string; groupId: string }
+  | { action: 'save'; group: Omit<BridgeReaderGroup, 'id'> & { id?: string | undefined } }
+  | { action: 'delete'; id: string }
+
 export interface ClientBridge {
+  readerLibrary?(command: BridgeReaderLibraryCommand): Promise<{ readonly groups: readonly BridgeReaderGroup[]; readonly selectedId?: string; readonly savedId?: string }>
   handshake(): Promise<BridgeHandshake>
   getSnapshot(): BridgeSnapshot
   getRunTraceDetail(input: RunTraceDetailInput): Promise<RunTraceDetail>

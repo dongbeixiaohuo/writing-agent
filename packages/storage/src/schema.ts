@@ -1,7 +1,23 @@
 import type { DatabaseSync } from "node:sqlite";
 
 export const APPLICATION_ID = 0x57414754;
-export const CURRENT_SCHEMA_VERSION = 9;
+export const CURRENT_SCHEMA_VERSION = 10;
+
+export function canMigrateSchema(version: number): boolean {
+  return Number.isInteger(version) && version >= 1 && version < CURRENT_SCHEMA_VERSION;
+}
+
+const readerGroupTables = `
+  CREATE TABLE reader_groups (
+    id TEXT PRIMARY KEY,
+    group_json TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE project_reader_groups (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES reader_groups(id) ON DELETE CASCADE
+  ) STRICT;
+`;
 
 export function createSchema(database: DatabaseSync, appliedAt: string): void {
   database.exec(`
@@ -37,6 +53,8 @@ export function createSchema(database: DatabaseSync, appliedAt: string): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) STRICT;
+
+    ${readerGroupTables}
 
     CREATE TABLE operations (
       operation_id TEXT PRIMARY KEY,
@@ -456,16 +474,7 @@ export function migrateSchema(
   fromVersion: number,
   appliedAt: string,
 ): void {
-  if (
-    fromVersion !== 1 &&
-    fromVersion !== 2 &&
-    fromVersion !== 3 &&
-    fromVersion !== 4 &&
-    fromVersion !== 5 &&
-    fromVersion !== 6 &&
-    fromVersion !== 7 &&
-    fromVersion !== 8
-  ) {
+  if (!canMigrateSchema(fromVersion)) {
     throw new Error(`Unsupported schema migration from version ${fromVersion}`);
   }
   if (fromVersion === 1) {
@@ -874,5 +883,10 @@ export function migrateSchema(
     UPDATE projects SET schema_version = 9;`);
     database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(9, appliedAt);
     database.exec('PRAGMA user_version = 9;');
+  }
+  if (fromVersion <= 9) {
+    database.exec(`${readerGroupTables} UPDATE projects SET schema_version = 10;`);
+    database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(10, appliedAt);
+    database.exec('PRAGMA user_version = 10;');
   }
 }

@@ -46,6 +46,11 @@ const api: DesktopHostApi = {
     if (!response.ok) throw new Error(response.error.message);
     return response.result as import('../../../packages/writing-core/src/style-profile.js').StyleLibraryResult;
   },
+  async readerLibrary(command) {
+    const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'readerLibrary', args: [command] });
+    if (!response.ok) throw new Error(response.error.message);
+    return response.result as import('../../../packages/writing-core/src/reader-group.js').ReaderLibraryResult;
+  },
   async searchStatus() {
     const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'searchStatus', args: [] });
     if (!response.ok) throw new Error(response.error.message);
