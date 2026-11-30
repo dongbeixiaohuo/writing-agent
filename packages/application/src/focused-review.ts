@@ -32,6 +32,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '需要连动多句时用 paragraph，replacement 写完整的目标段落。建议的前提站不住时，直接改原来的操作句，写清读者在什么条件下找谁做什么；别留下旧做法，再在段尾解释它靠不住。删掉建议时，一并处理依赖它的反驳和收尾。',
   'relatedEndingCandidates 只提示结尾哪些段落重提了审稿涉及的信号。看正文时也要找同一信号推出来的正反两种评价。有了某个念头，不能据此说能力退化，也不能据此说能力仍在。开场只用来引出问题的问句照留。',
   'paragraphScope.directParagraphIds 是直接引用的段落。某段写出了同一推断的起点或在后来复述它时，放进对应 findingId 的 relatedEdits。每项填 paragraphId、连续原文 quote、为什么用的是同一种推理的 reason。drop_claim 引用可直接删掉的原文整句。paragraph 的 replacement 填整段。sentence 的关联修改也可引用唯一完整原句、填写改后这一句，原段其余句子照留。确实没有相关段落才填空数组。',
+  '同一条意见涉及相邻段落时，按 revisionNeighbors 对照两段在 paragraphScope.paragraphs 中的原文。完整的限定只放在一处，由最需要它的原句承接。另一段用短回指接自己的判断、例子或行动。两段都要改时，把另一段放入同一个 findingId 的 relatedEdits。保留各段原有的判断、必要限制和作者的主论点。',
   '例如正文说“交接表没更新，就是值班人忘了”，审稿标的却是结尾“没更新就知道该找谁”。应回到正文原句，改成先查最后一次交接，末段落回手中的表格。原断言和末段的因果推断一并去掉，权限、系统故障之类的反例无需搬进正文。不把可能写成已发生。',
   '把材料边界写成正文里的具体判断，例如说清某项数据统计了谁、能算出什么。不要写成向作者汇报“材料没写什么”。文章讨论公开披露本身时，保留读者需要知道的未披露事项和出处；不把可能的归因写成事实。',
   '有材料支持的订正用 source。source.id 和 source.quote 指向已提供的原文依据，replacement 是改好的整个段落。用自己的话把新信息接进段落，已说过的事实只说一次；写判例时，可以把案情、法院理由和结果合起来写。不要把原文当补丁贴回去，不增加无来源的新事实。',
@@ -45,11 +46,12 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean) {
   const systemPrompt = [
     '你是公众号的最后一位读者。先看文章给的办法能不能照做，再删多余的话。能读通的地方让作者原话留下。',
-    '小标题和结尾也要接得上正文。把给读者的建议走一遍：谁在什么时候向谁做什么，手里已经有什么？如果照小标题会找错人，或一上来就要用到后面才拿到的东西，按文中可行的做法改。小标题和步骤都有错就分两条提交。自己能核对的信息和要请别人判断的事要分清。',
+    '小标题和结尾也要接得上正文。走一遍给读者的建议，核对执行人当时手里已经有什么、下一步能做什么。确需找人时才核对要找谁。如果照小标题会找错人，或一上来就要用到后面才拿到的东西，按文中可行的做法改。小标题和步骤都有错就分两条提交。自己能核对的信息和要请别人判断的事要分清。',
+    '收尾的假设场景也要检查动作的具体工作目的。事情已经办完，额外的沟通或记录只为说明人物的态度时，可以删去。有交接、报备等明确用途时保留。收件人和通知范围须有这个动作的上下文依据，相关角色仅在别处出现过，不能据此补成接收方。',
     '一句先盘点手头资料、再讲实际区别，后半句能独立成立，就只圈出多余的从句和逗号。同段另有复读，分开圈。文章本身就在追问某份财报披露了什么时，保留出处和披露缺口。',
     '同一份政策、数据或解释讲了两次，后一处只留新增的意思。必要的呼应照留。假设已点明，省掉第二次声明。回指隔得远，用正文已有的对象接上，不从别段搬样本数。',
     '专门反驳一种误解的句子，先看前文是否真会让读者那样想。如果拿掉这句，后面的事例能直接接上、读者也不会理解错，就删这句。会影响事实范围或实际行动的限定留着。',
-    '保留观点、语气、出处和事实范围。存疑的事实留给事实核查。quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
+    '保留观点、语气、出处和事实范围。保留作者对参与权、主导权和收益份额的区分，别把有参与权变成有主导权。存疑的事实留给事实核查。quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     ...(practicalGuide ? ['实用指南里保留已写清的操作入口和适用场景。重复的法条和步骤留在最有用的一处，渠道不清楚时不补猜测。'] : []),
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删整句的 replacement 留空，删半句时在 replacement 保留剩余正文所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
@@ -102,6 +104,12 @@ export function findAdjacentRepeatCandidates(paragraphs: ReturnType<typeof artic
   return candidates;
 }
 
+type AdjacentRepeat = ReturnType<typeof findAdjacentRepeatCandidates>[number];
+const repeatKey = (pair: AdjacentRepeat) =>
+  `${normalizedSentence(pair.earlier.excerpt)}\n${normalizedSentence(pair.later.excerpt)}`;
+const isRepeatedSentence = (pair: AdjacentRepeat) => pair.basis === 'wording' &&
+  normalizedSentence(pair.earlier.excerpt) === normalizedSentence(pair.later.excerpt);
+
 /** Catch a numeric comparison replaced by a demonstrative whose local premise has disappeared. */
 function detachedComparison(before: ReturnType<typeof articleParagraphs>, after: ReturnType<typeof articleParagraphs>) {
   let start = 0;
@@ -147,7 +155,7 @@ const relatedAnchor = z.strictObject({ paragraphId: shortText(40), quote: span, 
 const relatedParagraphEdit = relatedAnchor.extend({ replacement: revisedParagraph.describe('改好的正文。相关整段修订填写整段；主修改是 sentence 时，可引用唯一完整原句并只填改好的这一句。reason 留作审校记录。') });
 const paragraphEdit = z.strictObject({ findingId, kind: z.literal('paragraph'),
   replacement: revisedParagraph.describe('改好的正文段落。保留作者必要的判断和读者做法，审校理由及仅用于检验的例外留在评审记录。'),
-  relatedEdits: z.array(relatedParagraphEdit).max(100).describe('同一推断在其他段的局部修订，优先核对结尾。全文确无重复时为空数组。').optional() });
+  relatedEdits: z.array(relatedParagraphEdit).max(100).describe('同一意见在其它段的必要局部修订。相邻两段需要一起修时，把完整限定放在最需要它的一段。没有关联修改时为空数组。').optional() });
 const sentenceEdit = paragraphEdit.extend({ kind: z.literal('sentence'),
   replacement: span.describe('只填收窄后的正文原句。替换 originQuote，省略 originQuote 时替换完整原句 quote。同段其余内容由程序保留。') });
 const dropClaim = z.strictObject({ findingId, kind: z.literal('drop_claim'),
@@ -367,7 +375,16 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     return [change.kind === 'sentence' ? { start, end, replacement }
       : { start: paragraph.start, end: paragraph.end, replacement }, ...linked];
   });
-  return { content: replaceSpans(content, changes, fail), protectedHypotheses };
+  const revised = replaceSpans(content, changes, fail);
+  const linkedReplacements = parsed.data.edits.some(change =>
+    (change.kind === 'paragraph' || change.kind === 'sentence') && change.relatedEdits?.length);
+  if (!reconcileRecorded && linkedReplacements) {
+    const previousRepeats = new Set(findAdjacentRepeatCandidates(paragraphs).filter(isRepeatedSentence).map(repeatKey));
+    const repeat = findAdjacentRepeatCandidates(articleParagraphs(revised)).find(pair => isRepeatedSentence(pair) &&
+      !previousRepeats.has(repeatKey(pair)));
+    if (repeat) return fail(`修订让 ${repeat.earlier.paragraphId} 和 ${repeat.later.paragraphId} 新增了相同的句子。完整的句子留在最需要它的一段，另一段保留自己的判断或做法。`);
+  }
+  return { content: revised, protectedHypotheses };
 }
 
 function replaceSpans(content: string, changes: { start: number; end: number; replacement: string }[],
@@ -505,8 +522,6 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
   const accepted: { index: number; edit: Edit; change: ReturnType<typeof locateEdit> }[] = [];
   const rejected: { index: number; code: string; message: string; paragraphPairs?: string[][];
     reference?: { paragraphId: string; phrase: string } }[] = [];
-  const repeatKey = (pair: ReturnType<typeof findAdjacentRepeatCandidates>[number]) =>
-    `${normalizedSentence(pair.earlier.excerpt)}\n${normalizedSentence(pair.later.excerpt)}`;
   let repeats: Set<string> | undefined;
   let revised = content;
   let headingBaseline = content;

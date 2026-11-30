@@ -13,6 +13,7 @@ import { sourceReferenceMetadata } from '../../writing-core/src/source-reference
 import { MAX_RESEARCH_BATCH_QUERIES } from '../../writing-core/src/search-limits.js';
 import { queryHasPrivateDetails } from './research-supplement.js';
 import { executeResearchBatch } from './research-batch.js';
+import { UNSELECTED_RESEARCH_BOUNDARY } from './research-readings.js';
 
 const PLAN = 'plan_research_queries';
 const SEARCH = 'run_research_searches';
@@ -229,7 +230,7 @@ function buildLedger(
     reliability: p.kind === 'search_excerpt' ? 'low' : 'medium',
     use_boundary: [
       p.kind === 'search_excerpt' ? '仅见搜索摘录，未核对网页全文。' : '只反映所引材料的记载。',
-      choice?.boundary ?? '尚未经资料员选材，只作线索。',
+      choice?.boundary ?? UNSELECTED_RESEARCH_BOUNDARY,
     ].join(''),
     verification_status: p.kind,
   }));

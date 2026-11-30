@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, type PrewritingAssessment } from '../src/prewriting.js';
-import { createWritingWorkflowTools, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview, workflowStagesForRun } from '../src/workflow-tools.js';
+import { createWritingWorkflowTools, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { stageArtifactContext } from '../src/agent-context.js';
@@ -49,6 +49,14 @@ it('selects source bookmarks without requiring an essay, chapter obligations or 
   assert.deepEqual(draftWritingPlan(plan), { promise: selection.promise, readerPayoff: selection.readerPayoff, readingRoute: { question: selection.readingRoute.question,
     moments: [{ sourceUrl: 'https://example.org/source', quote: '希望安排家人居住在附近。' }] } });
   assert.doesNotMatch(JSON.stringify(draftWritingPlan(plan)), /看各人如何回应/u, 'editorial interest notes stay out of the writer input');
+  const scoped = { ...selection, readingRoute: { ...selection.readingRoute, moments: [{
+    ...selection.readingRoute.moments[0]!, supportedClaim: '当事人希望家人住在附近。',
+  }] } };
+  assert.ok(new Ajv().compile(READING_SELECTION_JSON_SCHEMA)(scoped));
+  const projected = draftWritingPlan(parsePrewriting(scoped, JSON.stringify(ledger), '选材完成。', true));
+  assert.ok('readingRoute' in projected);
+  assert.deepEqual(projected.readingRoute.moments[0], { sourceUrl: selection.readingRoute.moments[0]!.sourceUrl,
+    quote: ledger.claims[0]!.source_quote, supportedClaim: '当事人希望家人住在附近。' });
   assert.throws(() => validateReadingRoute(plan, [{ url: 'https://example.org/source', text: '另一段原文' }]), /exact passage/);
   const personal = { ...plan, readingRoute: { ...plan.readingRoute!, moments: [] } };
   validateReadingRoute(personal, []); // A personal essay may have author words but no external source.
@@ -172,13 +180,18 @@ it('runs targeted persuasion review into scoped revision and carries that contra
     submit('outline', '选材完成。', { prewriting: { decision: 'ready', promise: '写住所安排。', readerPayoff: '理解选择。', reason: '有具体内容。', queries: [], questions: [], readingRoute: { question: '家人如何回应？', moments: [{ sourceUrl: url, quote, interest: '安排与回应之间的差别。' }] } } });
     assert.ok(isReadingFirstRun(storage, 'p', 'r'));
     assert.ok(usesFocusedReview(storage, 'p', 'r'));
-    assert.ok(!workflowStagesForRun(storage, 'p', 'r', 'quick').includes('review_publish'));
     assert.throws(() => submit('draft', '# 原标题\n\n这是一则后人记述，细节未必都能核实，尤其不能据此猜测当事人的想法。'),
       (error: any) => error.code === 'BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS');
     const body = '# 原标题\n\n值得保留的动作。\n\n住得近就一定相处得好。';
     submit('draft', body);
     submit('review_editor', '论点审稿', { findings: [{ quote: '住得近就一定相处得好。', kind: 'inference', severity: 'required',
       issue: '见面方便不能推出一定相处得好。', evidenceIds: [] }] });
+    assert.equal(workflow.progress('r').nextStage, 'review_publish');
+    assert.throws(() => workflow.assertReviewsBoundToDraft('r'), (error: any) => error.code === 'REVIEW_BINDING_MISSING');
+    submit('review_publish', '发布审校完成。', { findings: [] });
+    assert.equal(workflow.progress('r').nextStage, 'review_reader');
+    assert.throws(() => workflow.assertReviewsBoundToDraft('r'), (error: any) => error.code === 'REVIEW_BINDING_MISSING');
+    submit('review_reader', '模拟读者反馈。');
     assert.equal(workflow.progress('r').nextStage, 'central_revision');
     const base = stageArtifact(storage, 'p', 'r', 'draft')!;
     const findingId = workflow.revisionWork('r', base.id)!.closure.findings[0]!.id;

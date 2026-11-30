@@ -49,6 +49,8 @@ import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, 
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
+import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
+  withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, PERSUASION_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validateColdReviewFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
@@ -66,6 +68,8 @@ interface SubmitWritingStageArgs {
   readonly paragraphEdits?: JsonValue;
   readonly reviewEdits?: JsonValue;
   readonly lintEdits?: JsonValue;
+  readonly sectionLayoutSourceOperationId?: string;
+  readonly sectionAnchorParagraphIds?: readonly string[];
 }
 
 interface SubmitFactCheckArgs {
@@ -96,12 +100,15 @@ export interface WritingWorkflowTools {
   readonly requireEditorialPlan: boolean;
   prewritingRequired(runId: string): boolean;
   prewritingApproval(runId: string): PrewritingAssessment | null;
+  sectionLayout(runId: string, events?: readonly RuntimeEvent[]): AnalysisSectionLayout;
+  sectionLayoutRecoveryPolicy(runId: string, stage: BodyStage, afterSeq: number, bodyVersionId: string | null, events: readonly RuntimeEvent[]): AgentRequestPolicy | null;
   pendingPrewritingReturn(runId: string): ArtifactVersion | null;
   readerValueRequired(runId: string): boolean;
   editorialRecovery(runId: string): EditorialRecovery | null;
   revisionCandidates(runId: string): { original: ArtifactVersion; revised: ArtifactVersion; allowOriginal: boolean } | null;
   pendingCheckpoint(runId: string): { stage: string; nextStage: string; markerId: string; requiredArtifactVersionIds: string[] } | null;
   recoverConfirmedBody(runId: string): string | null;
+  assertReviewsBoundToDraft(runId: string): void;
   recoverLanguageReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   recoverCentralRevision(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   reviewClosure(runId: string): ReviewClosure | null;
@@ -143,6 +150,7 @@ const CO_CREATION_CHECKPOINT_STAGES = new Set<ContentStage>([
   "central_revision",
   "language_review",
 ]);
+const ADDITIONAL_REVIEW_STAGES = ['review_publish', 'review_reader'] as const;
 
 function value<T>(result: MutationResult<T>): T {
   if (result.ok) return result.result;
@@ -177,7 +185,7 @@ function expectedStage(
   runId: string,
   mode: ProjectMode,
 ): WritingWorkflowStage | null {
-  return workflowStagesForRun(storage, projectId, runId, mode).find(
+  return workflowStageSequence(mode).find(
     (stage) => stageMarker(storage, projectId, runId, stage) === null || (stage === "fact_check" && storage.getFactCheckStatus(projectId).status !== "passed"),
   ) ?? null;
 }
@@ -259,7 +267,7 @@ const READER_CAVEAT_PATTERNS = EDITORIAL_CAVEAT_PATTERNS.map(pattern =>
   pattern === inferenceLimit ? editorialInferenceLimit : pattern);
 
 export function assertCleanBodyStageContent(stage: BodyStage, content: string, boundBody?: string,
-  rejectEditorialCaveats: boolean | 'reader_review' = false): void {
+  rejectEditorialCaveats: boolean | 'reader_review' = false, analysisLayout?: AnalysisSectionLayout): void {
   const normalized = content.trim();
   if (rejectEditorialCaveats) {
     const patterns = rejectEditorialCaveats === 'reader_review' ? READER_CAVEAT_PATTERNS : EDITORIAL_CAVEAT_PATTERNS;
@@ -301,7 +309,9 @@ export function assertCleanBodyStageContent(stage: BodyStage, content: string, b
   const startsWithReviewStatus = /^(?:审校|润色|修订)(?:已)?完成[。！!\s]*$/u.test(firstLine);
   const containsReviewRecommendations = /建议优先处理|整体可保留|审校意见|修改建议|建议保留[：:]/u.test(normalized.slice(0, 1_000));
   const standaloneReviewConclusion = !normalized.includes("\n") && /^(?:无需(?:修改|调整)|整体表达|未发现明显问题|没有需要(?:修改|调整))/u.test(normalized);
-  const headings = (text: string) => text.split(/\r?\n/u).filter((line) => /^#{1,6}\s/u.test(line)).map((line) => line.trim());
+  const headings = (text: string) => (analysisLayout?.omitSubheadings ? withoutArticleSubheadings(text)
+    : analysisLayout?.sections.length ? withoutArticleSubheadings(text, 2, 2) : text)
+    .split(/\r?\n/u).filter((line) => /^#{1,6}\s/u.test(line)).map((line) => line.trim());
   const changedArticleShape = stage === "language_review" && baseline !== undefined && (
     normalized.length < baseline.length * 0.65 ||
     JSON.stringify(headings(normalized)) !== JSON.stringify(headings(baseline))
@@ -421,14 +431,6 @@ export function usesFocusedReview(storage: StoragePort, projectId: string, runId
     .some(marker => markerPayload(marker)?.focusedReview === true);
 }
 
-/** One cold read owns prose revision. Extra publication/simulated reviews do
- * not become competing authors in the reading-first chain. Legacy runs keep
- * their original sequence; final publication verification remains separate. */
-export function workflowStagesForRun(storage: StoragePort, projectId: string, runId: string, mode: ProjectMode) {
-  return workflowStageSequence(mode).filter(stage => !isReadingFirstRun(storage, projectId, runId) ||
-    !['review_publish', 'review_reader'].includes(stage));
-}
-
 /** Carry markers point at the original stage contract. A restart must not
  * silently turn a read-only audit into a second writer. */
 export function isReadOnlyRevisionAudit(storage: WorkflowStorage, projectId: string, runId: string): boolean {
@@ -506,7 +508,7 @@ function continuationContextArtifacts(
 
 function draftVersionForReview(
   storage: StoragePort,
-  context: ToolExecutionContext,
+  context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   requireCurrentDraft = true,
 ): string {
   const draftMarker = markerPayload(
@@ -557,20 +559,19 @@ function reviewEnvelopeContent(
 
 function assertReviewsBoundToDraft(
   storage: StoragePort,
-  context: ToolExecutionContext,
+  context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   mode: ProjectMode,
 ): void {
   // Review reports remain bound to their original draft. A later authorized
   // central rework reads the current body; its write is guarded by assignment CAS.
   const draftVersionId = draftVersionForReview(storage, context, false);
-  const reviewStages = workflowStagesForRun(storage, context.projectId, context.runId, mode).filter(
+  const reviewStages = workflowStageSequence(mode).filter(
     (stage): stage is Extract<ContentStage, `review_${string}`> =>
       stage.startsWith("review_"),
   );
   for (const stage of reviewStages) {
-    const marker = markerPayload(
-      stageMarker(storage, context.projectId, context.runId, stage),
-    );
+    const stageReceipt = stageMarker(storage, context.projectId, context.runId, stage);
+    const marker = markerPayload(stageReceipt);
     const review = marker === null
       ? null
       : storage.getArtifactVersion(marker.artifactVersionId);
@@ -583,9 +584,13 @@ function assertReviewsBoundToDraft(
     try {
       const envelope = JSON.parse(review.content) as Partial<WritingReviewEnvelope>;
       if (
+        marker?.runId !== context.runId ||
+        marker.stage !== stage ||
+        review.projectId !== context.projectId ||
         envelope.schemaVersion !== "writing-review-v1" ||
         envelope.reviewType !== stage ||
         typeof envelope.runId !== "string" ||
+        envelope.runId !== markerPayload(stageMarkerLineage(storage, stageReceipt).at(-1) ?? null)?.runId ||
         review.actor.kind !== "agent" ||
         review.actor.runId !== envelope.runId ||
         review.logicalKey !== `${stage}:${envelope.runId}` ||
@@ -976,7 +981,7 @@ export function pendingStageCheckpoint(storage: WorkflowStorage, projectId: stri
   const project = storage.inspectProject(projectId)!;
   const brief = project.currentBriefVersionId && storage.getWritingBriefVersion(project.currentBriefVersionId)?.brief;
   if (!brief || brief.interactionMode !== 'co_creation') return null;
-  const sequence = workflowStagesForRun(storage, projectId, runId, project.mode);
+  const sequence = workflowStageSequence(project.mode);
   for (const [index, stage] of sequence.entries()) {
     const marker = stageMarker(storage, projectId, runId, stage);
     if (!marker) break;
@@ -995,7 +1000,7 @@ function seedCarriedStageMarkers(
 ): void {
   const run = storage.getRun(runId);
   if (run === null) return;
-  let sequence = workflowStagesForRun(storage, projectId, runId, mode);
+  const sequence = workflowStageSequence(mode);
   // Own progress (or an earlier seeding) already exists: nothing to carry.
   if (sequence.some((stage) => stageMarker(storage, projectId, runId, stage) !== null)) return;
   const source = storage
@@ -1008,7 +1013,6 @@ function seedCarriedStageMarkers(
     .find((candidate) =>
       sequence.some((stage) => stageMarker(storage, projectId, candidate.id, stage) !== null));
   if (source === undefined) return;
-  sequence = workflowStagesForRun(storage, projectId, source.id, mode);
   const inheritedRework = carriedRework(storage, projectId, source.id)?.payload ?? null;
   let explicitRework: CarriedReworkPayload | null = null;
   for (const stage of sequence) {
@@ -1078,6 +1082,9 @@ const WRITING_STAGE_SCHEMA = {
     paragraphEdits: PARAGRAPH_EDITS_SCHEMA,
     reviewEdits: { anyOf: [REVIEW_EDITS_SCHEMA, REVIEW_EXCERPT_SCHEMA] },
     lintEdits: LINT_SUBMISSION_SCHEMA,
+    sectionLayoutSourceOperationId: { type: 'string', minLength: 1 },
+    sectionAnchorParagraphIds: { type: 'array', minItems: 1, maxItems: 6, uniqueItems: true,
+      items: { type: 'string', pattern: '^p[1-9][0-9]*$' } },
     stage: {
       type: "string",
       enum: [
@@ -1231,6 +1238,71 @@ export function createWritingWorkflowTools(options: {
     const report = boundPrewriting(runId).findLast(report => { const data = JSON.parse(report.content); return data.outlineVersionId === outline?.id && data.assessment.decision === 'ready'; });
     return report ? JSON.parse(report.content).assessment : null;
   };
+  const sectionLayout = (runId: string, events?: readonly RuntimeEvent[]): AnalysisSectionLayout => {
+    const plan = prewritingApproval(runId);
+    if (!plan?.narrativePlan?.analysisSections?.length || plan.guideSteps?.length) return { sections: [], omitSubheadings: false };
+    const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
+    const brief = briefId ? storage.getWritingBriefVersion(briefId)?.brief : undefined;
+    const intake = storage.listMaterials(projectId).filter(material => material.id.startsWith('intake-user-') && brief?.materialIds.includes(material.id));
+    const authorInstructions = (events ?? storage.listRunEvents(runId)).filter(event => (event.type === 'run.started' || event.type === 'run.resumed') &&
+      event.payload.preservePendingAssignment !== true && event.payload.decision !== 'retry_unknown')
+      .flatMap(event => typeof event.payload.displayInstruction === 'string'
+        ? [event.payload.displayInstruction] : []);
+    return analysisSectionLayout(plan, [...(brief?.constraints ?? []), ...intake.map(material => material.content), ...authorInstructions]);
+  };
+  type LayoutFailure = { stage: BodyStage; bodyVersionId: string | null; candidateHash: string;
+    paragraphs: { id: string; text: string }[] };
+  const sectionLayoutFailure = (event: RuntimeEvent | undefined): LayoutFailure | undefined => {
+    if (event?.type !== 'tool.failed') return;
+    const result = event.payload.result as { toolName?: string; error?: { code?: string; details?: LayoutFailure } } | undefined;
+    if (result?.toolName === 'submit_writing_stage' && result.error?.code === SECTION_LAYOUT_REQUIRED) return result.error.details;
+  };
+  const sectionLayoutRecoveryPolicy: WritingWorkflowTools['sectionLayoutRecoveryPolicy'] = (runId, stage, afterSeq, bodyVersionId, events) => {
+    const failure = events.findLast(event => event.projectSeq > afterSeq && sectionLayoutFailure(event)?.stage === stage);
+    const details = sectionLayoutFailure(failure);
+    if (!failure || !details || details.bodyVersionId !== bodyVersionId) return null;
+    const layout = sectionLayout(runId, events);
+    if (!layout.sections.length) return null;
+    const request = events.find(event => event.type === 'tool.requested' && event.operationId === failure.operationId);
+    const baseArgs = request?.payload.arguments as { [key: string]: JsonValue } | undefined;
+    if (!baseArgs || baseArgs.stage !== stage || baseArgs.sectionLayoutSourceOperationId !== undefined) return null;
+    const args = { ...baseArgs, sectionLayoutSourceOperationId: failure.operationId };
+    return {
+      actor: stage, scopeId: `section-layout:${failure.operationId}`, expectedBodyVersionId: bodyVersionId,
+      systemPrompt: '你负责为已写好的文章标出分节起点。阅读每节要给读者的收获，选它真正开始展开的已有段落。按原文顺序，每节选择一个不同的段落编号；引入全文的开场可以留在第一个小标题之前。段落和标题由程序排版，你只交一个 JSON 对象，字段 sectionAnchorParagraphIds 填段落编号数组，不输出正文和说明。',
+      userMessage: `请选择每个分析小节的现有起点。\nCOLLABORATION_STATE=${JSON.stringify({ actor: stage, stage, sectionLayoutRepair: {
+        sections: layout.sections, paragraphs: details.paragraphs,
+      } })}`,
+      allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
+      textOutputTool: { name: 'submit_writing_stage', arguments: args, format: 'json_object' },
+      roleToolFields: { submit_writing_stage: { allowed: [...Object.keys(args), 'sectionAnchorParagraphIds'], required: ['sectionAnchorParagraphIds'] } },
+      authorizeTool: call => call.name === 'submit_writing_stage' &&
+        Object.entries(args).every(([field, value]) => canonicalJson(call.arguments[field]) === canonicalJson(value)),
+    };
+  };
+  const applyBodySectionLayout = (runId: string, bodyVersionId: string | null, args: Partial<SubmitWritingStageArgs>, content: string,
+    layout: AnalysisSectionLayout): string => {
+    if (args.sectionLayoutSourceOperationId !== undefined || args.sectionAnchorParagraphIds !== undefined) {
+      const fail = (message: string): never => { throw new ToolExecutionFault('BODY_SECTION_ANCHORS_INVALID', message, false, { automaticCorrections: 1 }); };
+      const failure = storage.listRunEvents(runId).find(event => event.operationId === args.sectionLayoutSourceOperationId && event.type === 'tool.failed');
+      const source = sectionLayoutFailure(failure);
+      if (source?.stage !== args.stage || source?.bodyVersionId !== bodyVersionId || source?.candidateHash !== contentHash(content) ||
+          !layout.sections.length || !args.sectionAnchorParagraphIds) return fail('分节定位与当前正文不符。');
+      const revised = applyAnalysisSectionAnchors(content, layout.sections, args.sectionAnchorParagraphIds);
+      if (revised === null) return fail('每节选择一个现有段落，段落编号必须互不重复且严格按正文顺序。');
+      return revised;
+    }
+    if (layout.omitSubheadings) return withoutArticleSubheadings(content);
+    if (!layout.sections.length) return content;
+    const repair = analysisSectionRepair(content, layout.sections);
+    if (repair.layoutMatches) return content;
+    if (repair.paragraphs.length < layout.sections.length) throw new ToolExecutionFault('BODY_SECTION_PARAGRAPHS_INSUFFICIENT',
+      '正文没有足够的段落承载已确认的各节。按提纲补全各节的内容再提交。', false, { automaticCorrections: 1 });
+    throw new ToolExecutionFault(SECTION_LAYOUT_REQUIRED, '正文分节还未落实。下一次请求将定位已有段落的分节起点。', false, {
+      stage: args.stage as BodyStage, bodyVersionId, candidateHash: contentHash(content),
+      paragraphs: repair.paragraphs.map(({ id, text }) => ({ id, text: text.length <= 620 ? text : `${text.slice(0, 500)}…${text.slice(-119)}` })),
+    });
+  };
   const pendingPrewritingReturn = (runId: string): ArtifactVersion | null => {
     if (!prewritingRequired(runId) || prewritingApproval(runId)) return null;
     const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
@@ -1291,12 +1363,17 @@ export function createWritingWorkflowTools(options: {
   const checkLintSubmission = (runId: string, base: ArtifactVersion, edits: unknown,
     options: Parameters<typeof applyLintEdits>[5] = {}, legacyInferenceVeto = false) => {
     const editorialPolicy = !isReadingFirstRun(storage, projectId, runId) ? false : legacyInferenceVeto ? true : 'reader_review';
+    const layout = sectionLayout(runId);
+    const baseHasLayout = !legacyInferenceVeto && layout.sections.length > 0 && analysisSectionRepair(base.content, layout.sections).layoutMatches;
     return applyLintEdits(base.content, base.id, edits, lintSources(runId), protectedHypotheses(runId), {
       ...options,
       trimEditorialAsides: editorialPolicy === 'reader_review',
       validateBody: (content, headingBaseline) => {
         if (content.length > 1_000_000) throw new ToolExecutionFault('FINAL_LINT_INVALID', '这条修改使稿件超出可保存长度。');
         assertCleanBodyStageContent('language_review', content, headingBaseline, editorialPolicy);
+        if (baseHasLayout && !analysisSectionRepair(content, layout.sections).layoutMatches) {
+          throw new ToolExecutionFault('FINAL_LINT_INVALID', '这条修改会打乱已确认的正文分节。');
+        }
       },
     });
   };
@@ -1319,7 +1396,7 @@ export function createWritingWorkflowTools(options: {
   function reviewClosure(runId: string, owners?: Set<string>): ReviewClosure | null {
     const evidence = stageArtifact(storage, projectId, runId, 'research');
     const evidenceIds = evidenceIdsFromLedger(evidence?.content ?? '');
-    const reviews = (['review_editor', 'review_publish'] as const).filter(stage => !isReadingFirstRun(storage, projectId, runId) || stage === 'review_editor').map(stage => stageArtifact(storage, projectId, runId, stage))
+    const reviews = (['review_editor', 'review_publish'] as const).map(stage => stageArtifact(storage, projectId, runId, stage))
       .filter((review): review is ArtifactVersion => review !== null);
     const findings: BoundReviewFinding[] = [];
     let structured = false;
@@ -1535,6 +1612,9 @@ export function createWritingWorkflowTools(options: {
     if (!request || events.some(event => event.operationId === request.operationId && event.type === 'tool.completed')) return null;
     const args = request.payload.arguments as Partial<SubmitWritingStageArgs> | undefined;
     if (args?.stage !== 'language_review') return null;
+    const layout = sectionLayout(runId, events);
+    const restored = (content: string) => args.sectionLayoutSourceOperationId !== undefined || layout.omitSubheadings
+      ? applyBodySectionLayout(runId, assignment.expectedBodyVersionId ?? null, args, content, layout) : content;
 
     const operationId = request.operationId;
     const marker = currentMarker;
@@ -1554,7 +1634,7 @@ export function createWritingWorkflowTools(options: {
           !assignment.inputVersionIds?.includes(base.id) || (!newBody && !(marker && body.id === base.id))) return null;
       try {
         const recorded = marker ? JSON.parse(marker.content) : undefined;
-        const matchesSaved = (lint: ReturnType<typeof checkLintSubmission>) => lint.content === body.content &&
+        const matchesSaved = (lint: ReturnType<typeof checkLintSubmission>) => restored(lint.content) === body.content &&
           (!recorded || (canonicalJson(recorded.lintEdits) === canonicalJson(lint.edits) &&
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
@@ -1583,22 +1663,22 @@ export function createWritingWorkflowTools(options: {
         return null; // The normal stage retry retains the already-saved body.
       }
     }
-    if (args.content !== body.content || args.comparison === undefined) return null;
     // An unchanged submission has no new body version. Its own comparison
     // receipt is enough to prove progress when the bound body is still current.
     if (!newBody && !(hasReport && body.id === assignment.expectedBodyVersionId)) return null;
     try {
+      const readOnlyAudit = isReadOnlyRevisionAudit(storage, projectId, runId);
+      if (typeof args.content !== 'string' || (readOnlyAudit ? args.content : restored(args.content)) !== body.content || args.comparison === undefined) return null;
       const candidates = revisionCandidates(runId);
       if (!candidates || candidates.revised.id !== assignment.expectedBodyVersionId ||
           !assignment.inputVersionIds?.includes(candidates.original.id) || !assignment.inputVersionIds.includes(candidates.revised.id)) return null;
-      const readOnlyAudit = isReadOnlyRevisionAudit(storage, projectId, runId);
       if (readOnlyAudit && body.id !== candidates.revised.id) return null;
       const comparison = parseRevisionComparison(args.comparison, readOnlyAudit ? { ...candidates, allowOriginal: false } : candidates, body.content);
       const closure = reviewClosure(runId);
       const audit = closure ? parseRevisionAudit(args.audit, closure.findings, body.content, new Set(closure.evidenceIds), undefined, readerValueRequired(runId)) : undefined;
       if (audit?.requiresRevision) return null;
       const selected = comparison.selectedVersionId === candidates.original.id ? candidates.original : candidates.revised;
-      assertCleanBodyStageContent('language_review', body.content, selected.content, isReadingFirstRun(storage, projectId, runId));
+      assertCleanBodyStageContent('language_review', body.content, selected.content, isReadingFirstRun(storage, projectId, runId), readOnlyAudit ? undefined : layout);
       const content = revisionComparisonContent(runId, candidates, body.id, comparison,
         audit && closure ? { ...audit, reviewVersionIds: closure.reviewVersionIds } : undefined);
       if (hasReport && (report.actor.kind !== 'agent' || report.actor.runId !== runId || report.reason !== 'revision-comparison' ||
@@ -1639,11 +1719,16 @@ export function createWritingWorkflowTools(options: {
     if (!ownBody && !(body.id === assignment.expectedBodyVersionId && marker?.operationId === `${request.operationId}:marker`)) return null;
     if (!marker && nextStageForRun(runId) !== 'central_revision') return null;
     let paragraphRepair: ReturnType<typeof paragraphSubmission> | undefined;
+    const layout = sectionLayout(runId, events);
     // The durable body disambiguates current sentence-scoped repairs from older whole-paragraph receipts.
     for (const legacy of args.reviewEdits === undefined ? [false] : [false, true]) {
       try {
         const candidate = paragraphSubmission(runId, assignment.expectedBodyVersionId, args, legacy);
-        if ((candidate?.content ?? args.content) === body.content) { paragraphRepair = candidate; break; }
+        const content = candidate?.content ?? args.content;
+        if (typeof content !== 'string') continue;
+        const restored = args.sectionLayoutSourceOperationId !== undefined || layout.omitSubheadings
+          ? applyBodySectionLayout(runId, assignment.expectedBodyVersionId ?? null, args, content, layout) : content;
+        if (restored === body.content) { paragraphRepair = candidate; break; }
       } catch { /* Try the old receipt format when present. */ }
     }
     if (paragraphRepair === undefined) return null;
@@ -1681,7 +1766,7 @@ export function createWritingWorkflowTools(options: {
       title: project.currentTitleVersionId,
       evidence: project.currentEvidenceVersionId,
       materials: storage.listMaterials(projectId).filter(m => requiredMaterialIds.includes(m.id)).map(m => [m.id, m.contentVersionId]),
-      stages: workflowStagesForRun(storage, projectId, runId, mode).map(stage => stageMarker(storage, projectId, runId, stage)?.id ?? null),
+      stages: workflowStageSequence(mode).map(stage => stageMarker(storage, projectId, runId, stage)?.id ?? null),
       rework: storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1)?.id ?? null,
     });
   };
@@ -1910,6 +1995,22 @@ export function createWritingWorkflowTools(options: {
         throw new ToolExecutionFault('REVIEW_EDITS_INVALID', '仅提交绑定审稿原句的局部修改，没出处的反例用假设。', true);
       }
       let content = lint?.content ?? paragraphRepair?.content ?? (typeof args.content === 'string' ? args.content : JSON.stringify(args.content));
+      if (content.length > 1_000_000) throw new ToolExecutionFault('TOOL_INPUT_INVALID', 'Stage content exceeds the supported size; no content was saved or truncated.');
+      const isBody = args.stage === 'draft' || args.stage === 'central_revision' || args.stage === 'language_review';
+      const readOnlyAudit = args.stage === 'language_review' && !focusedLint && isReadOnlyRevisionAudit(storage, projectId, context.runId);
+      const layout = isBody && !readOnlyAudit ? sectionLayout(context.runId) : undefined;
+      if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
+        throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');
+      }
+      if (isBody && layout) {
+        if (bodyArticleBaseline(content) !== content.trim()) assertCleanBodyStageContent(args.stage as BodyStage, content);
+        // Keep caveat correction independent from layout-only repair. Its model
+        // can still edit the flagged prose before the program binds its anchors.
+        if (args.stage === 'draft') assertCleanBodyStageContent('draft', content, undefined, isReadingFirstRun(storage, projectId, context.runId));
+        content = applyBodySectionLayout(context.runId, context.expectedBodyVersionId, args, content, layout);
+      } else if (args.sectionLayoutSourceOperationId !== undefined || args.sectionAnchorParagraphIds !== undefined) {
+        throw new ToolExecutionFault('BODY_SECTION_ANCHORS_INVALID', '只有正文阶段可以提交分节定位。');
+      }
       // A locally persisted return is an idempotent handoff, not a completed
       // language stage. Reconcile it before its new findings join the next pass.
       const priorReturn = args.stage === 'language_review' ? storage.listArtifactVersions(projectId, 'report', `revision-return:${context.runId}`)
@@ -2008,9 +2109,6 @@ export function createWritingWorkflowTools(options: {
         }
       }
       if (args.stage === 'outline' && sourceArticleUse) content = `${content.trimEnd()}\n\n${sourceArticleOutlineNote(sourceArticleUse, sourceArticles)}`;
-      if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
-        throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');
-      }
       if (args.stage === "central_revision") {
         assertReviewsBoundToDraft(storage, context, mode);
         if (editorialRecovery(context.runId)) throw new ToolExecutionFault('EDITORIAL_RECOVERY_REQUIRED', 'The core promise needs research or author discussion before rewriting; do not submit a cosmetic repair.');
@@ -2043,7 +2141,6 @@ export function createWritingWorkflowTools(options: {
         (args.resolutions !== undefined || !needsArticleRedevelopment(closure.findings))
         ? parseReviewResolutions(args.resolutions, closure.findings, content) : undefined;
       let audit: ReturnType<typeof parseRevisionAudit> | undefined;
-      const readOnlyAudit = args.stage === 'language_review' && isReadOnlyRevisionAudit(storage, projectId, context.runId);
       if (args.stage === 'language_review' && closure && !focusedLint) {
         const currentBody = stageArtifact(storage, projectId, context.runId, 'central_revision');
         if (!currentBody || currentBody.id !== context.expectedBodyVersionId) {
@@ -2062,16 +2159,12 @@ export function createWritingWorkflowTools(options: {
       const candidates = args.stage === 'language_review' && !focusedLint ? revisionCandidates(context.runId) : null;
       const comparison = candidates ? parseRevisionComparison(args.comparison, readOnlyAudit ? { ...candidates, allowOriginal: false } : candidates, content) : null;
       if (args.comparison !== undefined && !candidates) throw new ToolExecutionFault('REVISION_COMPARISON_UNEXPECTED', 'Comparison is only accepted for the bound final review.');
-      if (!lint && (
-        args.stage === "draft" ||
-        args.stage === "central_revision" ||
-        args.stage === "language_review"
-      )) {
+      if (!lint && (args.stage === "central_revision" || args.stage === "language_review")) {
         const languageSource = args.stage === "language_review" ? markerPayload(stageMarker(storage, context.projectId, context.runId, "central_revision")) : null;
         const selected = candidates && comparison ? (comparison.selectedVersionId === candidates.original.id ? candidates.original : candidates.revised) : null;
         const structureBaseline = selected?.content ??
           (languageSource === null ? undefined : storage.getArtifactVersion(languageSource.artifactVersionId)?.content);
-        assertCleanBodyStageContent(args.stage, content, structureBaseline, isReadingFirstRun(storage, projectId, context.runId));
+        assertCleanBodyStageContent(args.stage, content, structureBaseline, isReadingFirstRun(storage, projectId, context.runId), layout);
       }
       const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);
       if (prewriting) savePrewriting(context, prewriting, artifact.id);
@@ -2311,7 +2404,7 @@ export function createWritingWorkflowTools(options: {
     seedCarryOnce(runId);
     if (factCheckOnly) return null;
     const existing = recoveredBodyVersionId(runId);
-    const sequence = workflowStagesForRun(storage, projectId, runId, mode);
+    const sequence = workflowStageSequence(mode);
     const candidates = sequence.flatMap(stage => {
       const marker = stageMarker(storage, projectId, runId, stage);
       if (!marker) return [];
@@ -2398,9 +2491,12 @@ export function createWritingWorkflowTools(options: {
     readerValueRequired,
     editorialRecovery,
     prewritingApproval,
+    sectionLayout,
+    sectionLayoutRecoveryPolicy,
     pendingPrewritingReturn,
     revisionCandidates,
     reviewClosure,
+    assertReviewsBoundToDraft: runId => assertReviewsBoundToDraft(storage, { projectId, runId }, mode),
     revisionWork,
     reviewExcerpt,
     reviewFindingsRequired,
@@ -2445,7 +2541,7 @@ export function createWritingWorkflowTools(options: {
       const revisionReturn = stage === 'central_revision' ? pendingRevisionReturn(context.runId) : null;
       const prewritingReturn = stage === 'research' ? pendingPrewritingReturn(context.runId) : null;
       const editorial = ['research', 'outline'].includes(stage) ? editorialRecovery(context.runId) : null;
-      const sequence = workflowStagesForRun(storage, projectId, context.runId, mode);
+      const sequence = workflowStageSequence(mode);
       const affected = sequence.slice(sequence.indexOf(stage));
       const markerIds = affected.flatMap((item) => {
         const marker = stageMarker(storage, projectId, context.runId, item);
@@ -2475,7 +2571,7 @@ export function createWritingWorkflowTools(options: {
       seedCarryOnce(runId);
       const sequence = factCheckOnly
         ? (["fact_check"] as const)
-        : workflowStagesForRun(storage, projectId, runId, mode);
+        : workflowStageSequence(mode);
       const completedStages = sequence.filter(
         (stage) => stageMarker(storage, projectId, runId, stage) !== null && (factCheckOnly || stage !== "fact_check" || storage.getFactCheckStatus(projectId).status === "passed"),
       );
@@ -2509,6 +2605,10 @@ export function createWritingWorkflowTools(options: {
             return closure ? [...closure.reviewVersionIds, ...closure.reportVersionIds].map(artifactVersionId => ({
               stage: 'central_revision' as const, artifactVersionId })) : [];
           })() : []),
+          ...(nextStage === 'central_revision' ? ADDITIONAL_REVIEW_STAGES.flatMap(stage => {
+            const version = stageArtifact(storage, projectId, runId, stage);
+            return version ? [{ stage, artifactVersionId: version.id }] : [];
+          }) : []),
           ...(nextStage === 'language_review' && revisionCandidates(runId) ? [{ stage: 'draft' as const,
             artifactVersionId: revisionCandidates(runId)!.original.id }] : []),
           ...initialContextIds(runId).map((artifactVersionId) => ({

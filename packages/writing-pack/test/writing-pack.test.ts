@@ -10,6 +10,7 @@ import {
   WRITING_PACK_CAPABILITIES,
   buildWritingPrompt,
   createWritingPlan,
+  workflowStageSequence,
 } from "../src/index.js";
 
 const baseBrief: WritingBrief = {
@@ -49,11 +50,15 @@ const material: MaterialRecord = {
 };
 
 describe("neutral writing pack", () => {
-  it("compresses quick/deep into bounded role-safe tasks with one central revision owner", () => {
+  it("requires the same nine role-scoped stages and preserves revision budgets", () => {
     for (const mode of ["quick", "deep"] satisfies ProjectMode[]) {
+      assert.deepEqual(workflowStageSequence(mode), [
+        "research", "outline", "draft", "review_editor", "review_publish", "review_reader",
+        "central_revision", "language_review", "fact_check",
+      ]);
       const plan = createWritingPlan({ mode, brief: baseBrief });
       assert.equal(plan.version, "writing-pack-v1");
-      assert.ok(plan.tasks.length <= 8, `${mode} unexpectedly expanded`);
+      assert.deepEqual(plan.tasks.map(task => task.id), workflowStageSequence(mode));
       assert.equal(
         plan.tasks.filter((task) => task.kind === "central_revision").length,
         1,
@@ -78,7 +83,7 @@ describe("neutral writing pack", () => {
 
     const quick = createWritingPlan({ mode: "quick", brief: baseBrief });
     const deep = createWritingPlan({ mode: "deep", brief: baseBrief });
-    assert.ok(quick.tasks.length < deep.tasks.length);
+    assert.deepEqual(quick.tasks, deep.tasks);
     assert.equal(quick.maxMajorRevisions, 1);
     assert.equal(deep.maxMajorRevisions, 2);
   });
@@ -96,7 +101,9 @@ describe("neutral writing pack", () => {
     assert.match(prompt.systemPrompt, /submit_writing_stage/);
     assert.match(prompt.systemPrompt, /submit_fact_check/);
     assert.match(prompt.systemPrompt, /assess_writing_readiness/u);
-    assert.match(prompt.systemPrompt, /同一有界 run 内.*独立请求.*上下文.*工具权限/u);
+    assert.match(prompt.systemPrompt, /按阶段交接.*独立上下文和工具权限/u);
+    assert.match(prompt.systemPrompt, /发布审校和模拟读者都成功保存同一份初稿的反馈后/u);
+    assert.match(prompt.systemPrompt, /须完成 9 个写作阶段/u);
     assert.doesNotMatch(prompt.systemPrompt, /并非已隔离|不得声称已完成独立 specialist/u);
     assert.match(prompt.systemPrompt, /最多两个/u);
     assert.match(prompt.systemPrompt, /实际缺少.*范围.*材料/u);
@@ -162,7 +169,7 @@ describe("neutral writing pack", () => {
       materials: [material],
     });
     assert.match(prompt.systemPrompt, /逐步共创/);
-    assert.match(prompt.systemPrompt, /提纲、初稿和独立审校/);
+    assert.match(prompt.systemPrompt, /提纲、初稿、每项独立审校、集中修订和语言终审/);
     assert.match(prompt.systemPrompt, /等待用户确认/);
   });
 

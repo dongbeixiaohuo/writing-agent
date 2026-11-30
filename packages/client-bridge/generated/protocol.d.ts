@@ -69,6 +69,7 @@ export interface WorkflowStageView {
     /** Recorded model/tool active time, accumulated across resumes; null for legacy missing actor data. */
     activeDurationMs?: number | null;
 }
+export declare const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStageId, string>>;
 export interface RunActivityMetrics {
     readonly roles: readonly string[];
     readonly activeDurationMs: number | null;
@@ -81,6 +82,11 @@ export interface RunActivityMetrics {
     readonly traceStepIds: readonly string[];
 }
 export interface RunRecordView {
+    stageAction?: {
+        stage: WritingWorkflowStageId | 'title';
+        label: string;
+        occurredAt?: string;
+    };
     activity?: readonly TimelineItem[];
     diagnostics?: RunDiagnosticsView;
     activityTotals?: RunActivityMetrics;

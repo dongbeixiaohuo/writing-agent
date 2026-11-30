@@ -6,7 +6,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { AgentRuntime } from '../../runtime/agent/src/index.js';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { ToolExecutionFault, ToolRegistry, type ToolDefinition } from '../../runtime/tools/src/index.js';
-import type { JsonValue, WritingBrief } from '../../writing-core/src/index.js';
+import type { JsonValue, MaterialRecord, WritingBrief } from '../../writing-core/src/index.js';
+import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import type { StyleSelectionSnapshot } from '../../writing-core/src/style-package.js';
 import { createWritingCollaboration } from '../src/collaboration.js';
 import { createFactSearchTools } from '../src/fact-search.js';
@@ -16,6 +17,7 @@ import type { ResearchReading } from '../src/research-readings.js';
 import { createOutlineSupplement } from '../src/research-supplement.js';
 import { saveProjectStyleSelection } from '../src/style-selection.js';
 import { createWritingWorkflowTools } from '../src/workflow-tools.js';
+import { publicStageFixtureEvents, readerSimulationFixtureEvents } from './collaboration-fixture.js';
 
 type ReplaySearchHit = { title: string; url: string; content: string; published_date?: string };
 
@@ -33,6 +35,7 @@ export interface ReadingHandoffFixture {
   model?: string;
   parameters?: ModelRequest['parameters'];
   savedDraft?: string;
+  archivedResearch?: { searchReceipts: RuntimeEvent[]; webMaterials: MaterialRecord[] };
   recordedResearch?: {
     queries: ReadonlyMap<string, ReplaySearchHit[]>;
     followupQueries: string[];
@@ -48,6 +51,9 @@ export interface ReadingHandoffFixture {
 
 interface PostDraftReplay {
   body: string;
+  factAnswer?(request: ModelRequest): unknown;
+  inspectRun?(storage: ReturnType<typeof openWorkspaceStorage>, sessionId: string, workspacePath: string): Promise<void>;
+  sectionAnchors?(request: ModelRequest): string[];
   reviewExcerpt?: ReviewExcerptSelection;
   stopAfterCentralRevision?: boolean;
   answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown>;
@@ -84,6 +90,13 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         trustLabel: 'user_provided_untrusted', permissionScope: 'project_only', content, actor }).ok);
       return materialId;
     });
+    for (const material of fixture.archivedResearch?.webMaterials ?? []) {
+      assert.ok(storage.importMaterial({ projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision,
+        materialId: material.id, operationId: material.id, displayName: material.displayName, sourceKind: material.sourceKind,
+        sourceReference: material.sourceReference, role: material.role, trustLabel: material.trustLabel,
+        permissionScope: material.permissionScope, content: material.content, actor }).ok);
+      materialIds.push(material.id);
+    }
     assert.ok(storage.saveWritingBrief({ projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision, baseVersionId: null,
       operationId: 'brief', actor, brief: { ...fixture.brief, materialIds, interactionMode: 'autonomous',
         authorAuthorization: { ...fixture.brief.authorAuthorization, firsthandMaterialIds: [] } } }).ok);
@@ -132,12 +145,32 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
       factSearchConfiguration: configuration,
       authorReviewDiscussion: fixture.authorReplies.map(content => ({ role: 'user', content })) });
     const tools = ToolRegistry.create([...workflow.definitions, ...collaboration.definitions]);
+    let requestNumber = 0;
     class ReplayProvider extends ModelProviderBase {
       constructor() { super('offline-reading-handoff', '1.0.0', {
         protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown',
       }); }
       protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (postDraft?.factAnswer) {
+          // Distinct, known provider reports make double counting or lost usage detectable in the table.
+          const inputTokens = 100 + ++requestNumber;
+          yield { type: 'usage', usage: { inputTokens, outputTokens: 10, totalTokens: inputTokens + 10,
+            cacheReadTokens: null, reasoningTokens: null } };
+        }
+        const reader = readerSimulationFixtureEvents(request);
+        if (reader) { yield* reader; return; }
+        if (postDraft?.factAnswer && request.messages[1]?.content.startsWith('{"factPhase":')) {
+          yield { type: 'text_delta', delta: JSON.stringify(postDraft.factAnswer(request)) };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
         const state = stateOf(request);
+        if (state.sectionLayoutRepair) {
+          assert.ok(postDraft?.sectionAnchors, 'Unexpected section layout repair');
+          yield { type: 'text_delta', delta: JSON.stringify({ sectionAnchorParagraphIds: postDraft.sectionAnchors(request) }) };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
         if (state.stage === 'draft') {
           draftRequest = structuredClone(request);
           if (postDraft || fixture.savedDraft) {
@@ -146,7 +179,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           } else stop.abort();
           return;
         }
-        if (state.actor === 'director' && ((postDraft && state.nextStage ===
+        if (state.actor === 'director' && ((postDraft && !postDraft.factAnswer && state.nextStage ===
             (postDraft.stopAfterCentralRevision ? 'language_review' : 'fact_check')) ||
             (!postDraft && fixture.savedDraft && state.nextStage === 'review_editor'))) {
           stop.abort();
@@ -158,13 +191,31 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           yield { type: 'completed', finishReason: 'stop' };
           return;
         }
+        if (postDraft && state.stage === 'review_publish') {
+          yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'review_publish',
+            content: '发布审校已读同一初稿；发布说明应保留正文中的适用边界。', findings: [] })!;
+          return;
+        }
         if (state.actor === 'director') {
-          yield* tool(request, 'director_decide', { action: 'dispatch', stage: state.nextStage, questions: [],
+          if (state.finished || (state.nextStage === null && request.parameters.toolChoice === 'none')) {
+            yield { type: 'text_delta', delta: '稿件的所有阶段已保存。' };
+            yield { type: 'completed', finishReason: 'stop' };
+            return;
+          }
+          yield* tool(request, 'director_decide', { action: state.nextStage === null ? 'finish' : 'dispatch', stage: state.nextStage, questions: [],
             reason: '继续作者已确认的方向。', readinessReason: '已有本阶段输入。' });
         } else if (state.stage === 'research') {
           const runId = storage.listRuns(projectId)[0]!.id;
           if (!readingsReplayed) {
-            for (const [index, reading] of (fixture.recordedResearch?.readings ?? [fixture.firstReading]).entries()) {
+            for (const receipt of fixture.archivedResearch?.searchReceipts ?? []) {
+              assert.equal(receipt.type, 'tool.completed');
+              const result = receipt.payload.result;
+              assert.ok(result && typeof result === 'object' && 'toolName' in result &&
+                result.toolName === 'search_research_sources' && 'ok' in result && result.ok === true);
+              storage.recordRunEvent({ projectId, runId, operationId: receipt.operationId, type: 'tool.completed',
+                payload: { ...receipt.payload, runId, result: { ...result, runId, operationId: receipt.operationId } } });
+            }
+            for (const [index, reading] of (fixture.recordedResearch?.readings ?? (fixture.archivedResearch ? [] : [fixture.firstReading])).entries()) {
               const operationId = `recorded-reading-${index}`;
               const record = { projectId, runId, operationId };
               storage.recordRunEvent({ ...record, type: 'tool.requested', payload: { actor: 'research', toolName: 'read_fact_source',
@@ -219,16 +270,23 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     }
     const runtime = new AgentRuntime({ provider: new ReplayProvider(), tools, sessions: storage, requestPolicy: collaboration.requestPolicy });
     const handle = runtime.start({ projectId, purpose: 'writing-pack:draft', model: fixture.model ?? 'offline', systemPrompt: '回放', userMessage: '回放',
-      parameters: fixture.parameters ?? {}, grantedPermissions: permissions, expectedBodyVersionId: null, signal: stop.signal });
+      parameters: fixture.parameters ?? {}, grantedPermissions: postDraft?.factAnswer ? [...permissions, 'fact:submit'] : permissions,
+      expectedBodyVersionId: null, signal: stop.signal });
     const result = await handle.result;
     assert.ok(draftRequest, JSON.stringify({ result, lastEvents: storage.listRunEvents(handle.runId).slice(-8) }));
     const latestBody = storage.inspectProject(projectId)!.latestBodyVersionId;
     const bodyVersions = storage.listArtifactVersions(projectId, 'body', 'main');
     const completedStages = workflow.progress(handle.runId).completedStages;
+    if (postDraft?.factAnswer) {
+      assert.equal(result.ok, true, JSON.stringify({result, tail: storage.listRunEvents(handle.runId).slice(-5)}));
+      assert.equal(workflow.completion(handle.runId).publicationReady, true);
+      await postDraft.inspectRun?.(storage, handle.sessionId, path);
+    }
     if (postDraft) {
-      assert.equal(bodyVersions[0]?.content, postDraft.body);
+      if (!postDraft.sectionAnchors) assert.equal(bodyVersions[0]?.content, postDraft.body);
       assert.ok(completedStages.includes(postDraft.stopAfterCentralRevision ? 'central_revision' : 'language_review'),
         JSON.stringify({ result, lastEvents: storage.listRunEvents(handle.runId).slice(-8) }));
+      assert.deepEqual(completedStages.slice(3, 7), ['review_editor', 'review_publish', 'review_reader', 'central_revision']);
     } else if (fixture.savedDraft) {
       assert.equal(bodyVersions[0]?.content, fixture.savedDraft);
       assert.ok(completedStages.includes('draft'));
@@ -236,6 +294,9 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     const recorded = storage.listRequestSnapshots(handle.runId).find(snapshot => snapshot.requestId === draftRequest!.requestId)!;
     assert.ok(recorded);
     return { draftRequest, recorded, publicQueries, sourceReads, outlineRequests, reviewRequests, bodyVersions, completedStages,
+      reviewArtifacts: ['review_publish', 'review_reader'].flatMap(stage =>
+        storage.listArtifactVersions(projectId, 'review', `${stage}:${handle.runId}`)),
+      savedOutline: storage.listArtifactVersions(projectId, 'outline', 'main').at(-1)?.content,
       runEvents: storage.listRunEvents(handle.runId),
       finalBody: latestBody ? storage.getArtifactVersion(latestBody)?.content : undefined };
   } finally {

@@ -78,14 +78,16 @@ test('a revision return does not mark language review complete in the visible wo
   } finally { observer?.dispose(); f.close(); }
 });
 
-test('a reading-first run has seven measured formal stages and an extra title step in recorded order', async () => {
+test('a complete run counts nine formal stages and retains the measured title handoff in order', async () => {
   const f = fixture('deep');
   try {
     const saves = [
       ['research', 'outline'],
       ['outline', 'draft'],
       ['draft', 'review_editor'],
-      ['review_editor', 'central_revision'],
+      ['review_editor', 'review_publish'],
+      ['review_publish', 'review_reader'],
+      ['review_reader', 'central_revision'],
       ['central_revision', 'language_review'],
       ['language_review', 'fact_check'],
       ['title', 'fact_check'],
@@ -104,13 +106,14 @@ test('a reading-first run has seven measured formal stages and an extra title st
     f.storage.finishRun({ projectId: 'p', runId: 'r', operationId: 'finish', status: 'completed', stopReason: null });
     await f.bridge.refresh();
     const record = f.bridge.getSnapshot().runRecords.find(run => run.id === 'r')!;
-    assert.deepEqual(record.stages.map(stage => stage.id), saves.map(([stage]) => stage));
-    assert.equal(record.completedStages, 7);
-    assert.equal(record.totalStages, 7);
-    assert.equal(record.stages[6]?.countsTowardsProgress, false);
-    assert.equal(record.activityTotals?.modelRequests, 9);
-    assert.equal(record.activityTotals?.toolCalls, 9);
-    assert.equal(record.activityTotals?.reportedTokens, 800);
+    assert.deepEqual(record.stages.map(stage => stage.id), ['research', 'outline', 'draft', 'review_editor', 'review_publish',
+      'review_reader', 'central_revision', 'language_review', 'title', 'fact_check']);
+    assert.equal(record.completedStages, 9);
+    assert.equal(record.totalStages, 9);
+    assert.equal(record.stages.find(stage => stage.id === 'title')?.countsTowardsProgress, false);
+    assert.equal(record.activityTotals?.modelRequests, 11);
+    assert.equal(record.activityTotals?.toolCalls, 11);
+    assert.equal(record.activityTotals?.reportedTokens, 1000);
     assert.equal(record.activityTotals?.missingTokenRequests, 1);
     assert.deepEqual(record.unassignedActivity?.traceStepIds, [f.model.id, f.tool.id]);
     const ids = record.stages.flatMap(stage => stage.metrics?.traceStepIds ?? []).concat(record.unassignedActivity?.traceStepIds ?? []);
@@ -128,7 +131,7 @@ test('missing receipts for required stages do not shrink the progress denominato
     await f.bridge.refresh();
     const record = f.bridge.getSnapshot().runRecords.find(run => run.id === 'r')!;
     assert.equal(record.completedStages, 1);
-    assert.equal(record.totalStages, 8);
+    assert.equal(record.totalStages, 9);
     assert.equal(record.stages.find(stage => stage.id === 'review_reader')?.status, 'pending');
   } finally { f.close(); }
 });

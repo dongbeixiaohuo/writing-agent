@@ -75,7 +75,9 @@ async function reachReader(f: ReturnType<typeof setup>) {
   await f.resume(first.runId, 'approve-outline').result;
   await f.resume(first.runId, 'approve-draft').result;
   assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_editor');
-  return { first, handle:f.resume(first.runId, 'approve-editor') };
+  await f.resume(first.runId, 'approve-editor').result;
+  assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_publish');
+  return { first, handle:f.resume(first.runId, 'approve-publish') };
 }
 const report = (f:ReturnType<typeof setup>, runId:string) => f.storage.listArtifactVersions('p', 'report', `workflow:${runId}:review_reader`);
 
@@ -125,9 +127,16 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     await f.resume(first.runId, 'approve-readers-after-restart', restarted).result;
     assert.equal(provider.requests.filter(r => r.messages[0]?.content.startsWith('READER_SIMULATION_V1=')).length, 3);
     assert.equal(report(f, first.runId).length, 1);
-    const revision = f.storage.listRunEvents(first.runId).find(e => e.type === 'tool.completed' &&
+    const events = f.storage.listRunEvents(first.runId);
+    const revision = events.find(e => e.type === 'tool.completed' &&
       (e.payload.result as any)?.result?.collaboration?.stage === 'central_revision');
     assert.match((revision?.payload.result as any)?.result?.collaboration?.reason ?? '', /导演解读（非读者原话）/);
+    const succeeded = (stage: string) => events.find(e => e.type === 'tool.completed' &&
+      (e.payload.result as any)?.ok === true && (e.payload.result as any)?.result?.stage === stage);
+    const publishReceipt = succeeded('review_publish');
+    const readerReceipt = succeeded('review_reader');
+    assert.ok(publishReceipt && readerReceipt && revision);
+    assert.ok(publishReceipt.projectSeq < readerReceipt.projectSeq && readerReceipt.projectSeq < revision.projectSeq);
   } finally { provider.release(); f.close(); }
 });
 
@@ -169,6 +178,7 @@ it('all missing readers fail without an empty report; explicit retry resumes onl
     assert.equal(result.ok, false);
     assert.equal(f.storage.getRun(first.runId)?.stopReason, 'PARALLEL_TEXT_ALL_FAILED');
     assert.equal(report(f, first.runId).length, 0);
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 0);
     const bridge = createApplicationBridge({service:f.app, workspaceId:'reader-retry', model:{model:'mock', parameters:{}, providerLabel:'test', credentialReference:null}});
     try {
       await bridge.selectSession('p', first.sessionId);
@@ -176,10 +186,13 @@ it('all missing readers fail without an empty report; explicit retry resumes onl
       assert.match(JSON.stringify(bridge.getSnapshot().timelineBySession[first.sessionId]), /模拟读者 Agent 暂时没能完成反馈/);
     } finally { bridge.dispose(); }
     const before = f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_editor`).map(a=>a.id);
+    const publicationBefore = f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_publish`).map(a=>a.id);
+    assert.equal(publicationBefore.length, 1);
     const retry = await f.app.resumeDraft({...f.input, expectedProjectRevision:f.storage.inspectProject('p')!.revision,
       runId:first.runId, operationId:'explicit-retry', decision:'resume'}).result;
     assert.equal(retry.ok, false);
     assert.equal(provider.requests.filter(r=>r.messages[0]?.content.startsWith('READER_SIMULATION_V1=')).length, 6);
     assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_editor`).map(a=>a.id), before);
+    assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_publish`).map(a=>a.id), publicationBefore);
   } finally { f.close(); }
 });
