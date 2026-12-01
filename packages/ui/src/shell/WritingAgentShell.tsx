@@ -26,6 +26,7 @@ import type {
   BridgeHandshake,
   BridgeSnapshot,
   ClientBridge,
+  PublicationChoiceView,
   RecoverableRunSummary,
   RunRecordView,
   TimelineItem,
@@ -80,7 +81,7 @@ import {
 } from './Icons.tsx'
 import css from './WritingAgentShell.module.css'
 import { ABOUT_DATA_DESCRIPTION, ABOUT_PRODUCT_DESCRIPTION, aboutVersionView } from './about.ts'
-import { conversationFollowTarget, CONVERSATION_FOLLOW_THRESHOLD } from './conversation-follow.ts'
+import { conversationFollowTarget, isNearConversationBottom } from './conversation-follow.ts'
 import { ConversationNavigator } from './ConversationNavigator.tsx'
 import { checkpointCopy, composerRecoveryMode, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
 import { AgentAvatar } from './AgentAvatar.tsx'
@@ -216,7 +217,15 @@ function useModalDialog(onClose: () => void): RefObject<HTMLElement> {
   return dialogRef
 }
 
-function Timeline({ items, brand, footer, diagnostic = false }: { items: readonly TimelineItem[]; brand: WritingAgentBrand; footer?: ReactNode; diagnostic?: boolean }) {
+function PublicationChoices({ candidates }: { candidates: readonly PublicationChoiceView[] }) {
+  return <ol className={css.publicationChoices} aria-label="标题候选">{candidates.map((candidate, index) =>
+    <li key={index}><strong>{candidate.title}</strong>
+      <details><summary>查看标题说明与分发文案</summary><p>{candidate.rationale}</p>{candidate.distributionCopy && <p>分发文案：{candidate.distributionCopy}</p>}</details>
+    </li>)}</ol>
+}
+
+function Timeline({ items, brand, titleDecision, footer, diagnostic = false }: { items: readonly TimelineItem[]; brand: WritingAgentBrand;
+  titleDecision?: { versionId: string; controls: ReactNode } | undefined; footer?: ReactNode; diagnostic?: boolean }) {
   if (items.length === 0 && footer === undefined) return <p className={css.emptyTimeline}>此会话还没有内容。</p>
   return (
     <div className={css.timeline} aria-live="polite" data-conversation-timeline>
@@ -237,6 +246,7 @@ function Timeline({ items, brand, footer, diagnostic = false }: { items: readonl
         const body = item.role === 'assistant' && !item.streaming && !diagnostic
           ? removeDuplicateDirectionOptions(item.body)
           : item.body
+        const batch = item.publicationBatch
         return (
           <article
             className={clsx(css.message, item.role === 'user' ? css.userMessage : css.assistantMessage)}
@@ -253,9 +263,13 @@ function Timeline({ items, brand, footer, diagnostic = false }: { items: readonl
               </header>
             )}
             <MarkdownContent content={body.replace(/^按刚才确认的方向继续：(#+\s)/u, '按刚才确认的方向继续：\n\n$1')} className={css.messageBody} />
+            {batch && (batch.candidates.every(candidate => item.body.includes(candidate.title))
+              ? <details><summary>查看已保存的标题与说明</summary><PublicationChoices candidates={batch.candidates} /></details>
+              : <PublicationChoices candidates={batch.candidates} />)}
             <div className={css.messageMeta}>{item.streaming ? `${item.streaming === 'saving' ? '正在保存' : '正在生成'} · 尚未保存` : `${author} · ${item.createdAt}`}
               {!item.streaming && item.role === 'assistant' && item.activeDurationMs != null && ` · 处理用时 ${Math.round(item.activeDurationMs / 1000)} 秒`}
             </div>
+            {batch && titleDecision?.versionId === batch.versionId && titleDecision.controls}
           </article>
         )
       })}
@@ -291,6 +305,7 @@ export function CheckpointDecisionCard({
   onInspect,
   onContinued,
   runActive,
+  inlineTitle = false,
   canApproveCheckpoint,
 }: {
   bridge: ClientBridge
@@ -299,6 +314,7 @@ export function CheckpointDecisionCard({
   onInspect: () => void
   onContinued: () => void
   runActive: boolean
+  inlineTitle?: boolean
   canApproveCheckpoint: boolean
 }) {
   const copy = checkpointCopy(recovery, run)
@@ -362,17 +378,14 @@ export function CheckpointDecisionCard({
 
   return <section className={css.checkpointCard} data-conversation-recovery="true"
     aria-label={searchRecovery ? '搜索恢复决定' : isTitleDiscussion ? '待选标题' : needsInput ? '待补充信息' : isCheckpoint ? '共创决策' : '写作暂停'}>
-    <div className={css.checkpointHeader}>
+    {!inlineTitle && <div className={css.checkpointHeader}>
       <AgentAvatar persona={copy.persona} />
       <div><span>{agentPersonas[copy.persona]} · {copy.eyebrow}</span><h2>{copy.title}</h2></div>
-    </div>
+    </div>}
     <p className={css.checkpointDescription}>{copy.description}</p>
     {searchRecovery && <p>正在查找：{searchRecovery.query}</p>}
     {needsInput && !!recovery.inputRequest?.questions.length && <ol>{recovery.inputRequest.questions.map((question, index) => <li key={index}>{question}</li>)}</ol>}
-    {isTitleDiscussion && !!recovery.inputRequest?.candidates?.length && <ol aria-label="标题候选">
-      {recovery.inputRequest.candidates.map((candidate, index) => <li key={index}><strong>{candidate.title}</strong>
-        <details><summary>查看标题说明与分发文案</summary><p>{candidate.rationale}</p>{candidate.distributionCopy && <p>分发文案：{candidate.distributionCopy}</p>}</details></li>)}
-    </ol>}
+    {!inlineTitle && isTitleDiscussion && !!recovery.inputRequest?.candidates?.length && <PublicationChoices candidates={recovery.inputRequest.candidates} />}
     {(isCheckpoint || needsInput) && <p className={css.checkpointReplyHint}>
       {isTitleDiscussion ? '你想用哪一个？在下方主对话中告诉我，例如“就用第二个吧”；也可以继续提意见。确认标题后继续核查，正文不重写。'
         : needsInput ? '在下方主对话中回答或补充即可；有疑问也可以直接问我。'
@@ -1088,6 +1101,7 @@ export function WritingAgentShell({
   const frameRef = useRef<HTMLDivElement>(null)
   const conversationScrollRef = useRef<HTMLDivElement>(null)
   const followLatestRef = useRef(true)
+  const automaticScrollTop = useRef<number | null>(null)
   const streamedMessageIdRef = useRef<string | null>(null)
   const visibleConversationRef = useRef<string | null>(null)
   const frameWidth = useFrameWidth(frameRef)
@@ -1146,45 +1160,45 @@ export function WritingAgentShell({
   const timeline = conversationWithPreview(snapshot.timelineBySession[snapshot.selectedSessionId] ?? [], snapshot.liveReply, snapshot.activeRunId)
   if (snapshot.liveReply?.id && snapshot.liveReply.runId === snapshot.activeRunId) streamedMessageIdRef.current = snapshot.liveReply.id
   const selectedRecoveries = snapshot.recoverableRuns.filter(run => run.sessionId === snapshot.selectedSessionId)
-  const selectedRecoveryKey = selectedRecoveries.map(run => `${run.runId}:${run.status}:${run.stopReason ?? ''}`).join('|')
+  const selectedRecoveryKey = selectedRecoveries.map(run => `${run.runId}:${run.status}:${run.stopReason ?? ''}:${run.inputRequest?.candidateVersionId ?? ''}`).join('|')
+  const titleWait = selectedRecoveries.findLast(run => run.inputRequest?.kind === 'publication_selection')
+  const batchId = titleWait?.inputRequest?.candidateVersionId
+  const anchoredTitle = batchId && timeline.some(item => item.kind === 'message' && item.publicationBatch?.versionId === batchId)
+  const lastMessage = timeline.findLast(item => item.kind === 'message' && item.audience !== 'diagnostic')
   const checkpointApprovalRunId = selectedRecoveries.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED')
     ? null
     : selectedRecoveries.findLast(run => run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)?.runId ?? null
   const latestRun = snapshot.runRecords.at(-1)
 
-  const latestMessageTarget = (scrollBody: HTMLDivElement): number => {
-    const recoveries = scrollBody.querySelectorAll<HTMLElement>('[data-conversation-recovery]')
-    const recovery = recoveries.item(recoveries.length - 1)
-    if (recovery !== null) {
-      const top = recovery.getBoundingClientRect().top - scrollBody.getBoundingClientRect().top + scrollBody.scrollTop - 12
-      const bottom = recovery.getBoundingClientRect().bottom - scrollBody.getBoundingClientRect().top + scrollBody.scrollTop + 12
-      return conversationFollowTarget(scrollBody, top, bottom)
-    }
-    const messages = scrollBody.querySelectorAll<HTMLElement>('[data-conversation-message]')
+  const latestMessageTarget = (scrollBody: HTMLDivElement, intent: 'follow' | 'jump'): number => {
+    const messages = scrollBody.querySelectorAll<HTMLElement>('[data-conversation-message], [data-conversation-recovery]')
     const message = messages.item(messages.length - 1)
     const top = message === null ? null : message.getBoundingClientRect().top - scrollBody.getBoundingClientRect().top + scrollBody.scrollTop - 12
     // Saving removes aria-busy, not the reader's place in the streamed article.
     const streamed = message?.getAttribute('aria-busy') === 'true' || (streamedMessageIdRef.current !== null && message?.dataset.messageId === streamedMessageIdRef.current)
-    const liveBottom = message && streamed ? message.getBoundingClientRect().bottom - scrollBody.getBoundingClientRect().top + scrollBody.scrollTop + 12 : undefined
-    return conversationFollowTarget(scrollBody, top, liveBottom)
+    const liveBottom = message && (streamed || message.hasAttribute('data-conversation-recovery')) ? message.getBoundingClientRect().bottom - scrollBody.getBoundingClientRect().top + scrollBody.scrollTop + 12 : undefined
+    return conversationFollowTarget(scrollBody, top, liveBottom, intent)
   }
 
-  const scrollToLatest = (): void => {
+  const scrollToLatest = (jump = false): void => {
     const scrollBody = conversationScrollRef.current
-    if (scrollBody !== null) scrollBody.scrollTop = latestMessageTarget(scrollBody)
+    if (!scrollBody || !followLatestRef.current) return
+    scrollBody.scrollTop = latestMessageTarget(scrollBody, jump ? 'jump' : 'follow')
+    automaticScrollTop.current = scrollBody.scrollTop
   }
 
   const forceFollowLatest = (): void => {
     followLatestRef.current = true
     setShowJumpLatest(false)
-    requestAnimationFrame(scrollToLatest)
+    requestAnimationFrame(() => scrollToLatest(true))
   }
 
   const handleConversationScroll = (): void => {
     if (activeTab !== 'conversation') return
     const scrollBody = conversationScrollRef.current
-    if (scrollBody === null) return
-    followLatestRef.current = scrollBody.scrollTop >= latestMessageTarget(scrollBody) - CONVERSATION_FOLLOW_THRESHOLD
+    if (scrollBody === null || (automaticScrollTop.current !== null && Math.abs(scrollBody.scrollTop - automaticScrollTop.current) < 1)) return
+    automaticScrollTop.current = null
+    followLatestRef.current = isNearConversationBottom(scrollBody, 1)
     setShowJumpLatest(!followLatestRef.current)
   }
 
@@ -1317,13 +1331,24 @@ export function WritingAgentShell({
       visibleConversationRef.current = null
       return
     }
-    if (visibleConversationRef.current !== snapshot.selectedSessionId) {
+    const changedSession = visibleConversationRef.current !== snapshot.selectedSessionId
+    if (changedSession) {
       visibleConversationRef.current = snapshot.selectedSessionId
       followLatestRef.current = true
       setShowJumpLatest(false)
     }
-    if (followLatestRef.current) scrollToLatest()
-  }, [hero, activeTab, snapshot.selectedSessionId, timeline, snapshot.liveReply?.text, latestRun?.completedStages, latestRun?.status, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
+    scrollToLatest(changedSession)
+  }, [hero, activeTab, snapshot.selectedSessionId, lastMessage?.id, lastMessage?.kind === 'message' && lastMessage.body,
+    snapshot.liveReply?.phase, snapshot.activeRunId, snapshot.connection, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
+
+  const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false) => <CheckpointDecisionCard
+    key={recovery.runId} bridge={bridge} recovery={recovery} inlineTitle={inlineTitle}
+    run={snapshot.runRecords.find(run => run.id === recovery.runId)} runActive={snapshot.activeRunId !== null}
+    canApproveCheckpoint={recovery.runId === checkpointApprovalRunId} onContinued={forceFollowLatest}
+    onInspect={() => {
+      const launcher = extensions.listLaunchers('conversation.actions')[0]
+      if (launcher !== undefined) openWritingPanel(launcher.panelId, 'process')
+    }} />
 
   return (
     <main
@@ -1532,27 +1557,17 @@ export function WritingAgentShell({
           <div ref={conversationScrollRef} className={css.scrollBody} data-conversation-feed="true" onScroll={handleConversationScroll}>
             {snapshot.lastError?.code === 'CONVERSATION_HANDOFF_FAILED' && <p className={css.navigationError} role="alert">{snapshot.lastError.message}</p>}
             {latestRun !== undefined && latestRun.stages.length > 0 && <WorkflowProgress run={latestRun} />}
-            <Timeline items={timeline} brand={brand} footer={viewingHistory ? <>
+            <Timeline items={timeline} brand={brand} titleDecision={anchoredTitle && titleWait && !viewingHistory && snapshot.connection !== 'running'
+              ? { versionId: batchId, controls: renderDecision(titleWait, true) } : undefined} footer={viewingHistory ? <>
               {historyDraft?.error && <p className={css.navigationError} role="alert">{historyDraft.error}</p>}
               {typeof historyDraft?.value === 'string' && historyDraft.value.length > 0 && <details className={css.manuscriptLink}>
                 <summary>这段旧对话的未发送草稿</summary>
                 <p className={css.historyDraft}>{historyDraft.value}</p>
               </details>}
             </> : <>
+              {selectedRecoveries.filter(run => run.inputRequest?.kind !== 'publication_selection' ||
+                (run === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(run => renderDecision(run))}
               {snapshot.connection === 'running' && <ConversationWorking snapshot={snapshot} bridge={bridge} />}
-              {selectedRecoveries.map(recovery => <CheckpointDecisionCard
-                key={recovery.runId}
-                bridge={bridge}
-                recovery={recovery}
-                run={snapshot.runRecords.find(run => run.id === recovery.runId)}
-                runActive={snapshot.activeRunId !== null}
-                canApproveCheckpoint={recovery.runId === checkpointApprovalRunId}
-                onInspect={() => {
-                  const launcher = extensions.listLaunchers('conversation.actions')[0]
-                  if (launcher !== undefined) openWritingPanel(launcher.panelId, 'process')
-                }}
-                onContinued={forceFollowLatest}
-              />)}
             {snapshot.conversationIntake?.phase === 'proposal' && <section className={css.intakeConfirmation} aria-label="确认写作方向">
               <MarkdownContent content={snapshot.conversationIntake.summary} />
               <p>这个方向符合你的想法吗？也可以直接在下方告诉我怎么调整。</p>

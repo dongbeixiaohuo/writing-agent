@@ -78,11 +78,28 @@ function value<T>(result: MutationResult<T>): T {
   if (!result.ok) throw new ToolExecutionFault(result.code, result.message);
   return result.result;
 }
+function readPublicationCandidates(version: { id: string; content: string } | undefined): PublicationCandidates | null {
+  if (!version) return null;
+  const data = JSON.parse(version.content) as Omit<PublicationCandidates, 'id'>;
+  return { ...data, id: version.id };
+}
+
 export function getPublicationCandidates(storage: StoragePort, projectId: string): PublicationCandidates | null {
-  const latest = storage.listArtifactVersions(projectId, 'report', KEY).at(-1);
-  if (!latest) return null;
-  const data = JSON.parse(latest.content) as Omit<PublicationCandidates, 'id'>;
-  return { ...data, id: latest.id };
+  return readPublicationCandidates(storage.listArtifactVersions(projectId, 'report', KEY).at(-1));
+}
+
+export function publicationCandidateVersions(storage: StoragePort, projectId: string) {
+  const versions = storage.listArtifactVersions(projectId, 'report', KEY);
+  const current = readPublicationCandidates(versions.at(-1));
+  const history = versions.flatMap(version => {
+    // An unreadable old batch cannot be reconstructed from a newer set of choices.
+    try {
+      const batch = version.id === current?.id ? current : readPublicationCandidates(version);
+      return batch && Array.isArray(batch.candidates) && batch.candidates.every(c => c && typeof c.title === 'string' &&
+        typeof c.rationale === 'string' && (c.distributionCopy == null || typeof c.distributionCopy === 'string')) ? [batch] : [];
+    } catch { return []; }
+  });
+  return { current, history };
 }
 export function isPublicationSelectionCurrent(storage: StoragePort, projectId: string): boolean {
   const project = storage.inspectProject(projectId);

@@ -224,6 +224,7 @@ function checkpointStages(
       ? saved.candidates : [];
     return { checkpointStage: null, nextStage: 'fact_check', inputRequest: {
       kind: 'publication_selection',
+      ...(saved && candidates.length ? { candidateVersionId: saved.id } : {}),
       reason: candidates.length ? (saved?.bodyVersionId !== projection.project.latestBodyVersionId
         ? '正文已更新，仍可选择这些标题。选定后会按当前稿件核查标题和分发文案，不会重写正文。'
         : '正文已保存，接下来一起确定发布标题。可以选择，也可以直接说哪里不满意。')
@@ -477,6 +478,8 @@ function timelineForSession(
       .map((run) => run.id),
   );
   const items: TimelineItem[] = [];
+  const candidateVersions = new Map(projection.publicationCandidateHistory?.map(batch => [batch.id, batch]));
+  const candidateRowByRun = new Map<string, number>();
   const operationRows = new Map<string, number>();
   const modelRows = new Map<string, number>();
   const completedRunIds = new Set(
@@ -552,6 +555,17 @@ function timelineForSession(
   };
 
   for (const event of projection.events) {
+    // Artifact commits carry the owning run on their actor, even when the event has no runId.
+    if (event.type === 'artifact.version_committed' && event.actor.kind === 'agent' && runIds.has(event.actor.runId) &&
+        event.payload.logicalKey === 'author-publication-candidates') {
+      const batch = candidateVersions.get(String(event.payload.versionId));
+      if (batch?.candidates.length) {
+        candidateRowByRun.set(event.actor.runId, items.length);
+        items.push({ id: event.id, kind: 'message', role: 'assistant', actorLabel: '标题策划', body: '标题候选',
+          createdAt: timeLabel(event.occurredAt), publicationBatch: { versionId: batch.id, candidates: batch.candidates.map(
+            ({ title, rationale, distributionCopy }) => ({ title, rationale, distributionCopy })) } });
+      }
+    }
     const recoveredComparison = recoveredComparisons.get(event.projectSeq);
     if (recoveredComparison && runIds.has(recoveredComparison.runId)) {
       appendSavedStage(event, recoveredComparison.runId, 'language_review', recoveredComparison.finalVersionId,
@@ -582,9 +596,15 @@ function timelineForSession(
         const replyResult = successfulToolResult(event.payload) ?? {};
         const replyStage = workflowStagePayload(replyResult, 'expertStage');
         const actorLabel = authorActorLabel(replyResult);
-        items.push({ id: `${event.id}:reply`, kind: 'message', role: 'assistant', body: reply, createdAt,
+        const message = { id: `${event.id}:reply`, kind: 'message' as const, role: 'assistant' as const, body: reply, createdAt,
           ...savedTiming(event.runId, replyStage ?? (actorLabel === '标题策划' ? 'title' : null)),
-          ...(replyStage ? { stage: replyStage } : {}), ...(actorLabel === null ? {} : { actorLabel }) });
+          ...(replyStage ? { stage: replyStage } : {}), ...(actorLabel === null ? {} : { actorLabel }) };
+        const row = candidateRowByRun.get(event.runId);
+        const batch = row === undefined ? undefined : items[row];
+        if (actorLabel === '标题策划' && row !== undefined && batch?.kind === 'message' && batch.publicationBatch &&
+            !items.slice(row + 1).some(item => item.kind === 'message' && item.audience !== 'diagnostic')) {
+          items[row] = { ...message, id: batch.id, publicationBatch: batch.publicationBatch };
+        } else items.push(message);
       }
       const collaboration = collaborationResult(event.payload);
       if (collaboration !== null) {
@@ -746,6 +766,7 @@ function timelineForSession(
       }
     }
     if (event.type === "run.waiting_user") {
+      if (isPublicationSelectionWait(event.payload) && candidateRowByRun.has(event.runId)) continue;
       if (event.payload.stopReason === 'FACT_CHECK_BLOCKED') continue;
       if (event.payload.stopReason === 'FACT_SEARCH_DECISION_REQUIRED') {
         const request = event.payload.searchRecovery as any;

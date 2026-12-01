@@ -798,12 +798,12 @@
   border-left: 3px solid var(--dsw-alias-state-business-primary);
 }
 
-.checkpointCard li {
+.checkpointCard li, .publicationChoices li {
   margin-block: 10px;
   line-height: 1.7;
 }
 
-.checkpointCard details {
+.checkpointCard details, .publicationChoices details {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
 }

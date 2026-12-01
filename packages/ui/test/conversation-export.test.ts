@@ -71,14 +71,29 @@ test('main conversation links to the current manuscript while export settings li
           {id:'fail',kind:'tool',label:'运行失败',detail:'网络中断，请重试',state:'failure',audience:'conversation'},
           {id:'reply',kind:'message',role:'assistant',stage:'fact_check',activeDurationMs:61000,body:plainCheckpoint?'唯一的提纲正文\\n\\n**这个方向可以吗？确认后我继续写初稿，也可以直接告诉我怎么改。**':'请确认这份提纲',createdAt:'12:00'}]};
         if(plainCheckpoint) snapshot.materialProcessWorkspace={...snapshot.materialProcessWorkspace,outline:{content:'唯一的提纲正文'}};
+        if(view==='title-turn') {
+          const batch = (id,title) => ({id,kind:'message',role:'assistant',body:'标题候选',createdAt:'14:28',
+            publicationBatch:{versionId:id,candidates:[{title,rationale:'标题说明',distributionCopy:null}]}});
+          const rows=[batch('old','旧一批标题'),{id:'request',kind:'message',role:'user',body:'重新拟六个标题',createdAt:'14:51'}];
+          if(connection!=='running') rows.push(batch('new','新一批标题'));
+          snapshot.timelineBySession[snapshot.selectedSessionId]=rows;
+          snapshot.recoverableRuns[0].inputRequest.candidateVersionId=connection==='running'?'old':'new';
+          snapshot.liveReply=null;
+        }
         const exportControls=React.createElement(ConversationExportCard,{bridge,snapshot,onInspect:()=>{},onContentChange:()=>{},hostConfiguration:{savePublicationAs:async()=>({cancelled:true})}});
-        const html=renderToStaticMarkup(view && !['waiting','background','handoff'].includes(view) ? React.createElement(WritingWorkbenchPanel,{bridge,snapshot,initialView:view,closePanel:()=>{},exportControls}) : React.createElement(WritingAgentShell,{bridge,extensions,
+        const html=renderToStaticMarkup(view && !['waiting','background','handoff','title-turn'].includes(view) ? React.createElement(WritingWorkbenchPanel,{bridge,snapshot,initialView:view,closePanel:()=>{},exportControls}) : React.createElement(WritingAgentShell,{bridge,extensions,
           hostConfiguration:{savePublicationAs:async()=>({cancelled:true})}})); mock.dispose(); return html;
       }
     `, resolveDir: resolve('.'), loader: 'tsx' }, bundle: true, platform: 'node', format: 'cjs', outfile: output,
       jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' }, loader: { '.css': 'empty' }, logLevel: 'silent' });
     const { render } = createRequire(import.meta.url)(output);
     const passed = render('passed');
+    const regenerating = render('not_checked','running','WRITING_INPUT_REQUIRED','title-turn');
+    assert.match(regenerating, /旧一批标题[\s\S]*重新拟六个标题[\s\S]*data-conversation-working/u);
+    assert.doesNotMatch(regenerating, /aria-label="待选标题"/u);
+    const regenerated = render('not_checked','ready','WRITING_INPUT_REQUIRED','title-turn');
+    assert.match(regenerated, /旧一批标题[\s\S]*重新拟六个标题[\s\S]*新一批标题[\s\S]*aria-label="待选标题"/u);
+    assert.equal(regenerated.match(/aria-label="待选标题"/gu)?.length, 1);
     assert.match(render('not_checked','ready',null,'background'), /查看运行进度/);
     assert.match(render('not_checked','ready',null,'handoff'), /确认后稿件发生变化，请核对当前版本/);
     assert.match(passed, />查看当前稿件</u);

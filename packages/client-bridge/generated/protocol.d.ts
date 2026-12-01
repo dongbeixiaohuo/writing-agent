@@ -37,6 +37,10 @@ export interface SessionSummary {
     status: 'idle' | 'running' | 'interrupted' | 'waiting_user' | 'completed' | 'failed' | 'cancelled';
 }
 export interface ChatMessage {
+    publicationBatch?: {
+        versionId: string;
+        candidates: readonly PublicationChoiceView[];
+    };
     stage?: WritingWorkflowStageId;
     actorLabel?: string;
     /** Recorded stage activity up to this saved result; excludes author waits. */
@@ -427,6 +431,11 @@ export interface BriefSummary {
     publicationGoal: 'primary' | 'secondary' | 'not_applicable';
     materialCount: number;
 }
+export interface PublicationChoiceView {
+    title: string;
+    rationale: string;
+    distributionCopy: string | null;
+}
 export interface RecoverableRunSummary {
     checkpointApproval?: CheckpointApproval;
     runId: string;
@@ -463,11 +472,8 @@ export interface RecoverableRunSummary {
             attemptsLimit: number;
             reason: string;
         };
-        candidates?: readonly {
-            title: string;
-            rationale: string;
-            distributionCopy: string | null;
-        }[];
+        candidateVersionId?: string;
+        candidates?: readonly PublicationChoiceView[];
     };
 }
 export interface UiSettings {

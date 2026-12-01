@@ -44,10 +44,13 @@ export function conversationNavigationTarget(metrics: ConversationScrollMetrics,
 }
 
 /** Follow the newest message, not the potentially tall workspace controls below it. */
-export function conversationFollowTarget(metrics: ConversationScrollMetrics, latestMessageTop: number | null, liveMessageBottom?: number): number {
+export function conversationFollowTarget(metrics: ConversationScrollMetrics, latestMessageTop: number | null,
+  liveMessageBottom?: number, intent: 'follow' | 'jump' = 'follow'): number {
   const bottom = Math.max(0, metrics.scrollHeight - metrics.clientHeight)
   const target = liveMessageBottom === undefined ? latestMessageTop : Math.max(latestMessageTop ?? 0, liveMessageBottom - metrics.clientHeight)
-  return target === null ? bottom : Math.max(0, Math.min(bottom, target))
+  // A passive refresh must not pull a reader back from below a tall message.
+  const minimum = intent === 'follow' ? metrics.scrollTop : 0
+  return Math.min(bottom, Math.max(0, minimum, target ?? bottom))
 }
 
 export function isNearConversationBottom(

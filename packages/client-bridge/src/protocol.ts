@@ -35,6 +35,7 @@ export interface SessionSummary {
 }
 
 export interface ChatMessage {
+  publicationBatch?: { versionId: string; candidates: readonly PublicationChoiceView[] }
   stage?: WritingWorkflowStageId
   actorLabel?: string
   /** Recorded stage activity up to this saved result; excludes author waits. */
@@ -451,6 +452,12 @@ export interface BriefSummary {
   materialCount: number
 }
 
+export interface PublicationChoiceView {
+  title: string
+  rationale: string
+  distributionCopy: string | null
+}
+
 export interface RecoverableRunSummary {
   checkpointApproval?: CheckpointApproval
   runId: string
@@ -465,7 +472,7 @@ export interface RecoverableRunSummary {
     timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number }
   inputRequest?: { reason: string; questions: readonly string[]; kind?: 'publication_selection' | 'search_recovery';
     searchRecovery?: { requestId: string; kind: 'timeout' | 'failure' | 'limit'; query: string; used: number; limit: number; attemptsUsed: number; attemptsLimit: number; reason: string };
-    candidates?: readonly { title: string; rationale: string; distributionCopy: string | null }[] }
+    candidateVersionId?: string; candidates?: readonly PublicationChoiceView[] }
 }
 
 export interface UiSettings {

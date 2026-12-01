@@ -59,7 +59,7 @@ import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-ap
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
 import { buildExpertInstructions } from '../../writing-pack/src/expert-instructions.js';
-import { getPublicationCandidates, isPublicationSelectionCurrent, isPublicationSelectionWait, selectedPublicationContext, type PublicationCandidates } from './publication-choice.js';
+import { publicationCandidateVersions, isPublicationSelectionCurrent, isPublicationSelectionWait, selectedPublicationContext, type PublicationCandidates } from './publication-choice.js';
 import {
   CONVERSATION_INTAKE_PURPOSE,
   SELF_MEDIA_LENGTH_GUIDANCE,
@@ -292,6 +292,7 @@ export interface WritingProjectProjection {
   readonly publicationTitle?: string | null;
   readonly project: ProjectInspection;
   readonly publicationCandidates: PublicationCandidates | null;
+  readonly publicationCandidateHistory?: readonly PublicationCandidates[];
   readonly publicationSelectionCurrent: boolean;
   readonly brief: WritingBriefVersion | null;
   readonly materials: readonly MaterialProjection[];
@@ -1221,6 +1222,7 @@ export class WritingApplicationService {
       );
     }
     const events = this.#storage.listEvents(projectId);
+    const candidateVersions = publicationCandidateVersions(this.#storage, projectId);
     const workflowArtifacts: WritingProjectProjection['workflowArtifacts'][number][] = [];
     const readOutline = createSavedOutlineReader(this.#storage, projectId);
     const factAssessments = [...new Set(events.filter(event => event.type === 'fact.assessment_recorded')
@@ -1267,7 +1269,8 @@ export class WritingApplicationService {
     return {
       project,
       publicationTitle: project.currentTitleVersionId === null ? null : finalLockedTitle(this.#storage.getArtifactVersion(project.currentTitleVersionId)?.content ?? ''),
-      publicationCandidates: getPublicationCandidates(this.#storage, projectId),
+      publicationCandidates: candidateVersions.current,
+      publicationCandidateHistory: candidateVersions.history,
       publicationSelectionCurrent: isPublicationSelectionCurrent(this.#storage, projectId),
       brief,
       materials: this.#storage.listMaterials(projectId).map((material) => ({

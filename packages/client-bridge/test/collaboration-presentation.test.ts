@@ -500,6 +500,36 @@ test('mixed invalid legacy title candidates are not silently renumbered for sele
   } finally { f.close(); }
 });
 
+test('title regeneration keeps each saved batch at its own turn and binds the outstanding decision to the newest batch', async () => {
+  const f = await fixture();
+  try {
+    const projectId = 'project', sessionId = 'session';
+    f.storage.commitArtifactVersion({ projectId, operationId: 'body', expectedProjectRevision: f.storage.inspectProject(projectId)!.revision,
+      kind: 'body', logicalKey: 'main', baseVersionId: null, content: '# 现稿\n\n全文。', reason: 'test', actor: { kind: 'user', id: 'author' } });
+    const bodyId = f.storage.inspectProject(projectId)!.latestBodyVersionId!;
+    const save = (runId: string, title: string) => savePublicationCandidates(f.storage, projectId, 'batch-' + runId, bodyId,
+      [{ title, opening: null, rationale: '选题依据', distributionCopy: null }], runId);
+    const old = save('run', '旧标题');
+    f.storage.pauseRun({ projectId, runId: 'run', operationId: 'wait-title', reason: 'WRITING_INPUT_REQUIRED',
+      payload: { kind: 'publication_selection', questions: ['重复的旧候选清单'], reason: '选标题' } });
+    f.storage.startRun({ projectId, sessionId, runId: 'rewrite', purpose: 'writing-pack:author-conversation',
+      planVersion: 'test', displayInstruction: '请重拟标题' });
+    const messages = async () => (await f.snapshot()).timelineBySession[sessionId]!.filter(item => item.kind === 'message').filter(item => !item.audience);
+    const partial = await messages();
+    assert.equal(partial.at(-2)?.publicationBatch?.versionId, old.id);
+    assert.equal(partial.at(-1)?.body, '请重拟标题');
+    const next = save('rewrite', '新标题');
+    assert.equal((await messages()).at(-1)?.publicationBatch?.versionId, next.id, 'the saved batch is visible even before the reply receipt');
+    f.storage.recordRunEvent({ projectId, runId: 'rewrite', type: 'tool.completed', operationId: 'reply',
+      payload: { result: { ok: true, toolName: 'respond_author', result: { role: 'title', reply: '新标题的重点在这里。' } } } });
+    const complete = await messages();
+    assert.deepEqual(complete.slice(-3).map(item => [item.body, item.publicationBatch?.candidates[0]?.title]), [
+      ['标题候选', '旧标题'], ['请重拟标题', undefined], ['新标题的重点在这里。', '新标题'] ]);
+    assert.equal(complete.some(item => item.body.includes('重复的旧候选清单')), false);
+    assert.equal((await f.snapshot()).recoverableRuns.find(run => run.runId === 'run')?.inputRequest?.candidateVersionId, next.id);
+  } finally { f.close(); }
+});
+
 test('author run history projects its own persisted reply, not the reply from another turn', async () => {
   const f = await fixture();
   try {
