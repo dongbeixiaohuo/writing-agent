@@ -1,4 +1,5 @@
 import { assertMessageOwner, messageOwner } from './message-owner.js';
+import { rolePromptLibrary } from './role-prompts.js';
 import type { SearchProvider, SearchProviderFlags } from '../../writing-core/src/search-providers.js';
 import type { GroupModelSelection } from './model-groups.js';
 import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
@@ -19,6 +20,7 @@ import {
 } from "./protocol.js";
 
 export type DesktopRpcMethod =
+  | 'rolePrompts'
   | 'styleLibrary'
   | 'readerLibrary'
   | 'searchStatus'
@@ -71,6 +73,7 @@ export type DesktopRpcMethod =
   | "deleteProject";
 
 export const DESKTOP_RPC_METHODS = Object.freeze([
+  'rolePrompts',
   'styleLibrary',
   'readerLibrary',
   'searchStatus',
@@ -400,6 +403,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 export class DesktopClientBridge implements ClientBridge {
+  readonly rolePrompts = rolePromptLibrary(command => this.#invoke('rolePrompts', command));
   readonly #api: DesktopRendererApi;
   readonly #operationIdFactory: () => string;
   readonly #listeners = new Set<() => void>();

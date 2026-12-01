@@ -4,7 +4,7 @@ export const READER_INVITATION = '读完这篇文章，说说你自己的感受�
 export const READER_LIBRARY_MESSAGES = {
   READER_GROUP_INPUT_INVALID: '请输入组名，以及恰好三位读者的名称和完整提示词。',
   READER_GROUP_NOT_FOUND: '这个读者组已被删除，请刷新读者库后重新选择。',
-  READER_GROUP_BUILTIN_READ_ONLY: '默认读者组随 App 提供，可以复制后编辑。',
+  READER_GROUP_BUILTIN_READ_ONLY: '默认读者组可以编辑，无法删除。',
   READER_LIBRARY_UNAVAILABLE: '当前工作区无法访问读者库。',
 } as const;
 export const ReaderGroupIdSchema = z.string().trim().min(1).max(512);
@@ -23,6 +23,7 @@ export type ReaderGroup = z.infer<typeof ReaderGroupSchema>;
 
 export const ReaderLibraryCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
+  z.object({ action: z.literal('setDefault'), groupId: ReaderGroupIdSchema }).strict(),
   z.object({ action: z.literal('selection'), projectId: z.string().trim().min(1).max(512) }).strict(),
   z.object({ action: z.literal('select'), projectId: z.string().trim().min(1).max(512), groupId: ReaderGroupIdSchema }).strict(),
   z.object({ action: z.literal('save'), group: readerGroupDraftSchema.extend({ id: ReaderGroupIdSchema.optional() }) }).strict(),
@@ -30,6 +31,7 @@ export const ReaderLibraryCommandSchema = z.discriminatedUnion('action', [
 ]);
 export type ReaderLibraryCommand = z.output<typeof ReaderLibraryCommandSchema>;
 export interface ReaderLibraryResult {
+  readonly defaultId?: string;
   readonly groups: readonly ReaderGroup[];
   readonly selectedId?: string;
   readonly savedId?: string;

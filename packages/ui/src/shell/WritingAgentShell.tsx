@@ -28,6 +28,7 @@ import type {
   ClientBridge,
   PublicationChoiceView,
   RecoverableRunSummary,
+  ResearchLedgerView,
   RunRecordView,
   TimelineItem,
 } from '../../../client-bridge/src/protocol.ts'
@@ -98,6 +99,7 @@ import { SearchSettings } from './SearchSettings.tsx'
 import { StyleLibraryDialog, supportsStyleLibrary } from './StyleLibraryDialog.tsx'
 import { StylePicker } from './StylePicker.tsx'
 import { ReaderLibraryDialog, ReaderPicker, useReaderLibrary } from './ReaderLibrary.tsx'
+import { RolePromptsDialog } from './RolePromptsDialog.tsx'
 import type { StyleProfile } from '../../../writing-core/src/style-profile.js'
 import type { StyleSelectionInput } from '../../../writing-core/src/style-package.js'
 import {
@@ -224,6 +226,43 @@ function PublicationChoices({ candidates }: { candidates: readonly PublicationCh
     </li>)}</ol>
 }
 
+function ResearchSourceAddress({ url }: { url: string }) {
+  const [response, setResponse] = useState('')
+  return <div className={css.researchAddress}><span>{url}</span>
+    <button type="button" className={css.textActionNeutral} onClick={async () => {
+      try { await navigator.clipboard.writeText(url); setResponse('已复制') }
+      catch { setResponse('可选中上方网址复制') }
+    }}>复制网址</button>{response && <small role="status">{response}</small>}
+  </div>
+}
+
+export function ResearchLedger({ ledger }: { ledger: ResearchLedgerView }) {
+  return <div className={css.researchLedger}>
+    {ledger.sources.length > 0 && <ul aria-label="本次调研来源">{ledger.sources.map(source =>
+      <li key={source.url ?? JSON.stringify([source.title, source.publisher])}>
+        <details>
+          <summary>{source.title}{source.publisher && <span> · {source.publisher}</span>}</summary>
+          {source.claims.map(claim => <div className={css.researchClaim} key={claim.id}>
+            {claim.point && <p>{claim.point}</p>}
+            {claim.quote && claim.quote !== claim.point && <blockquote>{claim.quote}</blockquote>}
+            {claim.boundary && <p className={css.researchBoundary}>使用范围 · {claim.boundary}</p>}
+          </div>)}
+          {source.url && <ResearchSourceAddress url={source.url} />}
+        </details>
+      </li>)}</ul>}
+    {ledger.notes && <div className={css.researchNotes}><strong>资料缺口与使用限制</strong><p>{ledger.notes}</p></div>}
+    {ledger.searches && ledger.searches.length > 0 && <details className={css.researchResults}>
+      <summary>查看搜索结果 · {ledger.searches.length} 个搜索词 · {ledger.searches.reduce((n, s) => n + s.results.length, 0)} 条候选</summary>
+      {ledger.searches.map(search => <details key={search.query}>
+        <summary>{search.query}<span> · {search.status === 'reused' ? '复用已有结果 · ' : ''}{search.status === 'skipped' ? '跳过' : search.status === 'failed' ? '未取得结果' : search.results.length + ' 条'}</span></summary>
+        <ol>{search.results.map((row, index) => <li key={index}>
+          <strong>{row.title}</strong>{row.excerpt && <p>{row.excerpt}</p>}<ResearchSourceAddress url={row.url} />
+        </li>)}</ol>
+      </details>)}
+    </details>}
+  </div>
+}
+
 function Timeline({ items, brand, titleDecision, footer, diagnostic = false }: { items: readonly TimelineItem[]; brand: WritingAgentBrand;
   titleDecision?: { versionId: string; controls: ReactNode } | undefined; footer?: ReactNode; diagnostic?: boolean }) {
   if (items.length === 0 && footer === undefined) return <p className={css.emptyTimeline}>此会话还没有内容。</p>
@@ -266,6 +305,8 @@ function Timeline({ items, brand, titleDecision, footer, diagnostic = false }: {
             {batch && (batch.candidates.every(candidate => item.body.includes(candidate.title))
               ? <details><summary>查看已保存的标题与说明</summary><PublicationChoices candidates={batch.candidates} /></details>
               : <PublicationChoices candidates={batch.candidates} />)}
+            {item.researchLedger && <ResearchLedger ledger={item.researchLedger} />}
+            {item.checkpointQuestion && <p className={css.messageBody}><strong>{item.checkpointQuestion}</strong></p>}
             <div className={css.messageMeta}>{item.streaming ? `${item.streaming === 'saving' ? '正在保存' : '正在生成'} · 尚未保存` : `${author} · ${item.createdAt}`}
               {!item.streaming && item.role === 'assistant' && item.activeDurationMs != null && ` · 处理用时 ${Math.round(item.activeDurationMs / 1000)} 秒`}
             </div>
@@ -367,7 +408,8 @@ export function CheckpointDecisionCard({
 
   // Normal confirmation is asked once, at the end of the saved timeline result.
   // Keep cancellation available without creating a second conversation card.
-  if (isCheckpoint && !isTitleDiscussion) return <div className={css.checkpointActions} data-conversation-recovery="true" aria-label="共创确认操作">
+  if (isCheckpoint && !isTitleDiscussion) return <div className={css.checkpointActions} data-conversation-recovery="true"
+    aria-label={recovery.checkpointStage === 'research' ? '研究资料确认操作' : '共创确认操作'}>
     <p className={css.checkpointGuide}><AgentAvatar persona={copy.persona} /><span>{copy.description}</span></p>
     <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>
     {canApproveCheckpoint && <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
@@ -1119,6 +1161,8 @@ export function WritingAgentShell({
   const readerProjectId = newConversationIntent ? '' : snapshot.selectedProjectId
   const readerLibrary = useReaderLibrary(bridge, snapshot.workspaceId, readerProjectId)
   const [readerLibraryOpen, setReaderLibraryOpen] = useState(false)
+  const [rolePromptsOpen, setRolePromptsOpen] = useState(false)
+  const [readerReturnToRoles, setReaderReturnToRoles] = useState(false)
   const creation = useConversationCreation(bridge, snapshot)
   const [activeTab, setActiveTab] = useState<'conversation' | 'runs'>('conversation')
   const loadTraceDetail = useCallback((runId: string, stepId: string) => bridge.getRunTraceDetail({
@@ -1442,9 +1486,9 @@ export function WritingAgentShell({
           </div>
           <div className={clsx(sidebarCss.footArea, css.sidebarTools)}>
             <div className={clsx(sidebarCss.settingsArea, css.sidebarToolList)}>
-              {bridge.readerLibrary && <button className={sidebarCss.panelRow} type="button" aria-label="读者库" title="读者库" onClick={() => setReaderLibraryOpen(true)}>
-                <span className={sidebarCss.panelGlyph}><ReadersIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>读者库</span>}
-              </button>}
+              <button className={sidebarCss.panelRow} type="button" aria-label="角色提示词" title="角色提示词" onClick={() => setRolePromptsOpen(true)}>
+                <span className={sidebarCss.panelGlyph}><ReadersIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>角色提示词</span>}
+              </button>
               {supportsStyleLibrary(hostConfiguration) && <button className={sidebarCss.panelRow} type="button" aria-label="风格库" title="风格库" onClick={() => setStyleLibraryOpen(true)}>
                 <span className={sidebarCss.panelGlyph}><EditIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>风格库</span>}
               </button>}
@@ -1546,7 +1590,7 @@ export function WritingAgentShell({
             setActiveTab('conversation')
             setHero(false)
             forceFollowLatest()
-          }} readerLibrary={readerLibrary} onOpenReaderLibrary={() => setReaderLibraryOpen(true)} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
+          }} readerLibrary={readerLibrary} onOpenReaderLibrary={() => { setReaderReturnToRoles(false); setReaderLibraryOpen(true) }} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
           {!newConversationIntent && snapshot.brief !== null && <details className={css.optionalSetup}><summary>高级设置（可选）</summary>
             <p>可查看和调整这条会话的写作要求，也可以直接在对话中说明。</p>
             <button className={css.secondaryAction} type="button" onClick={() => setBriefEditOpen(true)}>查看写作设置</button>
@@ -1603,7 +1647,7 @@ export function WritingAgentShell({
             onHandoffConsumed={() => setComposerHandoff(null)}
             onSubmitted={forceFollowLatest}
             readerLibrary={readerLibrary}
-            onOpenReaderLibrary={() => setReaderLibraryOpen(true)}
+            onOpenReaderLibrary={() => { setReaderReturnToRoles(false); setReaderLibraryOpen(true) }}
             onConfigureModel={() => openSettings('models')}
             {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})}
             {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })}
@@ -1637,9 +1681,10 @@ export function WritingAgentShell({
       {styleLibraryOpen && supportsStyleLibrary(hostConfiguration) && <StyleLibraryDialog host={hostConfiguration} onClose={() => setStyleLibraryOpen(false)} onSelect={(profile: StyleProfile) => {
         setStyleComposerInsertion(profile)
       }} />}
+      {rolePromptsOpen && <RolePromptsDialog {...(bridge.rolePrompts ? { api: bridge.rolePrompts } : {})} onClose={() => setRolePromptsOpen(false)} {...(bridge.readerLibrary ? { onOpenReaders: () => { setRolePromptsOpen(false); setReaderReturnToRoles(true); setReaderLibraryOpen(true) } } : {})} />}
       {readerLibraryOpen && bridge.readerLibrary && <ReaderLibraryDialog key={readerProjectId} library={readerLibrary}
         newProject={!readerProjectId} canSelect={!readerProjectId || (!snapshot.activeRunId && !viewingHistory && composerRecoveryMode(snapshot.recoverableRuns, snapshot.selectedSessionId) !== 'decision')}
-        onClose={() => setReaderLibraryOpen(false)} />}
+        onClose={() => { setReaderLibraryOpen(false); if (readerReturnToRoles) setRolePromptsOpen(true) }} />}
       {deleteProjectTarget !== null && hostConfiguration !== undefined && <div className={appFrameCss.overlayLayer}><DeleteProjectDialog
         project={deleteProjectTarget}
         hostConfiguration={hostConfiguration}

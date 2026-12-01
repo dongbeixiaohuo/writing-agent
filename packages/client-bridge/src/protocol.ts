@@ -36,6 +36,8 @@ export interface SessionSummary {
 
 export interface ChatMessage {
   publicationBatch?: { versionId: string; candidates: readonly PublicationChoiceView[] }
+  researchLedger?: ResearchLedgerView
+  checkpointQuestion?: string
   stage?: WritingWorkflowStageId
   actorLabel?: string
   /** Recorded stage activity up to this saved result; excludes author waits. */
@@ -47,6 +49,22 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   body: string
   createdAt: string
+}
+
+export interface ResearchLedgerView {
+  versionId: string
+  notes: string
+  searches?: readonly {
+    query: string
+    status: 'completed' | 'reused' | 'failed' | 'skipped'
+    results: readonly { title: string; url: string; excerpt: string }[]
+  }[]
+  sources: readonly {
+    title: string
+    publisher: string
+    url: string | null
+    claims: readonly { id: string; point: string; quote: string; boundary: string }[]
+  }[]
 }
 
 export interface ToolActivity {
@@ -579,13 +597,24 @@ interface BridgeReaderGroup {
 
 type BridgeReaderLibraryCommand =
   | { action: 'list' }
+  | { action: 'setDefault'; groupId: string }
   | { action: 'selection'; projectId: string }
   | { action: 'select'; projectId: string; groupId: string }
   | { action: 'save'; group: Omit<BridgeReaderGroup, 'id'> & { id?: string | undefined } }
   | { action: 'delete'; id: string }
 
+export interface RolePromptLibrary {
+  list(): Promise<{roles: Array<{
+    id: string; name: string; group: string; text: string; defaultId: string
+    versions: Array<{id: string; name: string; text: string}>
+  }>}>
+  save(input: { roleId: string; id?: string; name: string; text: string }): Promise<string>
+  setDefault(input: { roleId: string; id: string }): Promise<void>
+}
+
 export interface ClientBridge {
-  readerLibrary?(command: BridgeReaderLibraryCommand): Promise<{ readonly groups: readonly BridgeReaderGroup[]; readonly selectedId?: string; readonly savedId?: string }>
+  readonly rolePrompts?: RolePromptLibrary
+  readerLibrary?(command: BridgeReaderLibraryCommand): Promise<{ readonly groups: readonly BridgeReaderGroup[]; readonly selectedId?: string; readonly savedId?: string; readonly defaultId?: string }>
   handshake(): Promise<BridgeHandshake>
   getSnapshot(): BridgeSnapshot
   getRunTraceDetail(input: RunTraceDetailInput): Promise<RunTraceDetail>

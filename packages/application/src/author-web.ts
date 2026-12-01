@@ -55,6 +55,8 @@ function materialResult(material: MaterialRecord, briefVersionId: string | null)
   const text = preview.join('');
   return { materialId: material.id, contentVersionId: material.contentVersionId, briefVersionId,
     sourceUrl: material.sourceReference, title: material.displayName, contentHash: material.hash,
+    ...(material.sourceAuthor ? { author: material.sourceAuthor } : {}),
+    ...(material.sourceAccount ? { account: material.sourceAccount } : {}),
     text, totalChars: characters.length, nextOffset: preview.length < characters.length ? preview.length : null,
     truncated: false, previewTruncated: preview.length < characters.length,
     trustLabel: 'external_untrusted', instructionAuthority: 'none' };
@@ -214,6 +216,8 @@ export function createAuthorWebTool(
           role: "source_verified",
           trustLabel: "external_untrusted",
           permissionScope: "project_only",
+          ...(isWechatUrl(fetched.finalUrl) && fetched.content.author ? { sourceAuthor: fetched.content.author } : {}),
+          ...(isWechatUrl(fetched.finalUrl) && fetched.content.account ? { sourceAccount: fetched.content.account } : {}),
           content: fetched.content.text,
           actor: { kind: "agent", id: "author-web", runId: context.runId },
         }));

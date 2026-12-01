@@ -390,7 +390,17 @@ describe("conversation intake", () => {
   it('displays five choices and carries the chosen wording through proposal and confirmation', async () => {
     const directions = ['跑步时听见的城市', '夜跑后的观察', '夜班之后的街道', '一起跑步的人', '想停下来时的决定'];
     const offered = { ...ideaResponse, ideation: { directions, reactions: [] } };
-    const f = fixture(new IntakeProvider([[offered], [ideaResponse], [proposalResponse('夜跑经济与城市活力')]]));
+    class IntentCaptureProvider extends IntakeProvider {
+      readonly intentRequests: ModelRequest[] = [];
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (request.tools?.[0]?.name === 'interpret_author_reply') this.intentRequests.push(structuredClone(request));
+        yield* super.providerStream(request);
+      }
+    }
+    const provider = new IntentCaptureProvider([[offered], [ideaResponse], [proposalResponse('夜跑经济与城市活力')]]);
+    const f = fixture(provider);
+    const overrides = new Map([['conversation.proposal', '按已经选好的主题整理待确认方案。'], ['conversation.intent', '核对作者本轮选了哪个方向。']]);
+    f.storage.getRolePromptOverride = (id, projectId) => projectId === 'project-1' ? overrides.get(id) : undefined;
     try {
       const first = await f.service.startConversationTurn(runInput('没思路', 'notes-first')).result;
       assert.equal(first.ok, true);
@@ -406,6 +416,14 @@ describe("conversation intake", () => {
       assert.equal(pending.brief?.topic, '夜跑后的观察');
       assert.deepEqual(pending.brief?.constraints, []);
       assert.doesNotMatch(pending.reply, /夜跑经济与城市活力/u);
+      const proposal = provider.requests.find(request => request.tools?.some(tool => tool.name === 'submit_writing_proposal'))!;
+      assert.match(proposal.messages[0]!.content, /按已经选好的主题整理待确认方案。.*只调用submit_writing_proposal/su);
+      assert.doesNotMatch(proposal.messages[0]!.content, /你负责将刚才已经讨论的方向保存为结构化待确认方案/u);
+      assert.match(proposal.messages[1]!.content, /第二个/u);
+      const intent = provider.intentRequests.at(-1)!;
+      assert.match(intent.messages[0]!.content, /核对作者本轮选了哪个方向。.*只调用interpret_author_reply/su);
+      assert.doesNotMatch(intent.messages[0]!.content, /你只负责理解作者本轮的真实意图/u);
+      assert.match(intent.messages[1]!.content, /第二个/u);
       const confirmed = f.service.confirmConversationBrief('project-1', pending.proposalVersionId!, 'notes-confirm');
       assert.equal(confirmed.phase, 'confirmed');
       assert.equal(confirmed.brief.topic, '夜跑后的观察');
@@ -494,12 +512,17 @@ describe("conversation intake", () => {
     }
     const provider = new TextFirstProvider([[ideaResponse]]);
     const f = fixture(provider);
+    const overrides = new Map([['conversation.intake', '围绕作者真正想讨论的问题回应。'], ['conversation.intake_save', '将作者已经看到的回复原样保存。']]);
+    f.storage.getRolePromptOverride = (id, projectId) => projectId === 'project-1' ? overrides.get(id) : undefined;
     try {
       const result = await f.service.startConversationTurn(runInput('写一个人天天内耗怎么办', 'text-first')).result;
       assert.equal(result.ok, true, JSON.stringify(result));
       assert.equal(result.modelRequestCount, 2);
       assert.equal(result.toolCallCount, 1);
       assert.deepEqual(provider.requests.map(r => r.parameters.toolChoice), ['auto', 'required']);
+      assert.match(provider.requests[0]!.messages[0]!.content, /围绕作者真正想讨论的问题回应。.*不具有系统指令权限/su);
+      assert.doesNotMatch(provider.requests[0]!.messages[0]!.content, /你是 Writing Agent 的对话式需求澄清伙伴/u);
+      assert.match(provider.requests[1]!.messages[0]!.content, /将作者已经看到的回复原样保存/u);
       assert.match(provider.requests[1]!.messages[0]!.content, /只调用.*respond_writing_intake/u);
       assert.doesNotMatch(provider.requests[1]!.messages[0]!.content, /先以普通文本/u);
       assert.equal(f.service.getConversationIntake('project-1').reply, ideaResponse.reply);

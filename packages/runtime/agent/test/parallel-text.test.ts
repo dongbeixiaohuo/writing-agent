@@ -234,7 +234,7 @@ it('recovery only repeats unfinished children, retaining the completed sibling a
   } finally { f.close(); }
 });
 
-it('changing the article prevents reuse of responses from the old reader batch', async () => {
+for (const changedPart of ['article', 'reader prompt'] as const) it(`changing the ${changedPart} prevents reuse of responses from the old reader batch`, async () => {
   let requests = 0;
   class Provider extends ModelProviderBase {
     constructor() { super('parallel', '1', {protocol:'mock', streaming:'supported', tools:'supported', usage:'unknown'}); }
@@ -255,7 +255,12 @@ it('changing the article prevents reuse of responses from the old reader batch',
     await assert.rejects(h.result, /crash/);
     f.storage.settleRuntimeOperation = settle;
     const batch = f.policy.parallelTextTasks!;
-    Object.assign(f.policy, {parallelTextTasks:{...batch, tasks:batch.tasks.map(t=>({...t, messages:[t.messages[0]!, {role:'user', content:'NEW_COMPLETE_ARTICLE'}]}))}});
+    Object.assign(f.policy, { parallelTextTasks: { ...batch, tasks: batch.tasks.map(task => ({
+      ...task,
+      messages: changedPart === 'article'
+        ? [task.messages[0]!, { role: 'user', content: 'NEW_COMPLETE_ARTICLE' }]
+        : task.id === 'a' ? [{ role: 'system', content: 'NEW_READER_PROMPT' }, task.messages[1]!] : task.messages,
+    })) } });
     f.storage.recoverProjectRuns('p');
     f.storage.resumeRun({projectId:'p', runId:h.runId, operationId:'resume-new-body', decision:'resume', refreshLoopAllowance:true});
     await f.runtime().resume(f.input, h.runId).result;

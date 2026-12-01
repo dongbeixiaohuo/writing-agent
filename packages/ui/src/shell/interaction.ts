@@ -107,6 +107,11 @@ export function checkpointCopy(
   const persona = personaForActor(recovery.interruption?.actorLabel) ?? personaForActor(recentActor)
     ?? personaForActor(activeStage ?? recovery.checkpointStage ?? recovery.nextStage) ?? 'assistant'
 
+  if (recovery.checkpointStage === 'research' && recovery.stopReason === 'CO_CREATION_CHECKPOINT') return {
+    persona: 'research', eyebrow: '资料已保存 · 等待你的确认', title: '确认这版写作资料',
+    description: '确认后，提纲师段小纲会用这版资料做提纲。需要补查的内容也可以直接在对话里说。',
+    feedbackPlaceholder: '', primaryAction: '确认资料，开始提纲',
+  }
   if (recovery.stopReason === 'TOOL_NO_PROGRESS') return {
     persona, eyebrow: '已暂停 · 已保存内容保留', title: '这一步暂时没跑完',
     description: '你的材料和已保存的成果都还在，可以重试这一步。如果再次遇到问题，可查看运行记录了解原因。',

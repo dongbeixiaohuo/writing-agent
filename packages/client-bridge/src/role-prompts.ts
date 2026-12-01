@@ -1,0 +1,23 @@
+import type { RolePromptLibrary } from './protocol.js';
+import { RolePromptCommandSchema, type RolePromptCommand } from '../../writing-core/src/role-prompts.js';
+
+export function dispatchRolePromptCommand(api: RolePromptLibrary | undefined, input: unknown) {
+  if (!api) throw new Error('ROLE_PROMPT_LIBRARY_UNAVAILABLE');
+  const parsed = RolePromptCommandSchema.safeParse(input);
+  if (!parsed.success) throw new Error('ROLE_PROMPT_INPUT_INVALID');
+  const command = parsed.data;
+  switch (command.action) {
+    case 'list': return api.list();
+    case 'setDefault': return api.setDefault({ roleId: command.roleId, id: command.id });
+    case 'save': return api.save({ roleId: command.roleId, name: command.name, text: command.text,
+      ...(command.id === undefined ? {} : { id: command.id }) });
+  }
+}
+
+export function rolePromptLibrary(invoke: (command: RolePromptCommand) => Promise<unknown>): RolePromptLibrary {
+  return {
+    list: async () => await invoke({ action: 'list' }) as Awaited<ReturnType<RolePromptLibrary['list']>>,
+    save: async input => await invoke({ ...input, action: 'save' }) as string,
+    setDefault: async input => { await invoke({ ...input, action: 'setDefault' }); },
+  };
+}

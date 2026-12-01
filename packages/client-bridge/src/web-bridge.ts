@@ -1,4 +1,5 @@
 import { assertMessageOwner, messageOwner } from './message-owner.js';
+import { rolePromptLibrary } from './role-prompts.js';
 import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
@@ -272,6 +273,12 @@ export class WebClientBridge implements ClientBridge {
     const response = await this.#sessionRequest('/api/v6/command/reader-library', { command, generation: this.#snapshot.generation });
     return response.result as ReaderLibraryResult;
   }
+
+  readonly rolePrompts = rolePromptLibrary(async command => {
+    await this.#ensureHandshake();
+    const response = await this.#sessionRequest('/api/v6/command/role-prompts', { command, generation: this.#snapshot.generation });
+    return response.result;
+  });
 
   subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);

@@ -79,6 +79,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
   let sourceReads = 0;
   let readingsReplayed = false;
   let outlineRequests = 0;
+  let outlineRequest: ModelRequest | undefined;
   let draftRequest: ModelRequest | undefined;
   const reviewRequests: ModelRequest[] = [];
   const projectId = 'p';
@@ -94,7 +95,9 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     for (const material of fixture.archivedResearch?.webMaterials ?? []) {
       assert.ok(storage.importMaterial({ projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision,
         materialId: material.id, operationId: material.id, displayName: material.displayName, sourceKind: material.sourceKind,
-        sourceReference: material.sourceReference, role: material.role, trustLabel: material.trustLabel,
+        sourceReference: material.sourceReference, ...(material.sourceAuthor ? { sourceAuthor: material.sourceAuthor } : {}),
+        ...(material.sourceAccount ? { sourceAccount: material.sourceAccount } : {}),
+        role: material.role, trustLabel: material.trustLabel,
         permissionScope: material.permissionScope, content: material.content, actor }).ok);
       materialIds.push(material.id);
     }
@@ -254,6 +257,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           }
         } else {
           assert.equal(state.stage, 'outline');
+          outlineRequest = structuredClone(request);
           outlineRequests++;
           const prewriting = structuredClone(fixture.assessment);
           const supplement = state.sourceReadings.find((item: ResearchReading) => item.url === fixture.supplement.url);
@@ -295,7 +299,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
     } else assert.equal(latestBody, null);
     const recorded = storage.listRequestSnapshots(handle.runId).find(snapshot => snapshot.requestId === draftRequest!.requestId)!;
     assert.ok(recorded);
-    return { draftRequest, recorded, publicQueries, sourceReads, outlineRequests, reviewRequests, bodyVersions, completedStages,
+    return { draftRequest, recorded, outlineRequest, publicQueries, sourceReads, outlineRequests, reviewRequests, bodyVersions, completedStages,
       reviewArtifacts: ['review_publish', 'review_reader'].flatMap(stage =>
         storage.listArtifactVersions(projectId, 'review', `${stage}:${handle.runId}`)),
       savedOutline: storage.listArtifactVersions(projectId, 'outline', 'main').at(-1)?.content,

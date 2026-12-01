@@ -1,7 +1,25 @@
 import type { DatabaseSync } from "node:sqlite";
 
 export const APPLICATION_ID = 0x57414754;
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 12;
+
+const rolePromptTables = `
+  CREATE TABLE IF NOT EXISTS role_prompt_versions (
+    role_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL,
+    PRIMARY KEY(role_id, id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS role_prompt_defaults (
+    role_id TEXT PRIMARY KEY, version_id TEXT NOT NULL,
+    FOREIGN KEY(role_id, version_id) REFERENCES role_prompt_versions(role_id, id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS project_role_prompts (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    role_id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(project_id, role_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS reader_group_default (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1), group_id TEXT NOT NULL REFERENCES reader_groups(id) ON DELETE CASCADE
+  ) STRICT;
+`;
 
 export function canMigrateSchema(version: number): boolean {
   return Number.isInteger(version) && version >= 1 && version < CURRENT_SCHEMA_VERSION;
@@ -55,6 +73,7 @@ export function createSchema(database: DatabaseSync, appliedAt: string): void {
     ) STRICT;
 
     ${readerGroupTables}
+    ${rolePromptTables}
 
     CREATE TABLE operations (
       operation_id TEXT PRIMARY KEY,
@@ -164,6 +183,8 @@ export function createSchema(database: DatabaseSync, appliedAt: string): void {
         source_kind IN ('pasted_text', 'utf8_file', 'web_snapshot', 'legacy_import')
       ),
       source_reference TEXT,
+      source_author TEXT,
+      source_account TEXT,
       role TEXT NOT NULL CHECK (
         role IN ('user_firsthand', 'source_verified', 'illustrative')
       ),
@@ -888,5 +909,18 @@ export function migrateSchema(
     database.exec(`${readerGroupTables} UPDATE projects SET schema_version = 10;`);
     database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(10, appliedAt);
     database.exec('PRAGMA user_version = 10;');
+  }
+  if (fromVersion <= 10) {
+    const columns = new Set(database.prepare("PRAGMA table_info(materials)").all().map(row => String(row.name)));
+    if (!columns.has("source_author")) database.exec("ALTER TABLE materials ADD COLUMN source_author TEXT;");
+    if (!columns.has("source_account")) database.exec("ALTER TABLE materials ADD COLUMN source_account TEXT;");
+    database.exec("UPDATE projects SET schema_version = 11;");
+    database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(11, appliedAt);
+    database.exec('PRAGMA user_version = 11;');
+  }
+  if (fromVersion <= 11) {
+    database.exec(`${rolePromptTables} UPDATE projects SET schema_version = 12;`);
+    database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(12, appliedAt);
+    database.exec('PRAGMA user_version = 12;');
   }
 }

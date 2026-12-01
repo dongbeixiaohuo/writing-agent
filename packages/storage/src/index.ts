@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { backup as backupDatabase, DatabaseSync } from "node:sqlite";
 import { StyleProfileStore } from './style-profiles.js';
 import { ReaderGroupStore } from './reader-groups.js';
+import { RolePromptStore } from './role-prompts.js';
 
 import {
   AcceptRevisionProposalCommandSchema,
@@ -220,6 +221,8 @@ interface MaterialRow {
   display_name: string;
   source_kind: MaterialRecord["sourceKind"];
   source_reference: string | null;
+  source_author: string | null;
+  source_account: string | null;
   role: MaterialRecord["role"];
   trust_label: MaterialRecord["trustLabel"];
   permission_scope: MaterialRecord["permissionScope"];
@@ -813,6 +816,8 @@ function materialFromRow(row: MaterialRow): MaterialRecord {
     displayName: row.display_name,
     sourceKind: row.source_kind,
     sourceReference: row.source_reference,
+    ...(row.source_author ? { sourceAuthor: row.source_author } : {}),
+    ...(row.source_account ? { sourceAccount: row.source_account } : {}),
     role: row.role,
     trustLabel: row.trust_label,
     permissionScope: row.permission_scope,
@@ -1362,6 +1367,14 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
 
   readerGroups(): ReaderGroupStore {
     return new ReaderGroupStore(this.database, this.readOnly);
+  }
+
+  rolePrompts(): RolePromptStore {
+    return new RolePromptStore(this.database, this.readOnly);
+  }
+
+  getRolePromptOverride(id: string, projectId?: string): string | undefined {
+    return this.rolePrompts().override(id, projectId);
   }
 
   getSelectedReaderGroup(projectId: string) {
@@ -2892,7 +2905,9 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             now,
             now,
           );
-        if (command.readerGroupId !== undefined) this.readerGroups().select(command.projectId, command.readerGroupId);
+        this.rolePrompts().pinDefaults(command.projectId);
+        const readerGroupId = command.readerGroupId ?? this.readerGroups().defaultId();
+        this.readerGroups().select(command.projectId, readerGroupId);
         this.insertEvent(
           command.projectId,
           1,
@@ -3053,10 +3068,10 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         this.database
           .prepare(
             `INSERT INTO materials(
-               id, project_id, display_name, source_kind, source_reference,
+               id, project_id, display_name, source_kind, source_reference, source_author, source_account,
                role, trust_label, permission_scope, content_version_id,
                content, content_hash, imported_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             command.materialId,
@@ -3064,6 +3079,8 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             command.displayName,
             command.sourceKind,
             command.sourceReference,
+            command.sourceAuthor ?? null,
+            command.sourceAccount ?? null,
             command.role,
             command.trustLabel,
             command.permissionScope,

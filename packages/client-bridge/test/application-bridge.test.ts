@@ -15,6 +15,7 @@ import { openWorkspaceStorage } from "../../storage/src/index.js";
 import type { WritingBrief } from "../../writing-core/src/index.js";
 import { collaborationState, factPreparationFixtureEvents, readerSimulationFixtureEvents } from '../../application/test/collaboration-fixture.js';
 import { collaborationTurn } from './helpers/collaboration-turn.js';
+import { factInputForModel } from '../../application/test/helpers/fact-judgment-wire.js';
 import {
   createApplicationBridge,
   mergeWorkflowStageStatus,
@@ -27,7 +28,7 @@ const actor = { kind: "user", id: "bridge-test" } as const;
 function fixedFactInput(request: ModelRequest): { factPhase: string; body?: string; claims?: { claimId: string; evidence: { id: string }[] }[] } | null {
   const user = request.messages.findLast(message => message.role === 'user')?.content;
   if (!user?.startsWith('{')) return null;
-  const parsed = JSON.parse(user);
+  const parsed = factInputForModel(user);
   return typeof parsed.factPhase === 'string' && (typeof parsed.body === 'string' || Array.isArray(parsed.claims)) ? parsed : null;
 }
 

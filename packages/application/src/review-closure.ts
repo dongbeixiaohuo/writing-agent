@@ -30,11 +30,13 @@ const findingSchema = z.strictObject({
 });
 const findingsSchema = z.array(findingSchema).max(12);
 const coldFindingsSchema = z.array(findingSchema.omit({ recovery: true }).extend({ evidenceIds: z.array(nonBlank).max(0) })).max(12);
-const persuasionFindings = z.array(coldFindingsSchema.element.omit({ paragraphIds: true, repairTarget: true }).extend({
+const persuasionFinding = coldFindingsSchema.element.omit({ paragraphIds: true, repairTarget: true }).extend({
   kind: z.literal('inference'),
   evidenceIds: z.array(nonBlank).max(0).optional(),
   originQuote: z.string().max(900).nullable().optional().describe('一句可收窄的过强归因：逐字引用正文最早作出这个判断的原句；可与 quote 相同。'),
-})).max(MAX_PERSUASION_FINDINGS);
+});
+const persuasionFindings = z.array(persuasionFinding).max(MAX_PERSUASION_FINDINGS);
+const sourceFocusFindings = z.array(persuasionFinding.extend({ kind: z.enum(['inference', 'other']) })).max(MAX_PERSUASION_FINDINGS);
 const coldReadingSchema = readingSchema.extend({ verdict: z.enum(['delivered', 'revise']), queries: z.array(nonBlank).max(0), questions: z.array(nonBlank).max(0) });
 const resolutionsSchema = z.array(z.strictObject({
   findingId: nonBlank.max(200),
@@ -66,6 +68,7 @@ const publicFindingsSchema = z.array(findingSchema.omit({ paragraphIds: true }))
 export const JSON_SCHEMA = toolSchema(publicFindingsSchema);
 export const COLD_FINDINGS_JSON_SCHEMA = toolSchema(z.array(coldFindingsSchema.element.omit({ paragraphIds: true })).max(12));
 export const PERSUASION_FINDINGS_SCHEMA = toolSchema(persuasionFindings);
+export const SOURCE_FOCUS_FINDINGS_SCHEMA = toolSchema(sourceFocusFindings);
 export const COLD_READING_JSON_SCHEMA = toolSchema(coldReadingSchema);
 export const READING_JSON_SCHEMA = { ...toolSchema(readingSchema), allOf: [{
   if: { properties: { verdict: { enum: ['delivered', 'revise'] } }, required: ['verdict'] },
@@ -185,8 +188,8 @@ export function validatePublicationFindings(value: unknown, body: string, eviden
   return findings;
 }
 
-export function validatePersuasionFindings(value: unknown, body: string): ReviewFinding[] {
-  const findings = parseContract(persuasionFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings');
+export function validatePersuasionFindings(value: unknown, body: string, checkSourceFocus = false): ReviewFinding[] {
+  const findings = parseContract(checkSourceFocus ? sourceFocusFindings : persuasionFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings');
   const paragraphs = articleParagraphs(body);
   const covered = new Set<string>();
   for (const [index, { quote }] of findings.entries()) {

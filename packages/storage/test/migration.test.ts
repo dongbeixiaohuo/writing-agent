@@ -212,6 +212,65 @@ function downgradeFixtureToSchemaV3(databasePath: string): void {
 }
 
 describe("ordered workspace schema migration", () => {
+  it('keeps old manuscripts on built-in prompts and captures defaults for new manuscripts after upgrading v11', async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v11-prompts-'));
+    let storage = openWorkspaceStorage({ workspacePath });
+    const create = (id: string) => storage.createProject({ projectId: id, operationId: 'create-' + id, name: id, mode: 'quick', actor });
+    try {
+      assert.ok(create('old').ok);
+      const dbPath = storage.databasePath;
+      storage.close();
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec(`DROP TABLE project_role_prompts; DROP TABLE role_prompt_defaults; DROP TABLE role_prompt_versions;
+          DROP TABLE reader_group_default; DELETE FROM schema_migrations WHERE version > 11;
+          UPDATE projects SET schema_version = 11; PRAGMA user_version = 11;`);
+      } finally { db.close(); }
+      const migration = await migrateWorkspaceStorage({ workspacePath });
+      assert.equal(migration.backup.schemaVersion, 11);
+      storage = openWorkspaceStorage({ workspacePath });
+      const roleId = 'workflow.draft';
+      const versionId = storage.rolePrompts().save({ action: 'save', roleId, name: '现场', text: '从现场写起。' });
+      storage.rolePrompts().setDefault(roleId, versionId);
+      const group = storage.readerGroups().selected('old');
+      const groupId = storage.readerGroups().execute({ action: 'save', group: { name: '行业读者', readers: group.readers } }).savedId!;
+      storage.readerGroups().execute({ action: 'setDefault', groupId });
+      assert.ok(create('new').ok);
+      assert.equal(storage.getRolePromptOverride(roleId, 'old'), undefined);
+      assert.equal(storage.getRolePromptOverride(roleId, 'new'), '从现场写起。');
+      assert.equal(storage.readerGroups().selected('old').id, 'default');
+      assert.equal(storage.readerGroups().selected('new').id, groupId);
+      storage.readerGroups().execute({ action: 'delete', id: groupId });
+      assert.equal(storage.readerGroups().defaultId(), 'default');
+    } finally { storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+  it('migrates v10 material without changing its content or inventing attribution', async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v10-material-'));
+    const initial = openWorkspaceStorage({ workspacePath });
+    const databasePath = initial.databasePath;
+    try {
+      assert.equal(initial.createProject({ operationId: 'create', projectId: 'project', name: '旧项目', mode: 'quick', actor }).ok, true);
+      assert.equal(initial.importMaterial({ operationId: 'import', projectId: 'project', expectedProjectRevision: 0,
+        materialId: 'material', displayName: '旧文章', sourceKind: 'web_snapshot', sourceReference: 'https://mp.weixin.qq.com/s/old',
+        role: 'source_verified', trustLabel: 'external_untrusted', permissionScope: 'project_only', content: '旧正文', actor }).ok, true);
+    } finally { initial.close(); }
+    try {
+      const database = new DatabaseSync(databasePath);
+      try { database.exec(`ALTER TABLE materials DROP COLUMN source_author; ALTER TABLE materials DROP COLUMN source_account;
+        DELETE FROM schema_migrations WHERE version > 10; UPDATE projects SET schema_version = 10; PRAGMA user_version = 10;`); }
+      finally { database.close(); }
+      const result = await migrateWorkspaceStorage({ workspacePath });
+      assert.equal(result.backup?.schemaVersion, 10);
+      const reopened = openWorkspaceStorage({ workspacePath });
+      try {
+        const material = reopened.getMaterial('project', 'material')!;
+        assert.equal(material.content, '旧正文');
+        assert.equal(material.sourceAuthor, undefined);
+        assert.equal(material.sourceAccount, undefined);
+      } finally { reopened.close(); }
+    } finally { rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+
   it('gives projects from schema v9 the built-in readers', async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v9-reader-group-'));
     const initial = openWorkspaceStorage({ workspacePath });

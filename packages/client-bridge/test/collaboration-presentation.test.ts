@@ -311,7 +311,7 @@ test('run records retain their own tool details and director reasoning for diagn
   } finally { f.close(); }
 });
 
-test('old research handoffs replay once in receipt order without putting the ledger into chat', async () => {
+test('old research handoffs replay once in receipt order with saved evidence in the expandable card', async () => {
   const f = await fixture();
   try {
     const dispatch = (stage: string, op: string) => f.event('tool.completed', op, { result: { ok: true, toolName: 'director_decide',
@@ -320,7 +320,7 @@ test('old research handoffs replay once in receipt order without putting the led
     dispatch('research', 'duplicate');
     const saved = f.storage.commitArtifactVersion({ projectId: 'project', operationId: 'ledger',
       expectedProjectRevision: f.storage.inspectProject('project')!.revision, kind: 'evidence', logicalKey: 'main',
-      baseVersionId: null, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '仅在证据详情可见的原文' }] }),
+      baseVersionId: null, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '仅在证据详情展开后可见的要点' }] }),
       reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' } });
     assert.ok(saved.ok);
     for (const op of ['saved', 'saved-again']) f.event('tool.completed', op, { result: { ok: true, toolName: 'submit_writing_stage',
@@ -331,6 +331,34 @@ test('old research handoffs replay once in receipt order without putting the led
       ['写作导演', '已将「研究与证据」交给资料员包打听。'], ['research', '资料台账已保存，共 1 条材料。'],
       ['写作导演', '已将「文章提纲」交给提纲师段小纲。'],
     ]);
+    const card = chat[1];
+    assert.ok(card?.kind === 'message');
+    assert.equal(card.researchLedger?.versionId, saved.result.versionId);
+    assert.deepEqual(card.researchLedger?.sources[0]?.claims, [
+      { id: 'E042', point: '仅在证据详情展开后可见的要点', quote: '', boundary: '' },
+    ]);
+  } finally { f.close(); }
+});
+
+test('a recovered research checkpoint uses its saved ledger when the submission receipt is unavailable', async () => {
+  const f = await fixture();
+  try {
+    const save = (name: string, baseVersionId: string | null) => f.storage.commitArtifactVersion({
+      projectId: 'project', operationId: name, expectedProjectRevision: f.storage.inspectProject('project')!.revision,
+      kind: 'evidence', logicalKey: 'main', baseVersionId, content: JSON.stringify({ claims: [], notes: name }),
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' },
+    });
+    const bound = save('待确认的旧台账', null);
+    assert.ok(bound.ok);
+    f.storage.pauseRun({ projectId: 'project', runId: 'run', operationId: 'recovered-research-pause', reason: 'CO_CREATION_CHECKPOINT',
+      payload: { stage: 'research', nextStage: 'outline', artifactVersionId: bound.result.versionId } });
+    assert.ok(save('项目中的其他更新', bound.result.versionId).ok);
+    const snapshot = await f.snapshot();
+    const card = snapshot.timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message');
+    assert.equal(card.researchLedger?.versionId, bound.result.versionId);
+    assert.equal(card.researchLedger?.notes, '待确认的旧台账');
+    assert.match(card.checkpointQuestion ?? '', /开始做提纲/u);
   } finally { f.close(); }
 });
 

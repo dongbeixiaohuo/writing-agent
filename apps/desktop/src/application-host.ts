@@ -202,7 +202,7 @@ export class DesktopApplicationHost {
       } else {
         const config = groupProviderConfig(loadDesktopProviderCatalog(this.#providerProfilePath), 'style_modeler');
         const provider = this.#providerFactory(styleProviderConfig(config), this.#credentials);
-        const options = { provider, model: config.model, signal: controller.signal };
+        const options = { provider, model: config.model, signal: controller.signal, rolePromptOverrides: this.#storage };
         if (command.action === 'analyze') result = { draft: await createStyleAnalysis({ ...options, name: command.name, samples: command.samples }) };
         else {
           const preview = await previewStyle({ ...options, card: command.card, topic: command.topic, ...(command.package ? { package: command.package } : {}) });
@@ -344,7 +344,8 @@ export class DesktopApplicationHost {
     try {
       const config = await this.#analysisProviderConfig(selection);
       if (controller.signal.aborted) throw controller.signal.reason;
-      return await requestFailureAnalysis(this.#providerFactory(config, this.#credentials), config.model, context, controller.signal);
+      return await requestFailureAnalysis(this.#providerFactory(config, this.#credentials), config.model, context, controller.signal,
+        this.#storage.getRolePromptOverride('desktop_failure_analysis'));
     } finally {
       this.#failureAnalysis = null;
     }
@@ -687,6 +688,7 @@ export class DesktopApplicationHost {
     const service = new WritingApplicationService({
       storage: this.#storage,
       factSearchConfiguration: () => this.#searchSettings.configuration(),
+      researchConfirmationRequired: true,
       ...(this.#authorWebFetcher ? { authorWebFetcher: this.#authorWebFetcher } : {}),
       ...(provider === undefined ? {} : { provider }),
       resolveModel,

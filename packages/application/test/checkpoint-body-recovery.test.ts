@@ -6,7 +6,7 @@ import { it } from "node:test";
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "../../runtime/llm/src/index.js";
 import { openWorkspaceStorage } from "../../storage/src/index.js";
 import { WritingApplicationService } from "../src/index.js";
-import { pendingStageCheckpoint } from "../src/workflow-tools.js";
+import { createWritingWorkflowTools, pendingStageCheckpoint, stageMarker } from "../src/workflow-tools.js";
 import { collaborationState, publicStageFixtureEvents } from "./collaboration-fixture.js";
 import { withCheckpointIntent, withIntentFixture } from "./intent-fixture.js";
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
@@ -148,11 +148,13 @@ class RecoveryProvider extends ModelProviderBase {
   }
 }
 
-function setup(options: { maxRetries?: number; includeMaterial?: boolean; mode?: 'quick' | 'deep' } = {}) {
+function setup(options: { maxRetries?: number; includeMaterial?: boolean; mode?: 'quick' | 'deep';
+  interactionMode?: 'autonomous' | 'co_creation'; researchConfirmationRequired?: boolean } = {}) {
   const workspacePath = mkdtempSync(join(tmpdir(), "checkpoint-body-recovery-"));
   const storage = openWorkspaceStorage({ workspacePath });
   const provider = new RecoveryProvider();
-  const app = new WritingApplicationService({ storage, provider: withIntentFixture(provider) });
+  const app = new WritingApplicationService({ storage, provider: withIntentFixture(provider),
+    researchConfirmationRequired: options.researchConfirmationRequired ?? false });
   const actor = { kind: "user", id: "u" } as const;
   app.createProject({ operationId: "project", projectId: "p", name: "test", mode: options.mode ?? 'deep', actor });
   const materialIds = options.includeMaterial ? ['local-source'] : [];
@@ -174,7 +176,7 @@ function setup(options: { maxRetries?: number; includeMaterial?: boolean; mode?:
       lengthTarget: { targetCharacters: 800 },
       materialIds,
       constraints: [],
-      interactionMode: "co_creation",
+      interactionMode: options.interactionMode ?? "co_creation",
       authorAuthorization: {
         voice: "克制",
         styleReference: null,
@@ -236,6 +238,54 @@ async function waitForRun(storage: ReturnType<typeof openWorkspaceStorage>, runI
   }
   assert.notEqual(storage.getRun(runId)?.status, 'running');
 }
+
+it('quick autonomous writing confirms even the empty saved research ledger before outlining', async () => {
+  const f = setup({ mode: 'quick', interactionMode: 'autonomous', researchConfirmationRequired: true });
+  let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+  try {
+    const run = await f.app.runDraft(f.input);
+    const wait = f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user');
+    assert.equal(wait?.payload.stage, 'research');
+    assert.equal(wait?.payload.nextStage, 'outline');
+    assert.equal(wait?.payload.artifactVersionId, f.storage.inspectProject('p')!.currentEvidenceVersionId);
+    assert.equal(f.provider.requests.some(request => collaborationState(request)?.actor === 'outline'), false);
+    assert.throws(() => f.app.resumeDraft({ ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+      runId: run.runId, operationId: 'skip-author', decision: 'resume' }), { code: 'CHECKPOINT_DECISION_REQUIRED' });
+
+    connected = await connectDesktop(f.app, f, run.sessionId);
+    const snapshot = connected.desktop.getSnapshot();
+    const card = snapshot.timelineBySession[run.sessionId]?.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message' && card.researchLedger);
+    assert.match(card.body, /没有找到可入账的资料/u);
+    assert.deepEqual(card.researchLedger.sources, []);
+    assert.match(card.researchLedger.notes, /无外部事实/u);
+    const approval = snapshot.recoverableRuns.find(recovery => recovery.runId === run.runId)?.checkpointApproval;
+    assert.ok(approval);
+    await connected.desktop.resumeRun(run.runId, 'resume', { operationId: 'approve-empty-ledger', checkpointApproval: approval });
+    await waitForRun(f.storage, run.runId);
+    assert.ok(f.provider.requests.some(request => collaborationState(request)?.actor === 'outline'));
+  } finally { connected?.close(); f.close(); }
+});
+
+it('an author research change invalidates the earlier confirmation card and pauses on the updated ledger', async () => {
+  const f = setup({ mode: 'quick', researchConfirmationRequired: true });
+  try {
+    const run = await f.app.runDraft(f.input);
+    const first = f.app.getCheckpointApproval('p', run.runId);
+    assert.ok(first);
+    const userInstruction = '先补查风声与梧桐的公开观察记录。';
+    const next = await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: run.runId, operationId: 'request-research-change',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision, decision: 'resume', userInstruction }, 'revise_checkpoint')).result;
+    assert.equal(f.storage.getRun(next.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(next));
+    const wait = f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user');
+    assert.equal(wait?.payload.stage, 'research');
+    assert.ok(wait && wait.projectSeq > first.eventSeq);
+    assert.ok(f.storage.listArtifactVersions('p', 'report', `workflow-invalidated:${run.runId}`)
+      .some(version => JSON.parse(version.content).researchChangeRequest === userInstruction));
+    assert.equal(f.provider.requests.some(request => collaborationState(request)?.actor === 'outline'), false);
+    await assert.rejects(f.app.approveStageCheckpoint({ projectId: 'p', runId: run.runId, operationId: 'stale-research-approval', approval: first }), /已变化/u);
+  } finally { f.close(); }
+});
 
 for (const scenario of ['live-marker-failure', 'live-after-two-rejections', 'restart-after-body', 'restart-after-marker', 'author-edited'] as const) {
   it(`reconciles an already saved draft through its original submission (${scenario})`, async () => {
@@ -548,6 +598,104 @@ it('recovers legacy misclassified approval at central revision through a bound U
     assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'language_review');
     assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:fact_check`).length, 0, 'new polished body still requires approval');
   } finally { bridge?.dispose(); f.close(); }
+});
+
+it('sends the explicitly approved central revision to language review after required reads', async () => {
+  const f = setup();
+  let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+  try {
+    const run = await f.app.runDraft(f.input);
+    for (let n = 0; n < 5; n++) await approveCurrentCheckpoint(f, run.runId, `advance-to-revision-${n}`);
+    const marker = stageMarker(f.storage, 'p', run.runId, 'central_revision')!;
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    assert.equal(JSON.parse(marker.content).artifactVersionId, bodyId);
+    connected = await connectDesktop(f.app, f, run.sessionId);
+    const approval = connected.desktop.getSnapshot().recoverableRuns.find(run => run.checkpointStage === 'central_revision')?.checkpointApproval;
+    assert.ok(approval);
+    const requestCount = f.provider.requests.length;
+    await connected.desktop.resumeRun(run.runId, 'resume', { operationId: 'approve-revision-from-desktop', checkpointApproval: approval });
+    await waitForRun(f.storage, run.runId);
+    const requests = f.provider.requests.slice(requestCount);
+    assert.equal(collaborationState(requests[0]!)?.actor, 'language_review');
+    assert.ok(collaborationState(requests[0]!)?.inputVersionIds.includes(bodyId));
+    const events = f.storage.listRunEvents(run.runId);
+    const resumed = events.findLast(event => event.type === 'run.resumed')!;
+    const after = events.filter(event => event.projectSeq > resumed.projectSeq);
+    const reviewedAt = after.find(event => event.type === 'request.dispatch_attempted' && event.payload.actor === 'language_review')!.projectSeq;
+    assert.ok(after.some(event => event.type === 'tool.completed' && event.projectSeq < reviewedAt &&
+      (event.payload.result as any)?.toolName === 'read_artifact_version' && (event.payload.result as any)?.result?.versionId === bodyId));
+    assert.equal(stageMarker(f.storage, 'p', run.runId, 'central_revision')?.id, marker.id);
+    assert.equal(after.some(event => event.type === 'tool.requested' && event.payload.toolName === 'director_rework'), false);
+  } finally { connected?.close(); f.close(); }
+});
+
+for (const laterChange of ['none', 'resume', 'author-turn'] as const) it(`only restores a director-only invalidation of the exact approved revision (later author instructions: ${laterChange})`, async () => {
+  const f = setup();
+  let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+  try {
+    const run = await f.app.runDraft(f.input);
+    for (let n = 0; n < 5; n++) await approveCurrentCheckpoint(f, run.runId, `advance-for-legacy-${n}`);
+    const marker = stageMarker(f.storage, 'p', run.runId, 'central_revision')!;
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    const recorded = withCheckpointIntent(f.storage, { ...f.input, runId: run.runId, operationId: 'legacy-approved-revision', decision: 'resume',
+      userInstruction: '确认这版修订，继续终审' });
+    f.storage.resumeRun({ projectId: 'p', runId: run.runId, operationId: recorded.operationId, decision: 'resume',
+      displayInstruction: recorded.userInstruction!, checkpointDecision: { markerId: marker.id, intent: 'approve_checkpoint', receiptId: recorded.intentReceiptId! } });
+    const invalidatedStages = createWritingWorkflowTools({ storage: f.storage, projectId: 'p', mode: 'deep' }).invalidate({
+      projectId: 'p', runId: run.runId, operationId: 'legacy-unrequested-rework', expectedBodyVersionId: bodyId,
+      abortSignal: new AbortController().signal, permissionGrant: createToolPermissionGrant({ projectId: 'p', runId: run.runId, permissions: ['workflow:submit'] }),
+    }, 'central_revision');
+    f.storage.recordRunEvent({ projectId: 'p', runId: run.runId, operationId: 'legacy-unrequested-rework', type: 'tool.completed',
+      payload: { result: { ok: true, toolName: 'director_decide', result: { collaboration: {
+        actor: 'director', stage: 'central_revision', status: 'rework', invalidatedStages: [...invalidatedStages],
+      } } } } });
+    f.storage.recordRunEvent({ projectId: 'p', runId: run.runId, operationId: 'legacy-second-revision', type: 'tool.completed',
+      payload: { result: { ok: true, toolName: 'director_decide', result: { collaboration: { actor: 'central_revision', stage: 'central_revision', status: 'dispatched',
+        decisionId: 'legacy-second-revision', inputVersionIds: [bodyId], reason: '导演自行返工', expectedBodyVersionId: bodyId } } } } });
+    f.storage.pauseRun({ projectId: 'p', runId: run.runId, operationId: 'legacy-invalid-output', reason: 'STAGE_OUTPUT_NOT_SAVED',
+      payload: { stage: 'central_revision', validationCode: 'REVIEW_EDITS_INVALID' } });
+    assert.equal(stageMarker(f.storage, 'p', run.runId, 'central_revision'), null);
+    if (laterChange === 'none') connected = await connectDesktop(f.app, f, run.sessionId);
+    const revisionMessages = () => connected?.desktop.getSnapshot().timelineBySession[run.sessionId]
+      ?.filter(item => item.kind === 'message' && item.stage === 'central_revision');
+    const revisionStatus = () => connected?.desktop.getSnapshot().runRecords.find(record => record.id === run.runId)
+      ?.stages.find(stage => stage.id === 'central_revision')?.status;
+    const originalMessages = revisionMessages();
+    if (connected) assert.notEqual(revisionStatus(), 'completed');
+
+    const newInstruction = '现在请重新修改开头，再让我确认。';
+    if (laterChange === 'author-turn') {
+      const sibling = f.app.startAuthorTurn({ projectId: 'p', sessionId: run.sessionId, model: 'mock', parameters: {}, userInstruction: newInstruction });
+      await sibling.result;
+      assert.equal(f.storage.listRunEvents(sibling.runId).find(event => event.type === 'run.started')?.payload.displayInstruction, newInstruction);
+    }
+    const before = f.provider.requests.length;
+    if (connected) {
+      await connected.desktop.resumeRun(run.runId, 'resume', { operationId: 'resume-legacy-wait' });
+      await waitForRun(f.storage, run.runId);
+    } else {
+      await f.app.resumeDraft({ ...f.input, runId: run.runId, operationId: 'resume-legacy-wait', decision: 'resume',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+        ...(laterChange === 'resume' ? { userInstruction: newInstruction } : {}) }).result;
+    }
+    const requests = f.provider.requests.slice(before).map(request => collaborationState(request));
+    const last = stageMarker(f.storage, 'p', run.runId, 'central_revision');
+    if (laterChange !== 'none') {
+      assert.notEqual(last?.reason, 'workflow-stage-restored-approved-central-revision');
+      assert.ok(requests.some(request => request?.actor === 'central_revision'));
+      assert.equal(requests.some(request => request?.actor === 'language_review'), false);
+    } else {
+      assert.equal(last?.reason, 'workflow-stage-restored-approved-central-revision');
+      assert.equal(JSON.parse(last!.content).artifactVersionId, bodyId);
+      assert.equal(requests[0]?.actor, 'language_review');
+      assert.ok(requests[0]?.inputVersionIds.includes(bodyId));
+      assert.equal(requests.some(request => request?.actor === 'central_revision'), false);
+      await connected!.desktop.refresh();
+      assert.equal(revisionStatus(), 'completed');
+      assert.equal(originalMessages?.length, 1);
+      assert.deepEqual(revisionMessages(), originalMessages, 'recovery retains the original revision message and its timing');
+    }
+  } finally { connected?.close(); f.close(); }
 });
 
 for (const checkpointStage of ['outline', 'draft']) it(`classifies the new reply against the saved ${checkpointStage} instead of replaying handled objections`, async () => {

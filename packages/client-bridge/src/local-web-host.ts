@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, relative, resolve, sep } from "node:path";
 import { StyleSelectionInputSchema } from "../../writing-core/src/style-package.js";
 import { READER_LIBRARY_MESSAGES, ReaderGroupIdSchema, ReaderLibraryCommandSchema } from '../../writing-core/src/reader-group.js';
+import { dispatchRolePromptCommand } from './role-prompts.js';
 
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
@@ -566,6 +567,10 @@ export async function startLocalWebHost(
     }
 
     assertGeneration(bridge, body);
+    if (route === '/api/v6/command/role-prompts') {
+      json(response, 200, { result: await dispatchRolePromptCommand(bridge.rolePrompts, body.command) });
+      return;
+    }
     if (route === '/api/v6/command/reader-library') {
       if (!bridge.readerLibrary) throw new LocalWebRequestError(501, 'READER_LIBRARY_UNAVAILABLE', READER_LIBRARY_MESSAGES.READER_LIBRARY_UNAVAILABLE);
       const command = ReaderLibraryCommandSchema.safeParse(body.command);

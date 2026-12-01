@@ -1,3 +1,5 @@
+import { agentPersonas } from '../../writing-core/src/agent-personas.js';
+import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 import { z } from 'zod';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
@@ -17,7 +19,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
   '一句就能收窄的过强归因，在 originQuote 逐字引用首次作出该断言的单句，可与 quote 相同。quote 仍可引用后文受影响的句子。找不到准确原句就省略 originQuote。',
   '保留作者确认的选题、立场和有效表达。不审语气、节奏、用词或指代，不另写结尾、不提换题或补查。',
   '有 confirmedFocus 时，论点和反例必须与其中的主问题相关，不能让举例涉及的次要议题变成文章主题。',
-  '只按 reviewOutputSchema 回复 JSON。每条 findings 的 kind 为 inference，evidenceIds 省略即可，issue 用读者能看懂的中文。提交前核对 quote 是否与稿件逐字相同。没有意见时 findings 留空。',
+  '只按 reviewOutputSchema 回复 JSON。论点问题的 kind 为 inference，evidenceIds 省略即可，issue 用读者能看懂的中文。提交前核对 quote 是否与稿件逐字相同。没有意见时 findings 留空。',
 ].join('\n');
 
 export const FOCUSED_REVISION_INSTRUCTIONS = [
@@ -32,6 +34,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '先修 severity=required 中确实成立的硬伤。severity=suggestion 可跳过，尤其是需要另换人群、场景或给正文加一串条件才能用的建议。反例用来检验原判断；修稿优先在已有的处境里收窄判断或删掉推不出的那句，不把诊断里的反例、假设和验证条件当成要写进正文的素材。',
   '遇到没有依据且可以独立删掉的推断句，优先用 drop_claim，程序直接删掉审稿原句和 relatedEdits 中逐字引用的整句。剩下的段落需要接顺时才用 paragraph。已有数据在原处说过就接原有的行动、选择或结果，无需复述实验或罗列没测过什么。',
   '未经证实的旁例若删后论证仍成立，就删原句或原段。例子确有作用时，在正文的具体人物、环境和动作中明确设下条件，只说条件成立时会怎样。加“有些”“通常”、改成作者见闻或贴用途标签都不能补上来源。已有出处、适用条件、授权亲历和明确的假设边界照留。',
+  '发布审校指出作者设想挨着研究、读起来像研究发现或现实里的常见做法时，找到暗示普遍性的原句和紧接着继续断言的句子。删掉无依据的频率或因果，例子需要保留就从具体条件写起。研究能证明什么仍用研究的实际对象和数据说清；转场直接进入读者能辨认的处境，用不着插入关于哪些内容不是研究记录、哪些内容是作者设想的说明。',
   '以 confirmedFocus 为准。每条意见先找一个最影响结论的读者疑问，把那一步讲清楚。材料回答的是相邻问题时，写清读者能感受到的差别。无需把审稿列出的反例、条件或术语逐项写进正文。',
   '需要连动多句时用 paragraph，replacement 写完整的目标段落。建议的前提站不住时，直接改原来的操作句，写清读者在什么条件下找谁做什么；别留下旧做法，再在段尾解释它靠不住。删掉建议时，一并处理依赖它的反驳和收尾。',
   'relatedEndingCandidates 只提示结尾哪些段落重提了审稿涉及的信号。看正文时也要找同一信号推出来的正反两种评价。有了某个念头，不能据此说能力退化，也不能据此说能力仍在。开场只用来引出问题的问句照留。',
@@ -47,15 +50,23 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '按 revisionOutputSchema 提交 reviewEdits，复制 baseBodyVersionId 和要修的 findingId。没有需要改的原句则提交空数组。',
 ].join('\n');
 
-export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean) {
-  const systemPrompt = [
+export const FINAL_LINT_PROMPT = defineRolePrompt('workflow.final_lint', '语言终审 · 逐句检查', agentPersonas['final-review'], [
     '你是公众号的最后一位读者。先看文章给的办法能不能照做，再删多余的话。能读通的地方让作者原话留下。',
     '小标题和结尾也要接得上正文。走一遍给读者的建议，核对执行人当时手里已经有什么、下一步能做什么。确需找人时才核对要找谁。如果照小标题会找错人，或一上来就要用到后面才拿到的东西，按文中可行的做法改。小标题和步骤都有错就分两条提交。自己能核对的信息和要请别人判断的事要分清。',
     '收尾的假设场景也要检查动作的具体工作目的。事情已经办完，额外的沟通或记录只为说明人物的态度时，可以删去。有交接、报备等明确用途时保留。收件人和通知范围须有这个动作的上下文依据，相关角色仅在别处出现过，不能据此补成接收方。',
     '一句先盘点手头资料、再讲实际区别，后半句能独立成立，就只圈出多余的从句和逗号。同段另有复读，分开圈。文章本身就在追问某份财报披露了什么时，保留出处和披露缺口。',
     '看各节给读者的答案，再通读结尾。几段都用不同说法交付同一个判断时，留一处完整论证，后面的段落只讲决策、代价、后果或新的理解。结尾几段只反复确认同一结论时，可接成一个落点，把其余重复整段删掉。回到开头使再次出现的情景、问句或短语有新含义的呼应照留。',
+].join('\n'));
+
+export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
+  revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
+  resolve: (prompt: RolePrompt) => string = prompt => prompt.text) {
+  const systemPrompt = [
+    resolve(FINAL_LINT_PROMPT),
+    ...(revisionGroups.length ? ['revisionGroups 列出同一次修订为解决同一个问题改过的几处。用段首找到它们一起读。已在前文讲透的条件，结尾只留行动或新意思；删掉重复条件后也别把原来的判断写成保证。每段各有作用就都保留。'] : []),
     '同一份政策、数据或解释讲了两次，后一处只留新增的意思。假设已点明，省掉第二次声明；后面的句子脱离设想会变成在陈述已发生的事时，保留使它成立的条件。回指隔得远，用正文已有的对象接上，不从别段搬样本数。',
     '清掉写给作者的说明、修订理由和用来描述例子性质的审校标签。标签后如果仍在泛指未证实的做法，删除无必要的旁例；有读者价值的例子直接从具体条件写起，不增写亲历、常见程度或未经证实的细节。事实归属、数据口径和有必要的适用范围照留。',
+    '检查改后的文字有没有把假设条件删掉、只留下像事实的结果。移除场景标签时保留人物遇到的条件，后文需要回指就接这个条件或动作，不补“就这些设想而言”一类标签。',
     '专门反驳一种误解的句子，先看前文是否真会让读者那样想。如果拿掉这句，后面的事例能直接接上、读者也不会理解错，就删这句。会影响事实范围或实际行动的限定留着。',
     '保留观点、语气、出处和事实范围。保留作者对参与权、主导权和收益份额的区分，别把有参与权变成有主导权。存疑的事实留给事实核查。quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     ...(practicalGuide ? ['实用指南里保留已写清的操作入口和适用场景。重复的法条和步骤留在最有用的一处，渠道不清楚时不补猜测。'] : []),
@@ -63,6 +74,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   ].join('\n');
   return { systemPrompt, userMessage: `请通读这篇稿件。\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body,
+    ...(revisionGroups.length ? { revisionGroups } : {}),
   })}` };
 }
 
@@ -70,6 +82,43 @@ const studyMeasures = /第[一二三四五六七八九十\d]+(?:轮|阶段)|\d+(
 const normalizedStudyMeasure = (measure: string) => measure.normalize('NFKC').replace(/[\t ]/gu, '')
   .replace(/名(?:大学生|受访者|参与者|受试者)?$/u, '人');
 const normalizedSentence = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu, '');
+const plainSentences = (text: string) => text.split(/[。！？!?\r\n]+/u).map(sentence => sentence.trim()).filter(Boolean);
+// These forms describe how to read the manuscript. Natural scenario leads,
+// quotations about research methods and scope qualifiers stay as prose.
+const labelForms = [
+  /[（(]\s*(?:说明性假设|仅[为作]示意|仅供示意)(?:[，,]\s*不是真事)?\s*[）)]/u,
+  /(?:^|(?<=[。！？!?\r\n]))\s*这(?:只是|是(?:一[个种段])?)?(?:说明性假设|示意性的带法)(?:[，,]\s*不是真事)?(?=[。！？：:]|$)/u,
+  /(?:^|(?<=[。！？!?\r\n]))\s*(?:下面|以下)(?:这些|的场景)?不是(?:研究|调查|实验)(?:记录|结果)[，,]\s*是(?:我|作者)[^。！？\r\n]{0,26}(?:设想|假设)[^。！？\r\n]{0,6}(?=[。！？]|$)/u,
+  /(?:^|(?<=[。！？!?\r\n]))\s*(?:(?:所以|因此)[，,]\s*)?就这些设想而言(?=[，,])/u,
+];
+const reviewLabel = new RegExp(labelForms.map(form => form.source).join('|'), 'gu');
+function introducedReviewLabel(before: string, after: string) {
+  const counts = new Map<string, number>();
+  for (const match of before.matchAll(reviewLabel)) {
+    const key = normalizedSentence(match[0]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const match of after.matchAll(reviewLabel)) {
+    const key = normalizedSentence(match[0]);
+    const previous = counts.get(key) ?? 0;
+    if (!previous) return match[0].trim();
+    counts.set(key, previous - 1);
+  }
+  return null;
+}
+
+function leavesConditionlessConsequence(before: string, after: string) {
+  const original = plainSentences(before);
+  const remaining = new Set(plainSentences(after).map(normalizedSentence));
+  const consequences = original.flatMap(sentence => {
+    if (remaining.has(normalizedSentence(sentence))) return [];
+    const consequence = /^(?:如果|假如|假设|要是|倘若)[^，,]+[，,]\s*(.+)$/u.exec(sentence)?.[1];
+    return consequence ? [normalizedSentence(consequence)] : [];
+  });
+  if (!consequences.length) return false;
+  const originalSentences = new Set(original.map(normalizedSentence));
+  return consequences.some(sentence => remaining.has(sentence) && !originalSentences.has(sentence));
+}
 const phrasesOf = (value: string) => new Set(Array.from({ length: Math.max(0, value.length - 3) },
   (_, index) => value.slice(index, index + 4)));
 const sentences = (text: string) => (text.match(/[^。！？!?\r\n]+[。！？!?]?/gu) ?? []).slice(0, 24)
@@ -184,6 +233,27 @@ const recordedReviewEdits = reviewEdits.extend({ edits: z.array(z.discriminatedU
   z.strictObject({ findingId, kind: z.literal('remove') }),
   z.strictObject({ findingId, kind: z.literal('hypothesis'), lead: z.enum(['如果', '要是']).optional(), condition: clause, consequence: clause }),
 ])).max(MAX_REVIEW_EDITS) });
+
+/** Link the saved replacements to the revised body, whose paragraph numbers may have shifted. */
+export function linkedRevisionParagraphs(body: string, sourceBodyId: string, receipt: unknown,
+  findings: readonly { id: string; issue: string }[]) {
+  const parsed = recordedReviewEdits.safeParse(receipt);
+  if (!parsed.success || parsed.data.baseBodyVersionId !== sourceBodyId) return [];
+  const paragraphs = articleParagraphs(body);
+  return parsed.data.edits.flatMap(edit => {
+    if ((edit.kind !== 'paragraph' && edit.kind !== 'sentence') || !edit.relatedEdits?.length) return [];
+    const finding = findings.find(item => item.id === edit.findingId);
+    if (!finding) return [];
+    const anchors = [edit.kind === 'sentence' ? firstSentence(edit.replacement) : edit.replacement,
+      ...edit.relatedEdits.map(other => other.replacement)].filter(Boolean);
+    const positions = new Set(anchors.flatMap(anchor => {
+      const matches = paragraphs.filter(p => p.text.includes(anchor.trim()));
+      return matches.length === 1 ? [matches[0]!.id] : [];
+    }));
+    const locations = paragraphs.filter(p => positions.has(p.id)).map(p => ({ id: p.id, startsWith: p.text.slice(0, 20) }));
+    return locations.length > 1 ? [{ issue: finding.issue.slice(0, 160), locations }] : [];
+  });
+}
 const { $schema: _reviewSchema, ...reviewSchema } = z.toJSONSchema(reviewEdits, { target: 'draft-07' });
 export const REVIEW_EDITS_SCHEMA = reviewSchema;
 
@@ -265,7 +335,8 @@ export interface LintSource {
   useBoundary?: string;
 }
 
-type FindingAnchor = { id: string; quote: string; originQuote?: string; severity?: 'required' | 'suggestion' };
+type FindingAnchor = { id: string; quote: string; originQuote?: string; bodyVersionId?: string; severity?: 'required' | 'suggestion';
+  kind?: string; issue?: string; repairTarget?: string };
 
 export interface ReviewExcerptSelection {
   readonly baseBodyHash: string;
@@ -379,6 +450,9 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     const end = start + (quote?.length ?? 0);
     const targets = reviewTargetParagraphs(content, quote, paragraphs);
     if (!targets.length) {
+      if (finding.bodyVersionId && finding.bodyVersionId !== bodyVersionId && !content.includes(quote)) {
+        return fail('这条意见引用的是上一版正文，当前稿里已经没有这句。请用 kind=retain 和 reason 说明目前如何表述，留给终审复核；不能按旧段号删除现稿。');
+      }
       return fail('只能修订这版稿件中可唯一定位的审稿原句。');
     }
     const single = content.indexOf(quote, start + 1) < 0 ? targets.find(p => p.start <= start && p.end >= end) : undefined;
@@ -428,6 +502,13 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
         (change.kind === 'paragraph' && replacement === paragraph.text.trim())) {
       return fail('提交修好的完整段落，保留文章标题。无需修改时跳过这条意见。');
     }
+    if (!reconcileRecorded && change.kind === 'paragraph' && finding.severity === 'required' &&
+        (finding.kind === 'inference' || finding.kind === 'attribution') &&
+        /设想|假设场景|构造.{0,8}场景|场景.{0,8}构造|未经.{0,8}支持的频率/u.test(`${finding.issue ?? ''} ${finding.repairTarget ?? ''}`) &&
+        single && completeSentence(paragraph.text, quote, start - paragraph.start) &&
+        plainSentences(replacement).some(sentence => normalizedSentence(sentence) === normalizedSentence(quote))) {
+      return fail('原句仍独立作出同一断言。请删掉无依据的句子，或在句中写出使结果成立的具体条件。确有依据时用 retain 说明。');
+    }
     const linked = change.kind === 'paragraph' || change.kind === 'sentence' ? (change.relatedEdits ?? []).map(edit => {
       const { target, targetIndex } = relatedTarget(edit);
       const text = edit.replacement.trim();
@@ -452,7 +533,14 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   const errors: string[] = [];
   const changes = parsed.data.edits.flatMap((change, index) => {
     try {
-      return changesForEdit(change, index);
+      const replacements = changesForEdit(change, index);
+      if (!reconcileRecorded) {
+        for (const { start, end, replacement } of replacements) {
+          const label = introducedReviewLabel(content.slice(start, end), replacement);
+          if (label) return fail(`新增了审校标签「${label}」。删去无依据的断言，或直接写出使例子成立的具体条件。`);
+        }
+      }
+      return replacements;
     } catch (error) {
       if (!(error instanceof ToolExecutionFault) || error.code !== 'REVIEW_EDITS_INVALID') throw error;
       errors.push(`reviewEdits.edits[${index}]（${change.findingId}）：${error.message}`);
@@ -650,6 +738,14 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       const nextBaseline = edit.kind === 'section_heading'
         ? replaceSpans(content, [...accepted.filter(prior => prior.edit.kind === 'section_heading').map(prior => prior.change), change], fail)
         : headingBaseline;
+      // Historical receipts remain reproducible with the previous boundary rules.
+      if (options.preserveBoundaries !== false) {
+        const label = introducedReviewLabel(revised, candidate);
+        if (label) fail(`修改加入了审校标签「${label}」。请直接保留场景条件或回指人物的具体动作。`);
+        if (leavesConditionlessConsequence(revised, candidate)) {
+          fail('修改使假设结果脱离了原来的条件。请保留条件，或连同不需要的结果一起删去。');
+        }
+      }
       options.validateBody?.(candidate, nextBaseline);
       if (edit.kind !== 'section_heading' && candidate !== revised) {
         const before = articleParagraphs(revised);

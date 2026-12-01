@@ -21,6 +21,29 @@ class Provider extends ModelProviderBase {
 const samples = [{ id: "a", title: "甲", kind: "text" as const, sourceReference: null, text: "清晨的窗很亮。人群慢慢散开。" }, { id: "b", title: "乙", kind: "text" as const, sourceReference: null, text: "傍晚的窗很亮。街道慢慢安静。" }];
 const response = JSON.stringify(styleAnalysisResponse());
 
+test('sends the configured analysis and preview roles with the original sample and JSON contracts', async () => {
+  const chosen = new Map([['style.analysis', '请比较段落之间的衔接。'], ['style.preview', '围绕题目试写一小篇。']]);
+  const lookups: string[] = [];
+  const rolePromptOverrides = { getRolePromptOverride(id: string, projectId?: string) {
+    assert.equal(projectId, undefined);
+    lookups.push(id);
+    return chosen.get(id);
+  } };
+  const analyzer = new Provider(response);
+  await createStyleAnalysis({ provider: analyzer, rolePromptOverrides, model: 'm', name: '写作指南', samples });
+  assert.match(analyzer.requests[0]!.messages[0]!.content, /请比较段落之间的衔接。.*返回完整JSON/su);
+  assert.doesNotMatch(analyzer.requests[0]!.messages[0]!.content, /你在找有辨识度的选择/u);
+  assert.match(analyzer.requests[0]!.messages[1]!.content, /清晨的窗很亮/u);
+
+  const preview = `风格试写，非事实稿：${'窗前散落一点光，街巷慢慢变安静。'.repeat(8)}`;
+  const writer = new Provider(JSON.stringify({ preview }));
+  assert.equal(await previewStyle({ provider: writer, rolePromptOverrides, model: 'm', card: '用短句表现光线变化。', topic: '窗边的傍晚' }), preview);
+  assert.match(writer.requests[0]!.messages[0]!.content, /围绕题目试写一小篇。.*仅返回JSON/su);
+  assert.doesNotMatch(writer.requests[0]!.messages[0]!.content, /约800–1200字/u);
+  assert.match(writer.requests[0]!.messages[1]!.content, /窗边的傍晚/u);
+  assert.deepEqual(lookups, ['style.analysis', 'style.preview']);
+});
+
  test('preserves complete distinctive choices and consecutive source paragraphs through extraction', async () => {
   const text = '普通段落。'.repeat(60) + '\n\n' + '后面这一段才是判断的落点，不能把它截掉。';
   const output = styleAnalysisResponse('a', ['p1:0.0','p2:0.1']);

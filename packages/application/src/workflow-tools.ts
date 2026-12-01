@@ -1,3 +1,5 @@
+import { agentPersonas } from '../../writing-core/src/agent-personas.js';
+import { defineRolePrompt, rolePrompt } from './role-prompt.js';
 import { assertOutlineTranslations, untranslatedOutlinePassage } from './outline-language.js';
 import type {
   ArtifactKind,
@@ -47,16 +49,20 @@ import { researchReadings } from './research-readings.js';
 import { usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, linkedRevisionParagraphs, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
 import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
-import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, PERSUASION_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
+import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validatePublicationFindings, validateColdReviewFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
 type BodyStage = Extract<ContentStage, "draft" | "central_revision" | "language_review">;
+
+export const SECTION_LAYOUT_PROMPT = defineRolePrompt('workflow.section_layout', '分节位置修复', agentPersonas.writer,
+  '你负责为已写好的文章标出分节起点。阅读每节要给读者的收获，选它真正开始展开的已有段落。按原文顺序，每节选择一个不同的段落编号；引入全文的开场可以留在第一个小标题之前。');
+const SECTION_LAYOUT_CONTRACT = '段落和标题由程序排版，你只交一个 JSON 对象，字段 sectionAnchorParagraphIds 填段落编号数组，不输出正文和说明。';
 
 interface SubmitWritingStageArgs {
   readonly stage: ContentStage;
@@ -108,7 +114,10 @@ export interface WritingWorkflowTools {
   readerValueRequired(runId: string): boolean;
   editorialRecovery(runId: string): EditorialRecovery | null;
   revisionCandidates(runId: string): { original: ArtifactVersion; revised: ArtifactVersion; allowOriginal: boolean } | null;
-  pendingCheckpoint(runId: string): { stage: string; nextStage: string; markerId: string; requiredArtifactVersionIds: string[] } | null;
+  pendingCheckpoint(runId: string): ReturnType<typeof pendingStageCheckpoint>;
+  researchChangeRequest(runId: string): string | null;
+  confirmedCentralRevision(runId: string): boolean;
+  restoreApprovedCentralRevision(runId: string): ArtifactVersion | null;
   recoverConfirmedBody(runId: string): string | null;
   assertReviewsBoundToDraft(runId: string): void;
   recoverLanguageReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
@@ -120,6 +129,7 @@ export interface WritingWorkflowTools {
   reviewFindingsRequired(runId: string): boolean;
   lintSources(runId: string): LintSource[];
   protectedHypotheses(runId: string): string[];
+  finalReviewGroups(runId: string, body: ArtifactVersion): ReturnType<typeof linkedRevisionParagraphs>;
   pendingRevisionReturn(runId: string): ArtifactVersion | null;
   hasRevisionReturnForAssignment(runId: string, dispatchSeq: number, bodyVersionId: string | null, events: readonly RuntimeEvent[]): boolean;
   readonly definitions: readonly ToolDefinition<never, JsonValue>[];
@@ -129,6 +139,7 @@ export interface WritingWorkflowTools {
   factSubmissionRecoveryPolicy(runId: string): AgentRequestPolicy | null;
   factCheckBlockedPause(runId: string): { reason: string; payload: Readonly<Record<string, JsonValue>> } | null;
   unreadReadinessArtifactIds(runId: string): readonly string[];
+  unreadReadinessMaterialIds(runId: string): readonly string[];
   invalidate(context: ToolExecutionContext, stage: WritingWorkflowStage): readonly WritingWorkflowStage[];
   progress(runId: string): {
     readonly completedStages: readonly WritingWorkflowStage[];
@@ -153,6 +164,7 @@ const CO_CREATION_CHECKPOINT_STAGES = new Set<ContentStage>([
   "central_revision",
   "language_review",
 ]);
+export const RESTORED_APPROVED_CENTRAL_REVISION = 'workflow-stage-restored-approved-central-revision';
 const ADDITIONAL_REVIEW_STAGES = ['review_publish', 'review_reader'] as const;
 
 function value<T>(result: MutationResult<T>): T {
@@ -361,6 +373,7 @@ interface WorkflowStageMarkerPayload {
   readonly artifactVersionId: string;
   readonly carriedFromMarkerId?: string;
   readonly focusedReview?: boolean;
+  readonly researchConfirmationRequired?: boolean;
 }
 
 interface WritingReviewEnvelope {
@@ -424,6 +437,10 @@ function stageMarkerLineage(storage: StoragePort, marker: ArtifactVersion | null
   return lineage;
 }
 
+function requiresResearchConfirmation(storage: StoragePort, marker: ArtifactVersion | null): boolean {
+  return stageMarkerLineage(storage, marker).some(version => markerPayload(version)?.researchConfirmationRequired === true);
+}
+
 export function isReadingFirstRun(storage: StoragePort, projectId: string, runId: string): boolean {
   return stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'outline'))
     .some(marker => JSON.parse(marker.content).readingFirst === true);
@@ -461,7 +478,8 @@ export function researchRework(storage: StoragePort, projectId: string, runId: s
   const returned = data.prewritingReturnId && storage.getArtifactVersion(data.prewritingReturnId);
   const gap = data.editorialRecovery ?? (returned?.projectId === projectId ? JSON.parse(returned.content).assessment : null);
   const queries: string[] = Array.isArray(gap?.queries) ? gap.queries.filter((q: unknown) => typeof q === 'string') : [];
-  return { base, queries, reason: typeof gap?.reason === 'string' ? gap.reason : '' };
+  return { base, queries, reason: typeof gap?.reason === 'string' ? gap.reason : '',
+    authorRequest: typeof data.researchChangeRequest === 'string' ? data.researchChangeRequest : null };
 }
 
 function continuationContextStages(
@@ -922,6 +940,8 @@ interface ConfirmedCheckpointDecision {
   readonly bodyVersionId: string | null;
   readonly receiptId: string;
   readonly resumeEventId: string;
+  readonly resumeEventSeq: number;
+  readonly briefVersionId: unknown;
   readonly instruction: string;
 }
 
@@ -933,7 +953,7 @@ function confirmedCheckpointDecision(
   try { markerData = JSON.parse(marker.content); } catch { return null; }
   const run = storage.getRun(markerData.runId);
   if (!run || run.projectId !== marker.projectId) return null;
-  const events = storage.listEvents(marker.projectId).filter(event => event.runId === run.id);
+  const events = storage.listRunEvents(run.id);
   const resumes = events.filter(event => event.type === "run.resumed" && event.payload.decision === "resume" &&
     event.projectSeq > marker.createdEventSeq).reverse();
   for (const resumed of resumes) {
@@ -960,6 +980,7 @@ function confirmedCheckpointDecision(
           (data.bodyVersionId !== null && typeof data.bodyVersionId !== "string") || sourceRun?.projectId !== marker.projectId ||
           sourceRun.sessionId !== run.sessionId || sourceRun.status !== "completed") continue;
         return { intent, bodyVersionId: data.bodyVersionId, receiptId: receipt.id, resumeEventId: resumed.id,
+          resumeEventSeq: resumed.projectSeq, briefVersionId: data.briefVersionId,
           instruction: data.userMessage };
       } catch { /* Ignore malformed legacy receipts. */ }
     }
@@ -1001,14 +1022,18 @@ function carriedRework(
 export function pendingStageCheckpoint(storage: WorkflowStorage, projectId: string, runId: string) {
   const project = storage.inspectProject(projectId)!;
   const brief = project.currentBriefVersionId && storage.getWritingBriefVersion(project.currentBriefVersionId)?.brief;
-  if (!brief || brief.interactionMode !== 'co_creation') return null;
+  if (!brief) return null;
   const sequence = workflowStageSequence(project.mode);
   for (const [index, stage] of sequence.entries()) {
     const marker = stageMarker(storage, projectId, runId, stage);
     if (!marker) break;
-    if (!CO_CREATION_CHECKPOINT_STAGES.has(stage as ContentStage) || !sequence[index + 1]) continue;
+    if (!sequence[index + 1]) continue;
+    const research = stage === 'research' && requiresResearchConfirmation(storage, marker);
+    if (!research && (brief.interactionMode !== 'co_creation' || !CO_CREATION_CHECKPOINT_STAGES.has(stage as ContentStage))) continue;
     if (stageDecision(storage, marker)) continue;
-    return { stage, nextStage: sequence[index + 1]!, markerId: marker.id, requiredArtifactVersionIds: [] as string[] };
+    const artifactVersionId = research ? markerPayload(marker)?.artifactVersionId : undefined;
+    return { stage, nextStage: sequence[index + 1]!, markerId: marker.id, requiredArtifactVersionIds: [] as string[],
+      ...(artifactVersionId ? { artifactVersionId } : {}) };
   }
   return null;
 }
@@ -1097,7 +1122,7 @@ const WRITING_STAGE_SCHEMA = {
     prewriting: PREWRITING_JSON_SCHEMA,
     reading: READING_JSON_SCHEMA,
     comparison: REVISION_COMPARISON_SCHEMA,
-    findings: { anyOf: [REVIEW_FINDINGS_SCHEMA, PERSUASION_FINDINGS_SCHEMA] },
+    findings: { anyOf: [REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA] },
     resolutions: RESOLUTIONS_JSON_SCHEMA,
     audit: REVISION_AUDIT_JSON_SCHEMA,
     paragraphEdits: PARAGRAPH_EDITS_SCHEMA,
@@ -1219,6 +1244,7 @@ export function createWritingWorkflowTools(options: {
   readonly mode: ProjectMode;
   readonly factCheckOnly?: boolean;
   readonly requireEditorialPlan?: boolean;
+  readonly researchConfirmationRequired?: boolean;
   readonly interactionMode?: "autonomous" | "co_creation";
   readonly requiredMaterialIds?: readonly string[];
   readonly completedMaterialIds?: (runId: string) => readonly string[];
@@ -1246,6 +1272,11 @@ export function createWritingWorkflowTools(options: {
     .some(marker => JSON.parse(marker.content).prewritingRequired === true);
   const readerValueRequired = (runId: string) => stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'research'))
     .some(marker => JSON.parse(marker.content).readerValueRequired === true);
+  const researchChangeRequest = (runId: string) => {
+    const marker = stageMarker(storage, projectId, runId, 'research');
+    const decision = marker && requiresResearchConfirmation(storage, marker) ? confirmedCheckpointDecision(storage, marker) : null;
+    return decision?.intent === 'revise_checkpoint' ? decision.instruction : null;
+  };
   const prewritingReports = () => storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment');
   const boundPrewriting = (runId: string) => {
     const research = stageArtifact(storage, projectId, runId, 'research');
@@ -1290,7 +1321,7 @@ export function createWritingWorkflowTools(options: {
     const args = { ...baseArgs, sectionLayoutSourceOperationId: failure.operationId };
     return {
       actor: stage, scopeId: `section-layout:${failure.operationId}`, expectedBodyVersionId: bodyVersionId,
-      systemPrompt: '你负责为已写好的文章标出分节起点。阅读每节要给读者的收获，选它真正开始展开的已有段落。按原文顺序，每节选择一个不同的段落编号；引入全文的开场可以留在第一个小标题之前。段落和标题由程序排版，你只交一个 JSON 对象，字段 sectionAnchorParagraphIds 填段落编号数组，不输出正文和说明。',
+      systemPrompt: rolePrompt(storage, SECTION_LAYOUT_PROMPT, projectId) + SECTION_LAYOUT_CONTRACT,
       userMessage: `请选择每个分析小节的现有起点。\nCOLLABORATION_STATE=${JSON.stringify({ actor: stage, stage, sectionLayoutRepair: {
         sections: layout.sections, paragraphs: details.paragraphs,
       } })}`,
@@ -1381,6 +1412,13 @@ export function createWritingWorkflowTools(options: {
     const original = stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'central_revision')).at(-1);
     return original ? JSON.parse(original.content).protectedHypotheses ?? [] : [];
   };
+  function finalReviewGroups(runId: string, body: ArtifactVersion) {
+    const original = stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'central_revision')).at(-1);
+    if (!original || markerPayload(original)?.artifactVersionId !== body.id) return [];
+    const receipt = JSON.parse(original.content);
+    if (!receipt.reviewEdits || typeof receipt.baseBodyVersionId !== 'string') return [];
+    return linkedRevisionParagraphs(body.content, receipt.baseBodyVersionId, receipt.reviewEdits, reviewClosure(runId)?.findings ?? []);
+  }
   const checkLintSubmission = (runId: string, base: ArtifactVersion, edits: unknown,
     options: Parameters<typeof applyLintEdits>[5] = {}, legacyInferenceVeto = false) => {
     const editorialPolicy = !isReadingFirstRun(storage, projectId, runId) ? false : legacyInferenceVeto ? true : 'reader_review';
@@ -1878,11 +1916,13 @@ export function createWritingWorkflowTools(options: {
       .map(a => a.artifactVersionId).filter(id => !read.has(id));
   };
 
+  const unreadReadinessMaterialIds = (runId: string): readonly string[] => {
+    const completed = new Set(completedMaterialIds?.(runId) ?? []);
+    return requiredMaterialIds.filter(id => !completed.has(id));
+  };
+
   const assertReadinessPrerequisites = (context: ToolExecutionContext, deliveredArtifacts: readonly string[] = []): void => {
-    const completedMaterials = new Set(completedMaterialIds?.(context.runId) ?? []);
-    const unreadMaterialIds = requiredMaterialIds.filter(
-      (materialId) => !completedMaterials.has(materialId),
-    );
+    const unreadMaterialIds = unreadReadinessMaterialIds(context.runId);
     if (unreadMaterialIds.length > 0) {
       throw new ToolExecutionFault(
         "READINESS_MATERIAL_READ_REQUIRED",
@@ -2155,10 +2195,10 @@ export function createWritingWorkflowTools(options: {
         }
       }
       if (args.prewriting !== undefined && args.stage !== 'outline') throw new ToolExecutionFault('PREWRITING_UNEXPECTED', 'Only the outline editor submits prewriting.');
-      const outlineBriefId = args.stage === 'outline' ? storage.inspectProject(projectId)?.currentBriefVersionId : undefined;
+      const outlineBriefId = args.stage === 'outline' || args.stage === 'review_editor' ? storage.inspectProject(projectId)?.currentBriefVersionId : undefined;
       const outlineBrief = outlineBriefId ? storage.getWritingBriefVersion(outlineBriefId) : null;
       const sourceArticleUse = outlineBrief?.brief.sourceArticleUse;
-      const sourceArticleMaterials = sourceArticleUse ? wechatArticleMaterials(storage.listMaterials(projectId)
+      const sourceArticleMaterials = sourceArticleUse && args.stage === 'outline' ? wechatArticleMaterials(storage.listMaterials(projectId)
         .filter(material => outlineBrief!.brief.materialIds.includes(material.id))) : [];
       const sourceArticles = sourceArticleReferences(sourceArticleMaterials);
       let prewriting: PrewritingAssessment | undefined;
@@ -2217,7 +2257,7 @@ export function createWritingWorkflowTools(options: {
       const reading = args.stage === 'review_editor' && !focusedCritic && (readerValueRequired(context.runId) || args.reading !== undefined)
         ? parseReadingAssessment(args.reading, stageArtifact(storage, projectId, context.runId, 'draft')!.content, 'REVIEW_FINDINGS_INVALID', true) : undefined;
       const findings = focusedCritic ? validatePersuasionFindings(args.findings,
-        stageArtifact(storage, projectId, context.runId, 'draft')!.content)
+        stageArtifact(storage, projectId, context.runId, 'draft')!.content, Boolean(sourceArticleUse))
         : reviewStage && (reviewFindingsRequired(context.runId) || args.findings !== undefined)
         ? args.stage === 'review_editor'
           ? validateColdReviewFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
@@ -2273,7 +2313,8 @@ export function createWritingWorkflowTools(options: {
           ...(paragraphRepair ? { baseBodyVersionId: context.expectedBodyVersionId,
             ...(args.reviewEdits === undefined ? { paragraphEdits: args.paragraphEdits } : { reviewEdits: args.reviewEdits,
               protectedHypotheses: paragraphRepair.protectedHypotheses }) } : {}), reviewVersionIds: closure.reviewVersionIds } : {}),
-          ...(args.stage === 'research' && options.requireEditorialPlan ? { prewritingRequired: true, readerValueRequired: true } : {}) });
+          ...(args.stage === 'research' && options.requireEditorialPlan ? { prewritingRequired: true, readerValueRequired: true } : {}),
+          ...(args.stage === 'research' && options.researchConfirmationRequired ? { researchConfirmationRequired: true } : {}) });
       return {
         ...writingStageReceipt(context.runId, args.stage, artifact.id,
           args.stage === 'draft' ? artifact.id : storage.inspectProject(context.projectId)?.latestBodyVersionId ?? null),
@@ -2294,8 +2335,10 @@ export function createWritingWorkflowTools(options: {
 
   function writingStageReceipt(runId: string, stage: ContentStage, artifactVersionId: string, bodyVersionId: string | null) {
     const nextStage = expectedStage(storage, projectId, runId, mode);
-    const awaitingUserConfirmation = interactionMode === 'co_creation' && CO_CREATION_CHECKPOINT_STAGES.has(stage) && nextStage !== null
-      ? { stage, nextStage, requiredArtifactVersionIds: nextStage === 'draft' ? [...initialContextIds(runId)] : [] } : null;
+    const research = stage === 'research' && options.researchConfirmationRequired;
+    const awaitingUserConfirmation = nextStage !== null && (research || (interactionMode === 'co_creation' && CO_CREATION_CHECKPOINT_STAGES.has(stage)))
+      ? { stage, nextStage, requiredArtifactVersionIds: nextStage === 'draft' ? [...initialContextIds(runId)] : [],
+          ...(research ? { artifactVersionId } : {}) } : null;
     return { stage, artifactVersionId, bodyVersionId, nextStage, ...(awaitingUserConfirmation ? { awaitingUserConfirmation } : {}) };
   }
 
@@ -2484,6 +2527,73 @@ export function createWritingWorkflowTools(options: {
         : null;
     } catch { return null; }
   };
+  function centralRevisionApproval(runId: string, marker: ArtifactVersion) {
+    const binding = markerPayload(marker);
+    if (binding?.stage !== 'central_revision' || binding.runId !== runId) return null;
+    const project = storage.inspectProject(projectId);
+    if (project?.latestBodyVersionId !== binding.artifactVersionId || !project.currentBriefVersionId) return null;
+    const decision = confirmedCheckpointDecision(storage, marker);
+    if (decision?.intent !== 'approve_checkpoint' || decision.bodyVersionId !== binding.artifactVersionId ||
+        decision.briefVersionId !== project.currentBriefVersionId) return null;
+    const events = storage.listRunEvents(runId);
+    const resume = events.find(event => event.id === decision.resumeEventId);
+    if (!resume) return null;
+    const receipt = resume.payload.checkpointDecision as { markerId?: unknown; intent?: unknown; receiptId?: unknown } | undefined;
+    if (receipt?.markerId !== marker.id || receipt.intent !== 'approve_checkpoint' || receipt.receiptId !== decision.receiptId) return null;
+    const hasNewerInstruction = (event: { projectSeq: number; payload: Readonly<Record<string, unknown>> }) =>
+      event.projectSeq > decision.resumeEventSeq && typeof event.payload.displayInstruction === 'string' &&
+      event.payload.displayInstruction.trim() !== '' && event.payload.displayInstruction !== '从已保存边界继续写作';
+    if (events.some(event => event.type === 'run.resumed' && hasNewerInstruction(event))) return null;
+    const run = storage.getRun(runId);
+    if (!run) return null;
+    const siblings = storage.listRuns(projectId, run.sessionId).filter(sibling => sibling.id !== runId &&
+      (sibling.startedAt ?? sibling.createdAt) >= resume.occurredAt);
+    if (siblings.some(sibling => storage.listRunEvents(sibling.id).some(event =>
+      event.type === 'run.started' && hasNewerInstruction(event)))) return null;
+    return decision;
+  }
+
+  function confirmedCentralRevision(runId: string): boolean {
+    const marker = stageMarker(storage, projectId, runId, 'central_revision');
+    if (!marker) return false;
+    const source = marker.reason === RESTORED_APPROVED_CENTRAL_REVISION ? stageMarkerLineage(storage, marker).at(-1) : marker;
+    return source !== undefined && centralRevisionApproval(runId, source) !== null;
+  }
+
+  function restoreApprovedCentralRevision(runId: string): ArtifactVersion | null {
+    if (factCheckOnly) return null;
+    const current = stageMarker(storage, projectId, runId, 'central_revision');
+    if (current) return current.reason === RESTORED_APPROVED_CENTRAL_REVISION ? current : null;
+    if (storage.getRun(runId)?.status !== 'running' || expectedStage(storage, projectId, runId, mode) !== 'central_revision') return null;
+
+    const latestInvalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
+    if (latestInvalidation?.reason !== 'workflow-rework:central_revision' || latestInvalidation.actor.kind !== 'agent' ||
+        latestInvalidation.actor.id !== 'writing-pack/director' || latestInvalidation.actor.runId !== runId) return null;
+    let data;
+    try { data = JSON.parse(latestInvalidation.content); } catch { return null; }
+    if (!Array.isArray(data?.markerIds) || data.markerIds.length !== 1 || data.revisionReturnId || data.editorialRecovery ||
+        data.revisionInput?.factCheck?.status !== 'not_checked') return null;
+    const marker = storage.getArtifactVersion(data.markerIds[0]);
+    if (!marker || marker.projectId !== projectId || marker.logicalKey !== markerKey(runId, 'central_revision') ||
+        marker.actor.kind !== 'agent' || marker.actor.runId !== runId ||
+        marker.reason !== 'workflow-stage-complete:central_revision') return null;
+    const approval = centralRevisionApproval(runId, marker);
+    const bodyVersionId = approval?.bodyVersionId;
+    if (!approval || !bodyVersionId || approval.resumeEventSeq >= latestInvalidation.createdEventSeq ||
+        data.revisionInput.bodyVersionId !== bodyVersionId || storage.getFactCheckStatus(projectId).status !== 'not_checked') return null;
+    if (pendingRevisionReturn(runId) || storage.listArtifactVersions(projectId, 'report', `revision-return:${runId}`)
+        .some(report => report.createdEventSeq > approval.resumeEventSeq)) return null;
+    if (storage.listArtifactVersions(projectId, 'report', markerKey(runId, 'central_revision')).at(-1)?.id !== marker.id) return null;
+
+    // Restore the approved stage binding only. The approved body is still the
+    // current body, and the old downstream invalidation stays in the audit log.
+    markStage(storage, { projectId, runId, operationId: `checkpoint-restore-central:${runId}:${latestInvalidation.id}` },
+      'central_revision', bodyVersionId, RESTORED_APPROVED_CENTRAL_REVISION, 'approve_checkpoint', bodyVersionId,
+      { carriedFromMarkerId: marker.id, approvedReceiptId: approval.receiptId });
+    readyInputsByRun.delete(runId);
+    return stageMarker(storage, projectId, runId, 'central_revision');
+  }
+
   const recoverConfirmedBody = (runId: string): string | null => {
     seedCarryOnce(runId);
     if (factCheckOnly) return null;
@@ -2494,8 +2604,7 @@ export function createWritingWorkflowTools(options: {
       if (!marker) return [];
       const decision = confirmedCheckpointDecision(storage, marker);
       if (decision?.intent !== "approve_checkpoint") return [];
-      const resume = storage.listEvents(projectId).find(event => event.runId === runId && event.id === decision.resumeEventId);
-      return resume ? [{ stage, marker, decision, projectSeq: resume.projectSeq }] : [];
+      return [{ stage, marker, decision, projectSeq: decision.resumeEventSeq }];
     }).sort((left, right) => right.projectSeq - left.projectSeq);
     const candidate = candidates[0];
     if (!candidate || candidate.decision.bodyVersionId === null) return existing;
@@ -2586,6 +2695,7 @@ export function createWritingWorkflowTools(options: {
     reviewFindingsRequired,
     lintSources,
     protectedHypotheses,
+    finalReviewGroups,
     pendingRevisionReturn,
     hasRevisionReturnForAssignment,
     recoverCentralRevision,
@@ -2613,6 +2723,8 @@ export function createWritingWorkflowTools(options: {
       return null;
     },
     recoverConfirmedBody,
+    confirmedCentralRevision,
+    restoreApprovedCentralRevision,
     recoverLanguageReview,
     pendingCheckpoint(runId) {
       seedCarryOnce(runId);
@@ -2621,10 +2733,13 @@ export function createWritingWorkflowTools(options: {
       return pending ?? (interactionMode === 'co_creation' && recoverLanguageReview(runId, storage.listRunEvents(runId))
         ? pendingStageCheckpoint(storage, projectId, runId) : null);
     },
+    researchChangeRequest,
     unreadReadinessArtifactIds,
+    unreadReadinessMaterialIds,
     invalidate(context, stage) {
       const revisionReturn = stage === 'central_revision' ? pendingRevisionReturn(context.runId) : null;
       const prewritingReturn = stage === 'research' ? pendingPrewritingReturn(context.runId) : null;
+      const authorResearchFeedback = stage === 'research' ? researchChangeRequest(context.runId) : null;
       const editorial = ['research', 'outline'].includes(stage) ? editorialRecovery(context.runId) : null;
       const sequence = workflowStageSequence(mode);
       const affected = sequence.slice(sequence.indexOf(stage));
@@ -2639,6 +2754,7 @@ export function createWritingWorkflowTools(options: {
         baseVersionId: storage.listArtifactVersions(projectId, "report", key).at(-1)?.id ?? null,
         content: JSON.stringify({ markerIds, invalidatedStages: affected,
           ...(prewritingReturn ? { prewritingReturnId: prewritingReturn.id } : {}),
+          ...(authorResearchFeedback ? { researchChangeRequest: authorResearchFeedback } : {}),
           ...(editorial ? { editorialRecovery: editorial } : {}),
           ...(revisionReturn ? { revisionReturnId: revisionReturn.id } : {}),
           ...(stage === "central_revision" && project.latestBodyVersionId !== null ? { revisionInput: { bodyVersionId: project.latestBodyVersionId, factCheck: storage.getFactCheckStatus(projectId) } } : {}) }), reason: `workflow-rework:${stage}`,

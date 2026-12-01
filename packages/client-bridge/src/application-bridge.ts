@@ -10,6 +10,7 @@ import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.
 import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
+import { rolePromptLibrary } from './role-prompts.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
@@ -17,11 +18,12 @@ import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from 
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
+import { researchSearchesForLedger, sourceWebAddress } from './research-searches.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
-import { hasPendingFixedFactAssignment } from '../../application/src/workflow-tools.js';
+import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
   workflowStageSequence,
   type WritingWorkflowStage,
@@ -37,6 +39,7 @@ import {
   type DeliveryExportView,
   type ExportPublicationOptions,
   type ResumeRunOptions,
+  type ResearchLedgerView,
   type RunRecordView,
   type RunTraceDetailInput,
   type RunTraceDetail,
@@ -536,12 +539,15 @@ function timelineForSession(
     const stageArtifactKey = runId + ':' + stage + ':' + artifactId;
     const comparison = stage === 'language_review' ? comparisonByOperation.get(operationId) : undefined;
     if (!displayedStageArtifacts.has(stageArtifactKey)) {
-      const evidenceIds = stage === 'research' ? successfulToolResult(event.payload)?.evidenceIds : undefined;
+      const researchLedger = stage === 'research' ? savedResearchLedger(artifact, projection.events) : null;
+      const claimCount = researchLedger?.sources.reduce((total, source) => total + source.claims.length, 0) ?? 0;
       stageMessageRows.set(runId + ':' + stage, items.length);
       items.push({ id: outputPreviewIds.get(operationId) ?? (comparison ? 'saved-language:' + operationId : event.id + ':artifact'), kind: 'message', role: 'assistant', createdAt,
         stage, ...savedTiming(runId, stage),
+        ...(researchLedger ? { researchLedger } : {}),
         body: stage === 'research'
-          ? `资料台账已保存${Array.isArray(evidenceIds) ? `，共 ${evidenceIds.length} 条材料。` : '。'}`
+          ? researchLedger ? claimCount > 0 ? `资料台账已保存，共 ${claimCount} 条材料。` : '资料台账已保存，本次没有找到可入账的资料。'
+            : '资料台账已保存。'
           : '**' + WORKFLOW_STAGE_LABELS[stage] + ' · 已保存**\n\n' + (workflowArtifactView(artifact)?.content ?? artifact.content) });
       displayedArtifactIds.add(artifactId);
       displayedStageArtifacts.add(stageArtifactKey);
@@ -817,7 +823,10 @@ function timelineForSession(
         continue;
       }
       if (reason === 'CO_CREATION_CHECKPOINT') {
-        const question = stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
+        const researchVersionId = stage === 'research' ? textPayload(event.payload, 'artifactVersionId') : null;
+        if (researchVersionId) appendSavedStage(event, event.runId, 'research', researchVersionId, createdAt);
+        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？还有哪一处需要补查，也可以直接说。'
+          : stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
           : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后才交给${textPayload(event.payload, 'nextStage') === 'review_publish' ? '发布' : '读者'}审校专家。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整；确认后才交给读者审校专家。'
@@ -828,7 +837,8 @@ function timelineForSession(
         const row = stageMessageRows.get(`${event.runId}:${stage}`);
         const message = row === undefined ? undefined : items[row];
         if (row !== undefined && message?.kind === 'message') {
-          if (!message.body.endsWith(`**${question}**`)) items[row] = { ...message, body: `${message.body}\n\n**${question}**` };
+          if (stage === 'research') items[row] = { ...message, checkpointQuestion: question };
+          else if (!message.body.endsWith(`**${question}**`)) items[row] = { ...message, body: `${message.body}\n\n**${question}**` };
         } else {
           // Older records can lack a projected artifact. Keep the next action
           // understandable without fabricating or copying a different result.
@@ -928,7 +938,8 @@ function runRecordView(
         if (event.payload.reason === `workflow-stage-carried:${stage}`) {
           carriedStages.add(stage);
           state.set(stage, 'completed');
-        } else if (event.payload.reason === `workflow-stage-complete:${stage}`) {
+        } else if (event.payload.reason === `workflow-stage-complete:${stage}` ||
+            (stage === 'central_revision' && event.payload.reason === RESTORED_APPROVED_CENTRAL_REVISION)) {
           carriedStages.delete(stage);
           state.set(stage, 'completed');
         }
@@ -1124,6 +1135,34 @@ function readableEvidenceContent(content: string): string {
     return sections.length > 0 ? sections.join("\n\n") : "本次研究没有形成外部事实条目。";
   } catch {
     return content;
+  }
+}
+
+function savedResearchLedger(artifact: WritingProjectProjection['workflowArtifacts'][number], events: WritingProjectProjection['events']): ResearchLedgerView | null {
+  try {
+    const data = JSON.parse(artifact.content) as Readonly<Record<string, unknown>> | null;
+    if (!data || !Array.isArray(data.claims)) return null;
+    type Claim = ResearchLedgerView['sources'][number]['claims'][number];
+    const sources = new Map<string, Omit<ResearchLedgerView['sources'][number], 'claims'> & { claims: Claim[] }>();
+    for (const value of data.claims) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const title = textPayload(value, 'source_title') ?? '未记录来源标题';
+      const publisher = textPayload(value, 'source_publisher') ?? '';
+      const point = textPayload(value, 'claim_text') ?? textPayload(value, 'claimText') ?? '';
+      const quote = textPayload(value, 'source_quote') ?? '';
+      if (!point && !quote) continue;
+      const rawUrl = textPayload(value, 'source_url') ?? textPayload(value, 'sourceReference') ?? textPayload(value, 'url');
+      const url = sourceWebAddress(rawUrl);
+      const key = url ?? JSON.stringify([title, publisher]);
+      const source = sources.get(key) ?? { title, publisher, url, claims: [] };
+      source.claims.push({ id: textPayload(value, 'evidence_id') ?? String(source.claims.length + 1),
+        point, quote, boundary: textPayload(value, 'use_boundary') ?? '' });
+      sources.set(key, source);
+    }
+    const searches = researchSearchesForLedger(events, artifact);
+    return { versionId: artifact.id, sources: [...sources.values()], notes: textPayload(data, 'notes') ?? '', ...(searches.length ? { searches } : {}) };
+  } catch {
+    return null;
   }
 }
 
@@ -1743,6 +1782,11 @@ export class ApplicationClientBridge implements ClientBridge {
     this.#ensureLive();
     return this.#service.readerLibrary(command);
   }
+
+  readonly rolePrompts = rolePromptLibrary(async command => {
+    this.#ensureLive();
+    return this.#service.rolePromptLibrary(command);
+  });
 
   async startConversation(text: string, options: BridgeCommandOptions = {}): Promise<{ runId: string }> {
     this.#ensureLive();

@@ -7,6 +7,7 @@ import type { ModelRequest, ProviderStreamEvent } from '../../runtime/llm/src/in
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { ImmediateWorkflowProvider } from '../../client-bridge/test/helpers/workflow-provider.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { DEFAULT_READER_GROUP } from '../../writing-core/src/reader-group.js';
 import { WritingApplicationService } from '../src/index.js';
 import { collaborationState, readerSimulationFixtureEvents, readerSimulationFixtureIdentity } from './collaboration-fixture.js';
 import { withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
@@ -96,10 +97,14 @@ function selectCustom(f: ReturnType<typeof setup>) {
   f.storage.readerGroups().select('p', group.id);
 }
 
-it('dispatches the selected group to three isolated requests in the normal workflow', {timeout:15000}, async () => {
+for (const selection of ['custom', 'explicit default', 'implicit default'] as const) it(`dispatches the edited reader prompts to three isolated requests (${selection})`, {timeout:15000}, async () => {
   const provider = new ReadersProvider(), f = setup(provider);
   try {
-    selectCustom(f);
+    if (selection === 'custom') selectCustom(f);
+    else {
+      f.app.readerLibrary({ action: 'save', group: { ...DEFAULT_READER_GROUP, readers: customReaders } });
+      if (selection === 'explicit default') f.app.readerLibrary({ action: 'select', projectId: 'p', groupId: DEFAULT_READER_GROUP.id });
+    }
     const {first, handle} = await reachReader(f);
     await handle.result;
     const requests = provider.requests.filter(request => customReaders.some(reader => reader.prompt === request.messages[0]?.content));
@@ -188,6 +193,11 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
       assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
     }
     const restarted = new WritingApplicationService({storage:f.storage, provider:withIntentFixture(provider)});
+    if (failure === 'none') {
+      restarted.readerLibrary({ action: 'save', group: { ...DEFAULT_READER_GROUP, readers: customReaders } });
+      assert.deepEqual(f.storage.listRequestSnapshots(first.runId).filter(snapshot => requestsById.has(snapshot.request.requestId)), snapshots);
+      assert.equal(f.storage.getArtifactVersion(artifact.id)!.content, artifact.content);
+    }
     await f.resume(first.runId, 'approve-readers-after-restart', restarted).result;
     assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 3);
     assert.equal(report(f, first.runId).length, 1);

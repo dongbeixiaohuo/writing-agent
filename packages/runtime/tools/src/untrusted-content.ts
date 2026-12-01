@@ -4,6 +4,7 @@ export interface UntrustedWebText {
   readonly text: string;
   readonly title?: string;
   readonly author?: string;
+  readonly account?: string;
   readonly contentSelector?: string;
   readonly trustLabel: "external_untrusted";
   readonly instructionAuthority: "none";
@@ -107,6 +108,7 @@ function extractWechatArticle(
   url: string,
 ): UntrustedWebText {
   const $ = load(html, { xmlMode: false, scriptingEnabled: false });
+  const metaAuthor = normalizedInlineText($("meta[name=author]").first().attr("content") ?? "", 200);
   const active = $(ACTIVE_CONTENT);
   const activeContentRemoved = active.length > 0;
   active.remove();
@@ -160,13 +162,23 @@ function extractWechatArticle(
   }
 
   const title = normalizedInlineText($("#activity-name").first().text(), 500);
-  const author = normalizedInlineText($("#js_name").first().text(), 200);
+  const explicitAuthor = normalizedInlineText($("#js_author, #js_author_name").first().text(), 200);
+  // An unlabeled metadata span could be a place, date or editor. Only accept
+  // generic spans with an explicit author label; never infer from position.
+  const labelledAuthors = $("#meta_content .rich_media_meta_text").toArray().flatMap(element => {
+    const value = normalizedInlineText($(element).text(), 200);
+    const match = value?.match(/^作者[：:]\s*(.+)$/u);
+    return match ? [match[1]!.trim()] : [];
+  });
+  const author = explicitAuthor ?? metaAuthor ?? (labelledAuthors.length === 1 ? labelledAuthors[0] : undefined);
+  const account = normalizedInlineText($("#js_name").first().text(), 200);
   const combined = title === undefined ? normalized : `${title}\n\n${normalized}`;
   const characters = Array.from(combined);
   return Object.freeze({
     text: characters.slice(0, maxChars).join(""),
     ...(title === undefined ? {} : { title }),
     ...(author === undefined ? {} : { author }),
+    ...(account === undefined ? {} : { account }),
     contentSelector: "#js_content",
     trustLabel: "external_untrusted",
     instructionAuthority: "none",

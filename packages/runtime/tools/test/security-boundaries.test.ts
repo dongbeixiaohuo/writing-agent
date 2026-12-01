@@ -481,7 +481,8 @@ describe("WeChat article extraction", () => {
         <body>
           <nav>首页 文章列表 登录</nav>
           <h1 id="activity-name">  安全读取微信文章  </h1>
-          <a id="js_name">  示例作者  </a>
+          <span id="js_author">  示例作者  </span>
+          <a id="js_name">  示例公众号  </a>
           <div id="js_content">
             <p>第一段。</p>
             <p>第二段有 <strong>重点</strong>。<br>同段换行。</p>
@@ -506,6 +507,7 @@ describe("WeChat article extraction", () => {
     assert.equal(result.content.text, "安全读取微信文章\n\n第一段。\n\n第二段有 重点。\n同段换行。");
     assert.equal(result.content.title, "安全读取微信文章");
     assert.equal(result.content.author, "示例作者");
+    assert.equal(result.content.account, "示例公众号");
     assert.equal(result.content.contentSelector, "#js_content");
     assert.equal(result.content.activeContentRemoved, true);
     assert.equal(result.content.truncated, false);
@@ -513,6 +515,27 @@ describe("WeChat article extraction", () => {
     assert.equal(JSON.stringify(result).includes("首页"), false);
     assert.equal(JSON.stringify(result).includes("推荐菜单"), false);
     assert.equal(JSON.stringify(result).includes("attacker.invalid"), false);
+  });
+
+  it("does not infer an author from the account name", async () => {
+    const fetcher = new SecureWebFetcher({ policy: wechatPolicy(), request: async () => ({
+      status: 200, headers: { "content-type": "text/html; charset=utf-8" },
+      body: Buffer.from('<h1 id="activity-name">文章</h1><a id="js_name">公众号</a><div id="js_content">正文</div>'),
+    }) });
+    const result = await fetcher.fetchText("https://mp.weixin.qq.com/s/example");
+    assert.equal(result.content.author, undefined);
+    assert.equal(result.content.account, "公众号");
+  });
+
+  it("recognizes alternate byline DOM while excluding editor, date and location", async () => {
+    const fetch = async (metadata: string) => (await new SecureWebFetcher({ policy: wechatPolicy(), request: async () => ({
+      status: 200, headers: { "content-type": "text/html; charset=utf-8" },
+      body: Buffer.from(`<h1 id="activity-name">文章</h1><div id="meta_content">${metadata}<a id="js_name">账号</a></div><div id="js_content">正文</div>`),
+    }) }).fetchText("https://mp.weixin.qq.com/s/example")).content;
+    assert.equal((await fetch('<span id="js_author_name">李四</span>')).author, '李四');
+    assert.equal((await fetch('<span class="rich_media_meta_text">作者：王五</span><span class="rich_media_meta_text">编辑：小李</span><span class="rich_media_meta_text">2026年12月1日</span><span class="rich_media_meta_text">上海</span>')).author, '王五');
+    assert.equal((await fetch('<span class="rich_media_meta_text">编辑：小李</span><span class="rich_media_meta_text">苏州</span><span class="rich_media_meta_text">2026年12月1日</span>')).author, undefined);
+    assert.equal((await fetch('<span class="rich_media_meta_text">苏州</span>')).author, undefined);
   });
 
   it("rejects a WeChat verification redirect instead of importing the challenge page", async () => {
