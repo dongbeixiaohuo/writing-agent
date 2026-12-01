@@ -13,6 +13,9 @@ export type FactWindow = {
   sourceCallId: string;
   sourceRunId: string;
   ledgerId?: string;
+  localKind?: 'material' | 'research';
+  sourceLabel?: string;
+  useBoundary?: string;
 };
 type Original = Omit<FactWindow, 'claimId' | 'start'>;
 

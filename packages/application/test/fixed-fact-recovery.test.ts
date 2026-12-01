@@ -10,6 +10,7 @@ import { openWorkspaceStorage, type WorkspaceStorage } from '../../storage/src/i
 import { WritingApplicationService } from '../src/index.js';
 import { factSubmissionForRun, stageMarker } from '../src/workflow-tools.js';
 import { copyFactReplay } from './helpers/fixed-fact-replay.js';
+import { factInputForModel } from './helpers/fact-judgment-wire.js';
 
 const haveReplay = existsSync('.tmp/rc122-probe/ws.sqlite3');
 const articleQuote = '研究者之前的另一项测试里，通用聊天机器人在法律查询上的幻觉率是58%到82%。';
@@ -25,10 +26,11 @@ class RecoveryProvider extends ModelProviderBase {
 
   protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(request);
-    const input = JSON.parse(request.messages[1]!.content);
+    const input = factInputForModel(request.messages[1]!.content);
     let result;
     if (input.factPhase === 'extract') {
-      assert.ok(input.body.includes(articleQuote));
+      const body = input.body ?? Object.values(input.paragraphs).join('');
+      assert.ok(body.includes(articleQuote));
       result = { claims: [{ articleQuote, claimText, location: 'body',
         matchedEvidenceIds:['E007'], suggestedQuery: '58% 82% general-purpose chatbots hallucinated legal queries' }], noFactualClaimsReason: '' };
     } else {

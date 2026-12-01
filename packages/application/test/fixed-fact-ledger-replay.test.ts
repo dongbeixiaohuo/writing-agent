@@ -5,10 +5,13 @@ import test, { type TestContext } from 'node:test';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { contentHash } from '../../writing-core/src/index.js';
 import { searchOriginals } from '../src/fact-evidence-windows.js';
+import { savedNumberedSearchResults } from '../src/fact-search.js';
+import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import type { FactPreparation } from '../src/fact-context.js';
 import { validateFixedFactSubmission } from '../src/fixed-fact-check.js';
 import { WritingApplicationService } from '../src/index.js';
 import { copyFactReplay, replayJudgment } from './helpers/fixed-fact-replay.js';
+import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
 
 const replayOptions = { skip: !existsSync('.tmp/rc122-probe/ws.sqlite3') && 'Local RC122 replay database is unavailable' };
 const scenarios = {
@@ -42,6 +45,10 @@ type Evidence = Partial<LedgerRow> & {
   ledgerId?: string;
   sourceCallId?: string;
   sourceRunId?: string;
+  callId?: string;
+  localKind?: 'material' | 'research';
+  sourceLabel?: string;
+  useBoundary?: string;
   resultNumber?: number;
   start?: number;
   text?: string;
@@ -54,7 +61,7 @@ type Group = {
   route: 'ledger' | 'external' | 'gap';
   evidence: Evidence[];
 };
-type ModelInput = { factPhase: 'extract' | 'verify'; body?: string; claims?: Group[]; evidenceVersionId: string };
+type ModelInput = { factPhase: 'extract' | 'verify'; body?: string; paragraphs?: Record<string, string>; claims?: Group[]; evidenceVersionId: string };
 type TestVerdict = ReturnType<typeof replayJudgment> & { uncoveredPoint?: string; gapQuote?: string; supplementQuery?: string };
 
 function sourcePreparation(replay: Replay) {
@@ -157,10 +164,11 @@ class LedgerReplayProvider extends ModelProviderBase {
     const input = JSON.parse(request.messages[1]!.content) as ModelInput;
     this.inputs.push(input);
     if (input.factPhase === 'extract') {
-      assert.ok(this.claims.every(claim => input.body?.includes(claim.articleQuote)));
+      const body = input.body ?? Object.values(input.paragraphs ?? {}).join('');
+      assert.ok(this.claims.every(claim => body.includes(claim.articleQuote)));
     }
     const output = input.factPhase === 'extract' ? { claims: this.claims, noFactualClaimsReason: '' } : {
-      judgments: input.claims!.map((group, index, groups) => {
+      judgments: (factInputForModel(request.messages[1]!.content).claims as Group[]).map((group, index, groups) => {
         const judgment = readGroup(group);
         return this.tamper && index === 0 ? { ...judgment, evidenceIds: [groups[1]?.evidence[0]?.id ?? 'E012'] } : judgment;
       })
@@ -185,6 +193,23 @@ function removeSearchReceipts(replay: Replay, pattern?: RegExp) {
   const remaining = searchOriginals(replay.storage, replay.sourceRunId);
   if (pattern) assert.ok(remaining.length > 0 && !remaining.some(row => pattern.test(row.text)));
   else assert.deepEqual(remaining, []);
+}
+
+function removeBoundResearchReceipts(replay: Replay, historical: FactPreparation) {
+  const { storage, projectId } = replay;
+  const version = storage.getArtifactVersion(historical.evidenceVersionId)!;
+  assert.equal(version.actor.kind, 'agent');
+  const researchRunId = version.actor.runId;
+  const research = boundLocalFactSources(storage, projectId, version.id).filter(row => row.localKind === 'research');
+  assert.ok(research.some(row => judgeQuote.test(row.text)), 'The manuscript’s research must initially contain the independent quotation');
+  assert.ok(research.every(row => row.sourceRunId === researchRunId));
+  editCopy(replay, db => {
+    const remove = db.prepare("DELETE FROM events WHERE project_id=? AND run_id=? AND project_seq<? AND type='tool.completed' AND json_extract(payload_json,'$.result.toolName')='search_research_sources' AND json_extract(payload_json,'$.result.callId')=?");
+    for (const callId of new Set(research.map(row => row.sourceCallId))) {
+      assert.equal(remove.run(projectId, researchRunId, version.createdEventSeq, callId).changes, 1);
+    }
+  });
+  assert.ok(boundLocalFactSources(storage, projectId, version.id).every(row => row.localKind !== 'research'));
 }
 
 type Setup = {
@@ -233,8 +258,12 @@ async function run(t: TestContext, setup: Setup) {
     assert.equal(snapshot.runId, entry.run.id);
     return snapshot.request;
   });
-  const inputs = snapshots.map(request => JSON.parse(request.messages[1]!.content) as ModelInput);
-  assert.deepEqual(inputs, provider.inputs);
+  const rawInputs = snapshots.map(request => JSON.parse(request.messages[1]!.content) as ModelInput);
+  assert.deepEqual(rawInputs, provider.inputs);
+  const inputs: ModelInput[] = rawInputs.map((row, index) => {
+    const request = snapshots[index]!;
+    return row.factPhase === 'verify' ? { ...row, claims: dispatchedFactGroups(events, request.requestId, request.messages[1]!.content) } : row;
+  });
   const unusedLedgerQuote = JSON.stringify(ledger.claims.find(row => row.evidence_id === 'E002')!.source_quote).slice(1, -1);
   for (const request of snapshots) {
     assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
@@ -281,9 +310,34 @@ function assertImportedWindows(replay: Replay, group: Group) {
   }
 }
 
+function assertDeliveredResearch(replay: Replay, historical: FactPreparation, row: Evidence) {
+  const { storage, projectId } = replay;
+  const version = storage.getArtifactVersion(historical.evidenceVersionId)!;
+  assert.equal(version.actor.kind, 'agent');
+  const researchRunId = version.actor.runId;
+  assert.equal(storage.getRun(researchRunId)?.projectId, projectId);
+  assert.equal(row.localKind, 'research');
+  assert.equal(row.sourceRunId, researchRunId);
+  assert.equal(row.callId, row.sourceCallId);
+  const receipts = storage.listRunEvents(researchRunId).filter(event => event.projectId === projectId && event.projectSeq < version.createdEventSeq);
+  const original = savedNumberedSearchResults(receipts).find(result => result.searchTool === 'search_research_sources' &&
+    result.searchCallId === row.sourceCallId && result.resultNumber === row.resultNumber && result.url === row.url);
+  assert.ok(original && row.text && typeof row.start === 'number' && Number.isSafeInteger(row.start) && row.start >= 0);
+  const receipt = receipts.find(event => event.projectSeq === original.searchSeq);
+  assert.equal(receipt?.type, 'tool.completed');
+  assert.equal((receipt.payload.result as { callId: string }).callId, row.callId);
+  assert.equal(original.excerpt.slice(row.start, row.start + row.text.length), row.text);
+  const bound = boundLocalFactSources(storage, projectId, version.id).find(candidate => candidate.sourceCallId === row.callId &&
+    candidate.resultNumber === row.resultNumber && candidate.url === row.url);
+  assert.ok(bound);
+  assert.equal(row.sourceLabel, bound.sourceLabel);
+  assert.equal(row.useBoundary, bound.useBoundary);
+  return receipt;
+}
+
 test('real replay mixes five ledger comparisons and three external claims in one judgment', replayOptions, async t => {
   const ids = ['C005', 'C012', 'C013', 'C015', 'C016', 'C008', 'C006', 'C014'] as const;
-  const { replay, inputs, ledger, assessment, queries, search, charged, prepared, imported } = await run(t, { ids: [...ids] });
+  const { replay, inputs, ledger, assessment, queries, search, charged, prepared, imported, events } = await run(t, { ids: [...ids] });
   assert.deepEqual(inputs.map(input => input.factPhase), ['extract', 'verify']);
   const groups = inputs[1]!.claims!;
   assert.equal(groups.length, ids.length);
@@ -296,14 +350,47 @@ test('real replay mixes five ledger comparisons and three external claims in one
     assert.equal(saved[index]?.verificationMethod, 'material_comparison');
     assert.deepEqual(saved[index]?.verificationRecordIds, []);
   }
+  const judgment = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'record_fact_judgment');
+  assert.ok(judgment);
+  const verdicts = (judgment.payload.arguments as { judgments: TestVerdict[] }).judgments;
+  const sourceTrace = [];
   for (const [index, group] of groups.slice(5).entries()) {
     assert.equal(group.route, 'external');
     assert.deepEqual(prepared.claims[index + 5]?.matchedEvidenceIds, []);
-    assertImportedWindows(replay, group);
-    assert.equal(saved[index + 5]?.matchedEvidenceId, null);
-    assert.equal(saved[index + 5]?.verificationMethod, 'external_source');
-    assert.ok(saved[index + 5]?.verificationRecordIds?.length);
+    assert.ok(group.evidence.length > 0 && group.evidence.length <= 4);
+    for (const row of group.evidence) {
+      assert.equal(row.claimId, group.claimId);
+      assert.equal(row.ledgerId, undefined);
+      if (row.localKind) {
+        const receipt = assertDeliveredResearch(replay, prepared, row);
+        sourceTrace.push([ids[index + 5], receipt.runId, row.callId, row.resultNumber, row.start, row.text!.length, receipt.projectSeq]);
+      } else {
+        assertImportedWindows(replay, { ...group, evidence: [row] });
+        const handoff = events.find(event => {
+          const receipt = event.payload.result as { toolName?: string; callId?: string; result?: { rows?: Evidence[] } } | undefined;
+          return event.type === 'tool.completed' && receipt?.toolName === 'import_fact_source_rows' && receipt.callId === row.callId &&
+            receipt.result?.rows?.some(original => original.claimId === row.claimId && original.sourceRunId === row.sourceRunId &&
+              original.sourceCallId === row.sourceCallId && original.resultNumber === row.resultNumber && original.url === row.url &&
+              original.start === row.start && original.text === row.text);
+        });
+        assert.ok(handoff, 'Every cached passage must match its delivery receipt byte for byte');
+        sourceTrace.push([ids[index + 5], row.sourceRunId, row.sourceCallId, row.resultNumber, row.start, row.text!.length, row.callId, handoff.projectSeq]);
+      }
+    }
+    const usedIds = verdicts.find(verdict => verdict.claimId === group.claimId)?.evidenceIds;
+    assert.ok(usedIds?.length);
+    const used = usedIds.map(id => group.evidence.find(row => row.id === id)!);
+    assert.ok(used.every(row => row?.callId && row.url));
+    const claim = saved[index + 5]!;
+    assert.equal(claim.matchedEvidenceId, null);
+    assert.equal(claim.verificationMethod, used.some(row => !row.localKind) ? 'external_source' : 'material_comparison');
+    assert.deepEqual(claim.verificationRecordIds, [...new Set(used.map(row => row.callId))]);
+    assert.equal(claim.sourceReference, [...new Set(used.map(row => row.url))].join(' '));
   }
+  assert.equal(groups[6]?.evidence[0]?.localKind, 'research', 'The retained manuscript research independently covers C006');
+  assert.match(groups[6]!.evidence[0]!.text!, judgeQuote);
+  assert.deepEqual(saved.slice(5).map(claim => claim.verificationMethod), ['external_source', 'material_comparison', 'external_source']);
+  t.diagnostic(JSON.stringify({ sourceTrace }));
   assert.ok(imported.length > 0);
   assert.ok(imported.every(receipt => receipt.rows.every(row => groups.slice(5).some(group => group.claimId === row.claimId))));
   assert.deepEqual(saved.map(claim => claim.status), ['SUPPORTED', 'CONTRADICTED', 'SUPPORTED', 'CONTRADICTED', 'CONTRADICTED',
@@ -316,17 +403,24 @@ test('real replay mixes five ledger comparisons and three external claims in one
   assert.equal(charged, 0);
 });
 
-test('withdrawing search receipts leaves both incorrectly suggested E011 claims unsupported', replayOptions, async t => {
-  const { inputs, prepared, assessment, queries, search } = await run(t, {
-    ids: ['C008', 'C006'], enabled: false, edit: replay => removeSearchReceipts(replay)
+test('withdrawing prior search receipts and bound research leaves both incorrectly suggested E011 claims unsupported', replayOptions, async t => {
+  const { inputs, prepared, assessment, queries, search, charged, ledger } = await run(t, {
+    ids: ['C008', 'C006'], enabled: false, edit(replay, historical) {
+      removeSearchReceipts(replay);
+      removeBoundResearchReceipts(replay, historical);
+    }
   });
   assert.deepEqual(inputs.map(input => input.factPhase), ['extract', 'verify']);
   assert.deepEqual(inputs[1]!.claims!.map(group => [group.route, group.evidence]), [['external', []], ['external', []]]);
   assert.deepEqual(prepared.claims.map(claim => claim.matchedEvidenceIds), [[], []]);
-  assert.deepEqual(assessment!.payload.claims.map(claim => [claim.status, claim.matchedEvidenceId, claim.verificationRecordIds]),
-    [['UNSUPPORTED', null, []], ['UNSUPPORTED', null, []]]);
+  assert.ok(ledger.claims.find(row => row.evidence_id === 'E011')?.source_quote, 'Keep E011 in the ledger for the incorrect-candidate control');
+  for (const claim of assessment!.payload.claims) {
+    assert.deepEqual([claim.status, claim.supportScope, claim.matchedEvidenceId, claim.verificationMethod, claim.verificationRecordIds, claim.sourceReference],
+      ['UNSUPPORTED', 'none', null, 'model_review', [], null]);
+  }
   assert.deepEqual(search, []);
   assert.deepEqual(queries, []);
+  assert.equal(charged, 0);
 });
 
 for (const useCache of [false, true]) test(`removing MIT grouping language leaves a partial ledger finding (${useCache ? 'old grouping excerpt available' : 'old grouping excerpts withdrawn'})`, replayOptions, async t => {

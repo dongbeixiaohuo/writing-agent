@@ -37,7 +37,8 @@ import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublica
 import { COMPACT_RESEARCH_SCHEMA, mergeResearchSupplement, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
 import { validateFixedFactSubmission } from './fixed-fact-check.js';
-import { ledgerEntries, matchesLedgerEntry, type LedgerEntry } from './fact-ledger-comparison.js';
+import { restoreFactJudgment } from './fact-judgment-wire.js';
+import { ledgerEntries, matchesLedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
@@ -854,9 +855,7 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
     for (const message of request.request.messages) {
       if (message.role !== 'user') continue;
       let sent: { factPhase?: string; bodyVersionId?: string; evidenceVersionId?: string; titleVersionId?: string | null;
-        claims?: { claimId?: string; articleQuote?: string; claimText?: string; route?: string;
-          omittedLedgerIds?: string[];
-          evidence?: (Partial<LedgerEntry> & {text?:string; start?:number})[] }[] };
+        sources?: unknown; claims?: unknown[] };
       try { sent = JSON.parse(message.content); } catch { continue; }
       if (sent?.factPhase !== 'verify' || sent.bodyVersionId !== binding.body.id ||
           sent.evidenceVersionId !== binding.evidence.id ||
@@ -864,15 +863,17 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
             !(sent.titleVersionId === preparation.titleVersionId && preparation.defaultTitleContent !== undefined &&
               preparation.defaultTitleContent === binding.generatedTitleContent)) ||
           !Array.isArray(sent.claims) || sent.claims.length !== preparation.claims.length) continue;
+      const delivered = restoreFactJudgment({ claims: sent.claims, sources: sent.sources }, event.payload.fixedFactEvidence);
+      if (!delivered) continue;
       const allClaimsDelivered = preparation.claims.every(claim => {
         const article = claim.location === 'title' ? binding.finalTitle : claim.location === 'distributionCopy' ? binding.distributionCopy : binding.body.content;
-        const item = sent.claims!.find(candidate => candidate?.claimId === claim.claimId);
+        const item = delivered.find(candidate => candidate?.claimId === claim.claimId);
         return Boolean(item && article?.includes(claim.articleQuote) && item.articleQuote === claim.articleQuote && item.claimText === claim.claimText &&
           Array.isArray(item.evidence) && claim.matchedEvidenceIds.every(id => {
             const original = ledger.get(id);
             if (item.route) return item.route === 'ledger' && (item.evidence!.some(row => matchesLedgerEntry(row, original)) ||
               (original && !item.evidence!.length && item.omittedLedgerIds?.includes(id)));
-            return original && item.evidence!.some(row => row?.ledgerId === id && row.url === original.url &&
+            return original && item.evidence!.some(row => row?.ledgerId === id && row.url === original.url && 'start' in row &&
               typeof row.start === 'number' && Number.isSafeInteger(row.start) && row.start >= 0 &&
               typeof row.text === 'string' && row.text.length > 0 && original.source_quote.slice(row.start, row.start + row.text.length) === row.text);
           }));

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -178,7 +179,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
       requests++;
       assert.deepEqual(request.tools ?? [], []);
       assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
-      const state = JSON.parse(request.messages[1]!.content);
+      const state = factInputForModel(request.messages[1]!.content);
       let output: object;
       if (state.factPhase === 'extract') {
         output = { claims: [{ claimText, articleQuote: claimText, location: 'body', matchedEvidenceIds: ['E042'], suggestedQuery: '调查 68% 休假 样本人数' }], noFactualClaimsReason: '' };
@@ -189,8 +190,11 @@ test('standalone fact check sends the exact bound ledger quote with external sea
         assert.equal(claim.articleQuote, claimText);
         assert.equal(claim.evidence.length, 1);
         const [passage] = claim.evidence;
-        assert.equal(passage.ledgerId, 'E042');
-        assert.equal(passage.url, allowedUrl);
+        assert.equal(passage.id, 'E042');
+        const run = storage.listRuns(projectId).find(row => row.id !== researchRunId)!;
+        const [delivered] = dispatchedFactGroups(storage.listRunEvents(run.id), request.requestId, request.messages[1]!.content);
+        assert.equal(delivered!.evidence[0]!.url, allowedUrl);
+        assert.ok(!request.messages[1]!.content.includes(allowedUrl));
         assert.equal(passage.source_quote, quote);
         assert.doesNotMatch(JSON.stringify(state), /站点导航|调查说明/);
         output = { judgments: [{ claimId: claim.claimId, status: 'SUPPORTED', important: true, summary: quote,

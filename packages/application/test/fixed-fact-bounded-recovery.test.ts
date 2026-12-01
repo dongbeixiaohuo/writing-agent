@@ -17,15 +17,23 @@ const tailQuote = '后记中的试验项目在2026年发布。';
 const shortBody = `# 稿件\n\n${headQuotes[0]}`;
 const longBody = `# 稿件\n\n${headQuotes.join('\n\n')}\n\n${'以下属于个人观点。'.repeat(2360)}\n\n${tailQuote}`;
 const selected = [...headQuotes.slice(0, 7), tailQuote];
+const bareParagraphs = new Map([
+  ['P19', '该框架把职业看成一束任务。任务自动化未必导致岗位自动化。'],
+  ['P23', '该研究只考察丹麦的暴露职业。结论不能外推到十年之后。'],
+]);
 const interruption = 'stop at fixed fact receipt';
 type RequestInput =
-  | { factPhase: 'extract'; body: string; part?: { index: number; start: number; end: number }; bodyVersionId: string }
-  | { factPhase: 'verify'; claims: { claimId: string; articleQuote: string }[]; bodyVersionId: string };
+  | { factPhase: 'extract'; body?: string; paragraphs?: Record<string, string>; part?: { index: number; start: number; end: number }; bodyVersionId: string }
+  | { factPhase: 'verify'; claims: { claimId: string; articleQuote: string; claimText: string }[]; bodyVersionId: string };
+
+function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) {
+  return input.body ?? Object.values(input.paragraphs ?? {}).join('');
+}
 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -37,7 +45,36 @@ class FactProvider extends ModelProviderBase {
     this.requests.push({ input, system, size: request.messages.reduce((size, item) => size + item.content.length, 0) });
     let output: unknown;
     if (input.factPhase === 'extract') {
-      const quotes = [...headQuotes, tailQuote].filter(quote => input.body.includes(quote));
+      if (this.scenario === 'oversized-paragraph') {
+        assert.ok(input.paragraphs!.P1!.length > 1200);
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [{
+          paragraphId: system.includes('FACT_SENTENCE_RANGE_INVALID') ? 'P1.1' : 'P1', claimText: '示例项目于2025年发布', matchedEvidenceIds: [],
+        }] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      if (this.scenario === 'bare-paragraphs') {
+        for (const [id, text] of bareParagraphs) assert.equal(input.paragraphs?.[id]?.trim(), text);
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [
+          { paragraphId: 'P19', claimText: '职业由多项任务组成', matchedEvidenceIds: [] },
+          { paragraphId: 'P19.2', claimText: '任务自动化未必导致岗位自动化', matchedEvidenceIds: [] },
+          { paragraphId: 'P23', claimText: '丹麦研究不能外推到十年之后', matchedEvidenceIds: [] },
+        ] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      if (this.scenario === 'paragraphs') {
+        assert.deepEqual(input.paragraphs, { P1: '# 稿件\r\n\r\n', P2: '星海研究院发布了一份报告。报告涵盖了54人。数据采集在2025年结束。' });
+        assert.equal(request.parameters.lightReasoning, true);
+        assert.equal('body' in input, false);
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [
+          { paragraphId: system.includes('FACT_PARAGRAPH_NOT_IN_ARTICLE') ? 'P2.1-2' : 'P9.2', claimText: '星海研究院报告涵盖54人', matchedEvidenceIds: ['E042'], suggestedQuery: 'Xinghai Institute sample included 54 participants' },
+          { paragraphId: 'P2.3', claimText: '星海研究院数据采集在2025年结束', matchedEvidenceIds: [] },
+        ] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      const quotes = [...headQuotes, tailQuote].filter(quote => extractionBody(input).includes(quote));
       if (this.scenario === 'repeat-quote' || this.scenario === 'quote' && !system.includes('FACT_CLAIM_NOT_IN_ARTICLE')) {
         quotes[0] = quotes[0]!.replace('。', '！');
       }
@@ -47,9 +84,12 @@ class FactProvider extends ModelProviderBase {
         return;
       }
       const excessiveDetails = this.scenario === 'long-details' && input.part?.index === 0 && !system.includes('FACT_EXTRACTION_DETAIL_LIMIT');
-      output = { claims: quotes.map(articleQuote => ({ articleQuote,
-        claimText: excessiveDetails ? articleQuote + '说明'.repeat(280) : articleQuote, location: 'body',
-        matchedEvidenceIds: [], suggestedQuery: '示例项目 发布年份' })), noFactualClaimsReason: quotes.length ? '' : '本段只有个人观点。' };
+      output = { claims: quotes.map(articleQuote => {
+        const paragraphId = this.scenario === 'plain' && Object.entries(input.paragraphs ?? {}).find(([, text]) => text.trim() === articleQuote)?.[0];
+        return { ...(paragraphId ? { paragraphId } : { articleQuote, location: 'body' }),
+          claimText: excessiveDetails ? articleQuote + '说明'.repeat(280) : articleQuote,
+          matchedEvidenceIds: [], suggestedQuery: '示例项目 发布年份' };
+      }), noFactualClaimsReason: quotes.length ? '' : '本段只有个人观点。' };
     } else {
       const attempt = this.requests.filter(request => request.input.factPhase === 'verify').length;
       const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
@@ -74,6 +114,49 @@ it('supplies feedback to the first model request when the author resumes the sam
   assert.match(cold.requests[0]!.system, /FACT_CLAIM_NOT_IN_ARTICLE.*claims\[0\]\.articleQuote/u);
   assert.doesNotMatch(cold.requests[1]!.system, /FACT_CLAIM_NOT_IN_ARTICLE/u);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+it('restores two independent claims in the same paragraph and retries an invalid paragraph ID', async t => {
+  const f = fixture('# 稿件\r\n\r\n星海研究院发布了一份报告。报告涵盖了54人。数据采集在2025年结束。');
+  t.after(() => f.close());
+  const provider = new FactProvider('paragraphs');
+  const run = f.start(provider);
+  assert.ok((await run.result).ok);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'extract', 'verify']);
+  assert.match(provider.requests[1]!.system, /FACT_PARAGRAPH_NOT_IN_ARTICLE.*claims\[0\]\.paragraphId.*P9\.2/u);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(claim => [claim.articleQuote, claim.claimText, claim.location]), [
+    ['星海研究院发布了一份报告。报告涵盖了54人。', '星海研究院报告涵盖54人', 'body'],
+    ['数据采集在2025年结束。', '星海研究院数据采集在2025年结束', 'body'],
+  ]);
+  const prepared = receipts(f.storage, run.runId, 'prepare_fact_check')[0]?.payload.result as { result: { claims: { suggestedQuery: string }[] } };
+  assert.deepEqual(prepared.result.claims.map(claim => claim.suggestedQuery), ['Xinghai Institute sample included 54 participants', '星海研究院数据采集在2025年结束']);
+});
+
+it('accepts bare multi-sentence paragraphs and preserves an explicit sentence anchor in the same paragraph', async t => {
+  const body = Array.from({ length: 23 }, (_, index) => bareParagraphs.get(`P${index + 1}`) ?? '我记录自己的感受。').join('\n\n');
+  const f = fixture(body);
+  t.after(() => f.close());
+  const provider = new FactProvider('bare-paragraphs');
+  assert.ok((await f.start(provider).result).ok);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'verify']);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(claim => [claim.articleQuote, claim.claimText]), [
+    [bareParagraphs.get('P19'), '职业由多项任务组成'],
+    ['任务自动化未必导致岗位自动化。', '任务自动化未必导致岗位自动化'],
+    [bareParagraphs.get('P23'), '丹麦研究不能外推到十年之后'],
+  ]);
+});
+
+it('asks for an actual sentence range when a bare paragraph exceeds the quote limit', async t => {
+  const original = headQuotes[0]!;
+  const f = fixture(original + '我记录自己的感受。'.repeat(180));
+  t.after(() => f.close());
+  const provider = new FactProvider('oversized-paragraph');
+  assert.ok((await f.start(provider).result).ok);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'extract', 'verify']);
+  assert.match(provider.requests[1]!.system, /FACT_SENTENCE_RANGE_INVALID.*paragraphId.*P1.*sentenceCount/u);
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), [original]);
 });
 
 function fixture(body: string) {
@@ -188,8 +271,9 @@ for (const stop of ['before extraction receipt', 'after extraction receipt', 'be
     const extracts = all.flatMap(request => request.input.factPhase === 'extract' ? [request.input] : []);
     const parts = stop === 'before extraction receipt' ? extracts.slice(1) : extracts;
     assert.deepEqual(parts.map(input => input.part?.index), [0, 1]);
-    assert.equal(parts.map(part => part.body).join(''), longBody);
-    assert.deepEqual(parts.map(part => [part.part?.start, part.part?.end]), [[0, parts[0]!.body.length], [parts[0]!.body.length, longBody.length]]);
+    assert.equal(parts.map(extractionBody).join(''), longBody);
+    const firstLength = extractionBody(parts[0]!).length;
+    assert.deepEqual(parts.map(part => [part.part?.start, part.part?.end]), [[0, firstLength], [firstLength, longBody.length]]);
     const judgments = all.flatMap(request => request.input.factPhase === 'verify' ? [request.input.claims] : []);
     assert.deepEqual(judgments.map(batch => batch.length), stop === 'before judgment receipt' ? [8, 8] : [8]);
     assert.deepEqual(judgments.at(-1)?.map(claim => claim.articleQuote), selected);
@@ -211,11 +295,40 @@ it('reads an 81k+ character manuscript in every needed part and still verifies a
   assert.ok((await run.result).ok);
   const parts = provider.requests.flatMap(request => request.input.factPhase === 'extract' ? [request.input] : []);
   assert.equal(parts.length, 5);
-  assert.equal(parts.map(part => part.body).join(''), body);
+  assert.equal(parts.map(extractionBody).join(''), body);
   assert.ok(provider.requests.every(request => request.size <= 20_000));
   assert.equal(provider.requests.length, 6);
   assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 8);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+});
+
+it('resumes a previously saved long-manuscript part from the raw body format', async t => {
+  const body = `# 稿件\n\n${headQuotes.join('\n\n')}\n\n${'以下属于个人观点。'.repeat(2_000)}\n\n${'这部分也是个人意见。'.repeat(600)}\n\n${tailQuote}`;
+  const f = fixture(body);
+  t.after(() => f.close());
+  const save = f.storage.saveRequestSnapshot.bind(f.storage);
+  f.storage.saveRequestSnapshot = snapshot => {
+    const input = JSON.parse(snapshot.request.messages[1]!.content) as RequestInput;
+    assert.equal(input.factPhase, 'extract');
+    const messages = [...snapshot.request.messages];
+    messages[1] = { role: 'user', content: JSON.stringify({ ...input, paragraphs: undefined, body: extractionBody(input) }) };
+    return save({ ...snapshot, request: { ...snapshot.request, messages } });
+  };
+  const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+  f.storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    if (input.state === 'completed' && (input.eventPayload.result as { toolName?: string } | undefined)?.toolName === 'record_fact_extraction_part') {
+      throw new Error(interruption);
+    }
+    return result;
+  };
+  const run = f.start(new FactProvider('fourth'));
+  await assert.rejects(run.result, new RegExp(interruption));
+  const cold = new FactProvider();
+  assert.equal((await f.restart(run.runId, run.sessionId, cold)).length, 1);
+  assert.deepEqual(cold.requests.map(request => request.input.factPhase), ['extract', 'verify']);
+  assert.equal(cold.requests[0]!.input.factPhase === 'extract' && cold.requests[0]!.input.body?.includes(tailQuote), true);
   assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
 });
 
@@ -241,7 +354,7 @@ it('asks for shorter details in one oversized extraction receipt and still verif
   const run = f.start(provider);
   assert.ok((await run.result).ok);
   assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'extract', 'extract', 'verify']);
-  assert.match(provider.requests[1]!.system, /FACT_EXTRACTION_DETAIL_LIMIT.*claims\[\]\.articleQuote/u);
+  assert.match(provider.requests[1]!.system, /FACT_EXTRACTION_DETAIL_LIMIT.*claims\[\]\.paragraphId/u);
   assert.doesNotMatch(provider.requests[2]!.system, /FACT_EXTRACTION_DETAIL_LIMIT/u);
   assert.ok(provider.requests.every(request => request.size <= 20_000));
   assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);

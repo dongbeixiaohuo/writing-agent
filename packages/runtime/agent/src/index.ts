@@ -121,6 +121,8 @@ export interface AgentRequestPolicy {
   /** Limits actual provider dispatches, including retries across restarts, for this fact-check binding. */
   readonly fixedFactBinding?: string;
   readonly fixedFactMaxModelRequests?: number;
+  /** Provenance for excerpts in this request snapshot, kept on the local dispatch event. */
+  readonly fixedFactEvidence?: JsonValue;
   /** Absolute deadline and local fallback on model failure for bounded research. */
   readonly researchDeadlineAt?: number;
   /** Absolute deadline for material-only research with its existing error handling. */
@@ -1339,6 +1341,7 @@ export class AgentRuntime {
             runId,
             eventType: "request.dispatch_attempted",
             eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), ...(policy?.fixedFactBinding ? { fixedFactBinding:policy.fixedFactBinding } : {}),
+              ...(policy?.fixedFactEvidence ? { fixedFactEvidence: policy.fixedFactEvidence } : {}),
               ...(research ? { researchScopeId: research.scopeId, researchDeadlineAt: research.deadlineAt } : {}),
               requestId, snapshotId, attemptIndex, outputRecoveryAttempt },
             budgetUse: {

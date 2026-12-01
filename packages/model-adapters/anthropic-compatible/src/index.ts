@@ -707,9 +707,13 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
     const lightGlm = request.parameters.lightReasoning &&
       /^glm-5\.3(?:-flash)?$/iu.test(request.model) &&
       /^https:\/\/(?:open\.bigmodel\.cn|api\.z\.ai)\/api\/anthropic(?:\/v1)?$/iu.test(this.baseURL);
+    // MiniMax M3.1 Flash requires adaptive thinking. Its Anthropic API tunes
+    // depth through effort, and rejects requests that disable thinking.
+    const lightMiniMax = request.parameters.lightReasoning && /^minimax-m3\.1-flash$/iu.test(request.model) &&
+      /^https:\/\/api\.(?:minimax\.(?:cn|io)|minimaxi\.com)\/anthropic(?:\/v1)?$/iu.test(this.baseURL);
     const extraOutput = this.extraBody?.output_config;
     return { ...this.extraBody, ...body,
-      ...(lightGlm ? { thinking: { type: 'enabled' }, output_config: {
+      ...(lightGlm || lightMiniMax ? { thinking: { type: lightMiniMax ? 'adaptive' : 'enabled' }, output_config: {
         ...(extraOutput && typeof extraOutput === 'object' && !Array.isArray(extraOutput) ? extraOutput : {}),
         effort: 'low',
       } } : disableThinking ? { thinking: { type: 'disabled' } } : {}) } as WireRequest;

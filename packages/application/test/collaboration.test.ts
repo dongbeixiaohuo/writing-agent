@@ -8,6 +8,7 @@ import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "
 import { openWorkspaceStorage } from "../../storage/src/index.js";
 import { WritingApplicationService } from "../src/index.js";
 import { collaborationState } from "./collaboration-fixture.js";
+import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
 import { directorFixtureTurn, editorialPlanFixture, factPreparationFixtureEvents, publicStageFixtureEvents, readerSimulationFixtureEvents, readerSimulationFixtureIdentity, revisionComparisonFixture, readingFixture } from './collaboration-fixture.js';
@@ -38,7 +39,7 @@ export class CollaborationProvider extends ModelProviderBase {
     this.requests.push(structuredClone(request));
     const user = request.messages[1]?.content;
     if (this.blocked && user?.startsWith('{"factPhase"')) {
-      const facts = JSON.parse(user);
+      const facts = factInputForModel(user);
       if (facts.factPhase === 'extract' && facts.body.includes(contradictedArticleQuote)) {
         yield { type: 'text_delta', delta: JSON.stringify({ claims: [{ articleQuote: contradictedArticleQuote,
           claimText: '公告写的是增长99%', matchedEvidenceIds: ['E042'], location: 'body', suggestedQuery: '发布公告 增长99% 增长9% 录入错误' }],
@@ -47,8 +48,8 @@ export class CollaborationProvider extends ModelProviderBase {
       }
       if (facts.factPhase === 'verify' && facts.claims.length) {
         const claim = facts.claims[0];
-        const evidence = claim.evidence.find((item: { ledgerId?: string; source_quote: string }) =>
-          item.ledgerId === 'E042' && item.source_quote.includes('增长9%'));
+        const evidence = claim.evidence.find((item: { id: string; source_quote: string }) =>
+          item.id === 'E042' && item.source_quote.includes('增长9%'));
         assert.ok(evidence);
         yield { type: 'text_delta', delta: JSON.stringify({ judgments: [{ claimId: claim.claimId, status: 'CONTRADICTED',
           important: true, summary: '发布公告澄清增长率为9%。', action: '按公告改成9%。', evidenceIds: [evidence.id] }] }) };
@@ -3818,7 +3819,7 @@ it("retires an old editing baseline after a new draft and binds fact checking to
     const fact = snapshots.find((snapshot) => collaborationState(snapshot.request)?.stage === "fact_check")!;
     assert.ok(fact);
     assert.equal(JSON.stringify(fact.request.messages).includes(old.result.versionId), false);
-    const state = JSON.parse(fact.request.messages[1]!.content);
+    const state = factInputForModel(fact.request.messages[1]!.content);
     assert.equal(state.factPhase,'extract');
     assert.equal(state.bodyVersionId, f.storage.inspectProject('p')!.latestBodyVersionId);
     assert.equal(state.body, f.storage.getArtifactVersion(state.bodyVersionId)!.content);

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../../runtime/llm/src/index.js';
 import { migrateWorkspaceStorage, openWorkspaceStorage } from '../../../storage/src/index.js';
+import { factInputForModel } from './fact-judgment-wire.js';
 export const replayProject = 'project:ba478348-7ba6-4d8e-93b4-cf0ab47c5b7a';
 export const replaySession = '711442c4-3a51-4e3a-9f83-575f87e833d1';
 export const replaySource = 'd2477489-6776-4f6e-b0bc-1267bfce53f9';
@@ -50,6 +51,7 @@ export type ReplayRow = {
   text: string;
   sourceCallId?: string;
   resultNumber?: number;
+  sourceLabel?: string;
 };
 export function replayJudgment(claim: {
   claimId: string;
@@ -70,8 +72,10 @@ export function replayJudgment(claim: {
       summary = '信任与共事年限出自宣誓书。';
     }
   } else if (claim.articleQuote.includes('Varghese')) {
-    const first = rows.find(r => r.sourceCallId === 'chatcmpl-tool-b68123246467760a' && [3, 4].includes(r.resultNumber ?? 0) && /Varghese/i.test(r.text) && /legal analysis is gibberish/i.test(r.text));
-    const second = rows.find(r => (r.sourceCallId === 'call_be5470f859c149f08cde8f5b' && [1, 2].includes(r.resultNumber ?? 0) || r.sourceCallId === 'call_3956af44baed4622a2bc7d76' && r.resultNumber === 5) && /Varghese.{0,12}decision includes internal citations and quotes from decisions that are themselves non-existent/is.test(r.text));
+    const first = rows.find(r => (r.sourceCallId === 'chatcmpl-tool-b68123246467760a' && [3, 4].includes(r.resultNumber ?? 0) ||
+      !r.sourceCallId && ['abovethelaw.com', 'national.clla.org'].includes(r.sourceLabel ?? '')) && /Varghese/i.test(r.text) && /legal analysis is gibberish/i.test(r.text));
+    const second = rows.find(r => (r.sourceCallId === 'call_be5470f859c149f08cde8f5b' && [1, 2].includes(r.resultNumber ?? 0) || r.sourceCallId === 'call_3956af44baed4622a2bc7d76' && r.resultNumber === 5 ||
+      !r.sourceCallId && ['caselaw.findlaw.com', 'www.iowabar.org', 'law.justia.com'].includes(r.sourceLabel ?? '')) && /Varghese.{0,12}decision includes internal citations and quotes from decisions that are themselves non-existent/is.test(r.text));
     selected = [first, second].filter((r): r is ReplayRow => !!r);
     if (first && second) {
       status = 'SUPPORTED';
@@ -111,7 +115,7 @@ export class FactReplayProvider extends ModelProviderBase {
   }
   protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(request);
-    const input = JSON.parse(request.messages[1]!.content);
+    const input = factInputForModel(request.messages[1]!.content);
     const output = input.factPhase === 'extract' ? {
       claims: samples.map(([articleQuote, claimText, suggestedQuery]) => ({
         articleQuote,

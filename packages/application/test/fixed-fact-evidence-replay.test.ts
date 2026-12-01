@@ -5,6 +5,7 @@ import { WritingApplicationService } from '../src/index.js';
 import { validateFixedFactSubmission } from '../src/fixed-fact-check.js';
 import { searchOriginals } from '../src/fact-evidence-windows.js';
 import { copyFactReplay, FactReplayProvider, replayJudgment } from './helpers/fixed-fact-replay.js';
+import { dispatchedFactGroups } from './helpers/fact-judgment-wire.js';
 for (const alternative of [false, true]) test('第2组：真实原稿、逐条判断、来源追溯' + (alternative ? '（等价回执与改写查询）' : ''), async t => {
   const f = await copyFactReplay(),
     s = f.storage;
@@ -60,7 +61,8 @@ for (const alternative of [false, true]) test('第2组：真实原稿、逐条�
   assert.equal(p.claims.length, 3);
   const report = (completed('submit_fact_check')[0]!.payload.result as any).result;
   const saved = s.getFactCheckAssessment(report.snapshotId)!.payload.claims;
-  const groups = JSON.parse(provider.requests[1]!.messages[1]!.content).claims;
+  const request = provider.requests[1]!;
+  const groups = dispatchedFactGroups(events, request.requestId, request.messages[1]!.content) as any[];
   assert.deepEqual(saved.map(c => c.status), ['CONTRADICTED', 'SUPPORTED', 'CONTRADICTED'], JSON.stringify(groups.map((g: any) => g.evidence.map((v: any) => [v.sourceCallId, v.resultNumber, v.text.slice(0, 50)]))));
   assert.match(saved[0]!.recommendedAction, /宣誓书/);
   assert.match(saved[2]!.recommendedAction, /AI使用者/);

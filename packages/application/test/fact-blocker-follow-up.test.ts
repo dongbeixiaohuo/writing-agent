@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -107,7 +108,7 @@ test('same-input blocker lineage survives omitted extraction, shortcut judgments
     }
 
     protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
-      const input = JSON.parse(request.messages[1]!.content);
+      const input = factInputForModel(request.messages[1]!.content);
       let output;
       if (input.factPhase === 'extract') {
         counts.extract++;
@@ -180,7 +181,7 @@ class ReplayProvider extends ModelProviderBase {
 
   protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(request);
-    const input = JSON.parse(request.messages[1]!.content);
+    const input = factInputForModel(request.messages[1]!.content);
     const groups = input.claims as Group[];
     if (input.factPhase === 'verify') this.groups.push(groups);
     const output = input.factPhase === 'extract' ? { claims: [this.changedClaim], noFactualClaimsReason: '' } : {

@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { bilingualLedgerAnchor, localFactPassage, matchesLocalFactFocus, matchesLocalPassage } from '../src/local-fact-passages.js';
+
+type Claim = Parameters<typeof localFactPassage>[0];
+type Source = Parameters<typeof localFactPassage>[1][number];
+const claim = (claimText: string, suggestedQuery = '', articleQuote = claimText): Claim => ({
+  claimId: 'C001', claimText, articleQuote, suggestedQuery, location: 'body', matchedEvidenceIds: [], checkReason: 'key_fact',
+});
+const source = (url: string, text: string, sourceLabel?: string, localKind: Source['localKind'] = 'research'): Source => ({
+  url, text, ...(sourceLabel ? { sourceLabel } : {}), ...(localKind ? { localKind } : {}), sourceCallId: url, resultNumber: 1, sourceRunId: 'source-test',
+});
+
+it('uses the material named by the writer and ignores matching text attributed to another piece', () => {
+  const point = claim('《后 AI 时代最重要的问题》的作者称，自己让 AI 帮忙总结，连那句自嘲也由 AI 写成。');
+  const original = '我嫌查资料、顺逻辑太慢，转头还是点开对话框让它帮我总结。\n\n哎，就连上面最后这条自嘲，也是它自己写的。';
+  const right = source('https://mp.weixin.qq.com/s/example-a', original, '后 AI 时代最重要的问题', 'material');
+  const wrong = source('https://mp.weixin.qq.com/s/example-b', original, '别的文章', 'material');
+  const selected = localFactPassage(point, [wrong, right]);
+  assert.ok(selected);
+  assert.equal(selected.url, right.url);
+  assert.match(selected.text, /帮我总结[\s\S]+自嘲/u);
+  assert.ok(matchesLocalPassage(selected, [right]));
+  assert.equal(localFactPassage(point, [wrong]), undefined);
+});
+
+it('uses clustered original-language terms to locate the two ILO statements in the named report', () => {
+  const point = claim('ILO 2025 年更新认为职业由多项任务组成，任务被自动化未必导致岗位被自动化。',
+    'ILO occupational exposure index generative AI tasks automation jobs displacement reinstatement');
+  const generic = source('https://www.ilo.org/paper', 'The report analyses the 2025 occupational exposure index for generative AI, automation and job displacement.');
+  const brief = source('https://www.ilo.org/brief', 'This policy brief summarizes the generative AI occupational exposure index (May, 2025).\n' +
+    'Central to this work is the insight that jobs are a “bundle of tasks”. As such, task automation might, or might not lead to job automation, depending on the importance of a particular task.');
+  const selected = localFactPassage(point, [generic, brief]);
+  assert.ok(selected);
+  assert.equal(selected.url, brief.url);
+  assert.match(selected.text, /bundle of tasks[\s\S]+might not lead to job automation/u);
+  assert.equal(matchesLocalFactFocus(point, selected), true);
+  assert.equal(localFactPassage(point, [generic]), undefined);
+  const wrongIssuer = { ...brief, url: 'https://www.ilo.org.example.com/brief' };
+  assert.equal(localFactPassage(point, [wrongIssuer]), undefined);
+  const ledger = { ledgerId: 'E042', claim_text: '职业由多项任务组成，任务被自动化未必导致岗位被自动化。',
+    source_quote: brief.text, url: brief.url, use_boundary: '按文中任务暴露口径。' };
+  assert.ok(bilingualLedgerAnchor(point, ledger));
+  assert.equal(bilingualLedgerAnchor(point, { ...ledger, url: wrongIssuer.url }), undefined);
+});
+
+it('keeps the OECD labour share and capital share passages together and checks attribution', () => {
+  const point = claim('OECD 提出，技术进步即使不减少岗位总数，也可能因资本取得的产出份额更高而压低劳动收入份额。',
+    'OECD technological progress labour income share capital output share');
+  const heading = 'Technological progress could drive down the labour share even if it does not lead to aggregate job losses';
+  const mechanism = 'Higher labour productivity can affect wages, but automation can still depress the aggregate labour share as capital accounts for a higher share of aggregate output.';
+  const decoy = source('https://www.oecd.org/related', `${heading}\nThis paper instead discusses the mobility of ageing workers across occupations.`);
+  const right = source('https://www.oecd.org/financing', `${heading}\nA paragraph explains the substitution effect.\n${mechanism}`);
+  const misattributed = { ...right, url: 'https://www.nber.org/financing' };
+  const selected = localFactPassage(point, [decoy, misattributed, right]);
+  assert.ok(selected);
+  assert.equal(selected.url, right.url);
+  assert.ok(selected.text.includes(heading) && selected.text.includes(mechanism));
+  assert.equal(localFactPassage(point, [decoy, misattributed]), undefined);
+});
+
+it('finds a new issuer without configured aliases and excludes same-topic or misattributed sources', () => {
+  const point = claim('ESA 报告称火星雷达回波可由干燥黏土解释。', 'ESA Mars radar echoes dry clay ice interpretation');
+  const exact = source('https://www.esa.int/release', 'Mars radar echoes can be explained by dry clay and do not establish ice.');
+  const broad = source('https://www.esa.int/other', 'This report examines radar echoes and other observations from the Mars probes.');
+  const attributedToAnotherOrganization = { ...exact, url: 'https://www.other.org/release' };
+  assert.equal(localFactPassage(point, [broad, attributedToAnotherOrganization, exact])?.url, exact.url);
+  assert.equal(localFactPassage(point, [broad, attributedToAnotherOrganization]), undefined);
+  const unrelated = claim('新西兰卫生部门的文章描述了手术护理记录。', point.suggestedQuery);
+  assert.equal(localFactPassage(unrelated, [exact]), undefined);
+});
+
+it('keeps the originally reported NBER threshold when the draft or lookup suggests another number', () => {
+  const point = claim('NBER 丹麦研究在头两年内没有测到员工和工作场所层面的收入或工作时长出现超过 20% 的变化。',
+    'NBER Denmark earnings and recorded hours first two years 20 percent');
+  const right = source('https://www.nber.org/paper', 'We estimate precise null effects on earnings and recorded hours at both the worker and workplace levels, ruling out effects larger than 2% two years after the launch of ChatGPT.');
+  const wrong = source('https://www.nber.org/other', 'This working paper examines whether generative AI affects the incidence of unemployment.');
+  assert.equal(localFactPassage(point, [wrong, right])?.text, right.text);
+  assert.equal(localFactPassage(point, [wrong]), undefined);
+});
