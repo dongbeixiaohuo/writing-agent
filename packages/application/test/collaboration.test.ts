@@ -6,10 +6,13 @@ import { join } from "node:path";
 import { it } from "node:test";
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "../../runtime/llm/src/index.js";
 import { openWorkspaceStorage } from "../../storage/src/index.js";
-import { WritingApplicationService } from "../src/index.js";
+import { getRolePromptCatalog, WritingApplicationService } from "../src/index.js";
 import { collaborationState } from "./collaboration-fixture.js";
+import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { DesktopClientBridge } from '../../client-bridge/src/desktop-bridge.js';
+import { dispatchDesktopRpc } from '../../../apps/desktop/src/rpc-host.js';
 import { directorFixtureTurn, editorialPlanFixture, factPreparationFixtureEvents, publicStageFixtureEvents, readerSimulationFixtureEvents, readerSimulationFixtureIdentity, revisionComparisonFixture, readingFixture } from './collaboration-fixture.js';
 import type { ReviewFinding } from '../src/review-closure.js';
 import { intentFixtureEvents, withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
@@ -38,7 +41,7 @@ export class CollaborationProvider extends ModelProviderBase {
     this.requests.push(structuredClone(request));
     const user = request.messages[1]?.content;
     if (this.blocked && user?.startsWith('{"factPhase"')) {
-      const facts = JSON.parse(user);
+      const facts = factInputForModel(user);
       if (facts.factPhase === 'extract' && facts.body.includes(contradictedArticleQuote)) {
         yield { type: 'text_delta', delta: JSON.stringify({ claims: [{ articleQuote: contradictedArticleQuote,
           claimText: '公告写的是增长99%', matchedEvidenceIds: ['E042'], location: 'body', suggestedQuery: '发布公告 增长99% 增长9% 录入错误' }],
@@ -47,8 +50,8 @@ export class CollaborationProvider extends ModelProviderBase {
       }
       if (facts.factPhase === 'verify' && facts.claims.length) {
         const claim = facts.claims[0];
-        const evidence = claim.evidence.find((item: { ledgerId?: string; source_quote: string }) =>
-          item.ledgerId === 'E042' && item.source_quote.includes('增长9%'));
+        const evidence = claim.evidence.find((item: { id: string; source_quote: string }) =>
+          item.id === 'E042' && item.source_quote.includes('增长9%'));
         assert.ok(evidence);
         yield { type: 'text_delta', delta: JSON.stringify({ judgments: [{ claimId: claim.claimId, status: 'CONTRADICTED',
           important: true, summary: '发布公告澄清增长率为9%。', action: '按公告改成9%。', evidenceIds: [evidence.id] }] }) };
@@ -240,6 +243,11 @@ it('optional front research batches configured Tavily queries before selecting m
   const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries })
     : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是公开背景。', boundary: '只按摘录记载。' }], gaps: [] }));
   const f = setup(provider);
+  const researchOverrides = new Map([['research.plan', '只规划能检验争议的检索。'], ['research.selection', '保留能对比差异的摘录。']]);
+  f.storage.getRolePromptOverride = (id, projectId) => {
+    assert.equal(projectId, 'p');
+    return researchOverrides.get(id);
+  };
   const original = globalThis.fetch;
   const sent: string[] = [];
   let active = 0, peak = 0;
@@ -263,6 +271,9 @@ it('optional front research batches configured Tavily queries before selecting m
     assert.deepEqual(sent.slice().sort(), queries.slice().sort());
     assert.equal(peak, 2);
     assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.match(provider.researchRequests[0]!.messages[0]!.content, /只规划能检验争议的检索。.*"queries"/su);
+    assert.match(provider.researchRequests[1]!.messages[0]!.content, /保留能对比差异的摘录。.*"selections"/su);
+    assert.doesNotMatch(provider.researchRequests[0]!.messages[0]!.content, /按本题的材料缺口/u);
     assert.equal(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1')?.text, '公开背景摘录 2');
     const events = f.storage.listRunEvents(result.runId);
     const batch = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'run_research_searches');
@@ -275,14 +286,16 @@ it('optional front research batches configured Tavily queries before selecting m
   } finally { release(); globalThis.fetch = original; f.close(); }
 });
 
-it('normalizes an oversized research plan, honors the search limit, and saves the unaltered selected excerpt', async () => {
+it('waits for desktop approval of the selected search result before outlining from the saved version', async () => {
   const quote = '原始访谈记录了团队交接时具体核对的两件事。';
   const queries = ['案例一', '案例二', '案例三', '案例四', '案例五'].map(item => '团队交接 ' + item);
   const provider = new LightResearchProvider(state => state.researchPhase === 'plan'
     ? researchJson({ queries: [queries[0], ...queries] })
     : researchJson({ selections: [{ id: 'Q2R1', point: '访谈描述团队交接。', boundary: '只使用访谈摘录。' }], gaps: ['缺少完整原文。'] }));
-  const f = setup(provider, 'co_creation');
+  const f = setup(provider, 'co_creation', 0, 'deep');
   const original = globalThis.fetch;
+  let local: ReturnType<typeof createApplicationBridge> | undefined;
+  let desktop: DesktopClientBridge | undefined;
   const sent: string[] = [];
   globalThis.fetch = async (_url, init) => {
     const query = (JSON.parse(String(init?.body)) as { query: string }).query;
@@ -290,12 +303,16 @@ it('normalizes an oversized research plan, honors the search limit, and saves th
     return Response.json({ results: [{ title: '交接访谈', url: 'https://example.org/interview/' + (queries.indexOf(query) + 1), content: quote }] });
   };
   try {
-    const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch(2) });
+    const open = () => new WritingApplicationService({ storage: f.storage, provider,
+      researchConfirmationRequired: true, factSearchConfiguration: () => tavilyResearch(2) });
+    const app = open();
     const run = await app.runDraft(f.input);
     assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
     assert.deepEqual(researchPhases(provider), ['plan', 'select']);
     assert.equal(f.storage.getRun(run.runId)?.stopReason, 'CO_CREATION_CHECKPOINT', JSON.stringify(run));
     const events = f.storage.listRunEvents(run.runId);
+    assert.equal(events.findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'research');
+    assert.equal(provider.requests.some(request => collaborationState(request)?.actor === 'outline'), false);
     const plan = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'plan_research_queries');
     assert.deepEqual((plan?.payload.result as any)?.result.queries, queries.slice(0, 4));
     const batch = events.find(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'run_research_searches');
@@ -309,7 +326,42 @@ it('normalizes an oversized research plan, honors the search limit, and saves th
     assert.equal(ledger.claims[0].source_url, 'https://example.org/interview/2');
     assert.equal(ledger.claims[0].verification_status, 'search_excerpt');
     assert.match(ledger.notes, /缺少完整原文/u);
-  } finally { globalThis.fetch = original; f.close(); }
+
+    const reopened = open();
+    local = createApplicationBridge({ service: reopened, workspaceId: 'research-checkpoint',
+      model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+    desktop = new DesktopClientBridge({ invoke: request => dispatchDesktopRpc(local!, request),
+      subscribe: listener => local!.subscribe(() => listener(local!.getSnapshot())) });
+    await desktop.handshake();
+    await desktop.selectSession('p', run.sessionId);
+    const snapshot = desktop.getSnapshot();
+    const card = snapshot.timelineBySession[run.sessionId]?.findLast(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message' && card.researchLedger);
+    assert.equal(card.researchLedger.versionId, saved.id);
+    assert.deepEqual(card.researchLedger.sources.map(source => ({ title: source.title, url: source.url, quote: source.claims[0]?.quote })),
+      [{ title: '交接访谈', url: 'https://example.org/interview/2', quote }]);
+    assert.deepEqual(card.researchLedger.searches?.map(s => [s.query, s.status, s.results]), queries.slice(0, 4).map((q, i) =>
+      [q, i < 2 ? 'completed' : 'skipped', i < 2 ? [{ title: '交接访谈', url: 'https://example.org/interview/' + (i + 1), excerpt: quote }] : []]));
+    assert.match(card.researchLedger.notes, /缺少完整原文/u);
+    assert.match(card.checkpointQuestion ?? '', /开始做提纲/u);
+    const approval = snapshot.recoverableRuns.find(recovery => recovery.runId === run.runId)?.checkpointApproval;
+    assert.ok(approval);
+    await desktop.resumeRun(run.runId, 'resume', { operationId: 'approve-search-ledger', checkpointApproval: approval });
+    const deadline = Date.now() + 5_000;
+    while (f.storage.getRun(run.runId)?.status === 'running') {
+      assert.ok(Date.now() < deadline, 'outline did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const outline = provider.requests.find(request => collaborationState(request)?.actor === 'outline');
+    assert.ok(outline);
+    const outlineState = collaborationState(outline)!;
+    assert.ok(outlineState.inputVersionIds.includes(saved.id));
+    const outlineInput = outline.messages.find(message => message.role === 'user')?.content ?? '';
+    assert.match(outlineInput, /原始访谈记录了团队交接时具体核对的两件事/u);
+    assert.match(outlineInput, /"canSupplementResearch":false/u);
+    assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
+    assert.equal(f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
+  } finally { globalThis.fetch = original; desktop?.dispose(); local?.dispose(); f.close(); }
 });
 
 it('keeps saved numbered excerpts when selection times out and resumes writing without searching again', async () => {
@@ -371,6 +423,52 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   const project = storage.inspectProject("p")!;
   return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
 }
+
+it('sends the selected role text to each writing stage and preserves its actual input and output contract', async () => {
+  const provider = new CollaborationProvider(true);
+  const f = setup(provider, 'autonomous', 1, 'quick', '作者要求保留开窗的观察。');
+  const roles = [
+    ['workflow.director', (request: ModelRequest) => collaborationState(request)?.actor === 'director', 'director_decide.reason'],
+    ['workflow.material_research', (request: ModelRequest) => collaborationState(request)?.actor === 'research', '只提交研究账本'],
+    ['workflow.confirmed_reading_selection', (request: ModelRequest) => collaborationState(request)?.actor === 'outline', 'outlineOutputSchema'],
+    ['workflow.draft', (request: ModelRequest) => collaborationState(request)?.actor === 'draft', '只输出完整Markdown文章'],
+    ['workflow.cold_editor', (request: ModelRequest) => collaborationState(request)?.actor === 'review_editor', undefined],
+    ['workflow.publication_review', (request: ModelRequest) => collaborationState(request)?.actor === 'review_publish', undefined],
+    ['workflow.resolution', (request: ModelRequest) => collaborationState(request)?.actor === 'central_revision', 'revisionOutputSchema'],
+    ['workflow.final_revision_audit', (request: ModelRequest) => collaborationState(request)?.actor === 'language_review', 'finalOutputSchema'],
+    ['fact.extraction', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"extract"'), 'matchedEvidenceIds'],
+    ['fact.judgment', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"verify"'), 'evidenceIds'],
+  ] as const;
+  const catalog = new Map(getRolePromptCatalog().map(row => [row.id, row]));
+  assert.equal(catalog.size, getRolePromptCatalog().length);
+  assert.equal(catalog.get('workflow.confirmed_reading_selection')?.group, '提纲师段小纲');
+  f.storage.getRolePromptOverride = (id, projectId) => {
+    assert.equal(projectId, 'p');
+    return roles.some(([roleId]) => id === roleId) ? `已选版本【${id}】` : undefined;
+  };
+  try {
+    let result = await f.app.runDraft({ ...f.input, userInstruction: '保留作者的当前主题和引用。' });
+    const candidates = getPublicationCandidates(f.storage, 'p');
+    if (candidates && f.storage.inspectProject('p')?.currentTitleVersionId === null) {
+      choosePublicationCandidate(f.storage, 'p', 'choose-prompt-test', '确认标题：安静', candidates.id, 1);
+      result = await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+        runId: result.runId, operationId: 'after-prompt-test-title', decision: 'resume', userInstruction: '标题已确认，请继续核查' })).result;
+    }
+    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'FACT_CHECK_BLOCKED', JSON.stringify(result));
+    for (const [id, matches, contract] of roles) {
+      const request = provider.requests.find(matches);
+      assert.ok(request, id);
+      const system = request.messages[0]!.content;
+      assert.ok(system.includes(`已选版本【${id}】`), `${id}: ${system.slice(0, 240)}`);
+      assert.ok(!system.includes(catalog.get(id)!.text), id);
+      if (contract) assert.ok(system.includes(contract), `${id}: ${contract}`);
+    }
+    const draft = provider.requests.find(roles[3][1])!;
+    assert.match(draft.messages[1]!.content, /保留作者的当前主题和引用/u);
+    const fact = provider.requests.find(roles.at(-1)![1])!;
+    assert.match(fact.messages[1]!.content, /增长9%/u);
+  } finally { f.close(); }
+});
 
 for (const scenario of ['pause', 'restart', 'not-dispatched', 'saved', 'author-reply', 'cancelled'] as const) {
   it(`continues the correct role across the research boundary (${scenario})`, async () => {
@@ -3206,6 +3304,69 @@ it('stops invalid language JSON after bounded recovery and retries only that exp
   } finally {bridge.dispose();f.close();}
 });
 
+for (const malformedJson of [false, true]) it(`revalidates a pending central revision on retry without advertising another dispatch (${malformedJson ? 'malformed output' : 'rejected submission'})`, async () => {
+  class RejectedRevision extends CollaborationProvider {
+    reject = true;
+    triedEarlyReadiness = false;
+    recoveryRequests: ModelRequest[] = [];
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.actor === 'central_revision' && this.reject) {
+        if (malformedJson) {
+          yield { type: 'text_delta', delta: '{"content":' };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: state.stage, content: '正在保存正文。' })!;
+        return;
+      }
+      if (!this.reject && state?.actor === 'director' && state.nextStage === 'central_revision') {
+        this.recoveryRequests.push(request);
+        if (!this.triedEarlyReadiness && state.unreadArtifactVersionIds.length) {
+          this.triedEarlyReadiness = true;
+          yield { type: 'tool_call_delta', index: 0, id: 'early-recovery-readiness', name: 'assess_writing_readiness',
+            argumentsDelta: JSON.stringify({ status: 'ready', reason: '准备继续原任务。', questions: [] }) };
+          yield { type: 'completed', finishReason: 'tool_calls' }; return;
+        }
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new RejectedRevision();
+  const f = setup(provider, 'autonomous', 0, 'deep');
+  try {
+    const first = await f.app.runDraft(f.input);
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'STAGE_OUTPUT_NOT_SAVED');
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 0);
+    provider.reject = false;
+    const reopened = new WritingApplicationService({ storage: f.storage, provider });
+    const resumed = await reopened.resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-central-revision',
+      decision: 'resume', expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    assert.ok(provider.triedEarlyReadiness);
+    for (const request of provider.recoveryRequests) {
+      assert.ok(request.tools?.some(tool => tool.name === 'assess_writing_readiness'));
+      assert.ok(!request.tools?.some(tool => tool.name === 'director_decide'));
+      assert.match(request.messages[0]!.content, /保留原先派发/);
+    }
+    const events = f.storage.listRunEvents(first.runId);
+    const resume = events.findLast(event => event.type === 'run.resumed')!;
+    assert.equal(resume.payload.preservePendingAssignment, true);
+    const retried = events.filter(event => event.projectSeq > resume.projectSeq);
+    const firstRevisionRequest = retried.find(event => event.type === 'request.dispatch_attempted' && event.payload.actor === 'central_revision')!;
+    const retrySnapshot = f.storage.getRequestSnapshot(String(firstRevisionRequest.payload.snapshotId))!;
+    assert.match(retrySnapshot.request.messages[1]!.content, malformedJson ? /上次退回.*STAGE_OUTPUT_JSON_INVALID.*完整、合法的 JSON/u
+      : /上次退回.*STAGE_OUTPUT_IS_STATUS_ONLY.*Return the complete stage deliverable/u);
+    assert.ok(provider.recoveryRequests.every(request => !request.messages[1]!.content.includes('上次退回')));
+    const revalidation = retried.find(event => event.type === 'tool.completed' &&
+      (event.payload.result as any)?.toolName === 'assess_writing_readiness' && (event.payload.result as any)?.result?.status === 'ready')!;
+    assert.ok(revalidation.projectSeq < firstRevisionRequest.projectSeq);
+    assert.ok(retried.some(event => event.type === 'tool.failed' &&
+      (event.payload.result as any)?.error?.code === 'READINESS_CONTEXT_READ_REQUIRED'));
+    assert.equal(events.filter(event => event.type === 'tool.completed' &&
+      (event.payload.result as any)?.result?.collaboration?.actor === 'central_revision').length, 1);
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 1);
+  } finally { f.close(); }
+});
+
 it('fact specialist contract explicitly separates uncertain evidence from schema status', async () => {
   const provider = new CollaborationProvider(); const f = setup(provider);
   try {
@@ -3253,6 +3414,7 @@ it('gives precise repair guidance for dispatch questions without silently discar
 it('waits for co-author title selection before fact-checking and preserves that choice', async () => {
   const provider = new CollaborationProvider();
   const f = setup(provider, 'co_creation');
+  f.storage.getRolePromptOverride = (id, projectId) => projectId === 'p' && id === 'workflow.title' ? '候选标题要体现不同的阅读入口。' : undefined;
   try {
     const first = await f.app.runDraft(f.input);
     for (let index = 0; index < 7; index++) {
@@ -3262,6 +3424,10 @@ it('waits for co-author title selection before fact-checking and preserves that 
     assert.equal(f.storage.getRun(first.runId)!.status, 'waiting_user');
     assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, null, 'a generated heading is not a user selection');
     assert.ok(getPublicationCandidates(f.storage, 'p'));
+    const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
+    assert.ok(titleRequest);
+    assert.match(titleRequest.messages[0]!.content, /候选标题要体现不同的阅读入口。.*submit_publication_candidates/su);
+    assert.doesNotMatch(titleRequest.messages[0]!.content, /你是独立标题专家/u);
     const candidate = getPublicationCandidates(f.storage, 'p')!;
     choosePublicationCandidate(f.storage, 'p', 'choose', '确认标题：安静', candidate.id, 1);
     const titleVersion = f.storage.inspectProject('p')!.currentTitleVersionId;
@@ -3382,7 +3548,8 @@ it("uses real director decisions and independent same-draft reviews before compl
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
       else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
-      else if (role === 'fact_check' || role === 'fact_extract') assert.match(request.messages[0]!.content, /事实核查员|写作助手.*提取/u);
+      else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /提取至多8条重要可查事实/u);
+      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /逐条比对成稿与所引原文/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);
@@ -3755,7 +3922,7 @@ it("retires an old editing baseline after a new draft and binds fact checking to
     const fact = snapshots.find((snapshot) => collaborationState(snapshot.request)?.stage === "fact_check")!;
     assert.ok(fact);
     assert.equal(JSON.stringify(fact.request.messages).includes(old.result.versionId), false);
-    const state = JSON.parse(fact.request.messages[1]!.content);
+    const state = factInputForModel(fact.request.messages[1]!.content);
     assert.equal(state.factPhase,'extract');
     assert.equal(state.bodyVersionId, f.storage.inspectProject('p')!.latestBodyVersionId);
     assert.equal(state.body, f.storage.getArtifactVersion(state.bodyVersionId)!.content);

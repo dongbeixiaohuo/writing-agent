@@ -1,0 +1,286 @@
+import type { SessionStore } from '../../runtime/session/src/index.js';
+import type { StoragePort } from '../../writing-core/src/index.js';
+import type { FactPreparation } from './fact-context.js';
+import type { FactWindow } from './fact-evidence-windows.js';
+import { savedNumberedSearchResults } from './fact-search.js';
+import type { LedgerEntry } from './fact-ledger-comparison.js';
+
+type Store = Pick<StoragePort, 'getArtifactVersion' | 'getMaterial'> & Pick<SessionStore, 'listRunEvents'>;
+type Claim = FactPreparation['claims'][number];
+type Source = Omit<FactWindow, 'claimId' | 'start'>;
+type FocusClaim = Pick<Claim, 'claimText' | 'articleQuote' | 'suggestedQuery'>;
+type FocusSource = Pick<Source, 'url' | 'sourceLabel' | 'localKind' | 'text'>;
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+const stop = new Set('about across after also among and are article as at authors based between both by can does each even first for from had has have how into its may more most new not of on one only or other our out over paper rather research said say study than that the their there these they this those through two under use was were what when which while will with without work working would 以及 一个 他们 作者 关于 其中 研究 这项 文章 提出 认为 表示 发现 进行 相关 如何 之间'.split(' '));
+
+function words(text: string) {
+  const normalized = text.replace(/《[^》]*》/gu, title => ' '.repeat(title.length)).toLowerCase();
+  const segments = Array.from(segmenter.segment(normalized))
+    .flatMap(({ segment, index }) => {
+      if (stop.has(segment) || !(/\p{Script=Han}{2}/u.test(segment) || /^[a-z][a-z0-9-]{2,}$/u.test(segment))) return [];
+      // Simple suffix normalization increases recall without substituting different words.
+      const term = /^[a-z]{4,}$/u.test(segment)
+        ? segment.replace(/(?:ological|ical|ization|ations?|ments?|ings?|ties|ed|es|s)$/u, '').replace(/([a-z]{2,})our$/u, '$1or') : segment;
+      return [{ term, index }];
+    });
+  // Keep the unit available for retrieval. The number itself may be wrong in the draft.
+  return [...segments, ...[...normalized.matchAll(/\d\s*[%％]/gu)].map(match => ({ term: 'percent', index: match.index }))]
+    .sort((a, b) => a.index - b.index);
+}
+
+const countryRegistries = new Set(['ac', 'co', 'com', 'edu', 'go', 'gob', 'gov', 'mil', 'net', 'or', 'org']);
+
+function organizationDomain(url: string) {
+  try {
+    const address = new URL(url);
+    if (address.protocol !== 'https:' && address.protocol !== 'http:') return;
+    const labels = address.hostname.toLowerCase().replace(/\.$/u, '').split('.');
+    const registry = labels.at(-2);
+    const countryLevel = labels.at(-1)?.length === 2 && registry && countryRegistries.has(registry);
+    return countryLevel ? labels.at(-3) : registry;
+  } catch { return undefined; }
+}
+
+function namedAcronyms(text: string) {
+  return Array.from(text.matchAll(/\b[A-Z]{3,}[A-Z0-9]*\b/gu), match => match[0].toLowerCase());
+}
+
+function explicitPublisher(text: string) {
+  // Organization names appear alongside attribution or as the report's subject.
+  const match = text.match(/(?:^|[。；：“，、\s])([A-Z]{3,})(?=\s*(?:在|的?(?:工作论文|更新|研究|报告|统计|公告)|发布|提出|指出|称|表示|\d{4}\s*年))/u);
+  return match?.[1]?.toLowerCase();
+}
+
+const normalizedTitle = (title: string) => title.replace(/\s+/gu, '').toLowerCase();
+const qualifier = /未必|不一定|不必然|不等于|不代表|即使|即便|尽管|可能|没有测到|未测到|区分[^。]{0,35}(?:情形|类别|概念)|\b(?:could|might|unless|although|always|never|null|without)\b|\bmay(?![\s,/-]+\d)\b|\beven if\b|\b(?:does|did|will|can) not\b/iu;
+const conditional = /\b(?:if|unless|except|although|without)\b|即使|即便|除非|否则|尽管/iu;
+const explicitQualification = /\b(?:may|might|could|can)\b[^.!?]{0,25}\b(?:may|might|could|can) not\b|\b(?:even if|not necessarily|not equivalent)\b|未必|不一定|不必然|不等于|不代表/iu;
+
+function focusFor(claim: FocusClaim, sources: readonly FocusSource[], preferredUrls: readonly string[] = []) {
+  const title = claim.claimText.match(/《([^》]+)》/u)?.[1];
+  const domains = new Set(sources.map(source => organizationDomain(source.url)));
+  const asserted = explicitPublisher(claim.claimText) ?? explicitPublisher(claim.articleQuote);
+  const named = namedAcronyms(claim.claimText + ' ' + claim.articleQuote).find(word => domains.has(word));
+  const publisher = asserted ?? named;
+  const hintPublisher = !publisher ? namedAcronyms(claim.suggestedQuery ?? '').find(word => domains.has(word)) : undefined;
+  const identifiers = [...new Set((claim.claimText + ' ' + claim.articleQuote).match(/\b(?:19|20)\d{2}\b/gu) ?? [])];
+  const native = new Set(words(claim.claimText).map(word => word.term).filter(term => term !== publisher));
+  const draft = new Set(words(claim.articleQuote).map(word => word.term).filter(term => term !== publisher));
+  const hints = [...new Set(words(claim.suggestedQuery ?? '').map(word => word.term)
+    .filter(term => term !== publisher && term !== hintPublisher))];
+  const study = /(?:研究|论文|调查|统计|调研|报告|更新)(?:[，的]|限于|在|认为|采用|以|发现|称|中|结果|结论|样本|对象|范围|未|没有|使用)|(?:相关|该|这项|一项|上述|早期)(?:[\p{Script=Han}]{0,7})(?:研究|论文|调查|统计|调研|报告)/u.test(claim.claimText);
+  return { publisher, hintPublisher, title: title && normalizedTitle(title), native, draft, hints, identifiers,
+    study, preferredUrls,
+    qualified: qualifier.test(claim.claimText) };
+}
+type Focus = ReturnType<typeof focusFor>;
+type Word = ReturnType<typeof words>[number];
+
+function sourceMatches(focus: Focus, source: FocusSource) {
+  if (focus.publisher && organizationDomain(source.url) !== focus.publisher) return false;
+  if (!focus.title && focus.study && source.localKind === 'material') return false;
+  return !focus.title || normalizedTitle(source.sourceLabel ?? source.text.slice(0, 180)).includes(focus.title);
+}
+
+function hasBoundPublisher(focus: Focus, source: FocusSource) {
+  if (focus.publisher) return true;
+  if (focus.hintPublisher && organizationDomain(source.url) !== focus.hintPublisher) return false;
+  return focus.preferredUrls.includes(source.url) || !!focus.hintPublisher && focus.identifiers.some(id => source.text.includes(id));
+}
+
+function passageQuery(focus: Focus, source: FocusSource) {
+  const titleWords = new Set(words(source.sourceLabel?.split('\n', 1)[0] ?? '').map(word => word.term));
+  const locator = focus.hints.filter(term => !titleWords.has(term) || focus.native.has(term));
+  return locator.length >= 4 ? locator : focus.hints;
+}
+
+function passageScore(focus: Focus, source: FocusSource, query: readonly string[], text: string, hits: readonly Word[], weight: (term: string) => number) {
+  const present = new Set(hits.map(hit => hit.term));
+  const native = [...focus.native].filter(term => present.has(term));
+  const draft = [...focus.draft].filter(term => present.has(term));
+  const hints = query.filter(term => present.has(term));
+  const direct = native.length >= 3 || source.localKind === 'material' &&
+    (native.length >= 2 && draft.length >= 3 || !!focus.title && native.length >= 2);
+  // A translation hint only locates text. It needs authorship and a cluster
+  // of several words inside the passage before the judge is asked to read it.
+  const specific = query.slice(Math.floor(query.length / 2));
+  const near = hits.filter(hit => hints.includes(hit.term));
+  const clustered = near.some(hit => {
+    const group = new Set(near.filter(other => other.index >= hit.index && other.index - hit.index <= 225).map(other => other.term));
+    const targetHits = specific.filter(term => group.has(term)).length;
+    const quantity = focus.native.has('percent') && group.has('percent');
+    return group.size >= 3 && targetHits >= (specific.length >= 4 && !quantity ? 3 : 2);
+  });
+  const qualifiedPassage = !focus.qualified || (focus.publisher || focus.preferredUrls.includes(source.url)
+    ? qualifier.test(text) : explicitQualification.test(text));
+  const located = source.localKind !== 'material' && hasBoundPublisher(focus, source) &&
+    hints.length >= Math.min(5, Math.max(4, query.length - 1)) && clustered && qualifiedPassage;
+  if (!direct && !located) return 0;
+
+  const hintWeight = hints.reduce((sum, term) => sum + weight(term) * (specific.includes(term) ? 1.7 : 0.65), 0);
+  const adjacent = query.slice(1).reduce((sum, term, index) => {
+    const previous = query[index]!;
+    const distance = Math.min(Infinity, ...near.filter(hit => hit.term === term).flatMap(hit =>
+      near.filter(other => other.term === previous).map(other => Math.abs(hit.index - other.index))));
+    return sum + (distance <= 120 ? 0.9 / (1 + distance / 40) : 0);
+  }, 0);
+  const qualificationWeight = focus.qualified && explicitQualification.test(text) ? 2.5 : 0;
+  return native.reduce((sum, term) => sum + 2.3 * weight(term), 0) + draft.length * 0.45 +
+    hintWeight + adjacent + qualificationWeight + (source.localKind === 'material' && direct ? 2 : 0);
+}
+
+function selectWords(focus: Focus, source: FocusSource) {
+  return words(source.text).filter(({ term }) => focus.native.has(term) || focus.draft.has(term) || focus.hints.includes(term));
+}
+
+function includeQualifiedHeading(w: FactWindow, source: Source, focus: Focus): FactWindow {
+  if (w.localKind === 'material') return w;
+  const end = w.start + w.text.length;
+  const headings = source.text.slice(0, end).matchAll(/[^\r\n]+/gu);
+  for (const heading of headings) {
+    if (heading.index > w.start) break;
+    const text = heading[0].trim();
+    if (end - heading.index > 1200 || text.length > 160 || /[.!?。！？]$/u.test(text) ||
+        !conditional.test(text)) continue;
+    const labels = new Set(words(text).map(word => word.term));
+    if (focus.hints.filter(term => labels.has(term)).length < 3) continue;
+    const tail = source.text.slice(heading.index, heading.index + 1200);
+    const complete = Array.from(sentences.segment(tail)).at(-1)?.index;
+    const extended = complete && complete > heading[0].length ? tail.slice(0, Math.max(complete, end - heading.index)) : tail;
+    return { ...w, start: heading.index, text: extended };
+  }
+  return w;
+}
+
+export function matchesLocalFactFocus(claim: FocusClaim, source: FocusSource, preferredUrls: readonly string[] = []): boolean {
+  const focus = focusFor(claim, [source], preferredUrls);
+  return sourceMatches(focus, source) && passageScore(focus, source, passageQuery(focus, source), source.text, selectWords(focus, source), () => 1) > 0;
+}
+
+// A statement about a study's limits should be compared with its saved scope.
+// Scope language alone cannot establish who was studied or identify the study.
+export function ledgerScopeAnchor(claim: FocusClaim, row: LedgerEntry): string | undefined {
+  const restriction = /限于|仅限|只涵盖|不能(?:直接)?外推|不可推广|does not generalize|limited to/iu;
+  if (!restriction.test(claim.claimText) || !restriction.test(row.use_boundary)) return;
+  const focus = focusFor(claim, [{text: row.source_quote, url: row.url}]);
+  if (!sourceMatches(focus, {text: row.source_quote, url: row.url})) return;
+  const generic = new Set(['研究','结论','范围','限定','限于','不能','外推','样本','结果','阶段','全球','长期','短期','直接','适用','仅限']);
+  const draft = new Set(words(claim.articleQuote).map(w => w.term));
+  const limits = new Set(words(row.use_boundary).map(w => w.term));
+  const shared = [...focus.native].filter(term => !generic.has(term) && limits.has(term) && draft.has(term));
+  if (shared.length < 3) return;
+  return shared.find(term => row.claim_text.includes(term) || row.source_quote.toLowerCase().includes(term));
+}
+
+export function bilingualLedgerAnchor(claim: FocusClaim,
+  row: LedgerEntry): string | undefined {
+  if (/释义|缩写|原话|逐字|引语|[“「"][^”」"]+[”」"]/u.test(claim.claimText)) return;
+  const source = { url: row.url, text: row.source_quote };
+  const focus = focusFor(claim, [source]);
+  if (!sourceMatches(focus, source) || !hasBoundPublisher(focus, source)) return;
+  const hit = selectWords(focus, source);
+  if (passageScore(focus, source, passageQuery(focus, source), source.text, hit, () => 1)) return row.source_quote.slice(hit[0]!.index, hit[0]!.index + 70);
+  // A truncated ledger row can be a partial candidate when it matches both
+  // the author's assertion in the ledger and several terms in the saved excerpt.
+  const shared = words(row.claim_text).filter(word => focus.native.has(word.term) && focus.draft.has(word.term));
+  return new Set(shared.map(word => word.term)).size >= 3 && new Set(hit.map(word => word.term)).size >= 4
+    ? row.claim_text.slice(shared[0]!.index, shared[0]!.index + 60) : undefined;
+}
+export function boundLocalFactSources(storage: Store, projectId: string, versionId: string): Source[] {
+  let version = storage.getArtifactVersion(versionId);
+  if (!version || version.projectId !== projectId || version.kind !== 'evidence' || version.actor.kind !== 'agent' ||
+      version.actor.id !== 'writing-pack/researcher') return [];
+  const cutoffs = new Map<string, number>();
+  // Follow only the parent explicitly bound by a saved research supplement.
+  while (version.actor.kind === 'agent') {
+    if (!cutoffs.has(version.actor.runId)) cutoffs.set(version.actor.runId, version.createdEventSeq);
+    let base: unknown;
+    try { base = JSON.parse(version.content)?.supplementBaseVersionId; } catch { break; }
+    if (typeof base !== 'string' || !version.parentVersionIds.includes(base)) break;
+    const parent = storage.getArtifactVersion(base);
+    if (!parent || parent.kind !== 'evidence' || parent.projectId !== projectId || parent.createdEventSeq >= version.createdEventSeq ||
+      parent.actor.kind !== 'agent' || parent.actor.id !== 'writing-pack/researcher') break;
+    version = parent;
+  }
+  const sources: Source[] = [];
+  for (const [runId, before] of cutoffs) {
+    const events = storage.listRunEvents(runId).filter(e => e.projectId === projectId && e.runId === runId && e.projectSeq < before);
+    sources.push(...sourcesFromResearchRun(storage, projectId, runId, events));
+  }
+  return sources;
+}
+
+function sourcesFromResearchRun(storage: Store, projectId: string, runId: string, events: ReturnType<Store['listRunEvents']>) {
+  const sources: Source[] = [];
+  for (const e of events) {
+    if (e.type !== 'tool.completed') continue;
+    const receipt = e.payload.result as {ok?: boolean; toolName?: string; callId?: string;
+      result?: { materialId?: string; contentVersionId?: string }} | undefined;
+    const item = receipt?.result;
+    if (!receipt?.ok || receipt.toolName !== 'read_material' || !item?.materialId || !item.contentVersionId) continue;
+    const m = storage.getMaterial(projectId, item.materialId);
+    if (!m || m.contentVersionId !== item.contentVersionId || m.role === 'illustrative' ||
+      (!m.sourceReference && m.role !== 'user_firsthand') || sources.some(s => s.sourceCallId === m.contentVersionId)) continue;
+    sources.push({localKind: 'material', sourceRunId: runId, sourceCallId: m.contentVersionId, resultNumber: 1,
+      sourceLabel: m.displayName, url: m.sourceReference || m.id, text: m.content,
+      useBoundary: '只证明材料记载的内容和作者归属，作者的判断不能充当独立实证。'});
+  }
+  const results = savedNumberedSearchResults(events).filter(row => row.searchTool === 'search_research_sources');
+  const receipts = new Map<string, number>();
+  for (const row of results) {
+    const previous = receipts.get(row.searchCallId);
+    receipts.set(row.searchCallId, previous === undefined || previous === row.searchSeq ? row.searchSeq : -1);
+  }
+  for (const row of results) {
+    if (receipts.get(row.searchCallId) !== row.searchSeq || !row.excerpt.trim()) continue;
+    // PDF search results often put the date and document title in the first lines
+    // and leave the provider's publishedDate empty. Keep the original wording.
+    const heading = !row.publishedDate && row.excerpt.match(/^.{1,80}(?:19|20)\d{2}.{0,15}\r?\n#{1,3} [^\r\n]{4,100}/u)?.[0];
+    sources.push({localKind: 'research', sourceRunId: runId, sourceCallId: row.searchCallId, resultNumber: row.resultNumber,
+      sourceLabel: [row.title.slice(0, 110), new URL(row.url).hostname, row.publishedDate.slice(0, 10) || heading].filter(Boolean).join('\n'),
+      url: row.url, text: row.excerpt, useBoundary: '调研保存的搜索摘录，仅按原文的对象、时间和范围判断。'});
+  }
+  return sources;
+}
+
+// Search saved originals with corpus term rarity and continuous local context.
+export function localFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[] = []): FactWindow | undefined {
+  const focus = focusFor(claim, sources, preferredUrls);
+  const corpus = sources.map(source => ({ source, hits: selectWords(focus, source) }));
+  const frequency = new Map<string, number>();
+  for (const item of corpus) for (const word of new Set(item.hits.map(hit => hit.term))) {
+    frequency.set(word, (frequency.get(word) ?? 0) + 1);
+  }
+  const weight = (term: string) => 1 + Math.log((1 + corpus.length) / (1 + (frequency.get(term) ?? 0)));
+  let best: { score: number; window: FactWindow; source: Source } | undefined;
+  for (const { source, hits } of corpus) {
+    if (!sourceMatches(focus, source) || !hits.length) continue;
+    const query = passageQuery(focus, source);
+    const preferred = preferredUrls.includes(source.url) ? 1.14 : 1;
+    const boundaries = new Set([0, source.text.length]);
+    for (const { index } of sentences.segment(source.text)) boundaries.add(index);
+    for (const line of source.text.matchAll(/\r?\n/gu)) boundaries.add(line.index + line[0].length);
+    const ordered = [...boundaries].sort((a, b) => a - b);
+    for (const [i, start] of ordered.entries()) {
+      for (let j = i + 1; j < ordered.length; j++) {
+        const end = ordered[j]!;
+        const length = end - start;
+        if (length > 1200) break;
+        if (length < 25) continue;
+        const contained = hits.filter(hit => hit.index >= start && hit.index < end);
+        const text = source.text.slice(start, end);
+        const score = preferred * passageScore(focus, source, query, text, contained, weight) / (1 + length / (source.localKind === 'material' ? 700 : 5000));
+        if (!score || best && score <= best.score) continue;
+        best = { score, window: { ...source, start, text, claimId: claim.claimId }, source };
+      }
+    }
+  }
+  return best && includeQualifiedHeading(best.window, best.source, focus);
+}
+export function matchesLocalPassage(w: FactWindow, sources: readonly Source[]) {
+  const source = sources.find(s => s.localKind === w.localKind && s.sourceCallId === w.sourceCallId &&
+    s.sourceRunId === w.sourceRunId && s.resultNumber === w.resultNumber && s.url === w.url);
+  return !!source && source.sourceLabel === w.sourceLabel && source.useBoundary === w.useBoundary &&
+    Number.isSafeInteger(w.start) && w.start >= 0 && !!w.text && source.text.slice(w.start, w.start + w.text.length) === w.text;
+}

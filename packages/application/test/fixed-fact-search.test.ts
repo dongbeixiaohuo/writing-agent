@@ -17,7 +17,7 @@ import { FactSearchReplayProvider, replaySearchConfiguration, successQuery, time
 const sampleURL = 'https://example.test/original';
 const sampleExcerpt = '法官4月11日、12日两次下令提交九份意见原文。';
 type TestStorage = ReturnType<typeof openWorkspaceStorage>;
-type ReplayFixture = ReturnType<typeof copyFactReplay>;
+type ReplayFixture = Awaited<ReturnType<typeof copyFactReplay>>;
 const operation = (query: string) => independentQueryKey(query);
 const resultResponse = () => Response.json({ results: [{ title: '原始命令', url: sampleURL, content: sampleExcerpt }] });
 
@@ -51,7 +51,7 @@ function assertCompleted(fixture: ReplayFixture, app: WritingApplicationService,
 }
 
 test('original-article replay dispatches two words concurrently and settles the timeout before a successful sibling', async () => {
-  const fixture = copyFactReplay();
+  const fixture = await copyFactReplay();
   const provider = new FactSearchReplayProvider();
   const app = new WritingApplicationService({ storage: fixture.storage, provider, factSearchConfiguration: replaySearchConfiguration });
   const originalFetch = globalThis.fetch;
@@ -107,7 +107,7 @@ test('original-article replay dispatches two words concurrently and settles the 
 
 for (const automatic of [true, false]) {
   test(`a single search quota is reserved before ${automatic ? 'automatic credential lookup' : 'manual approval'}`, async () => {
-    const fixture = copyFactReplay();
+    const fixture = await copyFactReplay();
     const sends: string[] = [], approvals: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -147,7 +147,7 @@ for (const automatic of [true, false]) {
 }
 
 test('a manual refusal prevents a sibling that is still waiting for credentials from sending', async () => {
-  const fixture = copyFactReplay();
+  const fixture = await copyFactReplay();
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const { authorizationMode: _automatic, ...configuration } = replaySearchConfiguration({
@@ -180,7 +180,7 @@ test('a manual refusal prevents a sibling that is still waiting for credentials 
 });
 
 test('tool allowance skips a word and leaves local judgment and final submission budget intact', async () => {
-  const fixture = copyFactReplay();
+  const fixture = await copyFactReplay();
   const provider = new FactSearchReplayProvider(), sends: string[] = [];
   const app = new WritingApplicationService({ storage: fixture.storage, provider, factSearchConfiguration: replaySearchConfiguration });
   const originalFetch = globalThis.fetch;
@@ -200,7 +200,7 @@ test('tool allowance skips a word and leaves local judgment and final submission
 });
 
 test('a real process interruption keeps a paid word charged, resumes verification and never sends it twice', async () => {
-  const fixture = copyFactReplay();
+  const fixture = await copyFactReplay();
   fixture.storage.close();
   const worker = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(new URL('./helpers/fixed-fact-search-worker.ts', import.meta.url)),
     '--search-crash-worker', fixture.workspacePath], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -246,7 +246,7 @@ test('a real process interruption keeps a paid word charged, resumes verificatio
 });
 
 test('fixed search releases pre-send failures and counts a paid provider fallback once', async () => {
-  const fixture = copyFactReplay();
+  const fixture = await copyFactReplay();
   const { storage, projectId, sessionId } = fixture;
   const runId = 'fixed-search-provider-boundary';
   const controller = new AbortController();

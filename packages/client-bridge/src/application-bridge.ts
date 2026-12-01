@@ -10,18 +10,20 @@ import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.
 import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
+import { rolePromptLibrary } from './role-prompts.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
-import { loopBudgetUsage } from "../../runtime/session/src/index.js";
+import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
+import { researchSearchesForLedger, sourceWebAddress } from './research-searches.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
-import { hasPendingResearchAssignment } from '../../application/src/collaboration.js';
-import { hasPendingFixedFactAssignment } from '../../application/src/workflow-tools.js';
+import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
+import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
   workflowStageSequence,
   type WritingWorkflowStage,
@@ -37,6 +39,7 @@ import {
   type DeliveryExportView,
   type ExportPublicationOptions,
   type ResumeRunOptions,
+  type ResearchLedgerView,
   type RunRecordView,
   type RunTraceDetailInput,
   type RunTraceDetail,
@@ -224,6 +227,7 @@ function checkpointStages(
       ? saved.candidates : [];
     return { checkpointStage: null, nextStage: 'fact_check', inputRequest: {
       kind: 'publication_selection',
+      ...(saved && candidates.length ? { candidateVersionId: saved.id } : {}),
       reason: candidates.length ? (saved?.bodyVersionId !== projection.project.latestBodyVersionId
         ? '正文已更新，仍可选择这些标题。选定后会按当前稿件核查标题和分发文案，不会重写正文。'
         : '正文已保存，接下来一起确定发布标题。可以选择，也可以直接说哪里不满意。')
@@ -231,7 +235,9 @@ function checkpointStages(
       questions: candidates.length ? [] : ['这一步只讨论标题，不会改动正文或直接开始核查。'], candidates,
     } };
   }
-  const validationFailure = event?.payload.stopReason === 'TOOL_FAILURE_LOOP' ? toolFailureExplanation(event.payload) : undefined;
+  const validationFailure = event?.payload.stopReason === 'TOOL_FAILURE_LOOP' ? toolFailureExplanation(event.payload)
+    : event?.payload.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED' && typeof event.payload.validationCode === 'string' && typeof event.payload.reason === 'string'
+      ? { code: event.payload.validationCode, tool: 'submit_writing_stage', explanation: event.payload.reason } : undefined;
   const retryNotBefore = event?.payload.stopReason === 'PROVIDER_RETRY_DEFERRED' &&
     typeof event.payload.retryNotBefore === 'number' && Number.isSafeInteger(event.payload.retryNotBefore) &&
     event.payload.retryNotBefore >= 0 && event.payload.retryNotBefore <= 8_640_000_000_000_000 ? event.payload.retryNotBefore : undefined;
@@ -475,6 +481,8 @@ function timelineForSession(
       .map((run) => run.id),
   );
   const items: TimelineItem[] = [];
+  const candidateVersions = new Map(projection.publicationCandidateHistory?.map(batch => [batch.id, batch]));
+  const candidateRowByRun = new Map<string, number>();
   const operationRows = new Map<string, number>();
   const modelRows = new Map<string, number>();
   const completedRunIds = new Set(
@@ -531,12 +539,15 @@ function timelineForSession(
     const stageArtifactKey = runId + ':' + stage + ':' + artifactId;
     const comparison = stage === 'language_review' ? comparisonByOperation.get(operationId) : undefined;
     if (!displayedStageArtifacts.has(stageArtifactKey)) {
-      const evidenceIds = stage === 'research' ? successfulToolResult(event.payload)?.evidenceIds : undefined;
+      const researchLedger = stage === 'research' ? savedResearchLedger(artifact, projection.events) : null;
+      const claimCount = researchLedger?.sources.reduce((total, source) => total + source.claims.length, 0) ?? 0;
       stageMessageRows.set(runId + ':' + stage, items.length);
       items.push({ id: outputPreviewIds.get(operationId) ?? (comparison ? 'saved-language:' + operationId : event.id + ':artifact'), kind: 'message', role: 'assistant', createdAt,
         stage, ...savedTiming(runId, stage),
+        ...(researchLedger ? { researchLedger } : {}),
         body: stage === 'research'
-          ? `资料台账已保存${Array.isArray(evidenceIds) ? `，共 ${evidenceIds.length} 条材料。` : '。'}`
+          ? researchLedger ? claimCount > 0 ? `资料台账已保存，共 ${claimCount} 条材料。` : '资料台账已保存，本次没有找到可入账的资料。'
+            : '资料台账已保存。'
           : '**' + WORKFLOW_STAGE_LABELS[stage] + ' · 已保存**\n\n' + (workflowArtifactView(artifact)?.content ?? artifact.content) });
       displayedArtifactIds.add(artifactId);
       displayedStageArtifacts.add(stageArtifactKey);
@@ -550,6 +561,17 @@ function timelineForSession(
   };
 
   for (const event of projection.events) {
+    // Artifact commits carry the owning run on their actor, even when the event has no runId.
+    if (event.type === 'artifact.version_committed' && event.actor.kind === 'agent' && runIds.has(event.actor.runId) &&
+        event.payload.logicalKey === 'author-publication-candidates') {
+      const batch = candidateVersions.get(String(event.payload.versionId));
+      if (batch?.candidates.length) {
+        candidateRowByRun.set(event.actor.runId, items.length);
+        items.push({ id: event.id, kind: 'message', role: 'assistant', actorLabel: '标题策划', body: '标题候选',
+          createdAt: timeLabel(event.occurredAt), publicationBatch: { versionId: batch.id, candidates: batch.candidates.map(
+            ({ title, rationale, distributionCopy }) => ({ title, rationale, distributionCopy })) } });
+      }
+    }
     const recoveredComparison = recoveredComparisons.get(event.projectSeq);
     if (recoveredComparison && runIds.has(recoveredComparison.runId)) {
       appendSavedStage(event, recoveredComparison.runId, 'language_review', recoveredComparison.finalVersionId,
@@ -580,9 +602,15 @@ function timelineForSession(
         const replyResult = successfulToolResult(event.payload) ?? {};
         const replyStage = workflowStagePayload(replyResult, 'expertStage');
         const actorLabel = authorActorLabel(replyResult);
-        items.push({ id: `${event.id}:reply`, kind: 'message', role: 'assistant', body: reply, createdAt,
+        const message = { id: `${event.id}:reply`, kind: 'message' as const, role: 'assistant' as const, body: reply, createdAt,
           ...savedTiming(event.runId, replyStage ?? (actorLabel === '标题策划' ? 'title' : null)),
-          ...(replyStage ? { stage: replyStage } : {}), ...(actorLabel === null ? {} : { actorLabel }) });
+          ...(replyStage ? { stage: replyStage } : {}), ...(actorLabel === null ? {} : { actorLabel }) };
+        const row = candidateRowByRun.get(event.runId);
+        const batch = row === undefined ? undefined : items[row];
+        if (actorLabel === '标题策划' && row !== undefined && batch?.kind === 'message' && batch.publicationBatch &&
+            !items.slice(row + 1).some(item => item.kind === 'message' && item.audience !== 'diagnostic')) {
+          items[row] = { ...message, id: batch.id, publicationBatch: batch.publicationBatch };
+        } else items.push(message);
       }
       const collaboration = collaborationResult(event.payload);
       if (collaboration !== null) {
@@ -609,7 +637,8 @@ function timelineForSession(
           modelRows.delete(event.runId);
         }
       }
-      if (stage !== null && artifactId !== null) appendSavedStage(event, event.runId, stage, artifactId, createdAt);
+      if (stage !== null && artifactId !== null) appendSavedStage(event, event.runId, stage, artifactId, createdAt,
+        stage === 'draft' ? textPayload(event.payload, 'recoveryOfOperationId') ?? event.operationId : event.operationId);
     }
     if (event.type === "run.started" || event.type === "run.resumed") {
       // Each resumed segment needs visible activity below the user's new answer.
@@ -706,7 +735,8 @@ function timelineForSession(
         }
       }
       const recoveryOf = event.type === 'tool.completed' ? textPayload(event.payload, 'recoveryOfOperationId') : null;
-      if (recoveryOf && successfulToolResult(event.payload)?.stage === 'fact_check') {
+      const recoveredStage = recoveryOf ? successfulToolResult(event.payload)?.stage : null;
+      if (recoveryOf && (recoveredStage === 'fact_check' || recoveredStage === 'draft')) {
         const original = operationRows.get(recoveryOf);
         const originalItem = original === undefined ? undefined : items[original];
         if (original !== undefined && originalItem?.kind === 'tool') {
@@ -742,6 +772,7 @@ function timelineForSession(
       }
     }
     if (event.type === "run.waiting_user") {
+      if (isPublicationSelectionWait(event.payload) && candidateRowByRun.has(event.runId)) continue;
       if (event.payload.stopReason === 'FACT_CHECK_BLOCKED') continue;
       if (event.payload.stopReason === 'FACT_SEARCH_DECISION_REQUIRED') {
         const request = event.payload.searchRecovery as any;
@@ -779,13 +810,23 @@ function timelineForSession(
           detail:'这次生成的内容没有保存成功，上一版稿件仍在。可以重试这一步；具体原因可在运行记录中查看。', state:'failure' });
         continue;
       }
+      if (reason === 'MODEL_OUTPUT_TRUNCATED' || reason === 'MODEL_REQUIRED_TOOL_MISSING' || reason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') {
+        items.push({ id: event.id, kind: 'tool', audience: 'conversation', label: '这一步暂时停在了这里', state: 'failure',
+          detail: reason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED' ? textPayload(event.payload, 'reason') ?? '初稿正文已保存，阶段记录等待恢复。'
+            : reason === 'MODEL_OUTPUT_TRUNCATED' ? '这次回复没有完整生成。已保存的成果仍在，可以重试这一步。'
+            : '资料员还没有提交成果。已保存的材料仍在，可以重试这一步。' });
+        continue;
+      }
       if (reason === 'TOOL_FAILURE_LOOP') {
         items.push({ id:event.id, kind:'tool', audience:'conversation', label:'这一步未能完成',
           detail:'写作助手 Agent 遇到问题，暂时停在了这里。已保存内容仍在；请查看下方提示决定如何继续，具体原因可在运行记录中查看。', state:'failure' });
         continue;
       }
       if (reason === 'CO_CREATION_CHECKPOINT') {
-        const question = stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
+        const researchVersionId = stage === 'research' ? textPayload(event.payload, 'artifactVersionId') : null;
+        if (researchVersionId) appendSavedStage(event, event.runId, 'research', researchVersionId, createdAt);
+        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？还有哪一处需要补查，也可以直接说。'
+          : stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
           : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后才交给${textPayload(event.payload, 'nextStage') === 'review_publish' ? '发布' : '读者'}审校专家。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整；确认后才交给读者审校专家。'
@@ -796,7 +837,8 @@ function timelineForSession(
         const row = stageMessageRows.get(`${event.runId}:${stage}`);
         const message = row === undefined ? undefined : items[row];
         if (row !== undefined && message?.kind === 'message') {
-          if (!message.body.endsWith(`**${question}**`)) items[row] = { ...message, body: `${message.body}\n\n**${question}**` };
+          if (stage === 'research') items[row] = { ...message, checkpointQuestion: question };
+          else if (!message.body.endsWith(`**${question}**`)) items[row] = { ...message, body: `${message.body}\n\n**${question}**` };
         } else {
           // Older records can lack a projected artifact. Keep the next action
           // understandable without fabricating or copying a different result.
@@ -896,7 +938,8 @@ function runRecordView(
         if (event.payload.reason === `workflow-stage-carried:${stage}`) {
           carriedStages.add(stage);
           state.set(stage, 'completed');
-        } else if (event.payload.reason === `workflow-stage-complete:${stage}`) {
+        } else if (event.payload.reason === `workflow-stage-complete:${stage}` ||
+            (stage === 'central_revision' && event.payload.reason === RESTORED_APPROVED_CENTRAL_REVISION)) {
           carriedStages.delete(stage);
           state.set(stage, 'completed');
         }
@@ -1092,6 +1135,34 @@ function readableEvidenceContent(content: string): string {
     return sections.length > 0 ? sections.join("\n\n") : "本次研究没有形成外部事实条目。";
   } catch {
     return content;
+  }
+}
+
+function savedResearchLedger(artifact: WritingProjectProjection['workflowArtifacts'][number], events: WritingProjectProjection['events']): ResearchLedgerView | null {
+  try {
+    const data = JSON.parse(artifact.content) as Readonly<Record<string, unknown>> | null;
+    if (!data || !Array.isArray(data.claims)) return null;
+    type Claim = ResearchLedgerView['sources'][number]['claims'][number];
+    const sources = new Map<string, Omit<ResearchLedgerView['sources'][number], 'claims'> & { claims: Claim[] }>();
+    for (const value of data.claims) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const title = textPayload(value, 'source_title') ?? '未记录来源标题';
+      const publisher = textPayload(value, 'source_publisher') ?? '';
+      const point = textPayload(value, 'claim_text') ?? textPayload(value, 'claimText') ?? '';
+      const quote = textPayload(value, 'source_quote') ?? '';
+      if (!point && !quote) continue;
+      const rawUrl = textPayload(value, 'source_url') ?? textPayload(value, 'sourceReference') ?? textPayload(value, 'url');
+      const url = sourceWebAddress(rawUrl);
+      const key = url ?? JSON.stringify([title, publisher]);
+      const source = sources.get(key) ?? { title, publisher, url, claims: [] };
+      source.claims.push({ id: textPayload(value, 'evidence_id') ?? String(source.claims.length + 1),
+        point, quote, boundary: textPayload(value, 'use_boundary') ?? '' });
+      sources.set(key, source);
+    }
+    const searches = researchSearchesForLedger(events, artifact);
+    return { versionId: artifact.id, sources: [...sources.values()], notes: textPayload(data, 'notes') ?? '', ...(searches.length ? { searches } : {}) };
+  } catch {
+    return null;
   }
 }
 
@@ -1712,6 +1783,11 @@ export class ApplicationClientBridge implements ClientBridge {
     return this.#service.readerLibrary(command);
   }
 
+  readonly rolePrompts = rolePromptLibrary(async command => {
+    this.#ensureLive();
+    return this.#service.rolePromptLibrary(command);
+  });
+
   async startConversation(text: string, options: BridgeCommandOptions = {}): Promise<{ runId: string }> {
     this.#ensureLive();
     const body = text.trim();
@@ -2112,8 +2188,8 @@ export class ApplicationClientBridge implements ClientBridge {
           // Retrying transport is not a new author instruction. A synthetic
           // instruction would invalidate the still-pending expert assignment.
           ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(runEvents) ||
-            (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingResearchAssignment(runEvents)) ||
-            ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED'].includes(run.stopReason ?? '')) && feedback.length === 0 ? {} : {
+            (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(runEvents)) ||
+            preservesWritingAssignmentOnRetry(run.stopReason)) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback
               : run.stopReason === "CO_CREATION_CHECKPOINT"
@@ -2779,26 +2855,26 @@ export class ApplicationClientBridge implements ClientBridge {
               materialCount: selectedProjection.materials.length,
             },
       recoverableRuns: selectedRuns
-        .filter(
-          (run) => ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status) &&
-            (run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
-              selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id)),
-        )
-        .map((run) => {
-          const checkpoint = selectedProjection === undefined || run.status === 'budget_exhausted'
+        .flatMap((run) => {
+          const historicalStage = retryableWritingOutputStage(run, run.status === 'failed'
+            ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
+          if (!(historicalStage || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
+            !(run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
+              selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id))) return [];
+          const checkpoint = historicalStage ? { checkpointStage: null, nextStage: historicalStage } : selectedProjection === undefined || run.status === 'budget_exhausted'
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
-          return {
+          return [{
             runId: run.id,
             sessionId: run.sessionId,
-            status: run.status as "interrupted" | "waiting_user" | "budget_exhausted",
+            status: historicalStage ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
             stopReason: run.stopReason,
             ...(interruption === undefined ? {} : { interruption }),
             ...checkpoint,
             ...(approval ? { checkpointApproval: approval } : {}),
-          };
+          }];
         }),
       lastError: lastError ?? selectedIssue ?? (savedHandoffError ? { code: 'CONVERSATION_HANDOFF_FAILED', message: savedHandoffError.message } : null) ?? (this.#handoffError?.projectId === selectedProjectId ? this.#handoffError.error : null),
       environmentNotice:

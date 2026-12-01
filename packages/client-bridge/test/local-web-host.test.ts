@@ -228,6 +228,12 @@ describe("secure local Web host", () => {
       const edited = readers.map((reader, index) => index === 0 ? { ...reader, prompt: '更新后，请说说你记住了哪一段。' } : reader);
       await bridge.readerLibrary({ action: 'save', group: { id: firstGroup, name: '读者甲组更新', readers: edited } });
       assert.deepEqual(storage.getSelectedReaderGroup(firstProject).readers, edited);
+      const defaultOverride = { ...DEFAULT_READER_GROUP, readers: edited };
+      const savedDefault = await bridge.readerLibrary({ action: 'save', group: defaultOverride });
+      assert.equal(savedDefault.savedId, DEFAULT_READER_GROUP.id);
+      assert.deepEqual(savedDefault.groups.filter(group => group.id === DEFAULT_READER_GROUP.id), [defaultOverride]);
+      assert.deepEqual(savedDefault.groups[0], defaultOverride);
+      assert.deepEqual(storage.getSelectedReaderGroup(secondProject).readers, readers);
 
       bridge.dispose();
       await host.close();
@@ -240,9 +246,13 @@ describe("secure local Web host", () => {
       assert.deepEqual(storage.getSelectedReaderGroup(firstProject).readers, edited);
       service.readerLibrary({ action: 'delete', id: firstGroup });
       assert.equal(service.readerLibrary({ action: 'selection', projectId: firstProject }).selectedId, DEFAULT_READER_GROUP.id);
+      assert.deepEqual(storage.getSelectedReaderGroup(firstProject), defaultOverride);
       assert.equal(service.readerLibrary({ action: 'selection', projectId: secondProject }).selectedId, secondGroup);
       service.readerLibrary({ action: 'select', projectId: firstProject, groupId: secondGroup });
       assert.equal(storage.getSelectedReaderGroup(firstProject).id, secondGroup);
+      service.readerLibrary({ action: 'select', projectId: firstProject, groupId: DEFAULT_READER_GROUP.id });
+      assert.deepEqual(storage.getSelectedReaderGroup(firstProject), defaultOverride);
+      assert.throws(() => service.readerLibrary({ action: 'delete', id: DEFAULT_READER_GROUP.id }), /READER_GROUP_BUILTIN_READ_ONLY/u);
     } finally {
       bridge.dispose();
       if (!hostClosed) await host.close();

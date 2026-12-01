@@ -9,9 +9,12 @@ import { openWorkspaceStorage } from "../../storage/src/index.js";
 import type { WritingBrief } from "../../writing-core/src/index.js";
 import {
   SecureWebFetchError,
+  SecureWebFetcher,
+  NetworkAccessPolicy,
   type SecureWebFetchResult,
 } from "../../runtime/tools/src/index.js";
 import { createAuthorWebTool } from "../src/author-web.js";
+import { sourceArticleReferences, sourceArticleOutlineNote, wechatArticleMaterials } from "../src/source-article-writing.js";
 
 const initialBrief: WritingBrief = {
   schemaVersion: 1,
@@ -89,6 +92,30 @@ function fetched(overrides: Partial<SecureWebFetchResult> = {}): SecureWebFetchR
 }
 
 describe("author web tool", () => {
+  it('preserves distinct WeChat byline and account through import and reopening', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'wechat-byline-'));
+    let storage = openWorkspaceStorage({ workspacePath: directory });
+    const url = 'https://mp.weixin.qq.com/s/example';
+    try {
+      assert.equal(storage.createProject({ operationId: 'create', projectId: 'project-1', name: 'test', mode: 'quick', actor: { kind: 'user', id: 'user' } }).ok, true);
+      const fetcher = new SecureWebFetcher({ policy: new NetworkAccessPolicy({ resolveHost: async () => ['101.226.103.106'] }), request: async () => ({ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: Buffer.from('<h1 id="activity-name">一篇文章</h1><span id="js_author">张三</span><a id="js_name">科技观察</a><div id="js_content"><p>文章内容。</p></div>') }) });
+      const tool = createAuthorWebTool({ storage, projectId: 'project-1', authorizedUrls: [url], bindToBrief: false, fetcher });
+      const result = await tool.execute({ url }, context('read')) as any;
+      assert.equal(result.author, '张三');
+      assert.equal(result.account, '科技观察');
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath: directory });
+      const material = storage.getMaterial('project-1', result.materialId)!;
+      const refs = sourceArticleReferences(wechatArticleMaterials([material]));
+      assert.deepEqual(refs, [{ url, title: '一篇文章', author: '张三', account: '科技观察' }]);
+      assert.match(sourceArticleOutlineNote('response', refs), /张三/u);
+      assert.equal(material.content, '一篇文章\n\n文章内容。');
+      assert.equal(material.hash, createHash('sha256').update(material.content).digest('hex'));
+      const { sourceAuthor: _author, sourceAccount: _account, ...legacy } = material;
+      assert.deepEqual(sourceArticleReferences(wechatArticleMaterials([legacy])), [{ url, title: '一篇文章' }]);
+    } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
+  });
+
   it('uses Unicode character offsets compatible with read_material for long articles', async () => {
     const f = fixture(false);
     try {

@@ -135,6 +135,15 @@ export interface RuntimeEvent {
   readonly occurredAt: string;
 }
 
+/** Compatibility for writing runs saved before output failures became resumable pauses. */
+export function retryableWritingOutputStage(run: RunRecord, events: readonly Pick<RuntimeEvent, 'type' | 'payload'>[]): 'research' | 'outline' | 'draft' | null {
+  if (run.status !== 'failed' || (run.stopReason !== 'MODEL_OUTPUT_TRUNCATED' && run.stopReason !== 'MODEL_REQUIRED_TOOL_MISSING') ||
+      !events.some(event => event.type === 'run.started' && event.payload.purpose === 'writing-pack:draft')) return null;
+  const actor = events.findLast(event => event.type === 'request.dispatch_attempted')?.payload.actor;
+  if (run.stopReason === 'MODEL_OUTPUT_TRUNCATED' && (actor === 'outline' || actor === 'draft')) return actor;
+  return run.stopReason === 'MODEL_REQUIRED_TOOL_MISSING' && actor === 'research' ? actor : null;
+}
+
 export interface CreateSessionInput {
   readonly sessionId: string;
   readonly projectId: string;

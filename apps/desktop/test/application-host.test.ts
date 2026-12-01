@@ -23,6 +23,69 @@ import { loadDesktopProviderProfile, markDesktopProviderVerified } from '../src/
 import { WritingApplicationService } from '../../../packages/application/src/index.js';
 import { seedFailureAnalysisWorkspace } from '../../../tests/fixtures/failure-analysis-workspace.js';
 
+test('desktop prompt defaults reach the model and existing manuscripts retain the selected text across restart', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wa-role-prompt-'));
+  const seen: string[] = [];
+  class Probe extends ModelProviderBase {
+    constructor() { super('probe', 'test', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      seen.push(request.messages.filter(message => message.role === 'system').map(message => message.content).join('\n'));
+      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'respond_writing_intake',
+        argumentsDelta: JSON.stringify({ reply: '我们从这个选题开始。', summary: '已收到选题', questions: [] }) };
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  const credentials = new CredentialBroker({ environment: {} });
+  const options = { workspacePath: root, credentials, providerProfilePath: join(root, 'provider.json'), providerFactory: () => new Probe() };
+  let host = new DesktopApplicationHost(options);
+  const client = () => new DesktopClientBridge({ invoke: request => dispatchDesktopRpc(host.bridge, request), subscribe: listener => host.subscribe(listener) });
+  let renderer = client();
+  try {
+    const config = await host.configureProvider({ kind: 'openai_compatible', providerId: 'probe', baseURL: 'https://example.test/v1',
+      model: 'probe', models: ['probe'], tools: 'supported', usage: 'unknown', apiKey: 'test', persistence: 'session' });
+    markDesktopProviderVerified(options.providerProfilePath, config.activeProfileId!);
+    const selection = { profileId: config.activeProfileId!, model: 'probe' };
+    await host.configureModelGroups({ planning: selection, writing: selection, review: selection });
+    await renderer.handshake();
+    const roleId = 'conversation.intake';
+    const builtIn = (await renderer.rolePrompts.list()).roles.find(role => role.id === roleId)!;
+    assert.ok(builtIn.text.length > 0);
+    const first = await renderer.rolePrompts.save({ roleId, name: '从场景谈起', text: '先请作者讲一个场景。' });
+    const second = await renderer.rolePrompts.save({ roleId, name: '从论点谈起', text: '先问作者最想说明哪件事。' });
+    const articleIds: string[] = [];
+    for (const [id, required, excluded] of [[first, '先请作者讲一个场景。', '先问作者最想说明哪件事。'],
+      [second, '先问作者最想说明哪件事。', '先请作者讲一个场景。']] as const) {
+      await renderer.rolePrompts.setDefault({ roleId, id });
+      const priorCalls = seen.length;
+      await renderer.startConversation('写一篇通勤观察');
+      const projectId = host.bridge.getSnapshot().selectedProjectId;
+      articleIds.push(projectId);
+      const deadline = Date.now() + 10_000;
+      while (host.bridge.getSnapshot().connection !== 'ready' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        await host.bridge.refresh();
+      }
+      assert.equal(host.bridge.getSnapshot().connection, 'ready');
+      const prompt = seen[priorCalls];
+      assert.ok(prompt?.includes(required));
+      assert.equal(prompt.includes(excluded) || prompt.includes(builtIn.text), false);
+    }
+    await renderer.rolePrompts.save({ roleId, id: first, name: '从场景谈起', text: '我改了这个版本，用于以后的稿件。' });
+    renderer.dispose(); host.close();
+    host = new DesktopApplicationHost(options); renderer = client();
+    const saved = (await renderer.rolePrompts.list()).roles.find(role => role.id === roleId)!;
+    assert.equal(saved.defaultId, second);
+    assert.equal(saved.versions.length, 2);
+    const audit = openWorkspaceStorage({ workspacePath: root, readOnly: true });
+    try {
+      assert.equal(audit.getRolePromptOverride(roleId, articleIds[0]), '先请作者讲一个场景。');
+      assert.equal(audit.getRolePromptOverride(roleId, articleIds[1]), '先问作者最想说明哪件事。');
+    } finally { audit.close(); }
+    await renderer.rolePrompts.setDefault({ roleId, id: 'builtin' });
+    await assert.rejects(renderer.rolePrompts.setDefault({ roleId: 'conversation.proposal', id: first }), { code: 'ROLE_PROMPT_VERSION_NOT_FOUND' });
+  } finally { renderer.dispose(); host.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const action of ['select', 'configure'] as const) test(`failed provider ${action} leaves the saved configuration and live bridge unchanged`, async () => {
   const root = mkdtempSync(join(tmpdir(), 'wa-provider-atomic-'));
   const path = join(root, 'provider.json');

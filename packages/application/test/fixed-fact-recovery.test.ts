@@ -10,6 +10,7 @@ import { openWorkspaceStorage, type WorkspaceStorage } from '../../storage/src/i
 import { WritingApplicationService } from '../src/index.js';
 import { factSubmissionForRun, stageMarker } from '../src/workflow-tools.js';
 import { copyFactReplay } from './helpers/fixed-fact-replay.js';
+import { factInputForModel } from './helpers/fact-judgment-wire.js';
 
 const haveReplay = existsSync('.tmp/rc122-probe/ws.sqlite3');
 const articleQuote = '研究者之前的另一项测试里，通用聊天机器人在法律查询上的幻觉率是58%到82%。';
@@ -25,10 +26,11 @@ class RecoveryProvider extends ModelProviderBase {
 
   protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(request);
-    const input = JSON.parse(request.messages[1]!.content);
+    const input = factInputForModel(request.messages[1]!.content);
     let result;
     if (input.factPhase === 'extract') {
-      assert.ok(input.body.includes(articleQuote));
+      const body = input.body ?? Object.values(input.paragraphs).join('');
+      assert.ok(body.includes(articleQuote));
       result = { claims: [{ articleQuote, claimText, location: 'body',
         matchedEvidenceIds:['E007'], suggestedQuery: '58% 82% general-purpose chatbots hallucinated legal queries' }], noFactualClaimsReason: '' };
     } else {
@@ -47,7 +49,7 @@ class RecoveryProvider extends ModelProviderBase {
   }
 }
 
-type Replay = ReturnType<typeof copyFactReplay>;
+type Replay = Awaited<ReturnType<typeof copyFactReplay>>;
 type Entry = 'collaboration' | 'independent';
 type Boundary = 'prepared' | 'assessment' | 'marker' | 'receipt';
 const injectedInterruption = 'fixed-fact-recovery-boundary';
@@ -58,6 +60,28 @@ function withCopyDatabase(storage: WorkspaceStorage, apply: (database: DatabaseS
 }
 
 function adoptFixedCollaboration(f: Replay): void {
+  const { storage, projectId, sourceRunId } = f;
+  // This historical run predates the two extra reviews now required in deep mode.
+  // Add the current prerequisites to the private copy while keeping its actual
+  // manuscript, locked publication title, evidence, approvals and assignment.
+  const draft = storage.listArtifactVersions(projectId, 'body', 'main').find(version => version.reason === 'workflow:draft')!;
+  for (const stage of ['review_publish', 'review_reader'] as const) {
+    const actor = { kind: 'agent', id: `writing-pack/${stage}`, runId: sourceRunId } as const;
+    const commit = (logicalKey: string, reason: string, content: unknown) => {
+      const saved = storage.commitArtifactVersion({ operationId: `replay-prerequisite:${logicalKey}`, projectId,
+        expectedProjectRevision: storage.inspectProject(projectId)!.revision, kind: 'report', logicalKey,
+        baseVersionId: null, content: JSON.stringify(content), actor, reason });
+      assert.ok(saved.ok, JSON.stringify(saved));
+      return saved.result.versionId;
+    };
+    const artifactVersionId = commit(`replay-review:${stage}`, `workflow:${stage}`, {
+      schemaVersion: 'writing-review-v1', reviewType: stage, runId: sourceRunId, bodyVersionId: draft.id,
+      content: '测试夹具补齐现行流程的审校产物。',
+    });
+    commit(`workflow:${sourceRunId}:${stage}`, `workflow-stage-complete:${stage}`, {
+      schemaVersion: 'writing-workflow-stage-v1', runId: sourceRunId, stage, artifactVersionId, carriedDecision: 'approve_checkpoint',
+    });
+  }
   withCopyDatabase(f.storage, database => {
     database.prepare(`
       UPDATE events SET payload_json=json_set(payload_json, '$.factCheckProtocol', 'fixed-v1')
@@ -140,7 +164,7 @@ for (const entry of ['collaboration', 'independent'] as const) {
   for (const conclusion of ['passed', 'blocked'] as const) {
     for (const breakpoint of ['assessment', 'marker'] as const) {
       it(`recovers a ${conclusion} ${entry} assessment after ${breakpoint} on a reopened copy`, { skip: !haveReplay }, async () => {
-        const f = copyFactReplay();
+        const f = await copyFactReplay();
         try {
           const runId = await runToBoundary(f, entry, breakpoint, conclusion);
           const saved = factSubmissionForRun(f.storage, f.projectId, runId)!;
@@ -191,7 +215,7 @@ for (const entry of ['collaboration', 'independent'] as const) {
 }
 
 it('closes an independent run with a committed receipt before routing a model or dispatching a tool', { skip: !haveReplay }, async () => {
-  const f = copyFactReplay();
+  const f = await copyFactReplay();
   try {
     const runId = await runToBoundary(f, 'independent', 'receipt', 'blocked');
     const saved = factSubmissionForRun(f.storage, f.projectId, runId)!;
@@ -213,7 +237,7 @@ it('closes an independent run with a committed receipt before routing a model or
 
 for (const missingDispatch of [false, true]) {
   it(`rebuilds cold collaboration readiness from the actual verification dispatch (${missingDispatch ? 'missing' : 'present'})`, { skip: !haveReplay }, async () => {
-    const f = copyFactReplay();
+    const f = await copyFactReplay();
     try {
       const runId = await runToBoundary(f, 'collaboration', 'prepared', 'passed');
       const lastSeq = f.storage.listRunEvents(runId).at(-1)!.projectSeq;

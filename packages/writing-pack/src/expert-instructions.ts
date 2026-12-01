@@ -445,7 +445,11 @@ for (const role of EXPERT_ROLES) {
   }
 }
 
-export function buildExpertInstructions(role: string): string {
+export function getExpertRolePrompt(role: ExpertRole): string {
+  return DEFINITIONS[role].instruction;
+}
+
+export function buildExpertInstructions(role: string, rolePrompt?: string): string {
   const normalized = role.trim().toLowerCase();
   const canonicalRole = ROLE_BY_ALIAS.get(normalized);
   if (canonicalRole === undefined) {
@@ -453,5 +457,5 @@ export function buildExpertInstructions(role: string): string {
   }
   const definition = DEFINITIONS[canonicalRole];
   if (canonicalRole === "review_reader") return definition.instruction;
-  return `${COMMON_BOUNDARY}\n\n角色：${definition.displayName}\n${definition.instruction}`;
+  return `${COMMON_BOUNDARY}\n\n角色：${definition.displayName}\n${rolePrompt ?? definition.instruction}`;
 }

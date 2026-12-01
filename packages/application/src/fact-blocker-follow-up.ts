@@ -1,6 +1,7 @@
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
 import type { FactBinding, FactPreparation } from './fact-context.js';
+import { restoreFactJudgment } from './fact-judgment-wire.js';
 import { ledgerEntries } from './fact-ledger-comparison.js';
 import { defaultFactTitleContent } from './publication-choice.js';
 
@@ -67,19 +68,21 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
   });
   const preparation = (match?.payload.result as { result?: FactPreparation } | undefined)?.result;
   const requests = new Map(events.filter(event => event.type === 'request.dispatch_attempted')
-    .map(event => [event.payload.requestId, event.payload.snapshotId]));
+    .map(event => [event.payload.requestId, event]));
   const groups = events.flatMap(event => {
     const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: { preparationId?: string } } | undefined;
     if (event.type !== 'tool.completed' || event.projectSeq >= assessment.createdEventSeq || !preparation ||
         receipt?.toolName !== 'record_fact_judgment' || !receipt.ok || receipt.result?.preparationId !== preparation.preparationId) return [];
-    const id = requests.get(event.payload.requestId);
+    const dispatch = requests.get(event.payload.requestId);
+    const id = dispatch?.payload.snapshotId;
     const snapshot = typeof id === 'string' ? storage.getRequestSnapshot(id) : null;
     if (snapshot?.projectId !== assessment.projectId || snapshot.runId !== (actor.kind === 'agent' ? actor.runId : null)) return [];
     try {
       const input = JSON.parse(snapshot.request.messages[1]?.content ?? 'null');
       if (input?.factPhase !== 'verify' || input.bodyVersionId !== bodyId || input.evidenceVersionId !== evidenceId ||
           input.titleVersionId !== preparation.titleVersionId || !Array.isArray(input.claims)) return [];
-      return input.claims as { claimId: string; articleQuote: string; claimText: string; route?: string;
+      const delivered = restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
+      return delivered as { claimId: string; articleQuote: string; claimText: string; route?: string;
         evidence: { text?: string; source_quote?: string; url?: string }[] }[];
     } catch { return []; }
   });

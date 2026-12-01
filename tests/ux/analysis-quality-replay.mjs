@@ -118,15 +118,17 @@ async function main() {
       const input = JSON.parse(request.messages[1].content);
       const articleQuote = '最高分的Gemini 2.5 Pro平均完成率只有40%，人类是95%。';
       if (input.factPhase === 'extract') {
-        assert.ok(input.body.includes(articleQuote));
+        const body = input.body ?? Object.values(input.paragraphs).join('');
+        assert.ok(body.includes(articleQuote));
         return { claims: [{ articleQuote, claimText: 'Butter-Bench 中模型和人类的平均完成率',
           matchedEvidenceIds: ['E002'], location: 'body', suggestedQuery: 'Butter-Bench Gemini 40% humans 95%' }] };
       }
       assert.equal(input.claims.length, 1);
       const [group] = input.claims;
       const evidence = group.evidence.find(e => e.id === 'E002');
-      assert.match(evidence.source_quote, /40%/);
-      assert.match(evidence.source_quote, /95%/);
+      const passage = input.sources?.[evidence.ref] ?? evidence;
+      assert.match(passage.source_quote, /40%/);
+      assert.match(passage.source_quote, /95%/);
       return { judgments: [{ claimId: group.claimId, status: 'SUPPORTED', important: true, partial: false,
         evidenceIds: [evidence.id], summary: '台账原文给出的两项完成率相符。', action: '保留原句。' }] };
     },

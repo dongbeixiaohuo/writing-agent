@@ -6,8 +6,10 @@ import test, { type TestContext } from 'node:test';
 import { factCheckCompletionSummary } from '../../client-bridge/src/fact-summary.js';
 import { ModelProviderBase, type ModelError, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
+import { projectFactJudgment, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
 import { fixedFactSearchReceipts, type FactSearchConfiguration } from '../src/fact-search.js';
 import { WritingApplicationService } from '../src/index.js';
+import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
 
 const projectId = 'project-1';
 const actor = { kind: 'user', id: 'fact-search-integration' } as const;
@@ -25,6 +27,27 @@ type VerificationClaim = {
 type VerificationInput = { factPhase: 'verify'; claims: VerificationClaim[] };
 type TestStorage = ReturnType<typeof openWorkspaceStorage>;
 
+test('sends one shared passage and restores each claim’s exact source from the dispatch', () => {
+  const makeGroup = (claimId: string, sourceCallId: string, url: string): Group => ({
+    claimId, articleQuote, claimText: '项目发布时间', route: 'external', searchLimitations: [],
+    evidence: [{ id: `${claimId}.1`, claimId, text: '公告称项目于2025年发布。', url, sourceLabel: '原始公告',
+      useBoundary: '只适用于该项目', localKind: 'material', start: 16, resultNumber: 2,
+      sourceCallId, sourceRunId: 'historical-run', callId: 'imported-call' }],
+  });
+  const claims = [makeGroup('C001', 'old-call-1', 'https://test.example/document-a'), makeGroup('C002', 'old-call-2', 'https://test.example/document-b')];
+  const packed = projectFactJudgment(claims);
+  const wire = JSON.parse(JSON.stringify({ claims: packed.claims, sources: packed.sources }));
+  const trace = JSON.parse(JSON.stringify(packed.trace));
+  assert.deepEqual(wire.claims.map((group: { evidence: unknown[] }) => group.evidence), [[{ id: 'C001.1', ref: 'S1' }], [{ id: 'C002.1', ref: 'S1' }]]);
+  assert.deepEqual(wire.sources, { S1: { text: '公告称项目于2025年发布。', sourceLabel: '原始公告', useBoundary: '只适用于该项目', localKind: 'material' } });
+  assert.doesNotMatch(JSON.stringify(wire), /sourceCallId|resultNumber|test\.example|historical-run/);
+  assert.deepEqual(restoreFactJudgment(wire, trace), claims);
+  assert.deepEqual(restoreFactJudgment({ claims }, undefined), claims);
+  assert.equal(restoreFactJudgment(wire, undefined), null);
+  wire.sources.S1.text = '公告称项目于2024年发布。';
+  assert.equal(restoreFactJudgment(wire, trace), null);
+});
+
 function verdict(claim: VerificationClaim, status: 'SUPPORTED' | 'UNSUPPORTED' | 'CONTRADICTED' = 'UNSUPPORTED', evidenceIds: string[] = []) {
   return { claimId: claim.claimId, status, important: true, summary: '按收到的材料判断。', action: '核对原始发布日期。', evidenceIds };
 }
@@ -38,6 +61,7 @@ class FixedFactProvider extends ModelProviderBase {
     judge?: (input: VerificationInput, attempt: number) => unknown[];
     failure?: (attempt: number) => ModelError | undefined;
     id?: string;
+    traceStorage?: TestStorage;
   } = {}) {
     super(options.id ?? 'fixed-fact-integration', '1.0.0', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' });
   }
@@ -47,8 +71,13 @@ class FixedFactProvider extends ModelProviderBase {
     assert.deepEqual(request.tools ?? [], []);
     assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
     assert.ok(request.messages.reduce((length, message) => length + message.content.length, 0) <= 20_000);
-    const input = JSON.parse(request.messages[1]!.content);
+    const input = factInputForModel(request.messages[1]!.content);
     if (input.factPhase === 'verify') {
+      const storage = this.options.traceStorage;
+      if (storage) {
+        const run = storage.listRuns(projectId)[0]!;
+        input.claims = dispatchedFactGroups(storage.listRunEvents(run.id), request.requestId, request.messages[1]!.content);
+      }
       this.verification.push(input);
       const failure = this.options.failure?.(this.verification.length);
       if (failure) { yield { type: 'error', error: failure }; return; }
@@ -116,7 +145,7 @@ test('authorized Parallel MCP excerpts reach claim-level judgment without openin
     const payload = { jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: JSON.stringify(evidence) }] } };
     return new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
   });
-  const provider = new FixedFactProvider({ judge: ({ claims }) => {
+  const provider = new FixedFactProvider({ traceStorage: storage, judge: ({ claims }) => {
     assert.equal(claims.length, 1);
     const [claim] = claims;
     assert.equal(claim!.articleQuote, articleQuote);
@@ -157,7 +186,7 @@ test('matching ledger source is reused and verification receives only the claim 
   ] });
   let networkCalls = 0;
   fetchStub(t, async () => { networkCalls++; throw new Error('unexpected egress'); });
-  const provider = new FixedFactProvider({ claims: [{...publicClaim,matchedEvidenceIds:['E042']}], judge: ({ claims }) => {
+  const provider = new FixedFactProvider({ traceStorage: storage, claims: [{...publicClaim,matchedEvidenceIds:['E042']}], judge: ({ claims }) => {
     assert.equal(claims.length, 1);
     assert.deepEqual(claims[0]!.evidence.map(item => item.ledgerId), ['E042']);
     return [verdict(claims[0]!, 'SUPPORTED', [claims[0]!.evidence[0]!.id])];
@@ -168,7 +197,7 @@ test('matching ledger source is reused and verification receives only the claim 
   assert.equal(result.publicationReady, true);
   assert.equal(networkCalls, 0);
   assert.equal(provider.requests.length, 2);
-  const extract = JSON.parse(provider.requests[0]!.messages[1]!.content);
+  const extract = factInputForModel(provider.requests[0]!.messages[1]!.content);
   assert.equal(extract.bodyVersionId, bodyVersionId);
   assert.equal(extract.evidenceVersionId, evidenceVersionId);
   assert.ok(extract.body.includes(unusedBody));
@@ -316,7 +345,7 @@ for (const partial of [false, true]) test(`one supplemental word adds evidence b
     const first = partial ? Array.from({length:4}, (_,index)=>({url:`https://example.test/partial/${index}`, title:'原公告', content:`示例项目在2025年宣布准备发布；资料编号 ${index}。`})) : [];
     return Response.json({ results: sent.length === 1 ? first : [source()] });
   });
-  const provider = new FixedFactProvider({ judge: ({ claims }, attempt) => {
+  const provider = new FixedFactProvider({ traceStorage: storage, judge: ({ claims }, attempt) => {
     const [claim] = claims;
     if (attempt === 1) {
       assert.equal(claim!.evidence.length, partial ? 4 : 0);
@@ -389,7 +418,7 @@ test('cold resume preserves successful search and preparation under the same run
   assert.equal(scenario.storage.getRun(initial.runId)?.stopReason, 'PROVIDER_RETRY_DEFERRED');
   assert.equal(searches, 1);
   const storage = scenario.reopen();
-  const provider = new FixedFactProvider({ id: 'replacement-after-restart', judge: ({ claims: [claim] }) => {
+  const provider = new FixedFactProvider({ traceStorage: storage, id: 'replacement-after-restart', judge: ({ claims: [claim] }) => {
     const original = claim!.evidence.find(item => item.url === sourceURL);
     assert.ok(original);
     return [verdict(claim!, 'SUPPORTED', [original.id])];

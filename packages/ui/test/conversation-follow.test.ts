@@ -129,6 +129,13 @@ test('a growing live reply follows its new text without scrolling into the contr
   assert.equal(follow.conversationFollowTarget(metrics, 900, 1700), 1200);
   assert.equal(follow.conversationFollowTarget(metrics, 900, 1100), 900);
 });
+
+test('a refresh preserves a reader below the last message while an explicit jump may return to it', () => {
+  const viewport = { scrollTop: 2813, clientHeight: 557, scrollHeight: 3370 };
+  assert.equal(follow.conversationFollowTarget(viewport, 2671), 2813);
+  assert.equal(follow.conversationFollowTarget(viewport, 2671, undefined, 'jump'), 2671);
+  assert.equal(follow.conversationFollowTarget({ ...viewport, scrollHeight: 3570 }, 2960), 2960);
+});
 test('process copy distinguishes provider processing from an actual external search', () => {
   const base = { runId:'r', requestId:'q', actor:'fact_check', phase:'receiving' as const, startedAt:1000, lastActivityAt:65000, receivedEvents:20 };
   const reasoning = interaction.conversationWorkingCopy({ ...base, lastEventKind:'reasoning' }, 66000);

@@ -311,7 +311,7 @@ test('run records retain their own tool details and director reasoning for diagn
   } finally { f.close(); }
 });
 
-test('old research handoffs replay once in receipt order without putting the ledger into chat', async () => {
+test('old research handoffs replay once in receipt order with saved evidence in the expandable card', async () => {
   const f = await fixture();
   try {
     const dispatch = (stage: string, op: string) => f.event('tool.completed', op, { result: { ok: true, toolName: 'director_decide',
@@ -320,7 +320,7 @@ test('old research handoffs replay once in receipt order without putting the led
     dispatch('research', 'duplicate');
     const saved = f.storage.commitArtifactVersion({ projectId: 'project', operationId: 'ledger',
       expectedProjectRevision: f.storage.inspectProject('project')!.revision, kind: 'evidence', logicalKey: 'main',
-      baseVersionId: null, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '仅在证据详情可见的原文' }] }),
+      baseVersionId: null, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '仅在证据详情展开后可见的要点' }] }),
       reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' } });
     assert.ok(saved.ok);
     for (const op of ['saved', 'saved-again']) f.event('tool.completed', op, { result: { ok: true, toolName: 'submit_writing_stage',
@@ -331,6 +331,34 @@ test('old research handoffs replay once in receipt order without putting the led
       ['写作导演', '已将「研究与证据」交给资料员包打听。'], ['research', '资料台账已保存，共 1 条材料。'],
       ['写作导演', '已将「文章提纲」交给提纲师段小纲。'],
     ]);
+    const card = chat[1];
+    assert.ok(card?.kind === 'message');
+    assert.equal(card.researchLedger?.versionId, saved.result.versionId);
+    assert.deepEqual(card.researchLedger?.sources[0]?.claims, [
+      { id: 'E042', point: '仅在证据详情展开后可见的要点', quote: '', boundary: '' },
+    ]);
+  } finally { f.close(); }
+});
+
+test('a recovered research checkpoint uses its saved ledger when the submission receipt is unavailable', async () => {
+  const f = await fixture();
+  try {
+    const save = (name: string, baseVersionId: string | null) => f.storage.commitArtifactVersion({
+      projectId: 'project', operationId: name, expectedProjectRevision: f.storage.inspectProject('project')!.revision,
+      kind: 'evidence', logicalKey: 'main', baseVersionId, content: JSON.stringify({ claims: [], notes: name }),
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' },
+    });
+    const bound = save('待确认的旧台账', null);
+    assert.ok(bound.ok);
+    f.storage.pauseRun({ projectId: 'project', runId: 'run', operationId: 'recovered-research-pause', reason: 'CO_CREATION_CHECKPOINT',
+      payload: { stage: 'research', nextStage: 'outline', artifactVersionId: bound.result.versionId } });
+    assert.ok(save('项目中的其他更新', bound.result.versionId).ok);
+    const snapshot = await f.snapshot();
+    const card = snapshot.timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message');
+    assert.equal(card.researchLedger?.versionId, bound.result.versionId);
+    assert.equal(card.researchLedger?.notes, '待确认的旧台账');
+    assert.match(card.checkpointQuestion ?? '', /开始做提纲/u);
   } finally { f.close(); }
 });
 
@@ -497,6 +525,36 @@ test('mixed invalid legacy title candidates are not silently renumbered for sele
     assert.equal(request?.kind, 'publication_selection');
     assert.equal((await f.snapshot()).runRecords.find(run => run.id === 'run')?.waitingFor, 'publication_selection');
     assert.deepEqual(request?.candidates, [], 'regenerate the invalid batch instead of presenting stored option 2 as displayed option 1');
+  } finally { f.close(); }
+});
+
+test('title regeneration keeps each saved batch at its own turn and binds the outstanding decision to the newest batch', async () => {
+  const f = await fixture();
+  try {
+    const projectId = 'project', sessionId = 'session';
+    f.storage.commitArtifactVersion({ projectId, operationId: 'body', expectedProjectRevision: f.storage.inspectProject(projectId)!.revision,
+      kind: 'body', logicalKey: 'main', baseVersionId: null, content: '# 现稿\n\n全文。', reason: 'test', actor: { kind: 'user', id: 'author' } });
+    const bodyId = f.storage.inspectProject(projectId)!.latestBodyVersionId!;
+    const save = (runId: string, title: string) => savePublicationCandidates(f.storage, projectId, 'batch-' + runId, bodyId,
+      [{ title, opening: null, rationale: '选题依据', distributionCopy: null }], runId);
+    const old = save('run', '旧标题');
+    f.storage.pauseRun({ projectId, runId: 'run', operationId: 'wait-title', reason: 'WRITING_INPUT_REQUIRED',
+      payload: { kind: 'publication_selection', questions: ['重复的旧候选清单'], reason: '选标题' } });
+    f.storage.startRun({ projectId, sessionId, runId: 'rewrite', purpose: 'writing-pack:author-conversation',
+      planVersion: 'test', displayInstruction: '请重拟标题' });
+    const messages = async () => (await f.snapshot()).timelineBySession[sessionId]!.filter(item => item.kind === 'message').filter(item => !item.audience);
+    const partial = await messages();
+    assert.equal(partial.at(-2)?.publicationBatch?.versionId, old.id);
+    assert.equal(partial.at(-1)?.body, '请重拟标题');
+    const next = save('rewrite', '新标题');
+    assert.equal((await messages()).at(-1)?.publicationBatch?.versionId, next.id, 'the saved batch is visible even before the reply receipt');
+    f.storage.recordRunEvent({ projectId, runId: 'rewrite', type: 'tool.completed', operationId: 'reply',
+      payload: { result: { ok: true, toolName: 'respond_author', result: { role: 'title', reply: '新标题的重点在这里。' } } } });
+    const complete = await messages();
+    assert.deepEqual(complete.slice(-3).map(item => [item.body, item.publicationBatch?.candidates[0]?.title]), [
+      ['标题候选', '旧标题'], ['请重拟标题', undefined], ['新标题的重点在这里。', '新标题'] ]);
+    assert.equal(complete.some(item => item.body.includes('重复的旧候选清单')), false);
+    assert.equal((await f.snapshot()).recoverableRuns.find(run => run.runId === 'run')?.inputRequest?.candidateVersionId, next.id);
   } finally { f.close(); }
 });
 

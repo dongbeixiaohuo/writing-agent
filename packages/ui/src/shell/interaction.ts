@@ -107,6 +107,11 @@ export function checkpointCopy(
   const persona = personaForActor(recovery.interruption?.actorLabel) ?? personaForActor(recentActor)
     ?? personaForActor(activeStage ?? recovery.checkpointStage ?? recovery.nextStage) ?? 'assistant'
 
+  if (recovery.checkpointStage === 'research' && recovery.stopReason === 'CO_CREATION_CHECKPOINT') return {
+    persona: 'research', eyebrow: '资料已保存 · 等待你的确认', title: '确认这版写作资料',
+    description: '确认后，提纲师段小纲会用这版资料做提纲。需要补查的内容也可以直接在对话里说。',
+    feedbackPlaceholder: '', primaryAction: '确认资料，开始提纲',
+  }
   if (recovery.stopReason === 'TOOL_NO_PROGRESS') return {
     persona, eyebrow: '已暂停 · 已保存内容保留', title: '这一步暂时没跑完',
     description: '你的材料和已保存的成果都还在，可以重试这一步。如果再次遇到问题，可查看运行记录了解原因。',
@@ -136,6 +141,18 @@ export function checkpointCopy(
   if (recovery.stopReason === 'STAGE_OUTPUT_NOT_SAVED') return {
     persona, eyebrow: '已暂停 · 上一版内容保留', title: '这一步未能保存，上一版稿件仍在',
     description: '这次生成的内容没有保存成功。可以重试这一步，无需重新提供材料；具体原因可在运行记录中查看。',
+    feedbackPlaceholder: '', primaryAction: '重试这一步',
+  }
+  if (recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' || recovery.stopReason === 'MODEL_REQUIRED_TOOL_MISSING') return {
+    persona, eyebrow: '已暂停 · 已保存内容保留',
+    title: recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' ? '这次回复没有完整生成' : '资料员还没有提交成果',
+    description: '已保存的材料和成果仍在。点「重试这一步」可以继续当前任务。',
+    feedbackPlaceholder: '', primaryAction: '重试这一步',
+  }
+  if (recovery.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') return {
+    persona: 'writer', eyebrow: '正文已保存 · 阶段记录待恢复', title: '初稿阶段还需要恢复',
+    description: recovery.validationFailure?.code === 'BASE_VERSION_CONFLICT' ? recovery.validationFailure.explanation
+      : '可以重试恢复阶段记录。程序会保留当前稿件。',
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
   if (recovery.stopReason === 'TOOL_FAILURE_LOOP') return {

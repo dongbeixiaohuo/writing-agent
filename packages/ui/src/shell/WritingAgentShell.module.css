@@ -798,12 +798,12 @@
   border-left: 3px solid var(--dsw-alias-state-business-primary);
 }
 
-.checkpointCard li {
+.checkpointCard li, .publicationChoices li {
   margin-block: 10px;
   line-height: 1.7;
 }
 
-.checkpointCard details {
+.checkpointCard details, .publicationChoices details {
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
 }
@@ -969,6 +969,56 @@
 .assistantMessage {
   color: var(--dsw-alias-label-primary);
 }
+
+.researchLedger ul {
+  margin: 0.5rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.researchLedger li + li {
+  margin-top: 0.4rem;
+}
+
+.researchLedger summary {
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.researchLedger summary span,
+.researchBoundary {
+  font-weight: 400;
+}
+
+.researchClaim p,
+.researchClaim blockquote,
+.researchNotes p {
+  margin: 0.4rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.researchClaim blockquote {
+  padding-inline-start: 0.75rem;
+  border-inline-start: 2px solid currentColor;
+}
+
+.researchNotes {
+  margin: 0.75rem 0;
+}
+
+.researchResults {
+  margin-block: 0.75rem;
+  padding-block: 0.5rem;
+  border-block-start: 1px solid var(--dsw-alias-border-l3);
+}
+
+.researchResults details { margin: 0.5rem 0 0.5rem 1rem; }
+.researchResults ol { padding-inline-start: 1.5rem; }
+.researchResults p { margin-block: 0.25rem; overflow-wrap: anywhere; }
+.researchAddress { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; font-size: 0.85em; }
+.researchAddress span { overflow-wrap: anywhere; user-select: all; }
 
 .messageBody {
   margin: 0;

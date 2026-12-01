@@ -779,6 +779,33 @@ it('delegates a scoped expert without inheriting the director tool transcript', 
   } finally { f.close(); }
 });
 
+it('uses the manuscript versions of the discussion and delegated expert roles', async () => {
+  const provider = new AuthorProvider([
+    { name: 'delegate_author_expert', args: { role: 'title', task: '根据正文给一个标题' } },
+    { name: 'propose_publication_choices', args: { candidates: [{ title: '窗边那份安静', opening: null, distributionCopy: null, rationale: '保留作者声音' }] } },
+    { name: 'respond_author', args: { reply: '这是标题建议，你可以选择。' } },
+  ]);
+  const f = setup(provider);
+  const choices = new Map([['conversation.author', '作者讨论自定义角色提示。'], ['expert.title', '标题专家自定义角色提示。']]);
+  f.storage.getRolePromptOverride = (id, projectId) => {
+    assert.equal(projectId, 'p');
+    return choices.get(id);
+  };
+  try {
+    const result = await f.service.startAuthorTurn(input('拟几个不同的标题，我来选')).result;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const system = provider.requests[0]!.messages[0]!.content;
+    assert.match(system, /作者讨论自定义角色提示/u);
+    assert.doesNotMatch(system, /你是写作合作伙伴/u);
+    const expert = provider.requests.find(request => request.messages[0]?.content.includes('ACTOR=title'))!;
+    assert.match(expert.messages[0]!.content, /标题专家自定义角色提示/u);
+    assert.doesNotMatch(expert.messages[0]!.content, /标题服务读者理解和正文承诺/u);
+    assert.match(expert.messages[0]!.content, /输出 schema、提交格式、阶段顺序和工具协议/u);
+    assert.match(expert.messages[1]!.content, /第一段保留/u);
+    assert.ok(expert.tools?.some(tool => tool.name === 'propose_publication_choices'));
+  } finally { f.close(); }
+});
+
 it('creates a model patch proposal without applying it and retains untouched paragraphs after acceptance', async () => {
   const provider = new AuthorProvider([]);
   const f = setup(provider);

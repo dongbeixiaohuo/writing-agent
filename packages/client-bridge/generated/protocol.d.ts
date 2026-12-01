@@ -37,6 +37,12 @@ export interface SessionSummary {
     status: 'idle' | 'running' | 'interrupted' | 'waiting_user' | 'completed' | 'failed' | 'cancelled';
 }
 export interface ChatMessage {
+    publicationBatch?: {
+        versionId: string;
+        candidates: readonly PublicationChoiceView[];
+    };
+    researchLedger?: ResearchLedgerView;
+    checkpointQuestion?: string;
     stage?: WritingWorkflowStageId;
     actorLabel?: string;
     /** Recorded stage activity up to this saved result; excludes author waits. */
@@ -48,6 +54,30 @@ export interface ChatMessage {
     role: 'user' | 'assistant';
     body: string;
     createdAt: string;
+}
+export interface ResearchLedgerView {
+    versionId: string;
+    notes: string;
+    searches?: readonly {
+        query: string;
+        status: 'completed' | 'reused' | 'failed' | 'skipped';
+        results: readonly {
+            title: string;
+            url: string;
+            excerpt: string;
+        }[];
+    }[];
+    sources: readonly {
+        title: string;
+        publisher: string;
+        url: string | null;
+        claims: readonly {
+            id: string;
+            point: string;
+            quote: string;
+            boundary: string;
+        }[];
+    }[];
 }
 export interface ToolActivity {
     audience?: 'conversation';
@@ -427,6 +457,11 @@ export interface BriefSummary {
     publicationGoal: 'primary' | 'secondary' | 'not_applicable';
     materialCount: number;
 }
+export interface PublicationChoiceView {
+    title: string;
+    rationale: string;
+    distributionCopy: string | null;
+}
 export interface RecoverableRunSummary {
     checkpointApproval?: CheckpointApproval;
     runId: string;
@@ -463,11 +498,8 @@ export interface RecoverableRunSummary {
             attemptsLimit: number;
             reason: string;
         };
-        candidates?: readonly {
-            title: string;
-            rationale: string;
-            distributionCopy: string | null;
-        }[];
+        candidateVersionId?: string;
+        candidates?: readonly PublicationChoiceView[];
     };
 }
 export interface UiSettings {
@@ -613,6 +645,9 @@ interface BridgeReaderGroup {
 type BridgeReaderLibraryCommand = {
     action: 'list';
 } | {
+    action: 'setDefault';
+    groupId: string;
+} | {
     action: 'selection';
     projectId: string;
 } | {
@@ -628,11 +663,39 @@ type BridgeReaderLibraryCommand = {
     action: 'delete';
     id: string;
 };
+export interface RolePromptLibrary {
+    list(): Promise<{
+        roles: Array<{
+            id: string;
+            name: string;
+            group: string;
+            text: string;
+            defaultId: string;
+            versions: Array<{
+                id: string;
+                name: string;
+                text: string;
+            }>;
+        }>;
+    }>;
+    save(input: {
+        roleId: string;
+        id?: string;
+        name: string;
+        text: string;
+    }): Promise<string>;
+    setDefault(input: {
+        roleId: string;
+        id: string;
+    }): Promise<void>;
+}
 export interface ClientBridge {
+    readonly rolePrompts?: RolePromptLibrary;
     readerLibrary?(command: BridgeReaderLibraryCommand): Promise<{
         readonly groups: readonly BridgeReaderGroup[];
         readonly selectedId?: string;
         readonly savedId?: string;
+        readonly defaultId?: string;
     }>;
     handshake(): Promise<BridgeHandshake>;
     getSnapshot(): BridgeSnapshot;

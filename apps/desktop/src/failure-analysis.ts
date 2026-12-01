@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { FAILURE_ANALYSIS_INSTRUCTION } from '../../../packages/application/src/failure-analysis-instruction.js';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
@@ -108,6 +109,7 @@ async function readAnalysis(provider: ModelProvider, request: ModelRequest) {
 
 export async function requestFailureAnalysis(
   provider: ModelProvider, model: string, context: ReturnType<typeof failureAnalysisContext>, signal: AbortSignal,
+  roleInstruction = FAILURE_ANALYSIS_INSTRUCTION,
 ) {
   const timeout = AbortSignal.timeout(35_000);
   const requestSignal = AbortSignal.any([timeout, signal]);
@@ -126,7 +128,7 @@ export async function requestFailureAnalysis(
       signal: requestSignal,
       parameters: { maxOutputTokens: 2048 },
       messages: [
-        { role: 'system', content: '用简体中文给普通用户解释一次失败。只依据记录和应用提供的解释，区分已确认的事实和未知原因。不要把本地拦截推断成网络或服务商故障。返回 JSON 对象，仅包含三个字符串：problem 用一句短话说卡在哪一步，finding 只说对排障有帮助的已确认事实，nextStep 从 localExplanation.remediation 中选一个能执行的动作。不要重复阶段名、复述字段或添加记录中没有的功能入口。三项分别不超过 35、90、65 字。' },
+        { role: 'system', content: roleInstruction + '\n返回 JSON 对象，仅包含三个字符串：problem 用一句短话说卡在哪一步，finding 只说对排障有帮助的已确认事实，nextStep 从 localExplanation.remediation 中选一个能执行的动作。不要重复阶段名、复述字段或添加记录中没有的功能入口。三项分别不超过 35、90、65 字。' },
         { role: 'user', content: JSON.stringify(context) },
       ],
     })]);

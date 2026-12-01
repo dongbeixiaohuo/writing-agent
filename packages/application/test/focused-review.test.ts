@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, findAdjacentRepeatCandidates } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
-import { validatePersuasionFindings } from '../src/review-closure.js';
+import { validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 
@@ -39,18 +39,144 @@ const materialEdit = { kind: 'material', quote: '公开奖金区间', replacemen
   source: { id: url, quote: sourceText } };
 const sources = [{ id: url, text: sourceText, instructionAuthority: 'none' as const }];
 const patch = (edits: unknown[], baseBodyVersionId = 'body') => ({ edits, baseBodyVersionId });
+
+test('a missing old-draft quote cannot delete the paragraph occupying its former position', () => {
+  const old = { id: 'publish:2', bodyVersionId: 'draft', quote: '它们的价格也就没有跟着产出一起塌。', severity: 'required' as const };
+  const current = '# 判断的价格\n\n愿不愿意付钱，还要看这次交易。';
+  const apply = (edits: unknown[]) => applyReviewEdits(current, 'approved', patch(edits, 'approved'), [old], []);
+  assert.throws(() => apply([{ findingId: old.id, kind: 'paragraph', paragraphId: 'p2', replacement: '' }]), /上一版正文.*kind=retain/u);
+  assert.throws(() => apply([]), /尚无结果/u);
+  assert.equal(apply([{ findingId: old.id, kind: 'retain', reason: '现稿只说愿不愿意购买取决于当次交易。' }]).content, current);
+});
+
+test('cross-paragraph reviews bind one explicit body paragraph within the unique saved excerpt', () => {
+  const article = '# 稿件\n\n研究看到工作发生变化。\n\n换成一家小店来想。\n\n店员核对账单。\n\n## 结语\n\n我的判断。';
+  const quote = '工作发生变化。\n\n换成一家小店来想。\n\n店员核对';
+  const findings = [{ id: 'publication:1', quote }, { id: 'publication:2', quote: '我的判断。' }];
+  const edit = { findingId: 'publication:1', kind: 'paragraph', paragraphId: 'p3', replacement: '设想一家小店。' };
+  const apply = (edits: unknown[]) => applyReviewEdits(article, 'body', patch(edits), findings, []).content;
+  assert.equal(apply([edit]), article.replace('换成一家小店来想。', edit.replacement));
+  for (const paragraphId of [undefined, 'p1', 'p5', 'p6']) {
+    assert.throws(() => apply([{ ...edit, paragraphId }]), /paragraphId.*p2、p3、p4/);
+  }
+  assert.throws(() => apply([{ ...edit, paragraphId: 'p6' }, { ...edit, findingId: 'publication:2' }]),
+    error => error instanceof Error && error.message.includes('publication:1') && error.message.includes('publication:2'));
+  assert.throws(() => applyReviewEdits(article + '\n\n' + quote, 'body', patch([edit]), findings, []), /唯一定位/);
+});
 const rejectedIndexes = (result: ReturnType<typeof applyLintEdits>, code = 'FINAL_LINT_INVALID') =>
   result.rejected.filter(item => item.code === code).map(item => item.index);
+
+test('revision repairs the unsupported assertion beside a study, and lint preserves the rewritten condition', () => {
+  const study = '调查访问了319名知识工作者，受访者自述核验和整合花了更多心力。';
+  const unsupported = '不少员工交方案前都会把承诺发给同事复核。';
+  const next = '真正要交付时，得有人能解释方案里承诺了什么。';
+  const example = `${unsupported}${next}`;
+  const article = [title, study, example].join('\n\n');
+  const findings = validatePublicationFindings([{ ...finding, quote: unsupported,
+    issue: '紧挨着调查，把作者设想写成了很多员工的实际做法。',
+    repairTarget: '去掉未经调查支持的频率判断。' }], article, new Set())
+    .map(item => ({ ...item, id: 'publication:1' }));
+  const edit = { findingId: 'publication:1', kind: 'paragraph' };
+  const revise = (replacement: string) => applyReviewEdits(article, 'body', patch([{ ...edit, replacement }]), findings, []);
+  assert.throws(() => revise(`${unsupported}提交方案的人得说清自己承诺了什么。`), /publication:1.*原句/u);
+  // A cited study may support the preceding sentence but not the example.
+  const nearbyStudy = validatePublicationFindings([{ ...finding, quote: unsupported, issue: findings[0]!.issue,
+    repairTarget: findings[0]!.repairTarget, evidenceIds: ['E042'] }], article, new Set(['E042']));
+  assert.throws(() => applyReviewEdits(article, 'body', patch([{ ...edit, replacement: unsupported + '交付前还要确认签字人。' }]),
+    nearbyStudy.map(f => ({ ...f, id: 'publication:1' })), []), /publication:1.*原句/u);
+  assert.throws(() => revise(`这只是说明性假设。不少员工会在交稿前请同事复核。${next}`), /publication:1.*标签/u);
+  assert.equal(revise(next).content, article.replace(example, next));
+  const condition = '如果交付前要请同事复核，先给他看方案里承诺的交付日期。';
+  const revised = revise(condition + next).content;
+  assert.equal(revised, article.replace(example, condition + next));
+  const label = { kind: 'wording', quote: condition,
+    replacement: `（仅为示意）${condition}`, reason: '标注场景。' };
+  const stripCondition = { ...label, quote: '如果交付前要请同事复核，', replacement: '', reason: '压短。' };
+  const tighten = { kind: 'wording', quote: '方案里承诺的交付日期', replacement: '承诺的交付日期', reason: '缩短。' };
+  const result = applyLintEdits(revised, 'body', patch([label, stripCondition, tighten]), []);
+  assert.deepEqual(rejectedIndexes(result), [1, 2]);
+  assert.deepEqual(result.appliedIndexes, [3]);
+  assert.equal(result.content, revised.replace(tighten.quote, tighten.replacement));
+  const archived = revised.replace(condition, label.replacement);
+  assert.equal(applyLintEdits(archived, 'body', patch([{ ...label, quote: '（仅为示意）', replacement: '' }]), []).content, revised);
+  const supported = '这一调查只记录了受访者的自述。';
+  const qualified = applyLintEdits(revised, 'body', patch([
+    { kind: 'context', quote: study, replacement: `${study}${supported}`, reason: '保留研究方法的范围。' },
+  ]), []);
+  assert.deepEqual(qualified.appliedIndexes, [1]);
+  assert.ok(qualified.content.includes(study + supported));
+});
+
+test('a saved cross-paragraph finding can revise the study transition without adding an editorial label', () => {
+  const study = '论文把AI工作任务分成三类。';
+  const transition = '听着像黑话，落到小公司就是日常。';
+  const example = '老板让AI写合同。';
+  const takeaway = '普通人近期能站的空间，取决于谁来确认合同里的承诺。';
+  const quote = [study, transition, example].join('\n\n');
+  const article = [title, quote, takeaway].join('\n\n');
+  const findings = [{ id: 'publication:1', quote, kind: 'inference', severity: 'required' as const, evidenceIds: [] }];
+  const edit = { findingId: 'publication:1', kind: 'paragraph', paragraphId: 'p3' };
+  const archivedTransition = '听着像黑话。下面这些不是研究记录，是我顺着这三类任务设想的场景。';
+  assert.throws(() => applyReviewEdits(article, 'body', patch([{ ...edit, replacement: archivedTransition }]), findings, []), /审校标签/u);
+  const revised = applyReviewEdits(article, 'body', patch([{ ...edit, replacement: '',
+    relatedEdits: [{ paragraphId: 'p4', quote: example, replacement: '如果老板让AI起草合同，谁来确认交付日期能兑现？',
+      reason: '把交付日期放回到合同起草的条件里。' }] }]), findings, []).content;
+  assert.ok(revised.includes(study));
+  assert.ok(revised.includes('如果老板让AI起草合同，'));
+  assert.ok(!revised.includes(transition));
+  const lint = applyLintEdits(revised, 'body', patch([
+    { kind: 'wording', quote: takeaway, replacement: `所以，就这些设想而言，${takeaway}`, reason: '回指例子。' },
+    { kind: 'wording', quote: '普通人近期能站的空间', replacement: '能否交出合同', reason: '说得具体一点。' },
+  ]), []);
+  assert.deepEqual(rejectedIndexes(lint), [1]);
+  assert.deepEqual(lint.appliedIndexes, [2]);
+});
+
+test('publication findings stay actionable for duplicated quotations, numbered headings and overlapping required revisions', () => {
+  const article = '# 绩效\n\n## 1｜发奖日\n\n早班说奖金会发。金额没定。\n\n晚班说奖金会发。财务还没有确认。';
+  const publish = (quote: string) => validatePublicationFindings([{ ...finding, quote, repairTarget: '说清发放条件。' }], article, new Set());
+  assert.throws(() => publish('奖金会发。'), /前后文/);
+  assert.throws(() => publish('# 绩效'), /主标题/);
+  assert.equal(publish('1｜发奖日').length, 1);
+  assert.equal(publish('早班说奖金会发。').length, 1);
+  const bound = [{ id: 'F1', quote: '奖金会发。' }, { id: 'F2', quote: '金额没定。' }, { id: 'F3', quote: '1｜发奖日' }]
+    .map(f => ({ ...f, severity: 'required' as const }));
+  const apply = (edits: unknown[]) => applyReviewEdits(article, 'body', patch(edits), bound, []).content;
+  const primary = { kind: 'paragraph', findingId: 'F1', paragraphId: 'p3', replacement: '早班只收到了奖金计算规则。' };
+  const heading = { kind: 'section_heading', findingId: 'F3', replacement: '谁确认发放时间' };
+  assert.throws(() => apply([]), /必须处理.*F1.*F2.*F3/);
+  assert.throws(() => apply([primary, heading]), /F2/);
+  assert.throws(() => apply([{ ...primary, paragraphId: 'p4', alsoResolves: ['F2'] }, heading]), /alsoResolves/);
+  assert.throws(() => apply([{ ...primary, alsoResolves: ['F2'] }, { ...heading, replacement: '2｜金额' }]), /编号/);
+  assert.equal(apply([{ ...primary, alsoResolves: ['F2'] }, heading]),
+    article.replace('早班说奖金会发。金额没定。', primary.replacement).replace('1｜发奖日', '1｜谁确认发放时间'));
+  const retain = { kind: 'retain', findingId: 'F2', reason: '本次未确定金额，正文已经写明。' };
+  assert.throws(() => apply([primary, heading, retain]), /retain.*移除/);
+  assert.ok(apply([{ ...primary, replacement: '早班只收到了奖金计算规则。金额没定。' }, heading, retain]).includes('金额没定。'));
+});
 
 test('the persuasion reviewer is limited to at most two concrete, uniquely anchored argument issues', () => {
   assert.deepEqual(validatePersuasionFindings([], body), []);
   assert.equal(validatePersuasionFindings([finding], body)[0]?.issue, finding.issue);
   assert.deepEqual(validatePersuasionFindings([diagnosis], body)[0]?.evidenceIds, []);
+  assert.throws(() => validatePersuasionFindings([{ ...diagnosis, kind: 'other' }], body), { code: 'REVIEW_FINDINGS_INVALID' });
+  assert.equal(validatePersuasionFindings([{ ...diagnosis, kind: 'other' }], body, true)[0]?.kind, 'other');
   for (const findings of [[finding, finding, finding], [finding, finding], [{ ...finding, quote: title }],
     [{ ...finding, quote: '稿件没有这句话。' }], [{ ...finding, kind: 'process_note' }], [{ ...finding, recovery: {} }],
     [{ ...finding, repairTarget: '主笔可以直接抄这句。' }], [{ ...finding, evidenceIds: ['E042'] }]]) {
     assert.throws(() => validatePersuasionFindings(findings, body), { code: 'REVIEW_FINDINGS_INVALID' });
   }
+});
+
+test('final review only links replacements found uniquely in the matching revised manuscript', () => {
+  const revised = ['# 交付', '这里讲授权。', '这里讲收益。', '行动留到这里。'].join('\n\n');
+  const findings = [{ id: 'issue', issue: '接到任务也可能缺少授权。' }];
+  const receipt = { baseBodyVersionId: 'draft', edits: [{ kind: 'paragraph', findingId: 'issue', paragraphId: 'p8',
+    replacement: '这里讲授权。', relatedEdits: [{ paragraphId: 'p12', quote: '原来的承诺。', replacement: '行动留到这里。', reason: '缩窄承诺。' }] }] };
+  const ids = linkedRevisionParagraphs(revised, 'draft', receipt, findings)[0]?.locations.map(p => p.id);
+  assert.deepEqual(ids, ['p2', 'p4']);
+  assert.deepEqual(linkedRevisionParagraphs(revised, 'another-draft', receipt, findings), []);
+  assert.deepEqual(linkedRevisionParagraphs(revised + '\n\n行动留到这里。', 'draft', receipt, findings), []);
 });
 
 test('lint preserves unrelated text and rejects stale, unsupported, ambiguous and structural edits', () => {

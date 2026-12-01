@@ -15,12 +15,15 @@ function errorMessage(reason: unknown) {
 
 export function useReaderLibrary(bridge: ClientBridge, workspaceId: string, projectId: string) {
   const owner = JSON.stringify([workspaceId, projectId])
-  const [snapshot, setSnapshot] = useState({ owner: '', groups: [DEFAULT_READER_GROUP] as readonly ReaderGroup[], selectedId: defaultGroupId })
+  const [snapshot, setSnapshot] = useState({ owner: '', groups: [DEFAULT_READER_GROUP] as readonly ReaderGroup[], selectedId: defaultGroupId, defaultId: defaultGroupId })
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
   const [reload, setReload] = useState(0)
   const generation = useRef(0)
   const selecting = useRef(false)
+  const manuallySelected = useRef(false)
+  const selectionOwner = useRef(owner)
+  if (selectionOwner.current !== owner) { selectionOwner.current = owner; manuallySelected.current = false }
   useEffect(() => {
     const turn = ++generation.current
     selecting.current = false
@@ -30,8 +33,8 @@ export function useReaderLibrary(bridge: ClientBridge, workspaceId: string, proj
     void bridge.readerLibrary(projectId ? { action: 'selection', projectId } : { action: 'list' }).then(result => {
       if (turn !== generation.current) return
       setSnapshot(previous => ({
-        owner, groups: result.groups,
-        selectedId: result.selectedId ?? (previous.owner === owner && result.groups.some(group => group.id === previous.selectedId) ? previous.selectedId : defaultGroupId),
+        owner, groups: result.groups, defaultId: result.defaultId ?? defaultGroupId,
+        selectedId: result.selectedId ?? (previous.owner === owner && result.groups.some(group => group.id === previous.selectedId) ? previous.selectedId : result.defaultId ?? defaultGroupId),
       }))
     }).catch(reason => { if (turn === generation.current) setError(errorMessage(reason)) })
     return () => { generation.current++ }
@@ -47,8 +50,8 @@ export function useReaderLibrary(bridge: ClientBridge, workspaceId: string, proj
       const result = await bridge.readerLibrary(command)
       if (turn !== generation.current) return
       setSnapshot(previous => ({
-        owner, groups: result.groups,
-        selectedId: result.selectedId ?? (result.groups.some(group => group.id === previous.selectedId) ? previous.selectedId : defaultGroupId),
+        owner, groups: result.groups, defaultId: result.defaultId ?? previous.defaultId,
+        selectedId: result.selectedId ?? (command.action === 'setDefault' && !projectId && !manuallySelected.current ? result.defaultId ?? previous.selectedId : result.groups.some(group => group.id === previous.selectedId) ? previous.selectedId : defaultGroupId),
       }))
       return result
     } catch (reason) {
@@ -60,13 +63,14 @@ export function useReaderLibrary(bridge: ClientBridge, workspaceId: string, proj
 
   async function select(groupId: string) {
     if (projectId) return Boolean(await perform({ action: 'select', projectId, groupId }))
+    manuallySelected.current = true
     setSnapshot(previous => ({ ...previous, selectedId: groupId }))
     return true
   }
 
   const ready = snapshot.owner === owner
   return {
-    groups: ready ? snapshot.groups : [DEFAULT_READER_GROUP], selectedId: ready ? snapshot.selectedId : defaultGroupId,
+    groups: ready ? snapshot.groups : [DEFAULT_READER_GROUP], selectedId: ready ? snapshot.selectedId : defaultGroupId, defaultId: ready ? snapshot.defaultId : defaultGroupId,
     ready, pending, error, retry: () => setReload(value => value + 1), perform, select,
   }
 }
@@ -94,7 +98,8 @@ export function ReaderLibraryDialog({ library, canSelect, newProject, onClose }:
   const [draft, setDraft] = useState<Draft | null>(null)
   const [notice, setNotice] = useState('')
   const dialog = useRef<HTMLDialogElement>(null)
-  const viewed = library.groups.find(group => group.id === (viewId ?? library.selectedId)) ?? DEFAULT_READER_GROUP
+  const viewed = library.groups.find(group => group.id === (viewId ?? library.selectedId))
+    ?? library.groups.find(group => group.id === defaultGroupId) ?? DEFAULT_READER_GROUP
   const editing = draft !== null
   const group = draft ?? viewed
   const busy = library.pending || !library.ready
@@ -136,7 +141,7 @@ export function ReaderLibraryDialog({ library, canSelect, newProject, onClose }:
         <div className={css.libraryHead}><strong>读者组</strong><button type="button" className={css.textButton} disabled={busy} onClick={() => newDraft(false)}><PlusIcon size={14} />新建</button></div>
         {library.groups.map(item => <button type="button" key={item.id} disabled={busy} className={css.profileRow} aria-current={group.id === item.id}
           onClick={() => { if (discard()) { setDraft(null); setViewId(item.id); setNotice('') } }}>
-          <strong>{item.name}</strong><span>{item.id === library.selectedId ? (newProject ? '新创作选用' : '本篇选用') : item.readers.map(reader => reader.name).join('、')}</span>
+          <strong>{item.name}{item.id === library.defaultId ? ' · 新稿默认' : ''}</strong><span>{item.id === library.selectedId ? (newProject ? '新创作选用' : '本篇选用') : item.readers.map(reader => reader.name).join('、')}</span>
         </button>)}
       </aside>
       <form className={css.editor} onSubmit={event => { event.preventDefault(); void save() }}>
@@ -144,7 +149,7 @@ export function ReaderLibraryDialog({ library, canSelect, newProject, onClose }:
         <div className={css.editorTitle}><h3>{editing ? (draft.id ? '编辑读者组' : '新建读者组') : viewed.name}</h3>
           {!editing && <div className={css.actions}>
             <button type="button" className={css.textButton} disabled={busy} onClick={() => newDraft(true)}>复制为新组</button>
-            {viewed.id !== defaultGroupId && <button type="button" className={css.textButton} disabled={busy} onClick={() => { setNotice(''); setDraft(viewed) }}>编辑</button>}
+            <button type="button" className={css.textButton} disabled={busy} onClick={() => { setNotice(''); setDraft(viewed) }}>编辑</button>
           </div>}
         </div>
         {editing && <label className={css.field}>组名<input autoFocus required maxLength={100} value={draft.name} disabled={busy}
@@ -163,6 +168,7 @@ export function ReaderLibraryDialog({ library, canSelect, newProject, onClose }:
           </> : <>
             <button className={css.primaryButton} type="button" disabled={busy || !canSelect || viewed.id === library.selectedId}
               onClick={async () => { if (await library.select(viewed.id)) onClose() }}>{viewed.id === library.selectedId ? '已选用' : newProject ? '用于新创作' : '用于本篇'}</button>
+            <button type="button" className={css.secondaryButton} disabled={busy || viewed.id === library.defaultId} onClick={async () => { if (await library.perform({ action: 'setDefault', groupId: viewed.id })) setNotice('新稿默认读者组已更新。') }}>{viewed.id === library.defaultId ? '新稿默认' : '设为新稿默认'}</button>
             {viewed.id !== defaultGroupId && <button type="button" className={css.dangerButton} disabled={busy} onClick={() => void remove()}>删除读者组</button>}
           </>}
           {notice && <span role="status">{notice}</span>}

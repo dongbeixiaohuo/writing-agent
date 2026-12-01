@@ -163,6 +163,23 @@ describe("Anthropic-compatible provider", () => {
     }
   });
 
+  it('uses adaptive low effort for MiniMax Flash extraction on the desktop MiniMax endpoint', () => {
+    const extraBody = { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } };
+    const request: ModelRequest = { requestId: 'extract', model: 'MiniMax-M3.1-Flash',
+      messages: [{ role: 'user', content: 'test' }], parameters: { lightReasoning: true, disableConfiguredThinking: true } };
+    const provider = new AnthropicCompatibleProvider({ id: 'minimax', baseURL: 'https://api.minimaxi.com/anthropic/v1',
+      credentialRef: 'test/key', resolveCredential: async () => fakeApiKey, models: {}, extraBody });
+    const extract = provider.snapshotRequest(request).normalizedPayload as Record<string, unknown>;
+    const judgment = provider.snapshotRequest({ ...request, parameters: {} }).normalizedPayload as Record<string, unknown>;
+    assert.deepEqual(extract.output_config, { effort: 'low' });
+    assert.deepEqual(extract.thinking, { type: 'adaptive' });
+    assert.deepEqual(judgment.output_config, { effort: 'high' });
+    assert.deepEqual(judgment.thinking, { type: 'adaptive' });
+    const full = provider.snapshotRequest({ ...request, model: 'MiniMax-M3' }).normalizedPayload as Record<string, unknown>;
+    assert.deepEqual(full.thinking, { type: 'disabled' });
+    assert.deepEqual(full.output_config, { effort: 'high' });
+  });
+
   it("round-trips streamed tool use/results without putting the key in snapshots", async () => {
     const bodies: Record<string, unknown>[] = [];
     const apiKeyHeaders: Array<string | undefined> = [];

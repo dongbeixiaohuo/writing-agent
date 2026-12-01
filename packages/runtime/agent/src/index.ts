@@ -120,6 +120,9 @@ export interface AgentRequestPolicy {
   readonly actor?: string;
   /** Limits actual provider dispatches, including retries across restarts, for this fact-check binding. */
   readonly fixedFactBinding?: string;
+  readonly fixedFactMaxModelRequests?: number;
+  /** Provenance for excerpts in this request snapshot, kept on the local dispatch event. */
+  readonly fixedFactEvidence?: JsonValue;
   /** Absolute deadline and local fallback on model failure for bounded research. */
   readonly researchDeadlineAt?: number;
   /** Absolute deadline for material-only research with its existing error handling. */
@@ -141,12 +144,18 @@ export interface AgentRequestPolicy {
   readonly allowedTools: readonly string[];
   /** Tools offered to the model may be narrower than local harness save authority. */
   readonly modelTools?: readonly string[];
+  /** The writer already has bound excerpts; local paging is optional on a text-only model. */
+  readonly optionalMaterialRead?: boolean;
   /** When offered, reserve one model request and tool call for the submission;
    * a following workflow step may need one more of each after the scope changes. */
   readonly submissionWithinBudget?: { readonly tool: string; readonly instruction: string; readonly followingStep?: boolean };
   /** Role-specific subsets of registered fields. Tool permissions still apply. */
   readonly roleToolFields?: Readonly<Record<string, RoleToolFields>>;
   readonly toolChoice?: ModelParameters['toolChoice'];
+  /** Known model output failures that allow an explicit retry of this assignment. */
+  readonly pauseOnModelFailure?: readonly string[];
+  /** Let a local receipt reconcile a durable result before counting a failed submission against corrections. */
+  readonly recoverAfterToolFailure?: (operationId: string) => boolean;
   /** Per-stage override; never mutates the run or the stored provider profile. */
   readonly disableConfiguredThinking?: boolean;
   readonly lightReasoning?: boolean;
@@ -668,7 +677,7 @@ export class AgentRuntime {
     const requestId = this.#idFactory();
     const canRejudge = !batch.supplemental || used.modelRequests < run.budget.maxModelRequests &&
       (!policy.fixedFactBinding || events.filter(event => event.type === 'request.dispatch_attempted' &&
-        event.payload.fixedFactBinding === policy.fixedFactBinding).length < MAX_FIXED_FACT_MODEL_REQUESTS);
+        event.payload.fixedFactBinding === policy.fixedFactBinding).length < (policy.fixedFactMaxModelRequests ?? MAX_FIXED_FACT_MODEL_REQUESTS));
     const admitted = canRejudge ? Math.max(0, remaining - batch.reservedToolCalls) : 0;
     const skipReason = canRejudge ? 'TOOL_BUDGET_EXHAUSTED' : 'MODEL_BUDGET_EXHAUSTED';
     for (const call of batch.calls.slice(admitted)) {
@@ -751,12 +760,18 @@ export class AgentRuntime {
     code: string,
     message: string,
     retryable: boolean,
+    outputPolicy?: AgentRequestPolicy,
   ): AgentRunResult {
     const current = this.#sessions.getRun(active.runId);
     if (current?.status === "cancelled") return this.#cancelledResult(active);
     if (current?.status === "budget_exhausted") return this.#budgetResult(active);
     if (current?.status === "waiting_user") {
       return this.#unknownOutcomeResult(active);
+    }
+    if (outputPolicy?.pauseOnModelFailure?.includes(code)) {
+      this.#sessions.pauseRun({ projectId: active.projectId, runId: active.runId, operationId: this.#idFactory(),
+        reason: code, payload: { code, actor: outputPolicy.actor, nextStage: outputPolicy.actor } });
+      return { ok: false, ...this.#facts(active), error: { code, message, retryable: true } };
     }
     this.#sessions.finishRun({
       projectId: active.projectId,
@@ -1114,7 +1129,7 @@ export class AgentRuntime {
         ? { scopeId: policy.scopeId, deadlineAt, strict: policy.researchDeadlineAt !== undefined } : undefined;
       if (!localTool && interruption && policy?.scopeId === interruption.context.scopeId) {
         const { code, message, retryable } = interruption.failure;
-        return this.#failRun(active, code, message, retryable);
+        return this.#failRun(active, code, message, retryable, policy);
       }
       const researchDeadlinePassed = () => research !== undefined && !(Date.now() < research.deadlineAt);
       if (research && researchDeadlinePassed()) {
@@ -1186,7 +1201,9 @@ export class AgentRuntime {
         remindProgress = false;
       }
       const submissionOnly = !!submission && (remainingToolCalls <= reserved || remainingModelRequests <= reserved);
-      const offeredTools = submissionOnly ? [submission.tool] : policyTools;
+      const omitMaterialRead = policy?.optionalMaterialRead === true && binding &&
+        binding.provider.capabilitiesFor(binding.model).tools !== 'supported';
+      const offeredTools = submissionOnly ? [submission.tool] : omitMaterialRead ? policyTools?.filter(name => name !== 'read_material') : policyTools;
       const toolSchemas = this.#tools.schemaSnapshots().filter((tool) => offeredTools === undefined || offeredTools.includes(tool.name));
       for (const [index, tool] of toolSchemas.entries()) {
         const fields = policy?.roleToolFields?.[tool.name];
@@ -1227,7 +1244,7 @@ export class AgentRuntime {
           ...(policy?.disableConfiguredThinking === undefined ? {} : { disableConfiguredThinking: policy.disableConfiguredThinking }),
           ...(policy?.lightReasoning === undefined ? {} : { lightReasoning: policy.lightReasoning }),
           ...(escalatedOutputTokens === null ? {} : { maxOutputTokens: escalatedOutputTokens }),
-          ...(policy?.toolChoice === undefined ? {} : { toolChoice: policy.toolChoice }),
+          ...(omitMaterialRead && !tools.length ? { toolChoice: 'none' as const } : policy?.toolChoice === undefined ? {} : { toolChoice: policy.toolChoice }),
           ...((submissionOnly || requireToolOnContinuation) && tools.length > 0 ? { toolChoice: 'required' as const } : {}),
         },
       };
@@ -1238,6 +1255,7 @@ export class AgentRuntime {
       let snapshotId: string | null;
       let attempt: CollectedModelAttempt | null = null;
       let parsedResearchTextOutput: CompletedToolCall | undefined;
+      let fixedFactOutput: ReturnType<typeof textOutputCall> | null = null;
       if (localTool) {
         const previous = this.#sessions.listRunEvents(runId).findLast(event => event.type === 'request.completed');
         snapshotId = typeof previous?.payload.snapshotId === 'string' ? previous.payload.snapshotId : null;
@@ -1304,9 +1322,10 @@ export class AgentRuntime {
             continue executionLoop;
           }
           const operationId = this.#idFactory();
+          const fixedFactRequestLimit = policy?.fixedFactMaxModelRequests ?? MAX_FIXED_FACT_MODEL_REQUESTS;
           if (policy?.fixedFactBinding && this.#sessions.listRunEvents(runId).filter(event =>
-            event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === policy.fixedFactBinding).length >= MAX_FIXED_FACT_MODEL_REQUESTS) {
-            return this.#failRun(active, 'FACT_REQUEST_LIMIT', '本稿已达到四次模型请求上限，请查看本轮记录。', false);
+            event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === policy.fixedFactBinding).length >= fixedFactRequestLimit) {
+            return this.#failRun(active, 'FACT_REQUEST_LIMIT', `本稿已达到 ${fixedFactRequestLimit} 次核查模型请求上限，请查看本轮记录。`, false);
           }
           this.#sessions.prepareRuntimeOperation({
             operationId,
@@ -1322,6 +1341,7 @@ export class AgentRuntime {
             runId,
             eventType: "request.dispatch_attempted",
             eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), ...(policy?.fixedFactBinding ? { fixedFactBinding:policy.fixedFactBinding } : {}),
+              ...(policy?.fixedFactEvidence ? { fixedFactEvidence: policy.fixedFactEvidence } : {}),
               ...(research ? { researchScopeId: research.scopeId, researchDeadlineAt: research.deadlineAt } : {}),
               requestId, snapshotId, attemptIndex, outputRecoveryAttempt },
             budgetUse: {
@@ -1466,7 +1486,7 @@ export class AgentRuntime {
               attemptIndex += 1;
               continue;
             }
-            return this.#failRun(active, failure.code, failure.message, failure.retryable);
+            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy);
           }
           if (attempt.finishReason === null) {
             this.#sessions.settleRuntimeOperation({
@@ -1491,6 +1511,8 @@ export class AgentRuntime {
               false,
             );
           }
+          fixedFactOutput = policy?.fixedFactBinding && attempt.finishReason === 'stop' && policy.textOutputTool
+            ? textOutputCall(policy.textOutputTool, attempt.text, requestId) : null;
           this.#sessions.settleRuntimeOperation({
             operationId,
             projectId,
@@ -1506,6 +1528,7 @@ export class AgentRuntime {
               responseText: attempt.text,
               responseTextHash: contentHash(attempt.text),
               toolCallIds: attempt.completedToolCalls.map((call) => call.id),
+              ...(typeof fixedFactOutput === 'string' ? { fixedFactValidationCode: fixedFactOutput } : {}),
               ...usagePayload(attempt.usage),
             },
             result: {
@@ -1524,7 +1547,7 @@ export class AgentRuntime {
           (submissionOnly || requireToolOnContinuation || policy?.toolChoice === 'required')) {
         schemaCorrectionCount += 1;
         if (schemaCorrectionCount > 2) return this.#failRun(active, 'MODEL_REQUIRED_TOOL_MISSING',
-          'Model did not submit the required operation; no result was saved', true);
+          'Model did not submit the required operation; no result was saved', true, policy);
         requireToolOnContinuation = true;
         messages.push({ role: 'user', content: `尚未执行所需操作，不能以道歉、承诺或完成说明结束。请调用当前可用工具（${tools.map(tool => tool.name).join('、')}）中符合本轮任务的工具，提交完整合法参数；不要调用未提供的工具，不要重新生成已保存的阶段。` });
         continue executionLoop;
@@ -1544,7 +1567,7 @@ export class AgentRuntime {
         return this.#failRun(active, 'FACT_TEXT_RESPONSE_REQUIRED', '核查模型返回了未提供的工具调用，请检查该角色的模型设置。', true);
       }
       const localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined
-        ? parsedResearchTextOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
+        ? parsedResearchTextOutput ?? fixedFactOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
         const stopped = rejectTextOutput(policy?.actor, localCall, attempt.text);
@@ -1708,6 +1731,7 @@ export class AgentRuntime {
             failedLocalScopes.add(policy.scopeId);
             continue executionLoop;
           }
+          if (!result.ok && policy?.recoverAfterToolFailure?.(operationId)) continue executionLoop;
           if (harnessTextOutput && !result.ok) {
             const stopped = rejectTextOutput(policy?.actor, result.error.code, attempt.text,
               result.error.details?.automaticCorrections === 1 ? 1 : undefined);

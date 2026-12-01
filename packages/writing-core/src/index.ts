@@ -316,6 +316,8 @@ export const ImportMaterialCommandSchema = MutationEnvelopeSchema.extend({
   displayName: z.string().trim().min(1),
   sourceKind: MaterialSourceKindSchema,
   sourceReference: z.string().trim().min(1).nullable(),
+  sourceAuthor: z.string().trim().min(1).max(200).optional(),
+  sourceAccount: z.string().trim().min(1).max(200).optional(),
   role: MaterialRoleSchema,
   trustLabel: MaterialTrustLabelSchema,
   permissionScope: MaterialPermissionScopeSchema,
@@ -500,6 +502,8 @@ export interface MaterialRecord {
   readonly displayName: string;
   readonly sourceKind: MaterialSourceKind;
   readonly sourceReference: string | null;
+  readonly sourceAuthor?: string;
+  readonly sourceAccount?: string;
   readonly role: MaterialRole;
   readonly trustLabel: MaterialTrustLabel;
   readonly permissionScope: MaterialPermissionScope;
@@ -731,6 +735,7 @@ export interface ExportRecord {
 }
 
 export interface StoragePort {
+  getRolePromptOverride?(id: string, projectId?: string): string | undefined;
   getSelectedReaderGroup?(projectId: string): ReaderGroup;
   close(): void;
   createProject(

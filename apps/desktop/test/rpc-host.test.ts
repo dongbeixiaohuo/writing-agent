@@ -71,7 +71,7 @@ test('real Electron contextBridge preserves publication errors without relying o
         { env, windowsHide: true, encoding: 'utf8', timeout: 20000 });
       assert.equal(result.status, 0, result.stderr || String(result.error));
       assert.match(result.stdout, /PUBLICATION_CONTEXT_BRIDGE_PASS/u);
-    } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 }); }
   });
 
 test('confirmation and recovery failures keep their actionable code through desktop RPC and UI', async () => {
