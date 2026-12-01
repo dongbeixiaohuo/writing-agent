@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 
+export function isPlainArticleTitle(text: string): boolean {
+  return /^[^\r\n。！？!?]{1,100}$/u.test(text.trim());
+}
+
 export function articleParagraphs(content: string) {
   const result: { id: string; text: string; start: number; end: number; title: boolean }[] = [];
   const pattern = /\S[\s\S]*?(?=\r?\n[\t ]*\r?\n|$)/gu;

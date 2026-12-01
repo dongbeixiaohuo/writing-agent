@@ -5,7 +5,9 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
-import { articleParagraphs } from './paragraph-revision.js';
+import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
+import { articleProseFindings } from './article-prose-lint.js';
+import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE } from './review-closure-prompts.js';
 
 export const MAX_PERSUASION_FINDINGS = 2;
 const MAX_REVIEW_EDITS = 100;
@@ -15,6 +17,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
   '逐字引用一个完整原句（含句末标点）。建议本身走不通，quote 就圈出让读者去做那件事的指令；只有结果被夸大时才圈结果句。在 issue 写明推断缺了哪一步或建议缺了哪个前提。只给诊断，不给替换句。',
   '按文章已经限定的读者和处境审，先读清“有时”“往往”“在这件事上”等范围。只有原场景中常见、足以动摇主要判断或让读者照做时踩坑的情况才值得报。换到别的人群、任务或特殊条件才成立的边缘反例直接略过。没有出处的反例只供诊断，不当成真实案例。',
   'severity 用 required 标记足以影响中心判断或读者行动的硬伤；有帮助但省略后正文仍成立才标 suggestion，可少报或不报。检查实际建议能否支持它作出的承诺即可，别要求普通读者另设对照、重复试验或证明长期能力。正文已有一个行动落点时，不要求为收尾再设计练习。',
+  ADVICE_ROLE_FIT_REVIEW,
   '分清引出主题的场景、问句和作者实际作出的推断。引出问题的反差可以保留。若后文把一种反应直接当成能力或动机的证据，定位到作出该推断的原句，说明哪一步越界。举例只需解释漏洞，无需列全例外。',
   '一句就能收窄的过强归因，在 originQuote 逐字引用首次作出该断言的单句，可与 quote 相同。quote 仍可引用后文受影响的句子。找不到准确原句就省略 originQuote。',
   '保留作者确认的选题、立场和有效表达。不审语气、节奏、用词或指代，不另写结尾、不提换题或补查。',
@@ -23,10 +26,13 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
 ].join('\n');
 
 export const FOCUSED_REVISION_INSTRUCTIONS = [
+  ADVICE_ROLE_FIT,
   '正文只写读者需要知道的事实、判断和做法。revisionFeedback 和 revisionReviews 里的诊断、改法示例、事实状态标签、反例和例外只供判断怎么修，不能抄写或改述成正文里的补充说明，也不能当作出处。relatedEdits.reason 只记录这次改动的理由。',
   '一条做法范围太宽时，把它实际适用的对象直接写进原句，并保留原有行动。写到读者知道该核对什么、什么时候该做即可。比如将“每一行交接信息都要核一遍”改为“交接前，把清单上的数量和金额逐项对照原单”，无需再列哪些行不用核。作者原有或明确要求的规则，以及读者采取行动所必需的条件和区分，仍可写进正文。',
   '原地收窄归因。找到正文最早作出无依据断言的句子，改成材料能支持的判断或删掉该断言。短期观察写到当时的表现即可，不能通过换主语、写成作者感受或加“至少”保留同一个结论。用 relatedEdits 同步处理后文重提的断言。倒数第二段若已有做法，只保留怎么做和做完能知道什么。',
-  '通读最后一节和它前面的判断，看每段是否多给了一个后果、选择或感受。几段换着说同一结论时，留最有力量的收束，把重复的整段删掉或将独有内容合到一处。回到开头的情景而让读者看出变化、形成有意的呼应，可以保留。不把结尾多出来的解释挪到前面，也不添待办、复述已有操作或凑字数。',
+  COLUMN_PROSE_LIMITS,
+  RESEARCH_ATTRIBUTION_GUIDANCE,
+  '通读最后一节和它前面的判断，看每段是否多给了一个后果、选择或感受。几段换着说同一结论时，留最有力量的收束，把重复的整段删掉或将独有内容合到一处。回到开头的情景而让读者看出变化、形成有意的呼应，可以保留。不把重复的解释搬到前面，也不添待办、复述已有操作或凑字数。',
   '逐条看 findingId。带 originQuote 时用 kind=sentence 修改归因原句。没有 originQuote 时，quote 已圈出完整原句、且收窄这一句就足够，也用 kind=sentence。replacement 只填改好的这一句，程序保留同段其余原文。保留原文的叙述视角和已获授权的亲历，泛指、假设或第二人称体验不能新增为作者亲历。两句以上确实需要联动才用 paragraph。',
   '审稿引文跨段时，用 kind=paragraph，从这条意见的 targetParagraphIds 中选一个填入 paragraphId，replacement 只写该段改好的全文。其余确需改动的段落列在 relatedEdits。每处关联修改都要改动引用的文字。',
   '每条 required 意见都要交代处理结果。一个段落需要合并处理多条意见时只交一次 paragraph，用 alsoResolves 列同段一起改到的其他 findingId。只改小标题用 section_heading，replacement 只填新标题文字。若有依据要保留原文，用 retain 并在 reason 写出具体理由。',
@@ -60,9 +66,15 @@ export const FINAL_LINT_PROMPT = defineRolePrompt('workflow.final_lint', '语言
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
-  resolve: (prompt: RolePrompt) => string = prompt => prompt.text) {
+  resolve: (prompt: RolePrompt) => string = prompt => prompt.text, audience?: string) {
+  const proseFindings = articleProseFindings(body);
   const systemPrompt = [
     resolve(FINAL_LINT_PROMPT),
+    ADVICE_ROLE_FIT,
+    ...(proseFindings.length ? ['proseFindings 标出正文里的素材形态词、重复限定或收尾归因清单。逐处读上下文，从 body 逐字定位要改的文字，在同一批 lintEdits 里一并处理。'] : []),
+    ...(proseFindings.length ? ['相同整段出现多次，或正文紧接小标题没有空行时，用 context 引用完整正文段，可填 paragraphId 来指定原文块。编号 p1、p2… 按空行分隔的非空块顺序（含标题）。'] : []),
+    COLUMN_PROSE_LIMITS,
+    RESEARCH_ATTRIBUTION_GUIDANCE,
     ...(revisionGroups.length ? ['revisionGroups 列出同一次修订为解决同一个问题改过的几处。用段首找到它们一起读。已在前文讲透的条件，结尾只留行动或新意思；删掉重复条件后也别把原来的判断写成保证。每段各有作用就都保留。'] : []),
     '同一份政策、数据或解释讲了两次，后一处只留新增的意思。假设已点明，省掉第二次声明；后面的句子脱离设想会变成在陈述已发生的事时，保留使它成立的条件。回指隔得远，用正文已有的对象接上，不从别段搬样本数。',
     '清掉写给作者的说明、修订理由和用来描述例子性质的审校标签。标签后如果仍在泛指未证实的做法，删除无必要的旁例；有读者价值的例子直接从具体条件写起，不增写亲历、常见程度或未经证实的细节。事实归属、数据口径和有必要的适用范围照留。',
@@ -74,6 +86,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   ].join('\n');
   return { systemPrompt, userMessage: `请通读这篇稿件。\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body,
+    ...(audience ? { audience } : {}),
+    ...(proseFindings.length ? { proseFindings } : {}),
     ...(revisionGroups.length ? { revisionGroups } : {}),
   })}` };
 }
@@ -308,11 +322,12 @@ export function reviewOriginQuote(body: string, quote: string, originQuote: stri
 const lintAnchor = shortText(20_000).describe('逐字引用同一段内的连续原文，可引用整段。');
 const edit = { quote: lintAnchor, replacement: z.union([z.literal(''), revisedParagraph]), reason: shortText(400) };
 const lintSourceReference = z.strictObject({ id: shortText(2000), quote: shortText(900) });
+const legacyContextEdit = z.strictObject({ ...edit, kind: z.literal('context') });
 const lintEdit = z.discriminatedUnion('kind', [
   z.strictObject({ ...edit, kind: z.literal('reference') }),
   z.strictObject({ ...edit, kind: z.literal('wording') }),
   z.strictObject({ ...edit, kind: z.literal('material'), source: lintSourceReference }),
-  z.strictObject({ ...edit, kind: z.literal('context') }),
+  legacyContextEdit.extend({ paragraphId: z.string().regex(/^p[1-9]\d*$/u).optional() }),
   z.strictObject({ ...edit, kind: z.literal('section_heading'),
     quote: span.describe('带原有 Markdown 标记的整行正文小标题。'),
     replacement: headingText
@@ -591,7 +606,7 @@ function replaceSpans(content: string, changes: { start: number; end: number; re
 export function isArticleHeading(paragraph: { text: string }, index: number) {
   return /^ {0,3}#{1,6}(?:\s|$)/mu.test(paragraph.text) ||
     /(?:^|\r?\n) {0,3}(?:=+|-+)\s*$/u.test(paragraph.text) ||
-    (index === 0 && /^[^\r\n。！？!?]{1,100}$/u.test(paragraph.text.trim()));
+    (index === 0 && isPlainArticleTitle(paragraph.text));
 }
 
 const sectionHeadingLine = /^(#{2,6}[\t ]+)([^#\s][^\r\n]*?)([\t ]+#+[\t ]*|[\t ]*)$/u;
@@ -617,7 +632,7 @@ const sampleCounts = (text: string) =>
     .map(count => count.replace(/[\s,]/gu, '').replace(/[名位]$/u, '人'));
 
 type LintOptions = { checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
-  preserveBoundaries?: boolean;
+  preserveBoundaries?: boolean; legacyContextEdits?: boolean;
   validateBody?: (content: string, headingBaseline: string) => void };
 
 /** Apply bounded edits against exact anchors in the current article. */
@@ -638,11 +653,25 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     return false;
   });
   const locateEdit = (change: z.infer<typeof lintEdit>) => {
-    const start = content.indexOf(change.quote);
+    const paragraphId = change.kind === 'context' ? change.paragraphId : undefined;
+    const bound = paragraphId ? paragraphs.find(p => p.id === paragraphId) : undefined;
+    if (paragraphId && !bound) return fail(`paragraphId=${paragraphId} 未指向当前原稿中的段落。`);
+    const scope = bound?.text ?? content;
+    const offset = scope.indexOf(change.quote);
+    if (offset < 0 || scope.indexOf(change.quote, offset + 1) !== -1) return fail(bound
+      ? `请逐字引用 ${paragraphId} 中的完整正文段。` : '替换前的原句必须逐字引用，并且在这版稿件中只出现一次。');
+    const start = (bound?.start ?? 0) + offset;
     const end = start + change.quote.length;
-    if (start < 0 || content.indexOf(change.quote, start + 1) !== -1) return fail('替换前的原句必须逐字引用，并且在这版稿件中只出现一次。');
     const index = paragraphs.findIndex(paragraph => paragraph.start <= start && paragraph.end >= end);
-    const paragraph = paragraphs[index];
+    let paragraph = paragraphs[index];
+    if (bound && change.quote !== bound.text) {
+      // Markdown permits a paragraph directly below an ATX heading without a blank line.
+      // An explicit block ID can address that prose, never the adjoining heading.
+      const prose = markdown.parse(content).children.some(node => node.type === 'paragraph' &&
+        node.position?.start.offset === start && node.position.end.offset === end);
+      if (!prose) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段，保留相邻标题。`);
+      paragraph = { ...bound, start, end, text: change.quote };
+    }
     if (change.kind === 'section_heading') {
       const heading = sectionHeadingLine.exec(change.quote);
       subheadingOffsets ??= new Set(markdown.parse(content).children
@@ -725,7 +754,9 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
   for (const [offset, item] of parsed.data.edits.entries()) {
     const index = offset + 1;
     try {
-      const decoded = lintEdit.safeParse(item);
+      const decoder = options.legacyContextEdits && item && typeof item === 'object' && 'kind' in item && item.kind === 'context'
+        ? legacyContextEdit : lintEdit;
+      const decoded = decoder.safeParse(item);
       if (!decoded.success) {
         const issue = decoded.error.issues[0]!;
         fail(`这条修改的字段不符合格式（${issue.path.join('.') || '整条'}）。`);

@@ -53,6 +53,7 @@ import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, 
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
+import { articleProseFindings } from './article-prose-lint.js';
 import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
@@ -1742,18 +1743,20 @@ export function createWritingWorkflowTools(options: {
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
         let lint = checkLintSubmission(runId, base, args.lintEdits);
+        const historical = { legacyContextEdits: true };
+        if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits, historical);
         for (const preserveBoundaries of [true, false]) {
           if (matchesSaved(lint)) break;
           // Replay older checks solely to reconcile the body already committed by this operation.
-          if (!preserveBoundaries) lint = checkLintSubmission(runId, base, args.lintEdits, { preserveBoundaries });
+          if (!preserveBoundaries) lint = checkLintSubmission(runId, base, args.lintEdits, { ...historical, preserveBoundaries });
           for (const olderChecks of [{}, { checkLocalSampleSizes: false }, { checkLocalSampleSizes: false, checkDetachedReferences: false }]) {
             if (matchesSaved(lint)) break;
-            lint = checkLintSubmission(runId, base, args.lintEdits, { ...olderChecks, preserveBoundaries }, true);
+            lint = checkLintSubmission(runId, base, args.lintEdits, { ...historical, ...olderChecks, preserveBoundaries }, true);
           }
           if (!matchesSaved(lint)) {
             // These oldest receipts contain only fully accepted batches.
             const legacy = applyLintEdits(base.content, base.id, args.lintEdits, lintSources(runId), protectedHypotheses(runId),
-              { checkIntroducedRepeats: false, checkDetachedReferences: false, checkLocalSampleSizes: false, preserveBoundaries });
+              { ...historical, checkIntroducedRepeats: false, checkDetachedReferences: false, checkLocalSampleSizes: false, preserveBoundaries });
             if (!legacy.rejected.length && matchesSaved(legacy)) lint = legacy;
           }
         }
@@ -2299,6 +2302,17 @@ export function createWritingWorkflowTools(options: {
         const structureBaseline = selected?.content ??
           (languageSource === null ? undefined : storage.getArtifactVersion(languageSource.artifactVersionId)?.content);
         assertCleanBodyStageContent(args.stage, content, structureBaseline, isReadingFirstRun(storage, projectId, context.runId), layout);
+      }
+      if (args.stage === 'language_review') {
+        // Check the final, assembled article once. Individual anchored edits can
+        // repair different hits in the same batch. Recovery replays already-saved receipts separately.
+        const proseFindings = articleProseFindings(content);
+        if (proseFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿仍有需要精简或改写的原句。', true, {
+          proseFindings, ...(lint?.rejected.length ? { lintRejectedEdits: lint.rejected } : {}), correction: (focusedLint
+            ? '对照绑定原稿重新提交完整的 lintEdits，保留上一批仍需应用的修改。'
+            : readOnlyAudit ? '将遗留问题作为 audit.newFindings 交回主笔，引用当前稿中的问题原句。' : '改好问题处并重新提交完整终稿。') +
+            '素材形态改为可核实的自然归属。同一主张的限定只讲一次，全篇显性免责最多两处，不删必要研究条件。收束段移除三项及以上的归因清单。',
+        });
       }
       const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);
       if (prewriting) savePrewriting(context, prewriting, artifact.id);

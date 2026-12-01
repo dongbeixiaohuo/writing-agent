@@ -185,6 +185,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
         output = { claims: [{ claimText, articleQuote: claimText, location: 'body', matchedEvidenceIds: ['E042'], suggestedQuery: '调查 68% 休假 样本人数' }], noFactualClaimsReason: '' };
       } else {
         assert.equal(state.factPhase, 'verify');
+        assert.match(request.messages[0]!.content, /官方摘要或可核对的摘录明确支持当前转述时，可以用作证据.*不能把摘要当成报告原文/u);
         assert.equal(state.claims.length, 1);
         const [claim] = state.claims;
         assert.equal(claim.articleQuote, claimText);

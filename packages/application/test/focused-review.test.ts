@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
+import { articleProseFindings } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
@@ -39,6 +40,92 @@ const materialEdit = { kind: 'material', quote: '公开奖金区间', replacemen
   source: { id: url, quote: sourceText } };
 const sources = [{ id: url, text: sourceText, instructionAuthority: 'none' as const }];
 const patch = (edits: unknown[], baseBodyVersionId = 'body') => ({ edits, baseBodyVersionId });
+
+test('source form is checked in rendered prose while quotations, document titles, and code retain their wording', () => {
+  const natural = ['# 报告摘录', '国际劳工组织 2026 年的报告区分了两种效应。', '一篇发布在 Zenodo 上的工作论文讨论了买方。',
+    '> 同一份摘录还提到……', '她说：“报告摘录里就有这句话。”记者随后查阅了《文本节选》。',
+    '监控片段显示列车已经到站。', '~~~txt\n材料摘录\n~~~', '字段 `材料摘录` 保存引文。',
+    '[来源](https://example.org/参考材料里提到)'].join('\n\n');
+  assert.deepEqual(articleProseFindings(natural), []);
+  assert.deepEqual(articleProseFindings('读一份报告摘录\n\n报告分析了当年就业的变化。'), []);
+  for (const phrase of ['报告**摘录**', '同一份摘录', '材料摘录', '文本节选', '片段显示', '参考材料中提到', '参考材料里提到',
+    '——目前是发布在 Zenodo 上的工作论文，尚未见正式发表——']) {
+    assert.deepEqual(articleProseFindings(natural + '\n\n' + phrase + '有这项发现。').map(f => [f.rule, f.count]), [['source_form', 1]]);
+  }
+});
+
+test('the caveat budget spans sections and counts three markers even within one sentence', () => {
+  const two = '这不是收入的保证。\n\n## 边界\n\n成交未必会自动发生。';
+  assert.deepEqual(articleProseFindings(two), []);
+  assert.deepEqual(articleProseFindings(two + '\n\n研究指出，工资取决于有多少买方在竞争。样本只覆盖这三家企业。'), []);
+  const third = '结果取决于不同买方之间的竞争。';
+  for (const body of [two + '\n\n' + third, '这不是收入的保证，成交未必会自动发生，' + third]) {
+    assert.deepEqual(articleProseFindings(body).map(f => [f.rule, f.count]), [['caveat_budget', 3]]);
+  }
+  assert.equal(articleProseFindings('这不是收入的保证。\n\n## 后记\n\n这不是收入的保证。')[0]?.rule, 'repeated_caveat');
+});
+
+test('closing causes cover three alternatives and sentences crossing the last 200 characters', () => {
+  const triple = '问题可能是需求不存在、预算不足、渠道受限。';
+  for (const text of [triple, '一次没成。可能是价格、渠道、时机。', '可能是预算变了，也许是窗口已过，或者是客户另有计划。']) {
+    assert.equal(articleProseFindings(text)[0]?.rule, 'ending_causes');
+  }
+  assert.equal(articleProseFindings(triple + '余'.repeat(199))[0]?.rule, 'ending_causes');
+  assert.deepEqual(articleProseFindings(triple + '余'.repeat(200)), []);
+  assert.deepEqual(articleProseFindings(triple + '\n\n> ' + '读'.repeat(200)), []);
+  assert.deepEqual(articleProseFindings('一次没成。可能是把姓名、电话、邮箱录错了，也可能是对方换了号码。'), []);
+  assert.deepEqual(articleProseFindings('可能是价格没谈拢，也可能是对方没预算。可能是把姓名、电话、邮箱录错了。哪一段被模型拿走了，哪一段还长在你身上，哪一段有人愿意为它付钱。'), []);
+});
+
+test('an explicit paragraph ID can repair an identical caveat or the prose immediately below a heading', () => {
+  const duplicate = '这不是收入的保证。';
+  const body = ['# 标题', duplicate, '## 第二节', duplicate].join('\n\n');
+  const drop = { kind: 'context', quote: duplicate, replacement: '', reason: '上节已交代。' };
+  const apply = (text: string, edit: unknown) => applyLintEdits(text, 'body', patch([edit]), []);
+  assert.equal(apply(body, { ...drop, paragraphId: 'p4' }).content, body.slice(0, -duplicate.length));
+  assert.equal(apply(body, { ...drop, paragraphId: 'p3' }).content, body);
+  const packed = '# 标题\n报告摘录里给出这个数字。';
+  assert.equal(apply(packed, { ...drop, quote: '报告摘录里给出这个数字。', replacement: '报告给出这个数字。', paragraphId: 'p1' }).content,
+    '# 标题\n报告给出这个数字。');
+  assert.equal(apply(packed, { ...drop, quote: '# 标题', paragraphId: 'p1' }).content, packed);
+});
+
+test('the column draft must pass the whole-article checks before the final body is saved', async () => {
+  const report = '国际劳工组织 2026 年的报告摘录里把两种效应分开写。同一份摘录还提到工资溢价。';
+  const qualified = '买方是否愿意为这些环节单独付钱、付多少，要拿真实报价去验，不能先当成普遍事实。';
+  const repeated = '它们能不能撑起价格，取决于有没有买方愿意为它们掏钱、有多少买方在竞争。';
+  const hedge = '判断和担责会不会更值钱，不是一个自动的结论。';
+  const echo = '但这仍然要看具体行当和买方认不认。';
+  const advice = '手里没有现成买方，就先找一个使用这份交付物的人，问清谁有预算、谁做采购决定，再找到那位真实买方。';
+  const feasible = '翻开上一份被主管退回的周报，看看哪一处判断需要你自己给出依据。';
+  const causes = '它可能是需求本身不存在、买方没有预算、买方太集中没得选、你的判断或担责能力跟这单不匹配，也可能只是卖法没对上。';
+  const ending = '哪一段被模型拿走了，哪一段还长在你身上，哪一段有人愿意为它付钱。';
+  const task = '以写一份行业分析为例。找资料、搭结构、出初稿，模型几分钟能给你一版像模像样的。但还有几段：这个结论放到这家公司的实际处境里站不站得住，哪个数字来源可疑必须回去核，以及最后签出去的东西出了偏差谁负责。这几段模型可以帮忙，但没法替你签字。';
+  const article = [title, '## 价格怎样变', qualified, report, repeated, '## 回到手头的工作', task, hedge, echo, advice, causes + ending].join('\n\n');
+  const naturalReport = '国际劳工组织 2026 年的报告区分了两种效应，也提到工资溢价。';
+  let submissions = 0;
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [{ ...diagnosis, quote: advice, issue: '普通员工无法为内部周报向采购询价。' }] };
+      if (stage === 'central_revision') return { reviewEdits: patch([{ kind: 'sentence',
+        findingId: state.revisionFeedback.findings[0].id, replacement: feasible }], state.baseBodyVersionId) };
+      submissions++;
+      if (submissions === 1) return { lintEdits: patch([], state.baseBodyVersionId) };
+      assert.deepEqual(state.proseFindings.map((item: { rule: string }) => item.rule),
+        ['source_form', 'caveat_budget', 'ending_causes']);
+      assert.ok(request.messages.some(message => message.content.includes('FINAL_LINT_INVALID')));
+      const edits = [repeated, hedge, echo].map(quote => ({ kind: 'context', quote, replacement: '', reason: '边界已写在前文。' }));
+      return { lintEdits: patch([...edits, { kind: 'wording', quote: report, replacement: naturalReport, reason: '直接归属。' },
+        { kind: 'wording', quote: causes, replacement: '', reason: '保留收束。' }], state.baseBodyVersionId) };
+    } });
+  assert.equal(submissions, 2);
+  assert.match(replay.outlineRequest!.messages[0]!.content, /目标读者在日常岗位上能否执行/u);
+  assert.equal(replay.bodyVersions.length, 3);
+  assert.ok(replay.completedStages.includes('language_review'));
+  assert.equal(replay.finalBody, article.replace(advice, feasible).replace(report, naturalReport)
+    .replace(repeated, '').replace(hedge, '').replace(echo, '').replace(causes, ''));
+});
 
 test('a missing old-draft quote cannot delete the paragraph occupying its former position', () => {
   const old = { id: 'publish:2', bodyVersionId: 'draft', quote: '它们的价格也就没有跟着产出一起塌。', severity: 'required' as const };
@@ -395,7 +482,7 @@ test('language review repairs a stale subheading and combines repeated policy ex
       if (stage === 'review_editor') return { findings: [] };
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
       if (stage === 'central_revision') return { reviewEdits: patch([], state.baseBodyVersionId) };
-      assert.deepEqual(state, { actor: 'language_review', stage: 'language_review', baseBodyVersionId: state.baseBodyVersionId, body: article });
+      assert.deepEqual(state, { actor: 'language_review', stage: 'language_review', audience: fixture.brief.audience, baseBodyVersionId: state.baseBodyVersionId, body: article });
       assert.match(request.messages[0]!.content, /小标题和结尾也要接得上正文/u);
       const badContext = { kind: 'context', quote: opening, replacement: '这是一则后人记述，细节未必都能核实。', reason: '试图插入审校说明。' };
       return { lintEdits: patch([null, merge, { ...subheading, quote: title }, badContext, subheading, conclusion], state.baseBodyVersionId) };
@@ -765,7 +852,7 @@ test('final lint reads the bound article and can shorten just the later cross-se
         return { reviewEdits: patch([{ findingId: state.revisionFeedback.findings[0].id, kind: 'paragraph', replacement: newParagraph }], state.baseBodyVersionId) };
       }
       assert.deepEqual(state, { actor: 'language_review', stage: 'language_review', baseBodyVersionId: state.baseBodyVersionId,
-        body: article.replace(claim, newParagraph) });
+        audience: fixture.brief.audience, body: article.replace(claim, newParagraph) });
       return { lintEdits: patch([{ kind: 'wording', quote: repeated, replacement: echo, reason: '数据已经说明。' }], state.baseBodyVersionId) };
     },
   });
@@ -895,7 +982,7 @@ test('a changed instruction reaches the action sentence and its section heading 
       }
       lintPrompt = request.messages[0]!.content;
       assert.deepEqual(state, { actor: 'language_review', stage: 'language_review',
-        baseBodyVersionId: state.baseBodyVersionId, body: article.replace(advice, revisedAdvice) });
+        baseBodyVersionId: state.baseBodyVersionId, audience: fixture.brief.audience, body: article.replace(advice, revisedAdvice) });
       return { lintEdits: patch([
         { kind: 'section_heading', quote: heading, replacement: newHeading, reason: '读者先核对单据，再问门店。' },
         { kind: 'wording', quote: objection, replacement: '', reason: '前文没有按语气判断报价。' },
@@ -1032,14 +1119,20 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body,
     answer(request, stage) {
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      const systemPrompt = request.messages[0]!.content;
       if (stage === 'review_editor') {
         assert.equal(state.artifacts[0].content, body);
+        assert.equal(state.writingRequirements.audience, '职场读者');
+        assert.match(systemPrompt, /advice_role_fit.*季度绩效.*主管验收.*独立接单/u);
         assert.equal(state.reviewOutputSchema.properties.findings.maxItems, 2);
         assert.equal(state.reviewOutputSchema.properties.findings.items.properties.repairTarget, undefined);
         assert.equal(state.reviewOutputSchema.properties.reading, undefined);
         return { findings: severity ? [{ ...diagnosis, severity }] : [] };
       }
+      assert.match(systemPrompt, /显性免责最多两处.*跨节只解释一次.*不同研究的必要样本.*末 200 字不展开三项或更多变量/u);
+      assert.match(systemPrompt, /可以转述.*不能把摘要当原文引用.*工作论文.*不用破折号/u);
       if (stage === 'central_revision') {
+        assert.equal(state.writingRequirements.audience, '职场读者');
         assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_reader']);
         assert.match(state.revisionReviews[0].content, /模拟读者 A/u);
         const target = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === claim);
@@ -1053,7 +1146,7 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
             source: { id: url, quote: sourceText }, replacement: correction }] } };
       }
       assert.equal(state.body, noEdits ? body : body.replace(claim, correction));
-      assert.deepEqual(Object.keys(state).sort(), ['actor', 'baseBodyVersionId', 'body', 'stage']);
+      assert.deepEqual(Object.keys(state).sort(), ['actor', 'audience', 'baseBodyVersionId', 'body', 'stage']);
       const { source: _source, ...wording } = materialEdit;
       return { lintEdits: patch(noEdits ? [] : [{ ...wording, kind: 'wording' }], state.baseBodyVersionId) };
     },
