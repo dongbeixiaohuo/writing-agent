@@ -692,6 +692,9 @@ export class WritingApplicationService {
     const command = parsed.data;
     const catalog = getRolePromptCatalog();
     if (command.action === 'list') return store.list(catalog);
+    if (command.action === 'listSets') return store.listSets(catalog);
+    if (command.action === 'saveSet') return store.saveSet(catalog, command);
+    if (command.action === 'setDefaultSet') return store.setDefaultSet(catalog, command.group, command.id);
     if (!catalog.some(role => role.id === command.roleId)) throw new Error('ROLE_PROMPT_INPUT_INVALID');
     if (command.action === 'save') return store.save(command);
     store.setDefault(command.roleId, command.id);

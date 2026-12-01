@@ -12,11 +12,10 @@ function rpcError(code: string, message: string): DesktopRpcResponse {
 }
 
 import { dispatchRolePromptCommand } from '../../../packages/client-bridge/src/role-prompts.js';
+import { ROLE_PROMPT_LIBRARY_MESSAGES } from '../../../packages/writing-core/src/role-prompts.js';
 
 const publicMessages: Readonly<Record<string, string>> = {
-  ROLE_PROMPT_LIBRARY_UNAVAILABLE: '当前工作区无法读取角色提示词。',
-  ROLE_PROMPT_INPUT_INVALID: '请检查角色、版本名称和提示词内容。',
-  ROLE_PROMPT_VERSION_NOT_FOUND: '这个角色的版本不存在，请重新选择。',
+  ...ROLE_PROMPT_LIBRARY_MESSAGES,
   RESTORE_SAFETY_BACKUP_FAILED: '恢复前的安全备份未能完成，原工作区仍在。请检查空间、目录权限和文件占用后重试。',
   RESTORE_INSTALL_FAILED: '工作区恢复未完成。重启后请按恢复窗口提示操作，保留现场文件。',
   MODEL_GROUPS_INVALID: '分组模型配置无效，请重新选择。',

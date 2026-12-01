@@ -603,13 +603,36 @@ type BridgeReaderLibraryCommand =
   | { action: 'save'; group: Omit<BridgeReaderGroup, 'id'> & { id?: string | undefined } }
   | { action: 'delete'; id: string }
 
+export interface RolePromptDefinition {
+  id: string
+  name: string
+  group: string
+  text: string
+}
+
+export interface RolePromptSet {
+  id: string
+  name: string
+  values: Record<string, string>
+}
+
+export interface RolePromptSetGroup {
+  group: string
+  uses: RolePromptDefinition[]
+  defaultId: string
+  sets: RolePromptSet[]
+}
+
 export interface RolePromptLibrary {
-  list(): Promise<{roles: Array<{
-    id: string; name: string; group: string; text: string; defaultId: string
+  list(): Promise<{roles: Array<RolePromptDefinition & {
+    defaultId: string
     versions: Array<{id: string; name: string; text: string}>
   }>}>
   save(input: { roleId: string; id?: string; name: string; text: string }): Promise<string>
   setDefault(input: { roleId: string; id: string }): Promise<void>
+  listSets(): Promise<{ groups: RolePromptSetGroup[] }>
+  saveSet(input: { group: string; id?: string; name: string; values: Record<string, string> }): Promise<string>
+  setDefaultSet(input: { group: string; id: string }): Promise<void>
 }
 
 export interface ClientBridge {

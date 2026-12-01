@@ -212,6 +212,112 @@ function downgradeFixtureToSchemaV3(databasePath: string): void {
 }
 
 describe("ordered workspace schema migration", () => {
+  it('keeps v12 defaults and versions editable as sets while pinning each new manuscript', async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v12-prompt-sets-'));
+    const catalog = [
+      { id: 'workflow.draft', group: '主笔', name: '完整初稿', text: '内置初稿。' },
+      { id: 'workflow.revision', group: '主笔', name: '综合修订', text: '内置修订。' },
+      { id: 'desktop_failure_analysis', group: '应用工具', name: '报错分析', text: '内置分析。' },
+    ];
+    const create = (storage: ReturnType<typeof openWorkspaceStorage>, id: string) =>
+      storage.createProject({ projectId: id, operationId: `create-${id}`, name: id, mode: 'quick', actor });
+    try {
+      const initial = openWorkspaceStorage({ workspacePath });
+      try {
+        const legacy = initial.rolePrompts();
+        legacy.setDefault('workflow.draft', legacy.save({ action: 'save', roleId: 'workflow.draft', name: '先写故事', text: '原有初稿。' }));
+        legacy.setDefault('workflow.revision', legacy.save({ action: 'save', roleId: 'workflow.revision', name: '紧扣主题', text: '原有修订。' }));
+        legacy.save({ action: 'save', roleId: 'workflow.draft', name: '先下结论', text: '备用初稿。' });
+        assert.ok(create(initial, 'old').ok);
+      } finally {
+        initial.close();
+      }
+      const db = new DatabaseSync(initial.databasePath);
+      try {
+        db.exec(`DROP TABLE role_prompt_set_defaults; DROP TABLE role_prompt_sets;
+          DELETE FROM schema_migrations WHERE version > 12;
+          UPDATE projects SET schema_version = 12; PRAGMA user_version = 12;`);
+      } finally {
+        db.close();
+      }
+      const migration = await migrateWorkspaceStorage({ workspacePath });
+      assert.equal(migration.backup.schemaVersion, 12);
+      const storage = openWorkspaceStorage({ workspacePath });
+      try {
+        const library = storage.rolePrompts();
+        const role = () => library.listSets(catalog).groups.find(group => group.group === '主笔')!;
+        const defaults = role().sets.find(set => set.id === role().defaultId)!;
+        assert.equal(defaults.name, '原有配置');
+        assert.deepEqual(defaults.values, { 'workflow.draft': '原有初稿。', 'workflow.revision': '原有修订。' });
+        assert.equal(storage.getRolePromptOverride('workflow.draft'), '原有初稿。');
+        const formerVersion = role().sets.find(set => set.name === '先下结论')!;
+        assert.deepEqual(formerVersion.values, { 'workflow.draft': '备用初稿。', 'workflow.revision': '原有修订。' });
+
+        const incomplete = { action: 'saveSet', group: '主笔', id: formerVersion.id, name: formerVersion.name,
+          values: { 'workflow.draft': '缺少其余用途。' } } as const;
+        assert.throws(() => library.saveSet(catalog, incomplete), /ROLE_PROMPT_INPUT_INVALID/);
+        assert.deepEqual(role().sets.find(set => set.id === formerVersion.id), formerVersion);
+
+        const updated = { action: 'saveSet', group: '主笔', id: formerVersion.id, name: formerVersion.name,
+          values: { 'workflow.draft': '新初稿。', 'workflow.revision': '新修订。' } } as const;
+        assert.equal(library.saveSet(catalog, updated), formerVersion.id);
+        assert.equal(role().defaultId, defaults.id);
+        library.setDefaultSet(catalog, '主笔', formerVersion.id);
+        assert.equal(role().defaultId, formerVersion.id);
+        assert.equal(storage.getRolePromptOverride('workflow.draft'), '新初稿。');
+        assert.equal(storage.getRolePromptOverride('workflow.revision'), '新修订。');
+        assert.ok(create(storage, 'new').ok);
+
+        const builtin = role().sets.find(set => set.id === 'builtin')!;
+        library.saveSet(catalog, { action: 'saveSet', group: '主笔', ...builtin,
+          values: { ...builtin.values, 'workflow.revision': '更新内置修订。' } });
+        library.setDefaultSet(catalog, '主笔', builtin.id);
+        assert.equal(storage.getRolePromptOverride('workflow.draft'), '内置初稿。');
+        assert.equal(storage.getRolePromptOverride('workflow.revision'), '更新内置修订。');
+        assert.ok(create(storage, 'latest').ok);
+        assert.equal(storage.getRolePromptOverride('workflow.draft', 'old'), '原有初稿。');
+        assert.equal(storage.getRolePromptOverride('workflow.revision', 'old'), '原有修订。');
+        assert.equal(storage.getRolePromptOverride('workflow.draft', 'new'), '新初稿。');
+        assert.equal(storage.getRolePromptOverride('workflow.revision', 'new'), '新修订。');
+        assert.equal(storage.getRolePromptOverride('workflow.revision', 'latest'), '更新内置修订。');
+
+        const tool = library.listSets(catalog).groups.find(group => group.group === '应用工具')!;
+        assert.equal(tool.defaultId, 'builtin');
+        library.saveSet(catalog, { action: 'saveSet', group: tool.group, ...tool.sets[0]!, values: { desktop_failure_analysis: '更新内置分析。' } });
+        assert.equal(storage.getRolePromptOverride('desktop_failure_analysis'), '更新内置分析。');
+        assert.equal(storage.getRolePromptOverride('desktop_failure_analysis', 'new'), undefined);
+      } finally {
+        storage.close();
+      }
+    } finally {
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back the prompt set when persisting its default fails', () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-prompt-set-transaction-'));
+    const storage = openWorkspaceStorage({ workspacePath });
+    try {
+      const catalog = [{ id: 'workflow.draft', group: '主笔', name: '完整初稿', text: '内置初稿。' }];
+      const db = new DatabaseSync(storage.databasePath);
+      try {
+        db.exec(`CREATE TRIGGER reject_new_default BEFORE INSERT ON role_prompt_set_defaults
+          BEGIN SELECT RAISE(ABORT, 'default update failed'); END;`);
+      } finally {
+        db.close();
+      }
+      const library = storage.rolePrompts();
+      assert.throws(() => library.saveSet(catalog, { action: 'saveSet', group: '主笔', id: 'builtin', name: '更新内置默认',
+        values: { 'workflow.draft': '新初稿。' } }), /default update failed/);
+      assert.throws(() => library.setDefaultSet(catalog, '主笔', 'builtin'), /default update failed/);
+      assert.deepEqual(library.listSets(catalog).groups[0]?.sets, [{ id: 'builtin', name: '常用方案', values: { 'workflow.draft': '内置初稿。' } }]);
+      assert.equal(storage.getRolePromptOverride('workflow.draft'), undefined);
+    } finally {
+      storage.close();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   it('keeps old manuscripts on built-in prompts and captures defaults for new manuscripts after upgrading v11', async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-v11-prompts-'));
     let storage = openWorkspaceStorage({ workspacePath });
@@ -222,7 +328,8 @@ describe("ordered workspace schema migration", () => {
       storage.close();
       const db = new DatabaseSync(dbPath);
       try {
-        db.exec(`DROP TABLE project_role_prompts; DROP TABLE role_prompt_defaults; DROP TABLE role_prompt_versions;
+        db.exec(`DROP TABLE role_prompt_set_defaults; DROP TABLE role_prompt_sets;
+          DROP TABLE project_role_prompts; DROP TABLE role_prompt_defaults; DROP TABLE role_prompt_versions;
           DROP TABLE reader_group_default; DELETE FROM schema_migrations WHERE version > 11;
           UPDATE projects SET schema_version = 11; PRAGMA user_version = 11;`);
       } finally { db.close(); }

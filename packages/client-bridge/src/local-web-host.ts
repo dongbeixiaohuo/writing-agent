@@ -5,6 +5,7 @@ import { extname, relative, resolve, sep } from "node:path";
 import { StyleSelectionInputSchema } from "../../writing-core/src/style-package.js";
 import { READER_LIBRARY_MESSAGES, ReaderGroupIdSchema, ReaderLibraryCommandSchema } from '../../writing-core/src/reader-group.js';
 import { dispatchRolePromptCommand } from './role-prompts.js';
+import { ROLE_PROMPT_LIBRARY_MESSAGES } from '../../writing-core/src/role-prompts.js';
 
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
@@ -17,6 +18,8 @@ import {
 
 const LOOPBACK_HOST = "127.0.0.1";
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+// JSON escaping can expand a complete set of max-length prompts beyond the general limit.
+const MAX_ROLE_PROMPT_REQUEST_BYTES = 3 * 1024 * 1024;
 
 export interface LocalWebLogEvent {
   readonly code: string;
@@ -93,13 +96,13 @@ function requestHeader(request: IncomingMessage, name: string): string {
   return Array.isArray(value) ? value[0] ?? "" : value ?? "";
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBytes: number): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const rawChunk of request) {
     const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
     size += chunk.byteLength;
-    if (size > MAX_REQUEST_BYTES) {
+    if (size > maxBytes) {
       throw new LocalWebRequestError(
         413,
         "REQUEST_TOO_LARGE",
@@ -505,7 +508,8 @@ export async function startLocalWebHost(
     }
     validateNetworkBoundary(request);
     purgeExpired();
-    const body = record(await readJsonBody(request));
+    const bodyLimit = route === '/api/v6/command/role-prompts' ? MAX_ROLE_PROMPT_REQUEST_BYTES : MAX_REQUEST_BYTES;
+    const body = record(await readJsonBody(request, bodyLimit));
 
     if (route === "/api/v6/handshake") {
       consumeBootstrap(request);
@@ -568,7 +572,15 @@ export async function startLocalWebHost(
 
     assertGeneration(bridge, body);
     if (route === '/api/v6/command/role-prompts') {
-      json(response, 200, { result: await dispatchRolePromptCommand(bridge.rolePrompts, body.command) });
+      try {
+        json(response, 200, { result: await dispatchRolePromptCommand(bridge.rolePrompts, body.command) });
+      } catch (error) {
+        const code = bridgeCode(error);
+        if (code === 'ROLE_PROMPT_INPUT_INVALID') throw new LocalWebRequestError(400, code, ROLE_PROMPT_LIBRARY_MESSAGES[code]);
+        if (code === 'ROLE_PROMPT_VERSION_NOT_FOUND') throw new LocalWebRequestError(404, code, ROLE_PROMPT_LIBRARY_MESSAGES[code]);
+        if (code === 'ROLE_PROMPT_LIBRARY_UNAVAILABLE') throw new LocalWebRequestError(501, code, ROLE_PROMPT_LIBRARY_MESSAGES[code]);
+        throw error;
+      }
       return;
     }
     if (route === '/api/v6/command/reader-library') {
