@@ -4,6 +4,7 @@ export const COLD_REVIEW_SUBMISSION = [
 ].join('\n');
 
 export const FINDINGS_SUBMISSION = [
+  '引文要能定位到当前稿的一处。相同句子出现多次时，连同前后文逐字引用。小标题意见引用完整的小标题，主标题选词建议写在给作者的报告里。',
   '完成审读后，仅以一个完整 JSON 对象回复，严格按 reviewOutputSchema 提交完整字段，不加代码围栏或对象外的文字。程序会校验并保存。content 是给作者看的实际审稿意见；findings 是内部逐项记录，不在 content 展示字段或编号。',
   '每个确实需要处理的问题记录连续原句quote、kind、severity、issue、repairTarget和evidenceIds。issue写清具体的事实、推理或阅读问题，以及应保留的原有边界；repairTarget写读者在改后能理解什么或哪条无依据断言应当消失，不提供可粘贴的替换句、写法标签或未经核实的新例子。',
   '无新收获、关键段或分节换词重复同一判断、开头的好奇心未得到回答，同样可能是reader_value/required；指出读者在哪里失去推进、哪一处可承担完整意思。有意照应开头并给出新理解时可以保留。不因没有故事、金句或符合个人审美而要求改写。',

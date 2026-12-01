@@ -6,7 +6,7 @@ import { validateFixedFactSubmission } from '../src/fixed-fact-check.js';
 import { searchOriginals } from '../src/fact-evidence-windows.js';
 import { copyFactReplay, FactReplayProvider, replayJudgment } from './helpers/fixed-fact-replay.js';
 for (const alternative of [false, true]) test('第2组：真实原稿、逐条判断、来源追溯' + (alternative ? '（等价回执与改写查询）' : ''), async t => {
-  const f = copyFactReplay(),
+  const f = await copyFactReplay(),
     s = f.storage;
   t.after(() => f.cleanup());
   const provider = new FactReplayProvider(alternative ? ' court order original source' : '');

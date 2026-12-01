@@ -2,18 +2,28 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../../runtime/llm/src/index.js';
-import { openWorkspaceStorage } from '../../../storage/src/index.js';
+import { migrateWorkspaceStorage, openWorkspaceStorage } from '../../../storage/src/index.js';
 export const replayProject = 'project:ba478348-7ba6-4d8e-93b4-cf0ab47c5b7a';
 export const replaySession = '711442c4-3a51-4e3a-9f83-575f87e833d1';
 export const replaySource = 'd2477489-6776-4f6e-b0bc-1267bfce53f9';
-export function copyFactReplay() {
+export async function copyFactReplay() {
   const workspacePath = mkdtempSync(join(tmpdir(), 'wa-rc122-replay-'));
   const directory = join(workspacePath, '.writing-agent');
   mkdirSync(directory);
   copyFileSync(resolve('.tmp/rc122-probe/ws.sqlite3'), join(directory, 'workspace.sqlite3'));
-  const storage = openWorkspaceStorage({
-    workspacePath
-  });
+  let storage;
+  try {
+    try {
+      storage = openWorkspaceStorage({ workspacePath });
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error) || error.code !== 'SCHEMA_MIGRATION_REQUIRED') throw error;
+      await migrateWorkspaceStorage({ workspacePath });
+      storage = openWorkspaceStorage({ workspacePath });
+    }
+  } catch (error) {
+    rmSync(workspacePath, { recursive: true, force: true });
+    throw error;
+  }
   return {
     workspacePath,
     storage,

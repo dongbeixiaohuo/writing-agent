@@ -3,8 +3,8 @@ import { ConversationStreamPreview, type LiveConversationActivity } from './conv
 import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import { deliveredInlineMaterialIds } from './material-context.js';
 import { projectRevisionComparisons, type RevisionComparisonView } from './revision-comparison.js';
-import { createFixedFactCheck } from './fixed-fact-check.js';
-import { validateFactSearchDecision, FACT_SEARCH_DECISION_REQUIRED, type FactSearchDecision } from './fact-search-recovery.js';
+import { createFixedFactCheck, fixedFactBudget } from './fixed-fact-check.js';
+import { validateFactSearchDecision, type FactSearchDecision } from './fact-search-recovery.js';
 import { pendingWorkflowHandoffs, recordHandoffFailure, isWorkflowHandoffSourceCommitted } from './workflow-handoff.js';
 import { finalLockedTitle } from '../../writing-core/src/index.js';
 
@@ -31,6 +31,7 @@ import type {
   SessionRecord,
   SessionStore,
 } from "../../runtime/session/src/index.js";
+import { retryableWritingOutputStage } from "../../runtime/session/src/index.js";
 import type { FactCheckHandoffInput, FactCheckHandoffResult } from '../../storage/src/fact-check-handoff.js';
 import type { WorkspaceStorage } from '../../storage/src/index.js';
 import {
@@ -53,7 +54,7 @@ import {
   stageMarker,
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
-import { createWritingCollaboration, hasPendingResearchAssignment } from "./collaboration.js";
+import { createWritingCollaboration, hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from "./collaboration.js";
 import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-approval.js';
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
@@ -1651,6 +1652,7 @@ export class WritingApplicationService {
         };
       },
       pauseBeforeRequest: runId => {
+        if (workflow.draftSubmissionRecoveryPolicy(runId)) return null;
         const searchPause = collaboration.searchPause(runId);
         if (searchPause) return searchPause;
         const checkpoint = workflow.pendingCheckpoint(runId);
@@ -1921,7 +1923,7 @@ export class WritingApplicationService {
       displayInstruction: "重新核查当前稿件",
       ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
       ...(recoveredRun ? { sessionId: recoveredRun.sessionId } : input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
-      budget: input.budget ?? { maxModelRequests: 4, maxToolCalls: 18, maxRetriesPerRequest: 1, maxMajorRevisions: 0 },
+      budget: input.budget ?? { ...fixedFactBudget(factBinding()!), maxRetriesPerRequest: 1, maxMajorRevisions: 0 },
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
     if (resume) {
@@ -2005,7 +2007,8 @@ export class WritingApplicationService {
     }
     if (
       run === null ||
-      (run.status !== "interrupted" && run.status !== "waiting_user" && run.status !== "budget_exhausted")
+      (run.status !== "interrupted" && run.status !== "waiting_user" && run.status !== "budget_exhausted" &&
+        !(run.status === 'failed' && retryableWritingOutputStage(run, this.#storage.listRunEvents(run.id))))
     ) {
       throw new ApplicationServiceError(
         "RUN_NOT_RESUMABLE",
@@ -2030,8 +2033,8 @@ export class WritingApplicationService {
     const recoveringEvents = this.#storage.listRunEvents(run.id);
     const preservePendingAssignment = !input.userInstruction?.trim() &&
       (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
-        (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingResearchAssignment(recoveringEvents)) ||
-        ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', FACT_SEARCH_DECISION_REQUIRED].includes(run.stopReason ?? ''));
+        (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(recoveringEvents)) ||
+        preservesWritingAssignmentOnRetry(run.stopReason));
     const prepared = this.#prepareDraft(
       { ...input, sessionId: run.sessionId },
       true,
@@ -2052,7 +2055,7 @@ export class WritingApplicationService {
         runId: input.runId,
         operationId: input.operationId,
         decision: input.decision,
-        ...(prepared.input.displayInstruction === undefined
+        ...(preservePendingAssignment || prepared.input.displayInstruction === undefined
           ? {}
           : { displayInstruction: prepared.input.displayInstruction }),
       });

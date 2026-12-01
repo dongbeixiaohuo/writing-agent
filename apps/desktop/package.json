@@ -1,6 +1,6 @@
 {
   "name": "writing-agent-desktop",
-  "version": "1.0.0-rc.132",
+  "version": "1.0.0-rc.133",
   "private": true,
   "productName": "Writing Agent",
   "main": "dist/main.cjs",

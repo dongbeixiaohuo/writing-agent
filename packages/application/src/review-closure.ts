@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { articleParagraphs, quoteParagraphIds } from './paragraph-revision.js';
-import { MAX_PERSUASION_FINDINGS, isArticleHeading, reviewOriginQuote } from './focused-review.js';
+import { MAX_PERSUASION_FINDINGS, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 
 const nonBlank = z.string().regex(/\S/u, 'Expected non-blank text');
 const recoverySchema = z.strictObject({
@@ -168,6 +168,21 @@ export function validateReviewFindings(value: unknown, body: string, evidenceIds
 
 export function validateColdReviewFindings(value: unknown, body: string, reading?: ReadingAssessment): ReviewFinding[] {
   return validateReviewFindings(parseContract(coldFindingsSchema, value, 'REVIEW_FINDINGS_INVALID', 'findings'), body, new Set(), reading);
+}
+
+export function validatePublicationFindings(value: unknown, body: string, evidence: ReadonlySet<string>): ReviewFinding[] {
+  const findings = validateReviewFindings(value, body, evidence);
+  const paragraphs = articleParagraphs(body);
+  for (const [index, finding] of findings.entries()) {
+    const first = body.indexOf(finding.quote);
+    if (body.indexOf(finding.quote, first + 1) >= 0) {
+      invalid('REVIEW_FINDINGS_INVALID', `findings.${index}.quote 在正文中重复。连同前后文逐字引用，使本条意见只对应一处。`, `findings.${index}.quote`);
+    }
+    if (!reviewTargetParagraphs(body, finding.quote, paragraphs).length && !reviewHeadingTarget(body, finding.quote, paragraphs)) {
+      invalid('REVIEW_FINDINGS_INVALID', `findings.${index}.quote 请引用可修订的正文或正文小标题。文章主标题的建议放入审校报告。`, `findings.${index}.quote`);
+    }
+  }
+  return findings;
 }
 
 export function validatePersuasionFindings(value: unknown, body: string): ReviewFinding[] {

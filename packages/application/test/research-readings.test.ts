@@ -8,10 +8,23 @@ import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { researchReadings } from '../src/research-readings.js';
-import { inlineMaterialContext } from '../src/material-context.js';
+import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 
 const url = 'https://example.org/source';
+it('binds selected local ledger excerpts to offsets in the authorized large material version', () => {
+  const quote = '钥匙交给了维修组。';
+  const material: MaterialRecord = { ...snapshot, id: 'local', contentVersionId: 'v2', sourceReference: null,
+    sourceKind: 'pasted_text', content: '🎨'.repeat(6500) + quote + '交接结束。' };
+  const row = { evidence_id: 'E042', claim_text: quote, source_quote: quote, use_boundary: '仅本次交接' };
+  const evidence = JSON.stringify({ claims: [row, { ...row, evidence_id: 'E007', source_quote: '交接结束。' }] });
+  const { inline, catalog, excerpts } = draftLocalMaterialContext([material], evidence, ['E042']);
+  assert.equal(inline.length, 0);
+  assert.equal(catalog[0]?.contentVersionId, 'v2');
+  assert.deepEqual(excerpts.map(x => [x.evidenceId, x.offset, x.source_quote]), [['E042', 6500, quote]]);
+  assert.equal(draftLocalMaterialContext([{ ...material, content: quote }], evidence, []).catalog.length, 0);
+  assert.equal(draftLocalMaterialContext([material, { ...material, id: 'copy' }], evidence, []).excerpts.length, 0);
+});
 const research: ArtifactVersion = { id: 'research-v1', artifactId: 'research', projectId: 'p', kind: 'evidence', logicalKey: 'main',
   content: JSON.stringify({ claims: [{ source_url: url, source_quote: '一句摘录' }] }), contentHash: 'fixture',
   actor: { kind: 'agent', id: 'writing-pack/researcher', runId: 'r' }, parentVersionIds: [], reason: 'workflow:research',

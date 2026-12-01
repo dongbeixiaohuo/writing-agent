@@ -1,10 +1,11 @@
-import type { MaterialRecord, JsonValue } from '../../writing-core/src/index.js';
+import type { MaterialRecord } from '../../writing-core/src/index.js';
+import { ledgerEntries } from './fact-ledger-comparison.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { sourceReferenceMetadata } from '../../writing-core/src/source-reference.js';
 
 /** Small, already-authorized local inputs need no model/tool round trip.
  * Oversized inputs are not silently truncated or credited as fully supplied. */
-export function inlineMaterialContext(materials: readonly MaterialRecord[]): JsonValue[] {
+export function inlineMaterialContext(materials: readonly MaterialRecord[]) {
   let remaining = 12_000;
   return materials.flatMap(material => {
     const length = Array.from(material.content).length;
@@ -18,6 +19,32 @@ export function inlineMaterialContext(materials: readonly MaterialRecord[]): Jso
       sourceKind: material.sourceKind, instructionAuthority: 'none',
       permissionScope: material.permissionScope }];
   });
+}
+
+/** A writer can page the same authorized material version used to locate each ledger quote. */
+export function draftLocalMaterialContext(materials: readonly MaterialRecord[], evidence: string, selectedIds: readonly string[]) {
+  const inline = inlineMaterialContext(materials);
+  const omitted = materials.filter(m => !inline.some(item => item.materialId === m.id));
+  if (!omitted.length) return { inline, catalog: [], excerpts: [] };
+  const catalog = omitted.map(m => ({ materialId: m.id, contentVersionId: m.contentVersionId, displayName: m.displayName,
+    role: m.role, totalChars: Array.from(m.content).length, instructionAuthority: 'none' }));
+  const selected = new Set(selectedIds);
+  const rows = ledgerEntries(evidence).filter(row => row.source_quote.trim() && (!selected.size || selected.has(row.ledgerId)));
+  const excerpts = [];
+  let remaining = 7_200;
+  for (const row of rows) {
+    const matches = omitted.filter(m => (!row.url || row.url === m.sourceReference) && m.content.includes(row.source_quote));
+    if (matches.length !== 1) continue;
+    const material = matches[0]!;
+    const offset = Array.from(material.content.slice(0, material.content.indexOf(row.source_quote))).length;
+    const quote = Array.from(row.source_quote);
+    const length = Math.min(600, remaining, quote.length);
+    remaining -= length;
+    excerpts.push({ evidenceId: row.ledgerId, materialId: material.id, contentVersionId: material.contentVersionId, offset,
+      source_quote: quote.slice(0, length).join(''), quoteLength: quote.length, truncated: quote.length > length,
+      use_boundary: row.use_boundary.slice(0, 300) });
+  }
+  return { inline, catalog, excerpts };
 }
 
 /** Only a dispatched, persisted request proves delivery, not catalogue presence

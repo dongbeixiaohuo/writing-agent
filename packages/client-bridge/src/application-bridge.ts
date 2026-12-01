@@ -11,7 +11,7 @@ import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
-import { loopBudgetUsage } from "../../runtime/session/src/index.js";
+import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
@@ -20,7 +20,7 @@ import { runTraceDetail } from './run-trace-detail.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
-import { hasPendingResearchAssignment } from '../../application/src/collaboration.js';
+import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment } from '../../application/src/workflow-tools.js';
 import {
   workflowStageSequence,
@@ -231,7 +231,9 @@ function checkpointStages(
       questions: candidates.length ? [] : ['这一步只讨论标题，不会改动正文或直接开始核查。'], candidates,
     } };
   }
-  const validationFailure = event?.payload.stopReason === 'TOOL_FAILURE_LOOP' ? toolFailureExplanation(event.payload) : undefined;
+  const validationFailure = event?.payload.stopReason === 'TOOL_FAILURE_LOOP' ? toolFailureExplanation(event.payload)
+    : event?.payload.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED' && typeof event.payload.validationCode === 'string' && typeof event.payload.reason === 'string'
+      ? { code: event.payload.validationCode, tool: 'submit_writing_stage', explanation: event.payload.reason } : undefined;
   const retryNotBefore = event?.payload.stopReason === 'PROVIDER_RETRY_DEFERRED' &&
     typeof event.payload.retryNotBefore === 'number' && Number.isSafeInteger(event.payload.retryNotBefore) &&
     event.payload.retryNotBefore >= 0 && event.payload.retryNotBefore <= 8_640_000_000_000_000 ? event.payload.retryNotBefore : undefined;
@@ -609,7 +611,8 @@ function timelineForSession(
           modelRows.delete(event.runId);
         }
       }
-      if (stage !== null && artifactId !== null) appendSavedStage(event, event.runId, stage, artifactId, createdAt);
+      if (stage !== null && artifactId !== null) appendSavedStage(event, event.runId, stage, artifactId, createdAt,
+        stage === 'draft' ? textPayload(event.payload, 'recoveryOfOperationId') ?? event.operationId : event.operationId);
     }
     if (event.type === "run.started" || event.type === "run.resumed") {
       // Each resumed segment needs visible activity below the user's new answer.
@@ -706,7 +709,8 @@ function timelineForSession(
         }
       }
       const recoveryOf = event.type === 'tool.completed' ? textPayload(event.payload, 'recoveryOfOperationId') : null;
-      if (recoveryOf && successfulToolResult(event.payload)?.stage === 'fact_check') {
+      const recoveredStage = recoveryOf ? successfulToolResult(event.payload)?.stage : null;
+      if (recoveryOf && (recoveredStage === 'fact_check' || recoveredStage === 'draft')) {
         const original = operationRows.get(recoveryOf);
         const originalItem = original === undefined ? undefined : items[original];
         if (original !== undefined && originalItem?.kind === 'tool') {
@@ -777,6 +781,13 @@ function timelineForSession(
       if (reason === 'STAGE_OUTPUT_NOT_SAVED') {
         items.push({ id:event.id, kind:'tool', audience:'conversation', label:'这一步未能保存',
           detail:'这次生成的内容没有保存成功，上一版稿件仍在。可以重试这一步；具体原因可在运行记录中查看。', state:'failure' });
+        continue;
+      }
+      if (reason === 'MODEL_OUTPUT_TRUNCATED' || reason === 'MODEL_REQUIRED_TOOL_MISSING' || reason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') {
+        items.push({ id: event.id, kind: 'tool', audience: 'conversation', label: '这一步暂时停在了这里', state: 'failure',
+          detail: reason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED' ? textPayload(event.payload, 'reason') ?? '初稿正文已保存，阶段记录等待恢复。'
+            : reason === 'MODEL_OUTPUT_TRUNCATED' ? '这次回复没有完整生成。已保存的成果仍在，可以重试这一步。'
+            : '资料员还没有提交成果。已保存的材料仍在，可以重试这一步。' });
         continue;
       }
       if (reason === 'TOOL_FAILURE_LOOP') {
@@ -2112,8 +2123,8 @@ export class ApplicationClientBridge implements ClientBridge {
           // Retrying transport is not a new author instruction. A synthetic
           // instruction would invalidate the still-pending expert assignment.
           ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(runEvents) ||
-            (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingResearchAssignment(runEvents)) ||
-            ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED', 'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED'].includes(run.stopReason ?? '')) && feedback.length === 0 ? {} : {
+            (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(runEvents)) ||
+            preservesWritingAssignmentOnRetry(run.stopReason)) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback
               : run.stopReason === "CO_CREATION_CHECKPOINT"
@@ -2779,26 +2790,26 @@ export class ApplicationClientBridge implements ClientBridge {
               materialCount: selectedProjection.materials.length,
             },
       recoverableRuns: selectedRuns
-        .filter(
-          (run) => ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status) &&
-            (run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
-              selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id)),
-        )
-        .map((run) => {
-          const checkpoint = selectedProjection === undefined || run.status === 'budget_exhausted'
+        .flatMap((run) => {
+          const historicalStage = retryableWritingOutputStage(run, run.status === 'failed'
+            ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
+          if (!(historicalStage || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
+            !(run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
+              selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id))) return [];
+          const checkpoint = historicalStage ? { checkpointStage: null, nextStage: historicalStage } : selectedProjection === undefined || run.status === 'budget_exhausted'
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
-          return {
+          return [{
             runId: run.id,
             sessionId: run.sessionId,
-            status: run.status as "interrupted" | "waiting_user" | "budget_exhausted",
+            status: historicalStage ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
             stopReason: run.stopReason,
             ...(interruption === undefined ? {} : { interruption }),
             ...checkpoint,
             ...(approval ? { checkpointApproval: approval } : {}),
-          };
+          }];
         }),
       lastError: lastError ?? selectedIssue ?? (savedHandoffError ? { code: 'CONVERSATION_HANDOFF_FAILED', message: savedHandoffError.message } : null) ?? (this.#handoffError?.projectId === selectedProjectId ? this.#handoffError.error : null),
       environmentNotice:

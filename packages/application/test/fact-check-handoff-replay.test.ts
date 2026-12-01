@@ -12,7 +12,7 @@ import { copyFactReplay, FactReplayProvider } from './helpers/fixed-fact-replay.
 
 const replayOptions = { skip: !existsSync('.tmp/rc122-probe/ws.sqlite3') && 'Local RC122 replay database is unavailable' };
 const model = { model: 'offline', parameters: {}, providerLabel: 'offline', credentialReference: 'offline' };
-type Replay = ReturnType<typeof copyFactReplay>;
+type Replay = Awaited<ReturnType<typeof copyFactReplay>>;
 
 function openBridge(replay: Replay, provider: FactReplayProvider, configured = true) {
   const service = new WritingApplicationService({ storage: replay.storage, provider });
@@ -45,7 +45,7 @@ function reopen(replay: Replay, provider: FactReplayProvider) {
 }
 
 for (const first of ['continue', 'recheck'] as const) test(`RC122 ${first} and Continue share a running check while the import is pending`, replayOptions, async () => {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   const provider = new FactReplayProvider();
   const { bridge, service } = openBridge(replay, provider);
   const execute = ToolRegistry.prototype.execute;
@@ -135,7 +135,7 @@ function createUnlaunchedHandoff(replay: Replay) {
 }
 
 for (const from of ['old', 'new', 'unknown'] as const) test(`RC122 restart after durable handoff continues from the ${from} entry`, replayOptions, async () => {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   const provider = new FactReplayProvider();
   let restarted: ReturnType<typeof reopen> | undefined;
   try {
@@ -176,7 +176,7 @@ for (const from of ['old', 'new', 'unknown'] as const) test(`RC122 restart after
 });
 
 for (const status of ['failed', 'cancelled'] as const) test(`RC122 ${status} target is shown by Continue and retried only by explicit Recheck`, replayOptions, async () => {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   const provider = new FactReplayProvider();
   const { bridge } = openBridge(replay, provider);
   try {
@@ -241,7 +241,7 @@ function seedAssessment(replay: Replay, blocked: boolean, independent: boolean) 
 }
 
 test('RC122 Continue adopts a saved assessment and repairs its receipt without a model or another run', replayOptions, async () => {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   const provider = new FactReplayProvider();
   const { bridge } = openBridge(replay, provider, false);
   try {
@@ -270,7 +270,7 @@ test('RC122 Continue adopts a saved assessment and repairs its receipt without a
 });
 
 test('RC122 a blocked collaborative report stays visible during a proposal and becomes stale when the author accepts it', replayOptions, async () => {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   const provider = new FactReplayProvider();
   const { bridge } = openBridge(replay, provider, false);
   try {

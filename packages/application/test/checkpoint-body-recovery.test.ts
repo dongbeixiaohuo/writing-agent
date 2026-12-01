@@ -10,6 +10,8 @@ import { pendingStageCheckpoint } from "../src/workflow-tools.js";
 import { collaborationState, publicStageFixtureEvents } from "./collaboration-fixture.js";
 import { withCheckpointIntent, withIntentFixture } from "./intent-fixture.js";
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { DesktopClientBridge } from '../../client-bridge/src/desktop-bridge.js';
+import { dispatchDesktopRpc } from '../../../apps/desktop/src/rpc-host.js';
 import { createBuiltinReadTools, createToolPermissionGrant, ToolRegistry } from '../../runtime/tools/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { contentHash, type ArtifactVersion } from '../../writing-core/src/index.js';
@@ -55,6 +57,7 @@ it('requires every byte-bounded ledger page from the same version after resume',
 
 class RecoveryProvider extends ModelProviderBase {
   readonly requests: ModelRequest[] = [];
+  stub?: (request: ModelRequest, state: NonNullable<ReturnType<typeof collaborationState>>) => readonly ProviderStreamEvent[] | undefined;
   constructor() {
     super("checkpoint-recovery", "1.0.0", {
       protocol: "mock",
@@ -72,6 +75,8 @@ class RecoveryProvider extends ModelProviderBase {
       yield { type: "completed", finishReason: "stop" };
       return;
     }
+    const overridden = this.stub?.(request, state);
+    if (overridden) { yield* overridden; return; }
     const alreadyReady = request.messages.some((message) =>
       message.role === "tool" && message.name === "assess_writing_readiness" &&
       JSON.parse(message.content).ok === true,
@@ -110,6 +115,9 @@ class RecoveryProvider extends ModelProviderBase {
           questions: [],
         };
       }
+    } else if (state.actor === 'research' && !state.ready) {
+      name = 'assess_writing_readiness';
+      args = { status: 'ready', reason: '已读取本地材料', questions: [] };
     } else if (state.stage === "fact_check") {
       name = "submit_fact_check";
       args = { claims: [], noFactualClaimsReason: "没有外部事实主张。" };
@@ -140,13 +148,18 @@ class RecoveryProvider extends ModelProviderBase {
   }
 }
 
-function setup() {
+function setup(options: { maxRetries?: number; includeMaterial?: boolean; mode?: 'quick' | 'deep' } = {}) {
   const workspacePath = mkdtempSync(join(tmpdir(), "checkpoint-body-recovery-"));
   const storage = openWorkspaceStorage({ workspacePath });
   const provider = new RecoveryProvider();
   const app = new WritingApplicationService({ storage, provider: withIntentFixture(provider) });
   const actor = { kind: "user", id: "u" } as const;
-  app.createProject({ operationId: "project", projectId: "p", name: "test", mode: "deep", actor });
+  app.createProject({ operationId: "project", projectId: "p", name: "test", mode: options.mode ?? 'deep', actor });
+  const materialIds = options.includeMaterial ? ['local-source'] : [];
+  if (options.includeMaterial) assert.ok(app.importMaterial({ projectId: 'p', operationId: 'material', materialId: 'local-source',
+    expectedProjectRevision: storage.inspectProject('p')!.revision, actor, sourceKind: 'pasted_text', displayName: '窗边记录',
+    content: '周日傍晚，我在窗边听到风吹动梧桐。', sourceReference: null, role: 'user_firsthand',
+    trustLabel: 'user_provided_untrusted', permissionScope: 'project_only' }).ok);
   const brief = app.saveWritingBrief({
     operationId: "brief",
     projectId: "p",
@@ -159,7 +172,7 @@ function setup() {
       genre: "narrative_observation",
       audience: "读者",
       lengthTarget: { targetCharacters: 800 },
-      materialIds: [],
+      materialIds,
       constraints: [],
       interactionMode: "co_creation",
       authorAuthorization: {
@@ -181,13 +194,14 @@ function setup() {
     expectedBriefVersionId: storage.inspectProject("p")!.currentBriefVersionId!,
     model: "mock",
     parameters: {},
-    budget: { maxModelRequests: 80, maxToolCalls: 100, maxRetriesPerRequest: 0, maxMajorRevisions: 1 },
+    budget: { maxModelRequests: 80, maxToolCalls: 100, maxRetriesPerRequest: options.maxRetries ?? 0, maxMajorRevisions: 1 },
   };
   return {
     storage,
     app,
     provider,
     input,
+    workspacePath,
     close() {
       storage.close();
       rmSync(workspacePath, { recursive: true, force: true });
@@ -205,6 +219,189 @@ async function approveCurrentCheckpoint(f: ReturnType<typeof setup>, runId: stri
     expectedProjectRevision: f.storage.inspectProject("p")!.revision,
   })).result;
 }
+
+async function connectDesktop(service: WritingApplicationService, f: ReturnType<typeof setup>, sessionId: string) {
+  const local = createApplicationBridge({ service, workspaceId: 'recovery', model: { model: 'mock', providerLabel: 'mock',
+    credentialReference: 'mock', parameters: f.input.parameters, budget: f.input.budget } });
+  const desktop = new DesktopClientBridge({ invoke: request => dispatchDesktopRpc(local, request),
+    subscribe: listener => local.subscribe(() => listener(local.getSnapshot())) });
+  await desktop.handshake();
+  await desktop.selectSession('p', sessionId);
+  return { desktop, close() { desktop.dispose(); local.dispose(); } };
+}
+
+async function waitForRun(storage: ReturnType<typeof openWorkspaceStorage>, runId: string) {
+  for (let attempt = 0; attempt < 200 && storage.getRun(runId)?.status === 'running'; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.notEqual(storage.getRun(runId)?.status, 'running');
+}
+
+for (const scenario of ['live-marker-failure', 'live-after-two-rejections', 'restart-after-body', 'restart-after-marker', 'author-edited'] as const) {
+  it(`reconciles an already saved draft through its original submission (${scenario})`, async () => {
+    const f = setup({ mode: 'quick' });
+    let reopened: ReturnType<typeof openWorkspaceStorage> | undefined;
+    let desktop: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+    try {
+      const live = scenario.startsWith('live-');
+      if (scenario === 'live-after-two-rejections') {
+        const rejected = ['正在撰写正文。', '仍在保存正文。'];
+        f.provider.stub = (_request, state) => {
+          const status = state.actor === 'draft' ? rejected.shift() : undefined;
+          return status ? [{ type: 'text_delta', delta: status }, { type: 'completed', finishReason: 'stop' }] : undefined;
+        };
+      }
+      const first = await f.app.runDraft(f.input);
+      const markerKey = `workflow:${first.runId}:draft`;
+      const commit = f.storage.commitArtifactVersion.bind(f.storage);
+      let failedMarker = false;
+      f.storage.commitArtifactVersion = command => {
+        if (!failedMarker && command.logicalKey === markerKey && scenario !== 'restart-after-marker') {
+          failedMarker = true;
+          assert.ok(f.storage.inspectProject('p')!.latestBodyVersionId);
+          throw new Error('simulated marker write failure');
+        }
+        return commit(command);
+      };
+      const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+      if (!live) {
+        f.storage.settleRuntimeOperation = command => {
+          if (command.runId === first.runId && (command.eventType === 'tool.completed' || command.eventType === 'tool.failed') &&
+              f.storage.inspectProject('p')!.latestBodyVersionId &&
+              f.storage.listRunEvents(first.runId).some(event => event.operationId === command.operationId &&
+                event.type === 'tool.requested' && event.payload.actor === 'draft')) throw new Error('simulated process loss');
+          return settle(command);
+        };
+        await assert.rejects(approveCurrentCheckpoint(f, first.runId, 'approve-outline'), /simulated process loss/u);
+      } else {
+        await approveCurrentCheckpoint(f, first.runId, 'approve-outline');
+      }
+      const originalBody = f.storage.listArtifactVersions('p', 'body', 'main')[0]!;
+      const originalOperation = originalBody.operationId.replace(/:artifact$/u, '');
+      const draftRequests = () => f.provider.requests.filter(request => collaborationState(request)?.actor === 'draft').length;
+      let storage = f.storage;
+      let authorVersionId: string | undefined;
+      if (!live) {
+        reopened = openWorkspaceStorage({ workspacePath: f.workspacePath });
+        storage = reopened;
+        const restarted = new WritingApplicationService({ storage, provider: withIntentFixture(f.provider) });
+        assert.equal(restarted.recoverWorkspace()[0]?.runId, first.runId);
+        assert.equal(storage.getRun(first.runId)?.status, 'interrupted');
+        if (scenario === 'author-edited') {
+          const edited = restarted.saveBody({ projectId: 'p', operationId: 'author-edit',
+            expectedProjectRevision: storage.inspectProject('p')!.revision, baseBodyVersionId: originalBody.id,
+            content: '# 作者保存的稿件\n\n作者已经补写了窗边的细节。', reason: 'author-edit', actor: { kind: 'user', id: 'u' } });
+          assert.ok(edited.ok);
+          authorVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+        }
+        desktop = await connectDesktop(restarted, f, first.sessionId);
+        const recovery = desktop.desktop.getSnapshot().recoverableRuns.find(run => run.runId === first.runId)!;
+        assert.equal(recovery.stopReason, 'PROCESS_INTERRUPTED');
+        await desktop.desktop.resumeRun(first.runId, 'resume', { operationId: 'recover-draft' });
+        await waitForRun(storage, first.runId);
+      }
+      assert.equal(draftRequests(), scenario === 'live-after-two-rejections' ? 3 : 1, 'recovering a saved body never requests a new draft');
+      const markers = storage.listArtifactVersions('p', 'report', markerKey);
+      const receipts = storage.listRunEvents(first.runId).filter(event => event.type === 'tool.completed' &&
+        event.payload.recoveryOfOperationId === originalOperation);
+      if (authorVersionId) {
+        assert.equal(storage.inspectProject('p')!.latestBodyVersionId, authorVersionId);
+        assert.equal(storage.listArtifactVersions('p', 'body', 'main').length, 2);
+        assert.equal(storage.getRun(first.runId)?.stopReason, 'DRAFT_SUBMISSION_RECOVERY_REQUIRED');
+        assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.validationCode, 'BASE_VERSION_CONFLICT');
+        assert.equal(markers.length, 0);
+        assert.equal(receipts.length, 0);
+      } else {
+        assert.equal(storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
+        assert.equal(storage.listArtifactVersions('p', 'body', 'main').length, 1);
+        assert.equal(markers.length, 1);
+        assert.equal(markers[0]!.operationId, `${originalOperation}:marker`);
+        assert.equal(JSON.parse(markers[0]!.content).artifactVersionId, originalBody.id);
+        assert.equal(receipts.length, 1);
+        assert.match(JSON.stringify(receipts[0]!.payload.result), /"stage":"draft"/u);
+        assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'draft');
+        if (desktop) {
+          await desktop.desktop.refresh();
+          const timeline = desktop.desktop.getSnapshot().timelineBySession[first.sessionId] ?? [];
+          const draftMessages = timeline.filter(item => item.kind === 'message' && item.stage === 'draft' && item.body.includes('已保存'));
+          assert.equal(draftMessages.length, 1, JSON.stringify(timeline.map(item => item.kind === 'message' ? { stage: item.stage, body: item.body.slice(0, 140) } : item)));
+        }
+      }
+    } finally { desktop?.close(); reopened?.close(); f.close(); }
+  });
+}
+
+for (const [stage, reason, legacy] of [
+  ['outline', 'MODEL_OUTPUT_TRUNCATED', false], ['draft', 'MODEL_OUTPUT_TRUNCATED', false],
+  ['research', 'MODEL_REQUIRED_TOOL_MISSING', false], ['draft', 'MODEL_OUTPUT_TRUNCATED', true],
+] as const) {
+  it(`retries ${stage} after ${reason} through the desktop (${legacy ? 'previous release' : 'new run'})`, async () => {
+    const f = setup({ mode: 'quick', maxRetries: 2, includeMaterial: true });
+    let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+    try {
+      let fault = true;
+      f.provider.stub = (_request, state) => fault && state.actor === stage ? [
+        { type: 'text_delta', delta: '仅完成一部分，没有交付成果。' },
+        { type: 'completed', finishReason: stage === 'research' ? 'stop' : 'max_tokens' },
+      ] : undefined;
+      if (legacy) {
+        const pause = f.storage.pauseRun.bind(f.storage);
+        f.storage.pauseRun = input => input.reason === reason ? f.storage.finishRun({ ...input, status: 'failed', stopReason: reason }) : pause(input);
+      }
+      const first = await f.app.runDraft(f.input);
+      if (stage === 'draft') await approveCurrentCheckpoint(f, first.runId, 'approve-outline');
+      assert.equal(f.storage.getRun(first.runId)?.stopReason, reason);
+      assert.equal(f.storage.getRun(first.runId)?.status, legacy ? 'failed' : 'waiting_user');
+      const originalDispatch = f.storage.listRunEvents(first.runId).findLast(event => event.type === 'tool.completed' &&
+        (event.payload.result as { result?: { collaboration?: { stage?: string } } })?.result?.collaboration?.stage === stage);
+      assert.ok(originalDispatch);
+      const stageKey = `workflow:${first.runId}:${stage}`;
+      assert.equal(f.storage.listArtifactVersions('p', 'report', stageKey).length, 0);
+      const before = f.storage.inspectProject('p')!;
+      const materialVersion = f.storage.getMaterial('p', 'local-source')!.contentVersionId;
+      connected = await connectDesktop(f.app, f, first.sessionId);
+      const snapshot = connected.desktop.getSnapshot();
+      const recovery = snapshot.recoverableRuns.find(run => run.runId === first.runId)!;
+      assert.equal(recovery.nextStage, stage);
+      assert.equal(recovery.stopReason, reason);
+      fault = false;
+      await connected.desktop.resumeRun(first.runId, 'resume', { operationId: 'retry-stage' });
+      await waitForRun(f.storage, first.runId);
+      const events = f.storage.listRunEvents(first.runId);
+      const retry = events.find(event => event.operationId === 'retry-stage')!;
+      assert.equal(retry.payload.preservePendingAssignment, true);
+      assert.equal(retry.payload.displayInstruction, undefined);
+      assert.equal(events.some(event => event.type === 'tool.completed' && event.projectSeq > retry.projectSeq &&
+        (event.payload.result as { result?: { collaboration?: { stage?: string } } })?.result?.collaboration?.stage === stage), false);
+      assert.equal(f.storage.listArtifactVersions('p', 'report', stageKey).length, 1);
+      assert.ok(events.some(event => event.type === 'tool.completed' && event.projectSeq > retry.projectSeq &&
+        (event.payload.result as { result?: { stage?: string } })?.result?.stage === stage));
+      assert.equal(f.storage.getMaterial('p', 'local-source')!.contentVersionId, materialVersion);
+      if (stage !== 'research') assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, before.currentEvidenceVersionId);
+      assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
+    } finally { connected?.close(); f.close(); }
+  });
+}
+
+it('includes the previous same-version draft rejection in the actual manual retry request', async () => {
+  const f = setup({ mode: 'quick' });
+  let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+  try {
+    f.provider.stub = (request, state) => state.actor === 'draft' && !request.messages[1]?.content.includes('上次退回')
+      ? [{ type: 'text_delta', delta: '正在撰写正文。' }, { type: 'completed', finishReason: 'stop' }] : undefined;
+    const first = await f.app.runDraft(f.input);
+    await approveCurrentCheckpoint(f, first.runId, 'approve-outline');
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'STAGE_OUTPUT_NOT_SAVED');
+    const count = f.provider.requests.length;
+    connected = await connectDesktop(f.app, f, first.sessionId);
+    await connected.desktop.resumeRun(first.runId, 'resume', { operationId: 'retry-draft' });
+    await waitForRun(f.storage, first.runId);
+    const request = f.provider.requests.slice(count).find(candidate => collaborationState(candidate)?.actor === 'draft');
+    assert.match(request?.messages[1]?.content ?? '', /上次退回.*STAGE_OUTPUT_IS_STATUS_ONLY.*Return the complete stage deliverable/u);
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
+    assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').length, 1);
+  } finally { connected?.close(); f.close(); }
+});
 
 it('explicit approval bypasses semantic classification, persists across restart and is consumed only once', async () => {
   const f = setup();

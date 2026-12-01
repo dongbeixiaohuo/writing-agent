@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
+import { openWorkspaceStorage, type WorkspaceStorage } from '../../storage/src/index.js';
+import type { RunBudget } from '../../runtime/session/src/index.js';
+import { WritingApplicationService } from '../src/index.js';
+
+const actor = { kind: 'user', id: 'fact-fixture' } as const;
+const model = { model: 'offline', parameters: {} };
+const headQuotes = Array.from({ length: 8 }, (_, i) => `示例项目（编号 ${i + 1}）在2025年发布。`);
+const tailQuote = '后记中的试验项目在2026年发布。';
+const shortBody = `# 稿件\n\n${headQuotes[0]}`;
+const longBody = `# 稿件\n\n${headQuotes.join('\n\n')}\n\n${'以下属于个人观点。'.repeat(2360)}\n\n${tailQuote}`;
+const selected = [...headQuotes.slice(0, 7), tailQuote];
+const interruption = 'stop at fixed fact receipt';
+type RequestInput =
+  | { factPhase: 'extract'; body: string; part?: { index: number; start: number; end: number }; bodyVersionId: string }
+  | { factPhase: 'verify'; claims: { claimId: string; articleQuote: string }[]; bodyVersionId: string };
+
+class FactProvider extends ModelProviderBase {
+  readonly requests: { input: RequestInput; system: string; size: number }[] = [];
+
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' = 'plain') {
+    super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
+  }
+
+  protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+    assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
+    assert.equal(request.tools?.length ?? 0, 0);
+    const input: RequestInput = JSON.parse(request.messages[1]!.content);
+    const system = request.messages[0]!.content;
+    this.requests.push({ input, system, size: request.messages.reduce((size, item) => size + item.content.length, 0) });
+    let output: unknown;
+    if (input.factPhase === 'extract') {
+      const quotes = [...headQuotes, tailQuote].filter(quote => input.body.includes(quote));
+      if (this.scenario === 'repeat-quote' || this.scenario === 'quote' && !system.includes('FACT_CLAIM_NOT_IN_ARTICLE')) {
+        quotes[0] = quotes[0]!.replace('。', '！');
+      }
+      if (this.scenario === 'json' && !system.includes('STAGE_OUTPUT_JSON_INVALID')) {
+        yield { type: 'text_delta', delta: '{"claims": [' };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      const excessiveDetails = this.scenario === 'long-details' && input.part?.index === 0 && !system.includes('FACT_EXTRACTION_DETAIL_LIMIT');
+      output = { claims: quotes.map(articleQuote => ({ articleQuote,
+        claimText: excessiveDetails ? articleQuote + '说明'.repeat(280) : articleQuote, location: 'body',
+        matchedEvidenceIds: [], suggestedQuery: '示例项目 发布年份' })), noFactualClaimsReason: quotes.length ? '' : '本段只有个人观点。' };
+    } else {
+      const attempt = this.requests.filter(request => request.input.factPhase === 'verify').length;
+      const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
+      output = { judgments: input.claims.map(claim => ({ claimId: claim.claimId, status,
+        important: true, summary: '材料不足。', action: '补充原始材料。', evidenceIds: [] })) };
+    }
+    yield { type: 'text_delta', delta: JSON.stringify(output) };
+    yield { type: 'completed', finishReason: 'stop' };
+  }
+}
+
+it('supplies feedback to the first model request when the author resumes the same rejected fact stage', async t => {
+  const f = fixture(shortBody);
+  t.after(() => f.close());
+  const initial = new FactProvider('repeat-quote');
+  const run = f.start(initial);
+  const result = await run.result;
+  assert.equal(result.ok ? 'passed' : result.error.code, 'STAGE_OUTPUT_NOT_SAVED');
+  const cold = new FactProvider('quote');
+  assert.equal((await f.restart(run.runId, run.sessionId, cold)).length, 1);
+  assert.deepEqual(cold.requests.map(request => request.input.factPhase), ['extract', 'verify']);
+  assert.match(cold.requests[0]!.system, /FACT_CLAIM_NOT_IN_ARTICLE.*claims\[0\]\.articleQuote/u);
+  assert.doesNotMatch(cold.requests[1]!.system, /FACT_CLAIM_NOT_IN_ARTICLE/u);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+function fixture(body: string) {
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bounded-fact-'));
+  let storage = openWorkspaceStorage({ workspacePath });
+  const projectId = 'p';
+  const initial = new WritingApplicationService({ storage });
+  initial.createProject({ operationId: 'project', projectId, name: '固定核查', mode: 'quick', actor });
+  for (const [kind, content] of [['body', body], ['evidence', '{"claims":[],"notes":"无外部资料。"}']] as const) {
+    const saved = storage.commitArtifactVersion({ projectId, actor, kind, content, logicalKey: 'main', baseVersionId: null,
+      expectedProjectRevision: storage.inspectProject(projectId)!.revision, operationId: `seed-${kind}`, reason: 'manual' });
+    assert.ok(saved.ok);
+  }
+  return {
+    projectId,
+    get storage() { return storage; },
+    start(provider: FactProvider, budget?: RunBudget) {
+      return new WritingApplicationService({ storage, provider }).startFactCheck({
+        ...model, projectId, expectedProjectRevision: storage.inspectProject(projectId)!.revision, ...(budget ? { budget } : {}),
+      });
+    },
+    async restart(runId: string, sessionId: string, provider: FactProvider) {
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath });
+      const service = new WritingApplicationService({ storage, provider });
+      service.recoverWorkspace();
+      const bridge = createApplicationBridge({ service, model: { ...model, providerLabel: 'offline', credentialReference: 'offline' },
+        workspaceId: 'bounded-fact', initialProjectId: projectId, initialSessionId: sessionId });
+      try {
+        await bridge.resumeRun(runId, 'resume', { operationId: 'reopen' });
+        for (let i = 0; i < 300 && storage.getRun(runId)?.status === 'running'; i++) await sleep(10);
+        await bridge.refresh();
+        return (bridge.getSnapshot().timelineBySession[sessionId] ?? []).filter(item => item.id.endsWith(':fact-report'));
+      } finally { bridge.dispose(); }
+    },
+    close() { storage.close(); rmSync(workspacePath, { recursive: true, force: true }); },
+  };
+}
+
+function receipts(storage: WorkspaceStorage, runId: string, toolName: string) {
+  return storage.listRunEvents(runId).filter(event => {
+    const result = event.payload.result as { ok?: boolean; toolName?: string } | undefined;
+    return event.type === 'tool.completed' && result?.ok && result.toolName === toolName;
+  });
+}
+
+for (const scenario of ['quote', 'json'] as const) {
+  it(`returns the same assessment stage's ${scenario} validation without sending the rejected response as conversation`, async t => {
+    const provider = new FactProvider(scenario);
+    const f = fixture(shortBody);
+    t.after(() => f.close());
+    const run = f.start(provider);
+    assert.ok((await run.result).ok);
+    assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'extract', 'verify']);
+    assert.deepEqual(provider.requests[0]!.input, provider.requests[1]!.input);
+    if (scenario === 'quote') assert.match(provider.requests[1]!.system, /FACT_CLAIM_NOT_IN_ARTICLE.*claims\[0\]\.articleQuote.*2025年发布。/u);
+    else assert.match(provider.requests[1]!.system, /STAGE_OUTPUT_JSON_INVALID/u);
+    assert.doesNotMatch(provider.requests[2]!.system, /上次同一批结果被退回/u);
+    assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+    assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 4);
+  });
+}
+
+it('submits the valid fourth short-paper judgment after a cold restart without another model dispatch', async t => {
+  const first = new FactProvider('fourth');
+  const f = fixture(shortBody);
+  t.after(() => f.close());
+  const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+  f.storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    if (input.state === 'completed' && (input.eventPayload.result as { toolName?: string } | undefined)?.toolName === 'record_fact_judgment') {
+      throw new Error(interruption);
+    }
+    return result;
+  };
+  const run = f.start(first);
+  await assert.rejects(run.result, new RegExp(interruption));
+  assert.deepEqual(first.requests.map(request => request.input.factPhase), ['extract', 'verify', 'verify', 'verify']);
+  assert.match(first.requests[2]!.system, /TOOL_INPUT_INVALID.*\/judgments\/0\/status/u);
+  assert.equal(receipts(f.storage, run.runId, 'record_fact_judgment').length, 1);
+  assert.equal(f.storage.getFactCheckStatus(f.projectId).status, 'not_checked');
+  const cold = new FactProvider();
+  assert.equal((await f.restart(run.runId, run.sessionId, cold)).length, 1);
+  assert.equal(cold.requests.length, 0);
+  assert.equal(receipts(f.storage, run.runId, 'record_fact_judgment').length, 1);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+  assert.equal(f.storage.getRun(run.runId)?.status, 'completed');
+});
+
+for (const stop of ['before extraction receipt', 'after extraction receipt', 'before judgment receipt', 'after judgment receipt'] as const) {
+  it(`checks the entire long manuscript with bounded requests when interrupted ${stop}`, async t => {
+    const provider = new FactProvider();
+    const f = fixture(longBody);
+    t.after(() => f.close());
+    const target = stop.includes('extraction') ? 'record_fact_extraction_part' : 'record_fact_judgment';
+    const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+    f.storage.settleRuntimeOperation = input => {
+      const hit = input.state === 'completed' && (input.eventPayload.result as { toolName?: string } | undefined)?.toolName === target;
+      if (hit && stop.startsWith('before')) throw new Error(interruption);
+      const result = settle(input);
+      if (hit) throw new Error(interruption);
+      return result;
+    };
+    const run = f.start(provider);
+    await assert.rejects(run.result, new RegExp(interruption));
+    const cold = new FactProvider();
+    assert.equal((await f.restart(run.runId, run.sessionId, cold)).length, 1);
+    const all = [...provider.requests, ...cold.requests];
+    assert.ok(all.every(request => request.size <= 20_000));
+    assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 5);
+    assert.equal(f.storage.getRun(run.runId)?.status, 'completed');
+    const extracts = all.flatMap(request => request.input.factPhase === 'extract' ? [request.input] : []);
+    const parts = stop === 'before extraction receipt' ? extracts.slice(1) : extracts;
+    assert.deepEqual(parts.map(input => input.part?.index), [0, 1]);
+    assert.equal(parts.map(part => part.body).join(''), longBody);
+    assert.deepEqual(parts.map(part => [part.part?.start, part.part?.end]), [[0, parts[0]!.body.length], [parts[0]!.body.length, longBody.length]]);
+    const judgments = all.flatMap(request => request.input.factPhase === 'verify' ? [request.input.claims] : []);
+    assert.deepEqual(judgments.map(batch => batch.length), stop === 'before judgment receipt' ? [8, 8] : [8]);
+    assert.deepEqual(judgments.at(-1)?.map(claim => claim.articleQuote), selected);
+    assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+    assert.equal(receipts(f.storage, run.runId, 'record_fact_extraction_part').length, 2);
+    assert.equal(receipts(f.storage, run.runId, 'record_fact_judgment').length, 1);
+    assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+    if (stop === 'after judgment receipt') assert.equal(cold.requests.length, 0);
+  });
+}
+
+it('reads an 81k+ character manuscript in every needed part and still verifies at most eight facts', async t => {
+  const provider = new FactProvider();
+  const body = `# 稿件\n\n${headQuotes.join('\n\n')}\n\n${'以下属于个人观点。'.repeat(9_000)}\n\n${tailQuote}`;
+  assert.ok(body.length > 81_000);
+  const f = fixture(body);
+  t.after(() => f.close());
+  const run = f.start(provider);
+  assert.ok((await run.result).ok);
+  const parts = provider.requests.flatMap(request => request.input.factPhase === 'extract' ? [request.input] : []);
+  assert.equal(parts.length, 5);
+  assert.equal(parts.map(part => part.body).join(''), body);
+  assert.ok(provider.requests.every(request => request.size <= 20_000));
+  assert.equal(provider.requests.length, 6);
+  assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 8);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+});
+
+it('preserves saved long-paper segments when an explicitly supplied run budget requires continuation', async t => {
+  const f = fixture(longBody);
+  t.after(() => f.close());
+  const provider = new FactProvider();
+  const run = f.start(provider, { maxModelRequests: 2, maxToolCalls: 8, maxRetriesPerRequest: 0, maxMajorRevisions: 0 });
+  assert.equal((await run.result).ok, false);
+  assert.equal(f.storage.getRun(run.runId)?.status, 'budget_exhausted');
+  assert.equal(receipts(f.storage, run.runId, 'record_fact_extraction_part').length, 2);
+  assert.equal(f.storage.getFactCheckStatus(f.projectId).status, 'not_checked');
+  const cold = new FactProvider();
+  assert.equal((await f.restart(run.runId, run.sessionId, cold)).length, 1);
+  assert.deepEqual(cold.requests.map(request => request.input.factPhase), ['verify']);
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+});
+
+it('asks for shorter details in one oversized extraction receipt and still verifies every selected claim', async t => {
+  const f = fixture(longBody);
+  t.after(() => f.close());
+  const provider = new FactProvider('long-details');
+  const run = f.start(provider);
+  assert.ok((await run.result).ok);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'extract', 'extract', 'verify']);
+  assert.match(provider.requests[1]!.system, /FACT_EXTRACTION_DETAIL_LIMIT.*claims\[\]\.articleQuote/u);
+  assert.doesNotMatch(provider.requests[2]!.system, /FACT_EXTRACTION_DETAIL_LIMIT/u);
+  assert.ok(provider.requests.every(request => request.size <= 20_000));
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+});

@@ -138,6 +138,18 @@ export function checkpointCopy(
     description: '这次生成的内容没有保存成功。可以重试这一步，无需重新提供材料；具体原因可在运行记录中查看。',
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
+  if (recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' || recovery.stopReason === 'MODEL_REQUIRED_TOOL_MISSING') return {
+    persona, eyebrow: '已暂停 · 已保存内容保留',
+    title: recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' ? '这次回复没有完整生成' : '资料员还没有提交成果',
+    description: '已保存的材料和成果仍在。点「重试这一步」可以继续当前任务。',
+    feedbackPlaceholder: '', primaryAction: '重试这一步',
+  }
+  if (recovery.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') return {
+    persona: 'writer', eyebrow: '正文已保存 · 阶段记录待恢复', title: '初稿阶段还需要恢复',
+    description: recovery.validationFailure?.code === 'BASE_VERSION_CONFLICT' ? recovery.validationFailure.explanation
+      : '可以重试恢复阶段记录。程序会保留当前稿件。',
+    feedbackPlaceholder: '', primaryAction: '重试这一步',
+  }
   if (recovery.stopReason === 'TOOL_FAILURE_LOOP') return {
     persona, eyebrow: '已暂停 · 已保存内容保留', title: '这一步未能完成，已保存内容仍在',
     description: '我在这一步停住了。之前保存的内容都还在，点「重试这一步」可以接着来，材料不用重传。想看原因，可以打开运行记录。',

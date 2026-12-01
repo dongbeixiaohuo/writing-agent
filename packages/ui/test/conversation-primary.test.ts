@@ -28,6 +28,19 @@ test('all-reader failure has an explicit retry action, not author-approval or in
   assert.equal(composerRecoveryMode([recovery], 's'), 'decision');
 })
 
+test('incomplete stage output and saved draft reconciliation expose the retry action', () => {
+  for (const [stopReason, nextStage] of [
+    ['MODEL_OUTPUT_TRUNCATED', 'outline'], ['MODEL_OUTPUT_TRUNCATED', 'draft'],
+    ['MODEL_REQUIRED_TOOL_MISSING', 'research'], ['DRAFT_SUBMISSION_RECOVERY_REQUIRED', 'draft'],
+  ] as const) {
+    const recovery: RecoverableRunSummary = { runId: 'r', sessionId: 's', status: 'waiting_user', stopReason, checkpointStage: null, nextStage };
+    const copy = checkpointCopy(recovery, undefined);
+    assert.equal(copy.primaryAction, '重试这一步');
+    assert.match(copy.description, /保留|保存/u);
+    assert.deepEqual(recoveryContinueAction(recovery), { kind: 'resume', decision: 'resume' });
+  }
+});
+
 test('reader confirmation invites author reactions rather than editorial instructions', () => {
   const recovery:RecoverableRunSummary = {runId:'r', sessionId:'s', status:'waiting_user', stopReason:'CO_CREATION_CHECKPOINT',
     checkpointStage:'review_reader', nextStage:'central_revision'};

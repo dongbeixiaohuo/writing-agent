@@ -33,7 +33,7 @@ const groupEvidence = /(?:three groups|groups:)[^\n.]{0,100}LLM[^\n.]{0,45}Searc
 const judgeQuote = /(?:Castel wrote.{0,42}|individual Respondents\s+)“?doubled down and did not begin to dribble out the truth until May 25/is;
 const reporterQuote = /Schwartz testified.{0,160}F\.3d.{0,45}federal district, third department/is;
 type HistoricalId = keyof typeof scenarios;
-type Replay = ReturnType<typeof copyFactReplay>;
+type Replay = Awaited<ReturnType<typeof copyFactReplay>>;
 type LedgerRow = { evidence_id: string; claim_text: string; source_quote: string; use_boundary: string; source_url: string };
 type Ledger = { claims: LedgerRow[] };
 type Evidence = Partial<LedgerRow> & {
@@ -197,7 +197,7 @@ type Setup = {
 };
 
 async function run(t: TestContext, setup: Setup) {
-  const replay = copyFactReplay();
+  const replay = await copyFactReplay();
   t.after(() => replay.cleanup());
   const { storage, projectId, sessionId } = replay;
   const historical = sourcePreparation(replay);

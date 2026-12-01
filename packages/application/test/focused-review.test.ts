@@ -4,7 +4,7 @@ import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, findAdjacentRepeatCandidates } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
-import { validatePersuasionFindings } from '../src/review-closure.js';
+import { validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 
@@ -39,8 +39,46 @@ const materialEdit = { kind: 'material', quote: '公开奖金区间', replacemen
   source: { id: url, quote: sourceText } };
 const sources = [{ id: url, text: sourceText, instructionAuthority: 'none' as const }];
 const patch = (edits: unknown[], baseBodyVersionId = 'body') => ({ edits, baseBodyVersionId });
+
+test('cross-paragraph reviews bind one explicit body paragraph within the unique saved excerpt', () => {
+  const article = '# 稿件\n\n研究看到工作发生变化。\n\n换成一家小店来想。\n\n店员核对账单。\n\n## 结语\n\n我的判断。';
+  const quote = '工作发生变化。\n\n换成一家小店来想。\n\n店员核对';
+  const findings = [{ id: 'publication:1', quote }, { id: 'publication:2', quote: '我的判断。' }];
+  const edit = { findingId: 'publication:1', kind: 'paragraph', paragraphId: 'p3', replacement: '设想一家小店。' };
+  const apply = (edits: unknown[]) => applyReviewEdits(article, 'body', patch(edits), findings, []).content;
+  assert.equal(apply([edit]), article.replace('换成一家小店来想。', edit.replacement));
+  for (const paragraphId of [undefined, 'p1', 'p5', 'p6']) {
+    assert.throws(() => apply([{ ...edit, paragraphId }]), /paragraphId.*p2、p3、p4/);
+  }
+  assert.throws(() => apply([{ ...edit, paragraphId: 'p6' }, { ...edit, findingId: 'publication:2' }]),
+    error => error instanceof Error && error.message.includes('publication:1') && error.message.includes('publication:2'));
+  assert.throws(() => applyReviewEdits(article + '\n\n' + quote, 'body', patch([edit]), findings, []), /唯一定位/);
+});
 const rejectedIndexes = (result: ReturnType<typeof applyLintEdits>, code = 'FINAL_LINT_INVALID') =>
   result.rejected.filter(item => item.code === code).map(item => item.index);
+
+test('publication findings stay actionable for duplicated quotations, numbered headings and overlapping required revisions', () => {
+  const article = '# 绩效\n\n## 1｜发奖日\n\n早班说奖金会发。金额没定。\n\n晚班说奖金会发。财务还没有确认。';
+  const publish = (quote: string) => validatePublicationFindings([{ ...finding, quote, repairTarget: '说清发放条件。' }], article, new Set());
+  assert.throws(() => publish('奖金会发。'), /前后文/);
+  assert.throws(() => publish('# 绩效'), /主标题/);
+  assert.equal(publish('1｜发奖日').length, 1);
+  assert.equal(publish('早班说奖金会发。').length, 1);
+  const bound = [{ id: 'F1', quote: '奖金会发。' }, { id: 'F2', quote: '金额没定。' }, { id: 'F3', quote: '1｜发奖日' }]
+    .map(f => ({ ...f, severity: 'required' as const }));
+  const apply = (edits: unknown[]) => applyReviewEdits(article, 'body', patch(edits), bound, []).content;
+  const primary = { kind: 'paragraph', findingId: 'F1', paragraphId: 'p3', replacement: '早班只收到了奖金计算规则。' };
+  const heading = { kind: 'section_heading', findingId: 'F3', replacement: '谁确认发放时间' };
+  assert.throws(() => apply([]), /必须处理.*F1.*F2.*F3/);
+  assert.throws(() => apply([primary, heading]), /F2/);
+  assert.throws(() => apply([{ ...primary, paragraphId: 'p4', alsoResolves: ['F2'] }, heading]), /alsoResolves/);
+  assert.throws(() => apply([{ ...primary, alsoResolves: ['F2'] }, { ...heading, replacement: '2｜金额' }]), /编号/);
+  assert.equal(apply([{ ...primary, alsoResolves: ['F2'] }, heading]),
+    article.replace('早班说奖金会发。金额没定。', primary.replacement).replace('1｜发奖日', '1｜谁确认发放时间'));
+  const retain = { kind: 'retain', findingId: 'F2', reason: '本次未确定金额，正文已经写明。' };
+  assert.throws(() => apply([primary, heading, retain]), /retain.*移除/);
+  assert.ok(apply([{ ...primary, replacement: '早班只收到了奖金计算规则。金额没定。' }, heading, retain]).includes('金额没定。'));
+});
 
 test('the persuasion reviewer is limited to at most two concrete, uniquely anchored argument issues', () => {
   assert.deepEqual(validatePersuasionFindings([], body), []);

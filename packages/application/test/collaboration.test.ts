@@ -3206,6 +3206,69 @@ it('stops invalid language JSON after bounded recovery and retries only that exp
   } finally {bridge.dispose();f.close();}
 });
 
+for (const malformedJson of [false, true]) it(`revalidates a pending central revision on retry without advertising another dispatch (${malformedJson ? 'malformed output' : 'rejected submission'})`, async () => {
+  class RejectedRevision extends CollaborationProvider {
+    reject = true;
+    triedEarlyReadiness = false;
+    recoveryRequests: ModelRequest[] = [];
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.actor === 'central_revision' && this.reject) {
+        if (malformedJson) {
+          yield { type: 'text_delta', delta: '{"content":' };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: state.stage, content: '正在保存正文。' })!;
+        return;
+      }
+      if (!this.reject && state?.actor === 'director' && state.nextStage === 'central_revision') {
+        this.recoveryRequests.push(request);
+        if (!this.triedEarlyReadiness && state.unreadArtifactVersionIds.length) {
+          this.triedEarlyReadiness = true;
+          yield { type: 'tool_call_delta', index: 0, id: 'early-recovery-readiness', name: 'assess_writing_readiness',
+            argumentsDelta: JSON.stringify({ status: 'ready', reason: '准备继续原任务。', questions: [] }) };
+          yield { type: 'completed', finishReason: 'tool_calls' }; return;
+        }
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new RejectedRevision();
+  const f = setup(provider, 'autonomous', 0, 'deep');
+  try {
+    const first = await f.app.runDraft(f.input);
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'STAGE_OUTPUT_NOT_SAVED');
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 0);
+    provider.reject = false;
+    const reopened = new WritingApplicationService({ storage: f.storage, provider });
+    const resumed = await reopened.resumeDraft({ ...f.input, runId: first.runId, operationId: 'retry-central-revision',
+      decision: 'resume', expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    assert.ok(provider.triedEarlyReadiness);
+    for (const request of provider.recoveryRequests) {
+      assert.ok(request.tools?.some(tool => tool.name === 'assess_writing_readiness'));
+      assert.ok(!request.tools?.some(tool => tool.name === 'director_decide'));
+      assert.match(request.messages[0]!.content, /保留原先派发/);
+    }
+    const events = f.storage.listRunEvents(first.runId);
+    const resume = events.findLast(event => event.type === 'run.resumed')!;
+    assert.equal(resume.payload.preservePendingAssignment, true);
+    const retried = events.filter(event => event.projectSeq > resume.projectSeq);
+    const firstRevisionRequest = retried.find(event => event.type === 'request.dispatch_attempted' && event.payload.actor === 'central_revision')!;
+    const retrySnapshot = f.storage.getRequestSnapshot(String(firstRevisionRequest.payload.snapshotId))!;
+    assert.match(retrySnapshot.request.messages[1]!.content, malformedJson ? /上次退回.*STAGE_OUTPUT_JSON_INVALID.*完整、合法的 JSON/u
+      : /上次退回.*STAGE_OUTPUT_IS_STATUS_ONLY.*Return the complete stage deliverable/u);
+    assert.ok(provider.recoveryRequests.every(request => !request.messages[1]!.content.includes('上次退回')));
+    const revalidation = retried.find(event => event.type === 'tool.completed' &&
+      (event.payload.result as any)?.toolName === 'assess_writing_readiness' && (event.payload.result as any)?.result?.status === 'ready')!;
+    assert.ok(revalidation.projectSeq < firstRevisionRequest.projectSeq);
+    assert.ok(retried.some(event => event.type === 'tool.failed' &&
+      (event.payload.result as any)?.error?.code === 'READINESS_CONTEXT_READ_REQUIRED'));
+    assert.equal(events.filter(event => event.type === 'tool.completed' &&
+      (event.payload.result as any)?.result?.collaboration?.actor === 'central_revision').length, 1);
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 1);
+  } finally { f.close(); }
+});
+
 it('fact specialist contract explicitly separates uncertain evidence from schema status', async () => {
   const provider = new CollaborationProvider(); const f = setup(provider);
   try {
