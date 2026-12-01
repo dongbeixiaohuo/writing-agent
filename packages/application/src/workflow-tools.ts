@@ -2311,7 +2311,7 @@ export function createWritingWorkflowTools(options: {
           proseFindings, ...(lint?.rejected.length ? { lintRejectedEdits: lint.rejected } : {}), correction: (focusedLint
             ? '对照绑定原稿重新提交完整的 lintEdits，保留上一批仍需应用的修改。'
             : readOnlyAudit ? '将遗留问题作为 audit.newFindings 交回主笔，引用当前稿中的问题原句。' : '改好问题处并重新提交完整终稿。') +
-            '素材形态改为可核实的自然归属。同一主张的限定只讲一次，全篇显性免责最多两处，不删必要研究条件。收束段移除三项及以上的归因清单。',
+            '素材形态改为可核实的自然归属。同一主张的限定只讲一次，全篇显性免责最多两处，不删必要研究条件。收束段精简并列猜测的三项及以上可能原因，保留已查实的原因。',
         });
       }
       const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);

@@ -68,11 +68,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
   resolve: (prompt: RolePrompt) => string = prompt => prompt.text, audience?: string) {
   const proseFindings = articleProseFindings(body);
+  const packedParagraphs = articleParagraphs(body).flatMap((p, index) =>
+    p.packedInto && isArticleBodyBlock(p, index) ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     resolve(FINAL_LINT_PROMPT),
     ADVICE_ROLE_FIT,
-    ...(proseFindings.length ? ['proseFindings 标出正文里的素材形态词、重复限定或收尾归因清单。逐处读上下文，从 body 逐字定位要改的文字，在同一批 lintEdits 里一并处理。'] : []),
-    ...(proseFindings.length ? ['相同整段出现多次，或正文紧接小标题没有空行时，用 context 引用完整正文段，可填 paragraphId 来指定原文块。编号 p1、p2… 按空行分隔的非空块顺序（含标题）。'] : []),
+    ...(proseFindings.length ? ['proseFindings 标出正文里的素材形态词、重复限定或收尾处并列猜测的原因。逐处读上下文，从 body 逐字定位要改的文字，在同一批 lintEdits 里一并处理。'] : []),
+    ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     COLUMN_PROSE_LIMITS,
     RESEARCH_ATTRIBUTION_GUIDANCE,
     ...(revisionGroups.length ? ['revisionGroups 列出同一次修订为解决同一个问题改过的几处。用段首找到它们一起读。已在前文讲透的条件，结尾只留行动或新意思；删掉重复条件后也别把原来的判断写成保证。每段各有作用就都保留。'] : []),
@@ -88,6 +90,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body,
     ...(audience ? { audience } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
+    ...(packedParagraphs.length ? { packedParagraphs } : {}),
     ...(revisionGroups.length ? { revisionGroups } : {}),
   })}` };
 }
@@ -294,9 +297,9 @@ export function reviewTargetParagraphs(body: string, quote: string, paragraphs: 
   if (body.indexOf(quote, start + 1) !== -1) {
     // An old publication finding may quote the same line in more than one paragraph.
     // Only an explicit paragraph edit can disambiguate those occurrences.
-    return paragraphs.filter((p, index) => p.text.includes(quote) && !isArticleHeading(p, index));
+    return paragraphs.filter((p, index) => p.text.includes(quote) && isArticleBodyBlock(p, index));
   }
-  return paragraphs.filter((p, index) => p.start < start + quote.length && p.end > start && !isArticleHeading(p, index));
+  return paragraphs.filter((p, index) => p.start < start + quote.length && p.end > start && isArticleBodyBlock(p, index));
 }
 
 export function reviewHeadingTarget(body: string, quote: string, paragraphs: ReturnType<typeof articleParagraphs>) {
@@ -316,7 +319,7 @@ export function reviewOriginQuote(body: string, quote: string, originQuote: stri
   if (start < 0 || start > body.indexOf(quote) || body.indexOf(excerpt, start + 1) !== -1) return undefined;
   const paragraphs = articleParagraphs(body);
   const index = paragraphs.findIndex(p => p.start <= start && start + excerpt.length <= p.end);
-  return index >= 0 && !isArticleHeading(paragraphs[index]!, index) ? excerpt : undefined;
+  return index >= 0 && isArticleBodyBlock(paragraphs[index]!, index) ? excerpt : undefined;
 }
 
 const lintAnchor = shortText(20_000).describe('逐字引用同一段内的连续原文，可引用整段。');
@@ -374,7 +377,7 @@ export function bindReviewExcerpt<T extends FindingAnchor>(base: Pick<ArtifactVe
     const end = start + quote.length;
     const index = paragraphs.findIndex(p => p.start <= start && p.end >= end);
     const paragraph = paragraphs[index];
-    if (!quote.trim() || !paragraph || isArticleHeading(paragraph, index) || base.content.indexOf(quote, start + 1) !== -1) {
+    if (!quote.trim() || !paragraph || !isArticleBodyBlock(paragraph, index) || base.content.indexOf(quote, start + 1) !== -1) {
       return fail('选定的文字必须在原稿正文内逐字对应，并能唯一定位。');
     }
     return { start, end, paragraph };
@@ -416,8 +419,8 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   const relatedTarget = (edit: z.infer<typeof relatedAnchor>) => {
     const targetIndex = paragraphs.findIndex(candidate => candidate.id === edit.paragraphId);
     const target = paragraphs[targetIndex];
-    if (!target || isArticleHeading(target, targetIndex) || !target.text.includes(edit.quote)) {
-      return fail(`关联修改须引用 ${edit.paragraphId} 内逐字存在的正文，标题不能修改。`);
+    if (!target || !isArticleBodyBlock(target, targetIndex) || !target.text.includes(edit.quote)) {
+      return fail(`关联修改须引用 ${edit.paragraphId} 内逐字存在的正文，保留标题和块引用。`);
     }
     return { target, targetIndex };
   };
@@ -517,6 +520,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
         (change.kind === 'paragraph' && replacement === paragraph.text.trim())) {
       return fail('提交修好的完整段落，保留文章标题。无需修改时跳过这条意见。');
     }
+    if (paragraph.listItem && !replacement) return fail('列表项须保留本项内容和原有编号。');
     if (!reconcileRecorded && change.kind === 'paragraph' && finding.severity === 'required' &&
         (finding.kind === 'inference' || finding.kind === 'attribution') &&
         /设想|假设场景|构造.{0,8}场景|场景.{0,8}构造|未经.{0,8}支持的频率/u.test(`${finding.issue ?? ''} ${finding.repairTarget ?? ''}`) &&
@@ -527,6 +531,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     const linked = change.kind === 'paragraph' || change.kind === 'sentence' ? (change.relatedEdits ?? []).map(edit => {
       const { target, targetIndex } = relatedTarget(edit);
       const text = edit.replacement.trim();
+      if (!text && target.listItem) return fail('列表项须保留本项内容和原有编号。');
       if (!text && edit.quote !== target.text) {
         return fail(`删除 ${edit.paragraphId} 时须逐字引用完整段落。`);
       }
@@ -603,10 +608,14 @@ function replaceSpans(content: string, changes: { start: number; end: number; re
   return result;
 }
 
-export function isArticleHeading(paragraph: { text: string }, index: number) {
+export function isArticleHeading(paragraph: { text: string; listItem?: boolean }, index: number) {
   return /^ {0,3}#{1,6}(?:\s|$)/mu.test(paragraph.text) ||
     /(?:^|\r?\n) {0,3}(?:=+|-+)\s*$/u.test(paragraph.text) ||
-    (index === 0 && isPlainArticleTitle(paragraph.text));
+    (index === 0 && !paragraph.listItem && isPlainArticleTitle(paragraph.text));
+}
+
+export function isArticleBodyBlock(paragraph: { text: string; title?: boolean; protected?: boolean; listItem?: boolean }, index: number) {
+  return !paragraph.title && !paragraph.protected && !isArticleHeading(paragraph, index);
 }
 
 const sectionHeadingLine = /^(#{2,6}[\t ]+)([^#\s][^\r\n]*?)([\t ]+#+[\t ]*|[\t ]*)$/u;
@@ -654,7 +663,12 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
   });
   const locateEdit = (change: z.infer<typeof lintEdit>) => {
     const paragraphId = change.kind === 'context' ? change.paragraphId : undefined;
-    const bound = paragraphId ? paragraphs.find(p => p.id === paragraphId) : undefined;
+    const named = paragraphId ? paragraphs.find(p => p.id === paragraphId) : undefined;
+    // Earlier context receipts used the heading's ID for a whole adjacent paragraph.
+    const legacyMatches = named && named.text !== change.quote
+      ? paragraphs.filter(p => p.packedInto === paragraphId && !p.listItem && !p.protected && !p.title && p.text === change.quote)
+      : [];
+    const bound = legacyMatches.length === 1 && !named?.text.includes(change.quote) ? legacyMatches[0] : named;
     if (paragraphId && !bound) return fail(`paragraphId=${paragraphId} 未指向当前原稿中的段落。`);
     const scope = bound?.text ?? content;
     const offset = scope.indexOf(change.quote);
@@ -663,15 +677,8 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     const start = (bound?.start ?? 0) + offset;
     const end = start + change.quote.length;
     const index = paragraphs.findIndex(paragraph => paragraph.start <= start && paragraph.end >= end);
-    let paragraph = paragraphs[index];
-    if (bound && change.quote !== bound.text) {
-      // Markdown permits a paragraph directly below an ATX heading without a blank line.
-      // An explicit block ID can address that prose, never the adjoining heading.
-      const prose = markdown.parse(content).children.some(node => node.type === 'paragraph' &&
-        node.position?.start.offset === start && node.position.end.offset === end);
-      if (!prose) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段，保留相邻标题。`);
-      paragraph = { ...bound, start, end, text: change.quote };
-    }
+    const paragraph = paragraphs[index];
+    if (bound && change.quote !== bound.text) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段。`);
     if (change.kind === 'section_heading') {
       const heading = sectionHeadingLine.exec(change.quote);
       subheadingOffsets ??= new Set(markdown.parse(content).children
@@ -683,8 +690,8 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       }
       return { start, end, replacement: replaceHeadingText(change.quote, change.replacement, options.preserveBoundaries !== false, fail) };
     }
-    if (!paragraph || isArticleHeading(paragraph, index)) {
-      return fail('请逐字引用同一个正文段落里的连续原文，保留标题和其它段落。');
+    if (!paragraph || !isArticleBodyBlock(paragraph, index)) {
+      return fail('请逐字引用同一个正文段落里的连续原文，保留标题、块引用和其它段落。');
     }
     if (options.checkLocalSampleSizes !== false && ['wording', 'reference', 'context'].includes(change.kind) &&
         /样本|受访|受试/u.test(change.replacement)) {
@@ -697,10 +704,10 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       const following = paragraphs.slice(index + 1, index + 1 + anchors.length);
       const last = following.at(-1);
       const replacement = change.replacement.trim();
-      if (!last || following.length !== anchors.length || following.some((p, i) => {
+      if (paragraph.listItem || !last || following.length !== anchors.length || following.some((p, i) => {
         const anchor = anchors[i]!;
         const offset = p.text.indexOf(anchor);
-        return isArticleHeading(p, index + i + 1) || offset < 0 || p.text.indexOf(anchor, offset + 1) !== -1;
+        return p.listItem || !isArticleBodyBlock(p, index + i + 1) || offset < 0 || p.text.indexOf(anchor, offset + 1) !== -1;
       }) ||
           isArticleHeading({ ...paragraph, text: replacement }, index) || touchesProtected(paragraph.start, last.end)) {
         return fail('合并只处理逐字定位的相邻正文段落，保留小标题和已绑定的假设。');
@@ -713,6 +720,7 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     }
     if (change.kind === 'context') {
       const replacement = change.replacement.trim();
+      if (paragraph.listItem && !replacement) return fail('列表项须保留本项内容和原有编号。');
       if (!replacement && (change.quote !== paragraph.text || touchesProtected(paragraph.start, paragraph.end))) {
         return fail('删除整段须逐字引用完整段落，保留已绑定的假设。');
       }

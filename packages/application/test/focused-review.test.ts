@@ -67,14 +67,41 @@ test('the caveat budget spans sections and counts three markers even within one 
 
 test('closing causes cover three alternatives and sentences crossing the last 200 characters', () => {
   const triple = '问题可能是需求不存在、预算不足、渠道受限。';
-  for (const text of [triple, '一次没成。可能是价格、渠道、时机。', '可能是预算变了，也许是窗口已过，或者是客户另有计划。']) {
+  for (const text of [triple, '一次没成。可能是价格、渠道、时机。', '可能是预算变了，也许是窗口已过，或者是客户另有计划。',
+    '可能的原因包括队列已满、回调超时、幂等键不匹配。', '原因可能在于队列已满、回调超时、幂等键不匹配。']) {
     assert.equal(articleProseFindings(text)[0]?.rule, 'ending_causes');
   }
   assert.equal(articleProseFindings(triple + '余'.repeat(199))[0]?.rule, 'ending_causes');
   assert.deepEqual(articleProseFindings(triple + '余'.repeat(200)), []);
   assert.deepEqual(articleProseFindings(triple + '\n\n> ' + '读'.repeat(200)), []);
   assert.deepEqual(articleProseFindings('一次没成。可能是把姓名、电话、邮箱录错了，也可能是对方换了号码。'), []);
+  assert.deepEqual(articleProseFindings('系统关停的原因是机房断电、备用电源启动失败、人工切换延迟。'), []);
+  assert.deepEqual(articleProseFindings('事故缘于设备老化、交接遗漏、缺少演练三个因素共同作用。'), []);
   assert.deepEqual(articleProseFindings('可能是价格没谈拢，也可能是对方没预算。可能是把姓名、电话、邮箱录错了。哪一段被模型拿走了，哪一段还长在你身上，哪一段有人愿意为它付钱。'), []);
+});
+
+test('language review saves confirmed causes verbatim on its first submission', async () => {
+  const conclusion = '复盘确认，原因包括队列已满、回调超时、幂等键不匹配。';
+  const article = ['# 同步故障复盘', '昨夜接手时，待处理队列里还有四笔订单。', conclusion].join('\n\n');
+  const incidentReading = { ...firstReading, text: conclusion };
+  const ledger = JSON.parse(fixture.researchLedger);
+  Object.assign(ledger.claims[0], { claim_text: conclusion, source_quote: conclusion });
+  const incident: ReadingHandoffFixture = { ...fixture, brief: { ...fixture.brief, topic: '同步故障复盘' },
+    authorReplies: ['说明本次故障已确认的原因。'], rawAuthorText: [conclusion], firstReading: incidentReading,
+    supplement: incidentReading, researchLedger: JSON.stringify(ledger), assessment: { ...fixture.assessment,
+      promise: '说明本次故障', readerPayoff: '了解故障原因。', readingRoute: { question: '同步为什么失败？',
+        moments: [{ sourceUrl: url, quote: conclusion, interest: '已确认的原因。' }] } } };
+  let submissions = 0;
+  const replay = await replayReadingHandoff(incident, 'not_authorized', { body: article, answer(request, stage) {
+    const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+    if (stage === 'review_editor') return { findings: [] };
+    if (stage === 'central_revision') return { reviewEdits: patch([], state.baseBodyVersionId) };
+    submissions++;
+    return { lintEdits: patch([], state.baseBodyVersionId) };
+  } });
+  assert.equal(submissions, 1);
+  assert.ok(replay.completedStages.includes('language_review'));
+  assert.equal(replay.finalBody, article);
 });
 
 test('an explicit paragraph ID can repair an identical caveat or the prose immediately below a heading', () => {
@@ -125,6 +152,48 @@ test('the column draft must pass the whole-article checks before the final body 
   assert.ok(replay.completedStages.includes('language_review'));
   assert.equal(replay.finalBody, article.replace(advice, feasible).replace(report, naturalReport)
     .replace(repeated, '').replace(hedge, '').replace(echo, '').replace(causes, ''));
+});
+
+for (const separator of ['\r\n', '\r\n\r\n']) test(`the workflow saves a review repair and final list edits with ${separator.length === 2 ? 'a tight heading' : 'a blank line'}`, async () => {
+  const claim = '有了工资区间，就能算出任何员工的奖金。';
+  const grounded = '工资区间只能说明固定工资，奖金按另外的规则核算。';
+  const sourceForm = '报告摘录';
+  const nestedForm = '同一份摘录';
+  const quote = '原始公告的这句话需要原样保留。';
+  const list = '## 手里的两个数字' + separator + [
+    '1. 报告摘录给出了固定工资的区间。',
+    '   - 同一份摘录给出固定工资分档。',
+    '     > ' + quote,
+    '2. 奖金按岗位另算。',
+    '3. 核对岗位名称。',
+  ].join('\r\n');
+  const section = '## 工资区间的用途';
+  const article = [title, opening, `${section}\r\n${claim}`, list].join('\r\n\r\n');
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [{ ...diagnosis, quote: claim, originQuote: claim }] };
+      if (stage === 'central_revision') {
+        const finding = state.revisionFeedback.findings[0];
+        assert.equal(finding.originQuote, claim);
+        assert.equal(finding.targetParagraphIds.length, 1);
+        assert.equal(state.paragraphScope.paragraphs.find((p: { id: string }) => p.id === finding.targetParagraphIds[0])!.text, claim);
+        return { reviewEdits: patch([{ kind: 'sentence', findingId: finding.id, replacement: grounded }], state.baseBodyVersionId) };
+      }
+      assert.equal(state.body, article.replace(claim, grounded));
+      assert.deepEqual(state.proseFindings.map((item: { rule: string }) => item.rule), ['source_form']);
+      assert.ok(state.packedParagraphs.some((p: { startsWith: string }) => p.startsWith.includes(nestedForm)));
+      return { lintEdits: patch([
+        { kind: 'wording', quote: sourceForm, replacement: '报告', reason: '直接注明来源。' },
+        { kind: 'wording', quote: nestedForm, replacement: '报告也', reason: '直接归属。' },
+        { kind: 'wording', quote: '手里的两个数字', replacement: '工资数字', reason: '尝试通过措辞修改小标题。' },
+        { kind: 'wording', quote, replacement: '改写引语。', reason: '尝试改动公告原话。' },
+        { kind: 'wording', quote: '另算。\r\n3. 核对', replacement: '另一项。', reason: '尝试跨过相邻列表项。' },
+      ], state.baseBodyVersionId) };
+    } });
+  assert.ok(replay.completedStages.includes('language_review'));
+  assert.equal(replay.bodyVersions.length, 3);
+  assert.equal(replay.finalBody, article.replace(claim, grounded).replace(sourceForm, '报告').replace(nestedForm, '报告也'));
 });
 
 test('a missing old-draft quote cannot delete the paragraph occupying its former position', () => {

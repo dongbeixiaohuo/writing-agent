@@ -35,12 +35,14 @@ function collectBlocks(nodes: RootContent[], blocks: ArticleBlock[], quoted = fa
   }
 }
 
-const attributionLead = /(?:原因(?:可能)?(?:包括|有|在于|是)|(?:可能|也许|或许)(?:是(?:因为)?|因为|由于|只是)|(?:归因于|缘于))/u;
+// A closing list is actionable only when the writer presents alternative explanations.
+// Definite attribution ("原因包括", "缘于") is also how authors report established facts.
+const speculativeAttribution = /(?:原因(?:可能|也许|或许)(?:包括|有|在于|是)|(?:可能|也许|或许)(?:的原因(?:包括|有|在于|是)|是(?:因为)?|因为|由于|只是|缘于|归因于))/u;
 const alternativeLead = /^(?:(?:还|也)?有?可能|也许|或许|或者|或是)/u;
 const causalPredicate = /没|缺|不足|不够|不存|不匹配|不对|不符|过高|过低|太[高低多少]|受限|紧[张缺]|已满|超[时标支]|延[误迟]|失[败效]|错[误过]/u;
 
 function hasClosingCauseList(sentence: string, previous: string): boolean {
-  const lead = attributionLead.exec(sentence);
+  const lead = speculativeAttribution.exec(sentence);
   if (!lead) return false;
   const explanation = sentence.slice(lead.index + lead[0].length);
   const clauses = explanation.split(/[，,；;]+/u);
