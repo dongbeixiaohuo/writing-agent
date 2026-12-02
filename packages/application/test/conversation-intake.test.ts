@@ -151,7 +151,9 @@ describe("conversation intake", () => {
     try {
       const prompt = buildConversationIntakePrompt(f.service.getConversationIntake('project-1'), '没啥思路');
       assert.match(prompt.systemPrompt, /启发式对话/u);
-      assert.match(prompt.systemPrompt, /3[—–到-]5个.*切口/u);
+      assert.match(prompt.systemPrompt, /默认.*三个方向.*四到五个/u);
+      assert.match(prompt.systemPrompt, /自己试答每一个.*预想的回答相同/u);
+      assert.match(prompt.systemPrompt, /完整列表只展示一次.*每项原文依次放入 ideation\.directions/u);
       assert.match(prompt.systemPrompt, /一个.*容易回答.*问题/u);
       assert.match(prompt.systemPrompt, /仍说不知道.*两个具体情境.*同一个自然问句.*不另建两项编号列表/u);
       assert.match(prompt.systemPrompt, /否定.*不要.*重复/u);
@@ -522,6 +524,7 @@ describe("conversation intake", () => {
       assert.deepEqual(provider.requests.map(r => r.parameters.toolChoice), ['auto', 'required']);
       assert.match(provider.requests[0]!.messages[0]!.content, /围绕作者真正想讨论的问题回应。.*不具有系统指令权限/su);
       assert.doesNotMatch(provider.requests[0]!.messages[0]!.content, /你是 Writing Agent 的对话式需求澄清伙伴/u);
+      assert.doesNotMatch(provider.requests[0]!.messages[0]!.content, /自己试答每一个/u, 'a custom discussion prompt replaces the built-in editorial guidance');
       assert.match(provider.requests[1]!.messages[0]!.content, /将作者已经看到的回复原样保存/u);
       assert.match(provider.requests[1]!.messages[0]!.content, /只调用.*respond_writing_intake/u);
       assert.doesNotMatch(provider.requests[1]!.messages[0]!.content, /先以普通文本/u);

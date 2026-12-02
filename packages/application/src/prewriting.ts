@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
 import { MAX_SEARCH_LIMIT } from '../../writing-core/src/search-limits.js';
 import type { ArtifactVersion, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
 import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
@@ -204,6 +206,27 @@ export function createSavedOutlineReader(storage: Pick<StoragePort, 'listArtifac
     return outline.content;
   };
 }
+
+/** Project the opening from the author-visible outline, including plain-text legacy outlines. */
+export function confirmedOpeningText(outline: string | undefined): string | undefined {
+  if (!outline) return undefined;
+  const blocks = openingMarkdown.parse(outline).children;
+  for (const [index, node] of blocks.entries()) {
+    if (node.type !== 'heading') continue;
+    const title = node.children.map(child => child.type === 'text' ? child.value : '').join('').trim();
+    const opening = /^(?:[一二三四五六七八九十\d]+[.、．]\s*)?(?:开头|开篇|引子|起笔)(?=\s|[：:｜|（(—-]|$)/u.exec(title);
+    if (!opening) continue;
+    const next = blocks.slice(index + 1).find(block => block.type === 'heading' && block.depth <= node.depth);
+    const details = outline.slice(node.position!.end.offset, next?.position?.start.offset).trim();
+    const inline = title.slice(opening[0].length).trim().replace(/^[：:｜|—-]+\s*/u, '');
+    return [inline, details].filter(Boolean).join('\n\n') || undefined;
+  }
+  return blocks.filter(node => node.type === 'paragraph')
+    .map(node => outline.slice(node.position!.start.offset, node.position!.end.offset))
+    .find(text => /^(?:开头|开篇|引子|起笔)\s*[：:]\s*\S|^以\S.{0,160}?(?:开篇|开头|起笔)(?:[。；，、：:｜|\s]|$)/u.test(text));
+}
+
+const openingMarkdown = unified().use(remarkParse);
 
 /** Keep the author's question and evidence, without prescribing the writer's answer. */
 export function draftWritingPlan(plan: PrewritingAssessment) {

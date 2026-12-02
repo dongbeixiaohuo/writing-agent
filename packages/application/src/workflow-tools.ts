@@ -994,6 +994,14 @@ function stageDecision(storage: WorkflowStorage, marker: ArtifactVersion): strin
   return confirmedCheckpointDecision(storage, marker)?.intent ?? data.carriedDecision ?? null;
 }
 
+/** Return the current outline only when the author approved that marker. */
+export function confirmedOutline(storage: WorkflowStorage, projectId: string, runId: string): ArtifactVersion | null {
+  const marker = stageMarker(storage, projectId, runId, 'outline');
+  const source = stageMarkerLineage(storage, marker).at(-1);
+  if (!source || stageDecision(storage, source) !== 'approve_checkpoint') return null;
+  return stageArtifact(storage, projectId, runId, 'outline');
+}
+
 interface CarriedReworkPayload {
   readonly schemaVersion: "writing-carried-rework-v1";
   readonly stage: WritingWorkflowStage;
@@ -1743,7 +1751,7 @@ export function createWritingWorkflowTools(options: {
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
         let lint = checkLintSubmission(runId, base, args.lintEdits);
-        const historical = { legacyContextEdits: true };
+        const historical = { legacyContextEdits: true, preserveFigures: false };
         if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits, historical);
         for (const preserveBoundaries of [true, false]) {
           if (matchesSaved(lint)) break;
@@ -2261,7 +2269,7 @@ export function createWritingWorkflowTools(options: {
         ? parseReadingAssessment(args.reading, stageArtifact(storage, projectId, context.runId, 'draft')!.content, 'REVIEW_FINDINGS_INVALID', true) : undefined;
       const findings = focusedCritic ? validatePersuasionFindings(args.findings,
         stageArtifact(storage, projectId, context.runId, 'draft')!.content, Boolean(sourceArticleUse))
-        : reviewStage && (reviewFindingsRequired(context.runId) || args.findings !== undefined)
+        : reviewStage && (reviewFindingsRequired(context.runId) || focused && args.stage === 'review_publish' || args.findings !== undefined)
         ? args.stage === 'review_editor'
           ? validateColdReviewFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
           : (focused ? validatePublicationFindings : validateReviewFindings)(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content,
