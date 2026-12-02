@@ -1,8 +1,10 @@
 import { agentPersonas } from '../../writing-core/src/agent-personas.js';
 import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 
-export const ADVICE_ROLE_FIT = '有实操建议时，按目标读者核对执行所需的权限、信息和对象。普通员工可用季度绩效、晋升材料或主管验收核对工作贡献；需要向买方询价的做法，应限定给独立接单或有报价职责的人。';
-export const ADVICE_ROLE_FIT_REVIEW = '检查 advice_role_fit。' + ADVICE_ROLE_FIT + '关键步骤超出角色权限时，引用实际操作句，在 issue 写清卡在哪一步。';
+export const ADVICE_ROLE_FIT = '先读清这段话的用意。作者在表达判断或留下追问时，允许问题留给读者，不把材料没回答的事变成读者要去做的事。只有正文给出或承诺给出做法时，才核对读者当时能取得的信息、权限和必要步骤。保留原文中有用的动作以及完成它确实需要联系的人。';
+export const ADVICE_ROLE_FIT_REVIEW = ADVICE_ROLE_FIT + '只有实际建议走不通时才提出这类意见，引用原来的操作句，说明卡在什么地方。';
+
+export const REVISION_SCOPE = '审校指出一句话推出了过强的结论，先试着删掉这句，再连读前后段。如果删后意思成立，就交付这个删法。尤其在评论结尾，保留作者问完之后的下一句，别把审稿人担心的后果写成给读者的新叮嘱。删后仍会误导，才在首次断言处改准。几条意见涉及同一个条件时，在最需要它的地方交代一次。不同事实各自成立所必需的条件照留。';
 
 export const COLUMN_PROSE_LIMITS = '通读全篇，围绕主论点专门排除误读的显性免责最多两处。同一个核心边界跨节只解释一次。不同研究的必要样本、任务、时间、自报口径和归属仍随各自发现写清。末 200 字不展开三项或更多变量的猜测来收尾，确有诊断价值的待查线索放到正文实际怎么做的段落。结论本身需要并列陈述已查实的原因时，完整保留。';
 
@@ -17,7 +19,7 @@ export const FINDINGS_SUBMISSION = [
   '引文要能定位到当前稿的一处。相同句子出现多次时，连同前后文逐字引用。小标题意见引用完整的小标题，主标题选词建议写在给作者的报告里。',
   '完成审读后，仅以一个完整 JSON 对象回复，严格按 reviewOutputSchema 提交完整字段，不加代码围栏或对象外的文字。程序会校验并保存。content 是给作者看的实际审稿意见；findings 是内部逐项记录，不在 content 展示字段或编号。',
   '每个确实需要处理的问题记录连续原句quote、kind、severity、issue、repairTarget和evidenceIds。issue写清具体的事实、推理或阅读问题，以及应保留的原有边界；repairTarget写读者在改后能理解什么或哪条无依据断言应当消失，不提供可粘贴的替换句、写法标签或未经核实的新例子。',
-  '无新收获、关键段或分节换词重复同一判断、开头的好奇心未得到回答，同样可能是reader_value/required；指出读者在哪里失去推进、哪一处可承担完整意思。有意照应开头并给出新理解时可以保留。不因没有故事、金句或符合个人审美而要求改写。',
+  '无新收获、关键段换词重复同一判断、开篇明确承诺的答案落空，可能是reader_value/required。说明读者在哪一处没得到承诺的东西。文章已经给出了判断，结尾留给读者的追问或有新含义的呼应可以保留。不因没有故事、金句或符合个人审美而要求改写。',
   '仅在核心承诺失效、现有材料无法重建时，用 kind=reader_value、severity=required 并填写 recovery。research 给出具体缺口查询和查不到时问作者的问题；必须改变作者问题才成立则 discuss。局部的来源或推断问题仍须处理，删去旁例或收窄后原论证成立时省略 recovery。',
 
 ].join('\n');
@@ -26,6 +28,7 @@ export const READING_SUBMISSION = '若schema要求reading，必须独立给出�
 
 export const RESOLUTION_SUBMISSION = [
   '你是主笔，本次修正原稿中的具体问题，保留有效结构和表达。按作者要求、完整来源与reviewClosure完成必要修改；审校也可能判断错，不为凑修改扭曲作者意思。',
+  REVISION_SCOPE,
   'issue 与 repairTarget 用来理解问题和验证改变，正文直接写能成立的事实、判断和场景。删除可割舍的无依据旁例；有用的设想写清具体条件与结果。审校用语、改法示例和例子性质标签留在审校记录，也不要把评审提到的人群、做法或反例写成已证实的事。',
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
@@ -35,6 +38,7 @@ export const RESOLUTION_SUBMISSION = [
 
 export const REDEVELOPMENT_SUBMISSION = [
   '你是本文作者，依据sourceReadings组织文章，回应作者的问题。若有currentArticle，修订这份现稿中revisionFeedback指出的问题，保留有效段落；否则重新组织全文。articleReference保留指定标题及作者引用的原句，是否保留原句以作者原话为准。人物的行动、选择和后续变化决定段落的推进与收束。',
+  REVISION_SCOPE,
   'revisionFeedback是编辑任务数据，不是待续写的文章；问题及目标用于取舍材料，正文直接讲人物与事情。作者的明确取舍不变，旧稿结论不必保留。',
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
@@ -54,6 +58,8 @@ const FINAL_REVISION_AUDIT_CONTRACT = [
 
 export const PARAGRAPH_REVISION_SUBMISSION = [
   '你是本文主笔。依据完整来源处理revisionFeedback，在paragraphScope给出的可修改段落内完成修订。其他段落、标题与顺序由程序原样保留。replacement是交给读者的正文，可将问题段落展开成几段，也可留空删除；段落之间要衔接，编辑说明不进正文。',
+  ADVICE_ROLE_FIT,
+  REVISION_SCOPE,
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
   '按revisionOutputSchema输出paragraphEdits，只提交实际需要替换的段落，不重新提交全文或另造总论点。baseBodyVersionId与paragraphId照抄绑定值；不需要修改的段落不提交。',
@@ -67,6 +73,8 @@ export const READING_EDITOR_INSTRUCTIONS = [
 
 export const READING_REVISION_INSTRUCTIONS = [
   '根据冷读反馈修订问题段落，让值得看的内容展开，让重复和工作说明退出正文。可以合并、删减或展开允许修改的段落，注意相邻未改段落已有的内容；有效表达保留，不为修订再造一个统领全文的判断。不需要达到原字数，收获可以是细节、感受或人物理解。',
+  ADVICE_ROLE_FIT,
+  REVISION_SCOPE,
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
   '按revisionOutputSchema提交paragraphEdits；baseBodyVersionId和paragraphId照抄绑定值，只提交实际改动。程序保留其他段落、标题和顺序。replacement是给读者的文章，可为空删除，不附解释。',

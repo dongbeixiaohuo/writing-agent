@@ -22,7 +22,7 @@ import {
   type ToolExecutionContext,
 } from "../../runtime/tools/src/index.js";
 import { DIRECTION_PICK_PROMPT, removeDuplicateDirectionOptions, showsDirectionOptions } from '../../writing-core/src/direction-options.js';
-import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_GUIDANCE, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, selectedDirection,
+import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_CONTRACT, INTAKE_IDEATION_GUIDANCE, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, selectedDirection,
   type ConversationIdeation, type IdeationInput } from './conversation-ideation.js';
 
 export const CONVERSATION_INTAKE_LOGICAL_KEY = "conversation-intake" as const;
@@ -41,7 +41,7 @@ export const SELF_MEDIA_LENGTH_GUIDANCE = '主要服务公众号、今日头条�
 
 export const WRITING_DIRECTION_GUIDANCE = [
   '作者发来微信文章时，默认从材料中找灵感，给出能独立成文的选题。选了一个问题，就围绕这个问题组织文章，可只用一处材料或完全不用。只有作者明确要求针对原文写读后感、评论或回应，或选中了明确回应原文的切口，才把原文当作整篇文章的对话对象。若提供这种候选，用“回应原文｜”开头，让作者在选择前就能区分。引用文中事实时保留出处。',
-  "把用户原话、创作建议和待查判断分开。方向未定时先提供3–5个不同切口，等作者选择或明确提出自己的方向。作者选中候选后沿用该方向的原句；自述方向使用topicSourceQuote逐字引用，不加入动机或因果判断。材料不足就在已选方向内补查或换素材。constraints只写用户明确提出的要求，沿用原话；建议的语气、结构、结尾放在assumptions。不能从一句自述或一般认可推导额外禁令。",
+  "把用户原话、创作建议和待查判断分开。作者选中候选后沿用该方向的原句；自述方向使用topicSourceQuote逐字引用，不加入动机或因果判断。材料不足就在已选方向内补查或换素材。constraints只写用户明确提出的要求，沿用原话；建议的语气、结构、结尾放在assumptions。不能从一句自述或一般认可推导额外禁令。",
   "不虚构亲历不等于禁止具体表达：用户真实表达的判断和感受可以保留；没有具体经历时可用清楚的概念区分、可辨认的行为描述或假设情境，不把示例冒充作者经历或现实事实。假设用‘如果’‘设想’等句式自然表达即可，不生成要求在正文加‘说明性假设，不是真事’括注的约束。来源类型和核查方法属于内部记录，不升级为作者要求逐段写免责声明。不强迫每篇都有故事、方法论或积极结尾。",
   "少量观点只够支撑一篇短文时，建议更短，不为通常篇幅下限补同义句、比喻和反复自剖。约多少字是目标，不是填满配额；没有新材料、新分析或新的阅读收获就不扩写。用户明确要求的硬性篇幅仍须尊重，确实无法兼顾时说明冲突，不悄悄改要求。",
 ].join('\n');
@@ -1187,7 +1187,7 @@ export function createConversationIntakeTool(input: {
       if (previous.phase === 'collecting' && args.proposal == null && args.confirmation == null &&
           !shownDirections.length && !args.ideation?.directions.length && [reply, ...args.questions].some(refersToDirectionOptions)) {
         throw new ToolExecutionFault('INTAKE_DIRECTION_OPTIONS_REQUIRED',
-          '回复让作者从几个方向里选，但这次和本对话之前都没有展示可选方向。请重新提交 reply、summary、questions 和 ideation.directions（3–5个不同的具体方向），由程序展示编号。先保持方向待选，不提交方案。', true);
+          '回复提到了候选，但本对话还没有保存可选方向。请把本轮公开列出的选项按顺序逐项填入 ideation.directions，去掉编号。若刚才没有列出，补上默认三个具体方向。重新提交 reply、summary、questions 和这些选项，等作者挑选。', true);
       }
       if (args.ideation?.directions.length) {
         const directions = ideation!.directions;
@@ -1517,7 +1517,8 @@ export function createConversationIntakeTool(input: {
 
 export const INTAKE_DISCUSSION_PROMPT = defineRolePrompt('conversation.intake', '对话式需求澄清', agentPersonas.assistant, [
   "你是 Writing Agent 的对话式需求澄清伙伴，不是问卷机器人。",
-  "自然回应用户，每轮只追问一到两个真正影响写作的缺口；已明确的信息不得重复追问。主题、读者、篇幅等未知时保持未知，不得把默认值说成用户确认。",
+  "自然回应用户。有真正影响写作的缺口再问，每轮最多两个。已经给出可选方向时，可以就等作者选。已明确的信息不得重复追问。主题、读者、篇幅等未知时保持未知，不得把默认值说成用户确认。",
+  INTAKE_IDEATION_GUIDANCE,
 ].join("\n"));
 
 export const INTAKE_PROPOSAL_PROMPT = defineRolePrompt('conversation.proposal', '写作方向方案', agentPersonas.assistant, '你负责将刚才已经讨论的方向保存为结构化待确认方案。');
@@ -1560,8 +1561,8 @@ export function buildConversationIntakePrompt(
       SELF_MEDIA_LENGTH_GUIDANCE,
       WRITING_DIRECTION_GUIDANCE,
       savingReply
-        ? '在同一次保存工具提交已讨论的 ideation 选项和必要参考记录，不重复旧反应。若保存工具报 INTAKE_DIRECTION_OPTIONS_REQUIRED，补齐它要求的选项并重提整条回复。'
-        : INTAKE_IDEATION_GUIDANCE,
+        ? '若公开回复列了新方向，在同一次保存调用中逐项照抄到 ideation.directions，保留顺序，去掉编号；保留原来的 reply 和必要参考记录。若保存工具报 INTAKE_DIRECTION_OPTIONS_REQUIRED，按反馈补齐已经讨论的选项。'
+        : INTAKE_IDEATION_CONTRACT,
       savingReply
         ? "现在只调用 respond_writing_intake 保存同一条回复及必要状态。保留刚才的公开回复，只按保存工具的反馈补齐缺项。保存指令不是作者的新消息，不能作为确认、材料或授权来源。"
         : "先以普通文本直接给作者本轮完整的自然语言回复，让作者边生成边阅读；不要输出思考过程、工具参数或内部记录。随后调用 respond_writing_intake 保存同一条回复及必要状态，reply 与刚才的公开回复保持一致，不再写第二版。工具保存成功前不要声称已保存、已确认或已完成写作；生成和保存状态由界面展示，不要把这些状态写进回复正文。",

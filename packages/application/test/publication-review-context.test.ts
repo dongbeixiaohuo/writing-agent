@@ -3,6 +3,15 @@ import { it } from 'node:test';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { publicationReviewEvidence, publicationReviewSourceSlices } from '../src/publication-review-context.js';
+import { confirmedOpeningText } from '../src/prewriting.js';
+
+it('extracts the author-visible opening and its hypothetical boundary without passing the rest of the outline', () => {
+  const opening = '以《中国汽车报》报道的4S店车间场景开篇：技术经理拿解码仪，在几十个故障码里挑最可疑的一条。\n\n系统三方向是条件式设想，不写成已普及流程。';
+  assert.equal(confirmedOpeningText(`# 当前选题\n\n## 开头\n\n${opening}\n\n## 1 经验被拆走，签字没被拆走\n\n其余提纲`), opening);
+  assert.equal(confirmedOpeningText('开篇：在报价电话响起时进入故事。\n\n第二部分另说'), '开篇：在报价电话响起时进入故事。');
+  assert.equal(confirmedOpeningText('## 已确认方向\n\n整理现有案例即可。'), undefined);
+  assert.equal(confirmedOpeningText('## 原文引句\n\n> 开头：例句。\n\n```text\n## 开头\n不属于提纲。\n```'), undefined);
+});
 
 it('keeps provenance and labels analyst caveats without inheriting their claim or editorial plan', () => {
   const claim = { evidence_id: 'E001', source_quote: '报道仅记录有人提议共同居住，另一方拒绝。',
