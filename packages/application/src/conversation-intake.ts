@@ -414,6 +414,25 @@ function parsePersistedState(version: ArtifactVersion): PersistedIntakeState {
   };
 }
 
+export function formatIntakeReply(reply: string, questions: readonly string[]): string {
+  const visible = reply.replace(/\s+/gu, ' ');
+  const missing = [...new Set(questions.map(question => question.trim().replace(/\s+/gu, ' ')))]
+    .filter(question => question && !visible.includes(question));
+  return missing.length
+    ? [removeDuplicateDirectionOptions(reply), missing.map(question => `- ${question}`).join('\n')].join('\n\n')
+    : reply;
+}
+
+export function savedIntakeQuestions(version: ArtifactVersion): readonly string[] {
+  if (version.reason !== 'conversation-intake-response') return [];
+  try {
+    return parsePersistedState(version).questions;
+  } catch (error) {
+    if (!(error instanceof ConversationIntakeError)) throw error;
+    return [];
+  }
+}
+
 function assistantHistory(storage: StoragePort, projectId: string, sessionId?: string) {
   const turns: ConversationAssistantTurn[] = [];
   let latestReply: PersistedIntakeState | null = null;
@@ -432,10 +451,11 @@ function assistantHistory(storage: StoragePort, projectId: string, sessionId?: s
           shownDirections = directions;
         }
       }
-      if (turns.at(-1)?.reply === state.reply) continue;
+      const reply = formatIntakeReply(state.reply, state.questions);
+      if (turns.at(-1)?.reply === reply) continue;
       turns.push({
         stateArtifactVersionId: version.id,
-        reply: state.reply,
+        reply,
         summary: state.summary,
         proposalVersionId: state.proposalVersionId,
       });
@@ -1549,6 +1569,7 @@ export function buildConversationIntakePrompt(
       "非用户明确要求时，需求澄清阶段不得拟标题或标题候选；用户明确指定的现有标题应原样保留为写作约束，不得误当成待优化候选。如需新拟或比较标题候选，留到后期 title 专家阶段。",
       "当当前对话已经能看出主题时，在工具顶层 suggestedProjectName 给出 2 到 24 个字符的简短项目标签，用于侧边栏识别。它只概括项目主题，不是文章标题、发布标题或标题候选；不要照抄 URL、寒暄或整句需求。主题仍不清楚时省略。",
       "工具参数层级：reply、summary、questions 始终位于顶层；proposal 只放 brief、assumptions 及可选授权，不能把 summary 放进 proposal 或 brief。summary 用简短摘要，不重复完整回复；没有问题时 questions=[]，没有新方案时省略 proposal。只通过工具提交参数，不在公开回复展示这些字段。",
+      "有问题时，先在公开回复中用自然语言把问题完整问出来，再把同样的问题放入 questions；程序在保存后只补展示正文中缺少的问题。",
       'reply、summary 和 assumptions 都是给普通作者阅读的中文。用短段落、分组和列表表达；不要展示字段名、英文枚举、null、消息编号或字段赋值来源。仅在 proposal.brief 的结构字段内使用这些程序值。把需要作者决定的建议说清楚，不展示后台填表过程。reply 请放在工具参数的第一项，便于用户尽早看到回复。',
       "对用户只给简短、可读的自然语言摘要，不输出 JSON 字段清单。没有事实材料时可以讨论方向，但不得编造事实、来源、亲历经历或授权。",
       "普通方案的来源由程序直接绑定已保存的完整用户原文，不要填写 sourceQuotes，也不要重新抄写用户原话来证明来源。材料绑定、版本号、共创模式、亲历授权和确认状态都由程序管理，不要生成 schemaVersion、materialIds、interactionMode、authorAuthorization 或 confirmationStatus 等内部字段。不得把你生成或改写的文字当成用户原文、核实材料或亲历材料。方案建议始终待用户确认，程序会在回复中明确标注暂定状态。",

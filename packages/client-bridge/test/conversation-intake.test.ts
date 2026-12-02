@@ -49,6 +49,42 @@ async function settled(check: () => boolean): Promise<void> {
 
 const model = { model: 'synthetic', providerLabel: 'test', credentialReference: 'TEST_ONLY', parameters: {} };
 
+test('saved intake questions show under their own reply after reopening the conversation', async () => {
+  const url = 'https://mp.weixin.qq.com/s/Cx4glqRTxpIbUv6MiAA-9w';
+  const firstReply = '我建议从创作门槛与分发入口的区别切入。\n\n两个问题想先确认一下，见下方。';
+  const questions = ['这篇要借原文的议题独立写，还是明确回应原文？', '读者是普通上班族，还是靠内容和设计吃饭的人？'];
+  const nextQuestion = '你最想让上班族带走哪个判断？';
+  const provider = new ConversationalProvider();
+  provider.next = { reply: firstReply, summary: '讨论可独立成文的切口', questions };
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-intake-visible-questions-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  const service = new WritingApplicationService({ storage, provider });
+  let bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+  try {
+    const first = await bridge.startConversation(url);
+    await settled(() => storage.getRun(first.runId)?.status === 'completed');
+    await bridge.refresh();
+    const { selectedProjectId, selectedSessionId } = bridge.getSnapshot();
+    const replies = () => bridge.getSnapshot().timelineBySession[selectedSessionId]!
+      .flatMap(item => item.kind === 'message' && item.role === 'assistant' && item.audience !== 'diagnostic' ? [item.body] : []);
+    assert.deepEqual(service.getConversationIntake(selectedProjectId).questions, questions);
+    assert.deepEqual(replies(), [`${firstReply}\n\n- ${questions[0]}\n- ${questions[1]}`]);
+
+    // The next turn repeats one question in its spoken reply. Render it once
+    // and keep the two previous questions attached to the original message.
+    await settled(() => bridge.getSnapshot().connection === 'ready');
+    provider.next = { reply: nextQuestion, summary: '读者已选普通上班族', questions: [nextQuestion] };
+    await bridge.sendMessage('围绕这个议题独立写，读者是普通上班族，再聊一下角度。');
+    await settled(() => storage.listRuns(selectedProjectId).filter(run => run.status === 'completed').length === 2);
+    const followup = provider.requests.at(-1)!;
+    for (const question of questions) assert.ok(followup.messages.some(message => message.content.includes(question)));
+    bridge.dispose();
+    bridge = createApplicationBridge({ service: new WritingApplicationService({ storage }), model, workspaceId: 'test' });
+    await bridge.selectSession(selectedProjectId, selectedSessionId);
+    assert.deepEqual(replies(), [`${firstReply}\n\n- ${questions[0]}\n- ${questions[1]}`, nextQuestion]);
+  } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+});
+
 test('a durable confirmation survives bridge replacement and starts writing exactly once', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wa-durable-handoff-'));
   const storage = openWorkspaceStorage({ workspacePath: root });

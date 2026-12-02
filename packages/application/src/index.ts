@@ -61,6 +61,7 @@ import { getApprovedAuthorPreferences } from './author-preferences.js';
 import { rolePrompt } from './role-prompt.js';
 import { publicationCandidateVersions, isPublicationSelectionCurrent, isPublicationSelectionWait, selectedPublicationContext, type PublicationCandidates } from './publication-choice.js';
 import {
+  CONVERSATION_INTAKE_LOGICAL_KEY,
   CONVERSATION_INTAKE_PURPOSE,
   SELF_MEDIA_LENGTH_GUIDANCE,
   WRITING_DIRECTION_GUIDANCE,
@@ -72,6 +73,7 @@ import {
   getConversationIntakeState,
   stableBriefSummary,
   invalidatePendingConversationProposal,
+  savedIntakeQuestions,
   saveConversationUserTurn,
   type ConversationBriefConfirmation,
   type ConversationIntakeState,
@@ -294,6 +296,11 @@ export interface MaterialProjection {
   readonly importedAt: string;
 }
 
+interface SavedIntakeQuestions {
+  readonly runId: string;
+  readonly questions: readonly string[];
+}
+
 export interface WritingProjectProjection {
   readonly publicationTitle?: string | null;
   readonly project: ProjectInspection;
@@ -314,6 +321,8 @@ export interface WritingProjectProjection {
   readonly bodyVersions: readonly ArtifactVersion[];
   readonly bodyVersionCount: number;
   readonly workflowArtifacts: readonly (ArtifactVersion & { readonly displayContent?: string })[];
+  /** Public intake questions by the exact state version named in their save receipt. */
+  readonly intakeQuestions?: Readonly<Record<string, SavedIntakeQuestions>>;
   /** Stage actually approved in each author conversation, from its saved intent receipt. */
   readonly authorApprovedStages?: Readonly<Record<string, { stage: string; occurredAt: string }>>;
   readonly revisionComparisons?: readonly RevisionComparisonView[];
@@ -1254,6 +1263,7 @@ export class WritingApplicationService {
       .map(id => this.#storage.getFactCheckAssessment(id))
       .filter((assessment): assessment is PersistedFactAssessment => assessment !== null && assessment.projectId === projectId);
     const projectedArtifactVersionIds = new Set<string>();
+    const intakeQuestions: Record<string, SavedIntakeQuestions> = {};
     const authorApprovedStages: Record<string, { stage: string; occurredAt: string }> = {};
     for (const event of events) {
       if (
@@ -1264,6 +1274,15 @@ export class WritingApplicationService {
       }
       const kind = event.payload.kind;
       const versionId = event.payload.versionId;
+      if (kind === 'report' && event.actor.kind === 'agent' && typeof versionId === 'string' &&
+        event.payload.logicalKey === CONVERSATION_INTAKE_LOGICAL_KEY) {
+        const version = this.#storage.getArtifactVersion(versionId);
+        if (version?.projectId === projectId && version.logicalKey === CONVERSATION_INTAKE_LOGICAL_KEY &&
+            version.actor.kind === 'agent' && version.actor.runId === event.actor.runId) {
+          const questions = savedIntakeQuestions(version);
+          if (questions.length) intakeQuestions[versionId] = { runId: event.actor.runId, questions };
+        }
+      }
       if (kind === 'report' && event.actor.kind === 'agent' && typeof versionId === 'string' &&
         event.payload.logicalKey === `author-intent:${event.actor.runId}`) {
         const version = this.#storage.getArtifactVersion(versionId);
@@ -1321,6 +1340,7 @@ export class WritingApplicationService {
       bodyVersions,
       bodyVersionCount: bodyVersions.length,
       workflowArtifacts,
+      intakeQuestions,
       authorApprovedStages,
       revisionComparisons: projectRevisionComparisons(this.#storage, projectId, events, bodyVersions),
       revisionProposals: this.#storage.listRevisionProposals(projectId),
