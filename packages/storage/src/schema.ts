@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 
 export const APPLICATION_ID = 0x57414754;
-export const CURRENT_SCHEMA_VERSION = 12;
+export const CURRENT_SCHEMA_VERSION = 13;
 
 const rolePromptTables = `
   CREATE TABLE IF NOT EXISTS role_prompt_versions (
@@ -18,6 +18,18 @@ const rolePromptTables = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS reader_group_default (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1), group_id TEXT NOT NULL REFERENCES reader_groups(id) ON DELETE CASCADE
+  ) STRICT;
+`;
+
+const rolePromptSetTables = `
+  CREATE TABLE IF NOT EXISTS role_prompt_sets (
+    role_group TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+    values_json TEXT NOT NULL CHECK(json_valid(values_json)),
+    PRIMARY KEY(role_group, id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS role_prompt_set_defaults (
+    role_group TEXT PRIMARY KEY, set_id TEXT NOT NULL,
+    FOREIGN KEY(role_group, set_id) REFERENCES role_prompt_sets(role_group, id)
   ) STRICT;
 `;
 
@@ -74,6 +86,7 @@ export function createSchema(database: DatabaseSync, appliedAt: string): void {
 
     ${readerGroupTables}
     ${rolePromptTables}
+    ${rolePromptSetTables}
 
     CREATE TABLE operations (
       operation_id TEXT PRIMARY KEY,
@@ -922,5 +935,10 @@ export function migrateSchema(
     database.exec(`${rolePromptTables} UPDATE projects SET schema_version = 12;`);
     database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(12, appliedAt);
     database.exec('PRAGMA user_version = 12;');
+  }
+  if (fromVersion <= 12) {
+    database.exec(`${rolePromptSetTables} UPDATE projects SET schema_version = 13;`);
+    database.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(13, appliedAt);
+    database.exec('PRAGMA user_version = 13;');
   }
 }

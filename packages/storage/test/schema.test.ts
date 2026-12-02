@@ -44,6 +44,8 @@ describe("workspace SQLite schema", () => {
         "projects",
         "reader_groups",
         "project_reader_groups",
+        "role_prompt_sets",
+        "role_prompt_set_defaults",
         "operations",
         "sessions",
         "runs",

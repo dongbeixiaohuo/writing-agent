@@ -67,7 +67,8 @@ test('desktop prompt defaults reach the model and existing manuscripts retain th
       }
       assert.equal(host.bridge.getSnapshot().connection, 'ready');
       const prompt = seen[priorCalls];
-      assert.ok(prompt?.includes(required));
+      assert.ok(prompt);
+      assert.ok(prompt.includes(required));
       assert.equal(prompt.includes(excluded) || prompt.includes(builtIn.text), false);
     }
     await renderer.rolePrompts.save({ roleId, id: first, name: '从场景谈起', text: '我改了这个版本，用于以后的稿件。' });

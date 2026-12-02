@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { articleParagraphs, quoteParagraphIds } from './paragraph-revision.js';
-import { MAX_PERSUASION_FINDINGS, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
+import { MAX_PERSUASION_FINDINGS, isArticleBodyBlock, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 
 const nonBlank = z.string().regex(/\S/u, 'Expected non-blank text');
 const recoverySchema = z.strictObject({
@@ -196,7 +196,7 @@ export function validatePersuasionFindings(value: unknown, body: string, checkSo
     const start = body.indexOf(quote);
     const paragraphIndex = paragraphs.findIndex(p => p.start <= start && start + quote.length <= p.end);
     const paragraph = paragraphs[paragraphIndex];
-    if (!paragraph || body.indexOf(quote, start + 1) !== -1 || isArticleHeading(paragraph, paragraphIndex) ||
+    if (!paragraph || body.indexOf(quote, start + 1) !== -1 || !isArticleBodyBlock(paragraph, paragraphIndex) ||
         covered.has(quote)) {
       invalid('REVIEW_FINDINGS_INVALID', '每条意见只使用一处不同、可唯一定位的正文原句。', `findings.${index}.quote`);
     }

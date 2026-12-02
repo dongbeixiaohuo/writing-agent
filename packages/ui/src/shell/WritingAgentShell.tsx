@@ -98,8 +98,8 @@ import { ProviderSettings } from './ProviderSettings.tsx'
 import { SearchSettings } from './SearchSettings.tsx'
 import { StyleLibraryDialog, supportsStyleLibrary } from './StyleLibraryDialog.tsx'
 import { StylePicker } from './StylePicker.tsx'
-import { ReaderLibraryDialog, ReaderPicker, useReaderLibrary } from './ReaderLibrary.tsx'
-import { RolePromptsDialog } from './RolePromptsDialog.tsx'
+import { ReaderPicker, useReaderLibrary } from './ReaderLibrary.tsx'
+import { initialRoleGroup, readerRoleGroup, RolePromptsDialog } from './RolePromptsDialog.tsx'
 import type { StyleProfile } from '../../../writing-core/src/style-profile.js'
 import type { StyleSelectionInput } from '../../../writing-core/src/style-package.js'
 import {
@@ -1160,9 +1160,8 @@ export function WritingAgentShell({
   const [newConversationIntent, setNewConversationIntent] = useState(() => snapshot.selectedProjectId.length === 0)
   const readerProjectId = newConversationIntent ? '' : snapshot.selectedProjectId
   const readerLibrary = useReaderLibrary(bridge, snapshot.workspaceId, readerProjectId)
-  const [readerLibraryOpen, setReaderLibraryOpen] = useState(false)
-  const [rolePromptsOpen, setRolePromptsOpen] = useState(false)
-  const [readerReturnToRoles, setReaderReturnToRoles] = useState(false)
+  const [rolePromptsGroup, setRolePromptsGroup] = useState<string | null>(null)
+  const openReaderLibrary = () => setRolePromptsGroup(readerRoleGroup)
   const creation = useConversationCreation(bridge, snapshot)
   const [activeTab, setActiveTab] = useState<'conversation' | 'runs'>('conversation')
   const loadTraceDetail = useCallback((runId: string, stepId: string) => bridge.getRunTraceDetail({
@@ -1486,7 +1485,7 @@ export function WritingAgentShell({
           </div>
           <div className={clsx(sidebarCss.footArea, css.sidebarTools)}>
             <div className={clsx(sidebarCss.settingsArea, css.sidebarToolList)}>
-              <button className={sidebarCss.panelRow} type="button" aria-label="角色提示词" title="角色提示词" onClick={() => setRolePromptsOpen(true)}>
+              <button className={sidebarCss.panelRow} type="button" aria-label="角色提示词" title="角色提示词" onClick={() => setRolePromptsGroup(initialRoleGroup)}>
                 <span className={sidebarCss.panelGlyph}><ReadersIcon /></span>{!sidebarCollapsed && <span className={sidebarCss.panelTitle}>角色提示词</span>}
               </button>
               {supportsStyleLibrary(hostConfiguration) && <button className={sidebarCss.panelRow} type="button" aria-label="风格库" title="风格库" onClick={() => setStyleLibraryOpen(true)}>
@@ -1590,7 +1589,7 @@ export function WritingAgentShell({
             setActiveTab('conversation')
             setHero(false)
             forceFollowLatest()
-          }} readerLibrary={readerLibrary} onOpenReaderLibrary={() => { setReaderReturnToRoles(false); setReaderLibraryOpen(true) }} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
+          }} readerLibrary={readerLibrary} onOpenReaderLibrary={openReaderLibrary} onConfigureModel={() => openSettings('models')} {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})} {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })} styleLibraryOpen={styleLibraryOpen} hostConfiguration={hostConfiguration} />
           {!newConversationIntent && snapshot.brief !== null && <details className={css.optionalSetup}><summary>高级设置（可选）</summary>
             <p>可查看和调整这条会话的写作要求，也可以直接在对话中说明。</p>
             <button className={css.secondaryAction} type="button" onClick={() => setBriefEditOpen(true)}>查看写作设置</button>
@@ -1647,7 +1646,7 @@ export function WritingAgentShell({
             onHandoffConsumed={() => setComposerHandoff(null)}
             onSubmitted={forceFollowLatest}
             readerLibrary={readerLibrary}
-            onOpenReaderLibrary={() => { setReaderReturnToRoles(false); setReaderLibraryOpen(true) }}
+            onOpenReaderLibrary={openReaderLibrary}
             onConfigureModel={() => openSettings('models')}
             {...(supportsStyleLibrary(hostConfiguration) ? { onOpenStyleLibrary: () => setStyleLibraryOpen(true) } : {})}
             {...(styleComposerInsertion === undefined ? {} : { styleInsertion: styleComposerInsertion, onStyleInserted: () => setStyleComposerInsertion(undefined) })}
@@ -1681,10 +1680,14 @@ export function WritingAgentShell({
       {styleLibraryOpen && supportsStyleLibrary(hostConfiguration) && <StyleLibraryDialog host={hostConfiguration} onClose={() => setStyleLibraryOpen(false)} onSelect={(profile: StyleProfile) => {
         setStyleComposerInsertion(profile)
       }} />}
-      {rolePromptsOpen && <RolePromptsDialog {...(bridge.rolePrompts ? { api: bridge.rolePrompts } : {})} onClose={() => setRolePromptsOpen(false)} {...(bridge.readerLibrary ? { onOpenReaders: () => { setRolePromptsOpen(false); setReaderReturnToRoles(true); setReaderLibraryOpen(true) } } : {})} />}
-      {readerLibraryOpen && bridge.readerLibrary && <ReaderLibraryDialog key={readerProjectId} library={readerLibrary}
-        newProject={!readerProjectId} canSelect={!readerProjectId || (!snapshot.activeRunId && !viewingHistory && composerRecoveryMode(snapshot.recoverableRuns, snapshot.selectedSessionId) !== 'decision')}
-        onClose={() => { setReaderLibraryOpen(false); if (readerReturnToRoles) setRolePromptsOpen(true) }} />}
+      {rolePromptsGroup !== null && <RolePromptsDialog key={JSON.stringify([snapshot.workspaceId, readerProjectId])}
+        initialGroup={rolePromptsGroup} productName={brand.productName}
+        {...(bridge.rolePrompts ? { api: bridge.rolePrompts } : {})} {...(bridge.readerLibrary ? { readerLibrary } : {})}
+        readerSelection={{
+          newProject: !readerProjectId,
+          canSelect: !readerProjectId || (!snapshot.activeRunId && !viewingHistory && composerRecoveryMode(snapshot.recoverableRuns, snapshot.selectedSessionId) !== 'decision'),
+        }}
+        onClose={() => setRolePromptsGroup(null)} />}
       {deleteProjectTarget !== null && hostConfiguration !== undefined && <div className={appFrameCss.overlayLayer}><DeleteProjectDialog
         project={deleteProjectTarget}
         hostConfiguration={hostConfiguration}

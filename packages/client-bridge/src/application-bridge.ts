@@ -22,6 +22,7 @@ import { researchSearchesForLedger, sourceWebAddress } from './research-searches
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
+import { formatIntakeReply } from '../../application/src/conversation-intake.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
@@ -596,10 +597,12 @@ function timelineForSession(
     }
     if (intake && event.type === 'run.completed') continue;
     if (event.type === 'tool.completed') {
-      const reply = intake ? successfulToolResult(event.payload)?.reply : null;
-      if (typeof reply === 'string') {
+      const replyResult = intake ? successfulToolResult(event.payload) : null;
+      if (replyResult && typeof replyResult.reply === 'string') {
         savedIntakeReplyRunIds.add(event.runId);
-        const replyResult = successfulToolResult(event.payload) ?? {};
+        const versionId = replyResult.stateArtifactVersionId;
+        const saved = typeof versionId === 'string' ? projection.intakeQuestions?.[versionId] : undefined;
+        const reply = saved?.runId === event.runId ? formatIntakeReply(replyResult.reply, saved.questions) : replyResult.reply;
         const replyStage = workflowStagePayload(replyResult, 'expertStage');
         const actorLabel = authorActorLabel(replyResult);
         const message = { id: `${event.id}:reply`, kind: 'message' as const, role: 'assistant' as const, body: reply, createdAt,

@@ -122,7 +122,7 @@ export function createConversationIntent(options: {
           factRevisionPolicy: '当前稿有已保存的事实核查阻断。作者明确要求按该报告修改，包括“改吧”“按你的意见修改”或“修完再查”，选 revise_fact_check。先提交可预览提案，作者接受后复核新稿。明确只检查现稿时用 fact_check。仅认可、询问或反对意见用 discuss。',
         } : {}),
         intakeTransitionPolicy: options.allowedIntents.includes('propose_direction')
-          ? '当前尚无已保存的待确认方案。启发找线索仍是开放讨论；作者给出两个待比较的人、素材或模糊想法，仍可没有选定切口，用discuss并提供3–5个不同方向。作者明确提出可写的方向，或选中已有候选，可用propose_direction保存待确认方案。还不知道、否定之前建议、只要求你推荐一个或仅认可局部，仍用discuss。不要只按关键词判断，也不要把助手自己的解释当作作者所选的方向。'
+          ? '当前尚无已保存的待确认方案。启发找线索仍是开放讨论；作者给出两个待比较的人、素材或模糊想法，仍可没有选定切口，用discuss。作者明确提出可写的方向，或选中已有候选，可用propose_direction保存待确认方案。还不知道、否定之前建议、只要求你推荐一个或仅认可局部，仍用discuss。不要只按关键词判断，也不要把助手自己的解释当作作者所选的方向。'
           : undefined,
         ...(directions.length ? { directionCandidates: directions,
           directionSelectionPolicy: '有多个方向时，作者明确选中某一项才按该项填propose_direction和selectionIndex。作者明确另提方向可用propose_direction并省略编号。仅说继续、认可或问哪项好，用discuss，不代选。若附加写作要求，选择与完整的作者原话会一起交给方案阶段。' } : {}),

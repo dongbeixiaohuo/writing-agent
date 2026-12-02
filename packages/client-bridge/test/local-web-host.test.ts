@@ -170,6 +170,47 @@ async function apiWithHost(
 }
 
 describe("secure local Web host", () => {
+  it('saves and selects a complete prompt set through the Web bridge', async () => {
+    const fixture = staticFixture();
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-web-prompt-sets-'));
+    const storage = openWorkspaceStorage({ workspacePath });
+    const model = { model: 'fixture', providerLabel: 'fixture', credentialReference: 'test', parameters: {} };
+    const host = await startLocalWebHost({ staticRoot: fixture.root, bridgeFactory: () => createApplicationBridge({
+      service: new WritingApplicationService({ storage }), workspaceId: 'web-prompt-sets', model,
+    }) });
+    const bridge = createWebClientBridge({ baseUrl: host.origin, bootstrapCapability: (await loadBootstrap(host.origin)).token,
+      fetchImpl(input, init = {}) {
+        const headers = new Headers(init.headers);
+        headers.set('origin', host.origin);
+        return fetch(input, { ...init, headers });
+      },
+    });
+    try {
+      const api = bridge.rolePrompts;
+      assert.ok(api);
+      const role = (await api.listSets()).groups.find(group => group.uses.some(use => use.id === 'workflow.draft'))!;
+      const builtIn = role.sets.find(set => set.id === role.defaultId)!;
+      const values = { ...builtIn.values, 'workflow.draft': '用第一个真实场景开篇。', 'workflow.revision': '围绕读者关注的变化修订。' };
+      await assert.rejects(api.saveSet({ group: role.group, name: '残缺', values: { 'workflow.draft': values['workflow.draft'] } }),
+        { code: 'ROLE_PROMPT_INPUT_INVALID' });
+      await assert.rejects(api.setDefaultSet({ group: role.group, id: 'missing' }), { code: 'ROLE_PROMPT_VERSION_NOT_FOUND' });
+      const id = await api.saveSet({ group: role.group, name: '场景写法', values });
+      assert.equal(storage.getRolePromptOverride('workflow.draft'), undefined);
+      await api.setDefaultSet({ group: role.group, id });
+      const updated = (await api.listSets()).groups.find(group => group.group === role.group)!;
+      assert.equal(updated.defaultId, id);
+      assert.deepEqual(updated.sets.find(set => set.id === id), { id, name: '场景写法', values });
+      assert.equal(storage.getRolePromptOverride('workflow.draft'), values['workflow.draft']);
+      assert.equal(storage.getRolePromptOverride('workflow.revision'), values['workflow.revision']);
+    } finally {
+      bridge.dispose();
+      await host.close();
+      storage.close();
+      fixture.cleanup();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   it('keeps distinct reader groups for two new conversations across a workspace restart', async () => {
     const fixture = staticFixture();
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-web-readers-'));

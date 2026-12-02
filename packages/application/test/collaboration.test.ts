@@ -424,6 +424,95 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
 }
 
+it('passes only the replacement opening approved at the current outline checkpoint to the writer and publication reviewer', async () => {
+  const oldOpening = '从第一次报价说起。';
+  const approvedOpening = '以《中国汽车报》报道的4S店车间开篇。系统先提三个方向是下一段的条件式设想。';
+  const wrongOpening = '我曾在修理厂看师傅试过一套新的流程。';
+  const publishedOpening = '据《中国汽车报》报道，技术经理拿着解码仪，在故障码里找最可疑的一条。';
+  const hypothesis = '如果系统先列出三个方向，签字的人仍得自己判断该查哪一项。';
+  const body = `# 安静\n\n${wrongOpening}\n\n${hypothesis}\n\n车间只听得到机器的声音。`;
+  const repairTarget = '把作者批准的报道场景还给开头，下一段的正常设想照留。';
+  const finding = { quote: wrongOpening, kind: 'other', severity: 'required', issue: '开头换成了未经作者确认的亲历。', repairTarget, evidenceIds: [] };
+  let outlineCount = 0;
+  class OpeningProvider extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      const ready = state?.ready || request.messages.some(message => message.role === 'tool' &&
+        message.name === 'assess_writing_readiness' && JSON.parse(message.content).ok === true);
+      if (outlineCount === 1 && ready && state?.actor === 'director' && state.nextStage === 'draft' && request.messages[1]?.content.includes('改按报道中的车间开篇')) {
+        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'director_decide', argumentsDelta: JSON.stringify({
+          action: 'rework', stage: 'outline', reason: '按作者的明确要求改开头。', questions: [], readinessReason: '已有材料。',
+        }) };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+        return;
+      }
+      if (state?.actor === 'outline') {
+        const opening = ++outlineCount === 1 ? oldOpening : approvedOpening;
+        yield* researchJson({ content: '选材完成。', prewriting: { decision: 'ready', promise: '安静', readerPayoff: '看见车间里的判断。',
+          readingRoute: { question: '安静', moments: [] }, narrativePlan: { questionToAnswer: '安静', openingSituation: opening,
+            ending: { focus: '收在车间的声音。' } }, premises: [], sections: [], reason: '按当前确认方向展开。', queries: [], questions: [] } });
+        return;
+      }
+      if (state && ['draft', 'review_editor', 'review_publish', 'central_revision'].includes(state.actor)) {
+        this.requests.push(structuredClone(request));
+        if (state.actor === 'draft') {
+          yield { type: 'text_delta', delta: body };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else if (state.actor === 'review_editor') yield* researchJson({ findings: [] });
+        else if (state.actor === 'review_publish') yield* researchJson({ content: '请恢复有来源的车间开头。', findings: [finding] });
+        else {
+          const current = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+          assert.equal(current.confirmedOpening, approvedOpening);
+          assert.deepEqual(current.revisionFeedback.findings.map(({ id, ...rest }: { id: string }) => rest),
+            [{ quote: finding.quote, kind: finding.kind, severity: finding.severity, issue: finding.issue,
+              evidenceIds: [], targetParagraphIds: ['p2'] }]);
+          yield* researchJson({ reviewEdits: { baseBodyVersionId: current.baseBodyVersionId, edits: [{
+            findingId: current.revisionFeedback.findings[0].id, kind: 'sentence', replacement: publishedOpening,
+          }] } });
+        }
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new OpeningProvider();
+  const f = setup(provider, 'co_creation', 0, 'deep');
+  f.storage.getRolePromptOverride = id => id === 'workflow.publication_review' ? '用户自定义发布审校角色' : undefined;
+  try {
+    const first = await f.app.runDraft(f.input);
+    const resume = (userInstruction: string, decision: 'approve_checkpoint' | 'revise_checkpoint', operationId: string) =>
+      f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId, operationId, decision: 'resume', userInstruction,
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision }, decision)).result;
+    const wait = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage;
+    assert.equal(wait(), 'outline', JSON.stringify({ first, tail: f.storage.listRunEvents(first.runId).slice(-3) }));
+    const updated = await resume('改按报道中的车间开篇', 'revise_checkpoint', 'change-opening');
+    assert.equal(wait(), 'outline', JSON.stringify({ updated, tail: f.storage.listRunEvents(first.runId).slice(-4).map(e => [e.type, e.payload]) }));
+    assert.equal(outlineCount, 2);
+    assert.equal(provider.requests.some(request => collaborationState(request)?.actor === 'draft'), false);
+    for (const expected of ['draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision']) {
+      await resume('认同', 'approve_checkpoint', `approved-opening-${expected}`);
+      assert.equal(wait(), expected);
+    }
+    for (const actor of ['draft', 'review_editor', 'review_publish']) {
+      const request = provider.requests.find(request => collaborationState(request)?.actor === actor)!;
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      assert.equal(state.confirmedOpening, actor === 'review_editor' ? undefined : approvedOpening);
+      assert.doesNotMatch(request.messages[1]!.content, /从第一次报价说起|SECRET_OPINION_review_editor/u);
+      if (actor === 'draft') assert.equal(state.writingPlan.narrativePlan.openingSituation, undefined);
+      if (actor === 'review_publish') {
+        assert.match(request.messages[0]!.content, /用户自定义发布审校角色/u);
+        assert.match(request.messages[0]!.content, /思想实验可以直接保留/u);
+        assert.deepEqual(state.artifacts.map((artifact: ArtifactVersion) => artifact.kind), ['body', 'evidence']);
+      }
+    }
+    const report = f.storage.listArtifactVersions('p', 'review', `review_publish:${first.runId}`).at(-1)!;
+    const saved = JSON.parse(report.content);
+    assert.deepEqual(saved.findings, [finding]);
+    const latest = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!;
+    assert.equal(latest.content, body.replace(wrongOpening, publishedOpening));
+  } finally { f.close(); }
+});
+
 it('sends the selected role text to each writing stage and preserves its actual input and output contract', async () => {
   const provider = new CollaborationProvider(true);
   const f = setup(provider, 'autonomous', 1, 'quick', '作者要求保留开窗的观察。');
@@ -1251,6 +1340,7 @@ it('publication reviewer receives the same draft and exact source quotes without
     const finalState = JSON.parse(finalReview.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
     assert.match(finalState.preserveMeaning.removeProcessCommentary, /删除向作者汇报写作步骤/u);
     assert.match(finalState.preserveMeaning.factualLimits, /不得改变证据强弱/u);
+    assert.match(finalState.preserveMeaning.styleScope, /作者的口吻、判断、追问和原有做法照留/u);
     assert.ok(finalState.sourceSlices.some((slice: { content: string }) => slice.content.includes(sourceText)), 'terminal review receives the exact source excerpt actually read by publication review');
     assert.doesNotMatch(JSON.stringify(finalState), /选题计划私有哨兵|淘汰切口私有哨兵|SECRET_OPINION_review_editor/u);
     for (const stage of ['review_editor', 'review_publish']) {
@@ -3549,7 +3639,7 @@ it("uses real director decisions and independent same-draft reviews before compl
       else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
       else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /提取至多8条重要可查事实/u);
-      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /逐条比对成稿与所引原文/u);
+      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /逐条比对成稿与所绑定的证据[\s\S]*每条只读本条 evidence\.ref/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);

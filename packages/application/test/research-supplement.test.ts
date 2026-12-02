@@ -151,7 +151,7 @@ test('a guide preserves an actionable excerpt within the source budget and hands
     if (stage === 'central_revision') return { reviewEdits: { baseBodyVersionId: state.baseBodyVersionId, edits: [] } };
     assert.equal(state.body, saved);
     assert.equal(state.sources, undefined);
-    assert.match(request.messages[0]!.content, /保留已写清的操作入口/u);
+    assert.match(request.messages[0]!.content, /保留原稿中的操作人、顺序和入口/u);
     return { lintEdits: { baseBodyVersionId: state.baseBodyVersionId, edits: [{ kind: 'wording',
       quote: boilerplate, replacement: '', reason: '下一句已经给出投诉入口和材料。' }] } };
   } });

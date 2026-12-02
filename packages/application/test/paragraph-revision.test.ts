@@ -22,6 +22,21 @@ test('rejects stale, duplicate, unapproved and title edits without partial appli
   assert.throws(() => applyParagraphEdits(body, 'v1', { ...patch, edits: [{ paragraphId: 'p3', replacement: '# 偷换标题' }] }, issues));
   assert.equal(applyParagraphEdits(body, 'v1', { ...patch, edits: [] }, issues).content, body);
 });
+test('legacy block IDs can bind a newly addressable list item only through its unique original quote', () => {
+  const article = '# 标题\n\n## 核对\n1. 保留这句。\n   - 改正这里。\n2. 保留另一句。\n\n结尾保持原样。';
+  const legacy = { bodyVersionId: 'v1', quote: '改正这里。', paragraphIds: ['p2'] };
+  const scope = paragraphRepairScope(article, [legacy], 'v1');
+  assert.deepEqual(scope.editableParagraphIds, ['p5']);
+  assert.equal(scope.paragraphs.find(p => p.id === 'p3')?.text, '结尾保持原样。');
+  const submit = (paragraphId: string) => applyParagraphEdits(article, 'v1', {
+    baseBodyVersionId: 'v1', edits: [{ paragraphId, replacement: '核对归属。' }],
+  }, [legacy]);
+  assert.equal(submit('p5').content, article.replace('改正这里。', '核对归属。'));
+  assert.throws(() => submit('p2'), { code: 'PARAGRAPH_EDITS_INVALID' });
+  for (const quote of ['保留', '已经消失的旧句']) {
+    assert.deepEqual(paragraphRepairScope(article, [{ ...legacy, quote }], 'v1').editableParagraphIds, []);
+  }
+});
 test('rework after an approved revision locates an exact duplicate in the current body, ignoring old paragraph IDs', () => {
   const duplicate = '一个已经展开的案例段落。';
   const approved = ['# 标题', '已认可的开头。', duplicate, duplicate, '原样保留结尾。'].join('\n\n');

@@ -1,0 +1,104 @@
+import type { PhrasingContent, RootContent } from 'mdast';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
+import { isPlainArticleTitle } from './paragraph-revision.js';
+
+const markdown = unified().use(remarkParse);
+const sourceForm = /报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
+const explicitCaveat = /不是[^，,；;]{1,12}?(?:保证|承诺|自动的结论|普遍事实)|不是[^，,；;]{1,28}自动.{0,8}的保证|未必.{0,8}?自动|不能(?:先)?当[成作]普遍事实/gu;
+const marketCaveat = /取决于.{2,18}?竞争|(?:取决于|要看|得看).{0,20}?买方(?:愿不愿意|认不认|是否愿意)|取决于有没有买方愿意/gu;
+const caveatBudget = 2;
+const endingCharacters = 200;
+
+export type ProseFinding = {
+  rule: 'source_form' | 'caveat_budget' | 'repeated_caveat' | 'ending_causes';
+  count: number;
+  examples: string[];
+};
+
+// Inspect what a reader sees. Keep inline emphasis and link labels, but avoid
+// counting a source title, a quoted speaker, a code sample or a link URL as the writer's voice.
+function inlineText(node: PhrasingContent): string {
+  if (node.type === 'text') return node.value;
+  if ('children' in node) return node.children.map(inlineText).join('');
+  return ' ';
+}
+
+type ArticleBlock = { text: string; prose: boolean };
+function collectBlocks(nodes: RootContent[], blocks: ArticleBlock[], quoted = false) {
+  for (const node of nodes) {
+    if (node.type === 'paragraph' || node.type === 'heading') {
+      blocks.push({ text: node.children.map(inlineText).join(''), prose: !quoted && node.type === 'paragraph' });
+    } else if (node.type === 'blockquote' || node.type === 'list' || node.type === 'listItem') {
+      collectBlocks(node.children, blocks, quoted || node.type === 'blockquote');
+    } else if (node.type === 'code') blocks.push({ text: node.value, prose: false });
+  }
+}
+
+// A closing list is actionable only when the writer presents alternative explanations.
+// Definite attribution ("原因包括", "缘于") is also how authors report established facts.
+const speculativeAttribution = /(?:原因(?:可能|也许|或许)(?:包括|有|在于|是)|(?:可能|也许|或许)(?:的原因(?:包括|有|在于|是)|是(?:因为)?|因为|由于|只是|缘于|归因于))/u;
+const alternativeLead = /^(?:(?:还|也)?有?可能|也许|或许|或者|或是)/u;
+const causalPredicate = /没|缺|不足|不够|不存|不匹配|不对|不符|过高|过低|太[高低多少]|受限|紧[张缺]|已满|超[时标支]|延[误迟]|失[败效]|错[误过]/u;
+
+function hasClosingCauseList(sentence: string, previous: string): boolean {
+  const lead = speculativeAttribution.exec(sentence);
+  if (!lead) return false;
+  const explanation = sentence.slice(lead.index + lead[0].length);
+  const clauses = explanation.split(/[，,；;]+/u);
+  const parts = clauses.flatMap(clause => /^(?:可能|也可能)?(?:是)?(?:我|他|她|我们)?[把将]/u.test(clause.trim())
+    ? [clause] : clause.split('、')).map(part => part.trim()).filter(Boolean);
+  if (parts.length < 3) return false;
+  if (parts.filter(part => alternativeLead.test(part)).length >= 2) return true;
+  if (parts.filter(part => causalPredicate.test(part)).length >= 3) return true;
+  // A list of objects in a single possible action ("可能是把姓名、电话、邮箱录错了")
+  // is not a list of competing explanations.
+  if (!explanation.includes('、')) return false;
+  if (/原因|因为|由于|归因于|缘于/u.test(lead[0]) || parts.slice(1).some(part => alternativeLead.test(part))) return true;
+  const causalContext = /原因|失败|没成|出错|没能|未成交|卡在哪|为什么/u.test(previous + sentence.slice(0, lead.index));
+  return causalContext && !/^(?:把|将)|一起|共同|三者都/u.test(explanation) &&
+    parts.every(part => /^[\p{L}\p{N}]{1,10}[。！？!?]?$/u.test(part));
+}
+
+export function articleProseFindings(body: string): ProseFinding[] {
+  const blocks: ArticleBlock[] = [];
+  const nodes = markdown.parse(body).children;
+  collectBlocks(nodes, blocks);
+  // The workflow also accepts an unmarked first-line title and locks it during lint.
+  if (nodes[0]?.type === 'paragraph' && blocks[0] && isPlainArticleTitle(blocks[0].text)) blocks[0].prose = false;
+  const prose = blocks.map(block => block.text).join('\n');
+  const tail = Array.from(prose.slice(-2 * endingCharacters)).slice(-endingCharacters).join('');
+  const tailStart = prose.length - tail.length;
+  const voice = blocks.map(block => block.prose ? block.text.replace(
+    /“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"]*"/gu, span => ' '.repeat(span.length),
+  ) : ' '.repeat(block.text.length)).join('\n');
+  const sources: string[] = [];
+  const caveats: string[] = [];
+  const endings: string[] = [];
+  let caveatHits = 0;
+  let previous = '';
+  for (const match of voice.matchAll(/[^。！？!?\n]+[。！？!?]?/gu)) {
+    const sentence = match[0];
+    const start = match.index;
+    const original = prose.slice(start, start + sentence.length).trim();
+    for (const form of sentence.matchAll(sourceForm)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
+    // A reported study's own market conditions belong with the finding.
+    const reported = /(?:作者|论文|调查|报告|研究).{0,16}(?:结论|指出|发现|显示|估计|记录)/u.test(sentence);
+    const hits = [...sentence.matchAll(explicitCaveat)].length + (reported ? 0 : [...sentence.matchAll(marketCaveat)].length);
+    if (hits) {
+      caveatHits += hits;
+      caveats.push(original);
+    }
+    if (start + sentence.length > tailStart && hasClosingCauseList(sentence, previous)) endings.push(original);
+    previous = sentence;
+  }
+  const findings: ProseFinding[] = [];
+  function add(rule: ProseFinding['rule'], hits: string[], count = hits.length) {
+    if (count) findings.push({ rule, count, examples: hits.slice(0, 8).map(hit => hit.slice(0, 220)) });
+  }
+  add('source_form', sources);
+  if (caveatHits > caveatBudget) add('caveat_budget', caveats, caveatHits);
+  else if (caveats.length === 2 && caveats[0] === caveats[1]) add('repeated_caveat', caveats);
+  add('ending_causes', endings);
+  return findings;
+}
