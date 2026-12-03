@@ -38,7 +38,7 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.deepEqual(packageJson, {
     ...packageJson,
     name: "writing-agent-desktop",
-    version: "1.0.0-rc.140",
+    version: "1.0.0-rc.141",
     productName: "Writing Agent",
     main: "dist/main.cjs",
   });
@@ -64,12 +64,16 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.equal(config.nsis.guid, "c03d2689-78a4-57b7-813e-a5d1cf38cbb8");
   assert.equal(config.nsis.include, "../../build/installer.nsh");
   assert.equal(config.nsis.oneClick, false);
-  assert.equal(config.nsis.runAfterFinish, true);
+  assert.equal(config.nsis.runAfterFinish, false);
   assert.equal(config.nsis.perMachine, false);
   assert.equal(config.nsis.allowToChangeInstallationDirectory, true);
   assert.equal(config.nsis.deleteAppDataOnUninstall, false);
 
   const installerInclude = readFileSync(resolve(root, "build/installer.nsh"), "utf8");
+  const finishHook = installerInclude.match(/!macro customFinishPage\b([\s\S]*?)!macroend/u)?.[1] ?? '';
+  assert.match(finishHook, /AutoCloseWindow true/u);
+  assert.match(finishHook, /Function \.onInstSuccess[\s\S]*IfSilent wa_install_success_done[\s\S]*ExecShellAsUser\} \$0 "\$launchLink" "open" "\$1"[\s\S]*FunctionEnd/u);
+  assert.doesNotMatch(finishHook, /MUI_PAGE_FINISH/u);
   for (const required of [
     "!macro customInit",
     "IfSilent",

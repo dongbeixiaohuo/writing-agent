@@ -86,7 +86,7 @@ jobs:
         run: |
           $installers = @(Get-ChildItem output/desktop/Writing-Agent-Setup-*-x64.exe)
           if ($installers.Count -ne 1) { throw "Expected exactly one installer, found $($installers.Count)" }
-          & apps/desktop/scripts/test_desktop_installer.ps1 -InstallerPath $installers[0].FullName -EvidencePath output/desktop/installer-test.json
+          & apps/desktop/scripts/test_desktop_installer.ps1 -InstallerPath $installers[0].FullName -EvidencePath output/desktop/installer-test.json -VerifyInteractiveAutoLaunch
       - name: Upload desktop validation evidence
         uses: actions/upload-artifact@v4
         with:

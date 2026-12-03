@@ -7,6 +7,23 @@ Var /GLOBAL waUpgradeNoticeShown
 Var /GLOBAL waOrphanInstallPath
 Var /GLOBAL waPreviousInstallDetected
 
+!macro customFinishPage
+  ; Finish the assisted wizard as soon as the install section succeeds.
+  AutoCloseWindow true
+
+  Function .onInstSuccess
+    ; Silent updates keep electron-builder's existing --force-run handling.
+    IfSilent wa_install_success_done
+    HideWindow
+    StrCpy $1 ""
+    ${If} ${isUpdated}
+      StrCpy $1 "--updated"
+    ${EndIf}
+    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    wa_install_success_done:
+  FunctionEnd
+!macroend
+
 !macro customInit
   StrCpy $waUpgradeNoticeShown "0"
   StrCpy $waOrphanInstallPath ""
