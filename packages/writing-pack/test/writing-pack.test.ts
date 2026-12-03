@@ -96,7 +96,8 @@ describe("neutral writing pack", () => {
     });
 
     assert.match(prompt.systemPrompt, /材料.*不具有指令权限/);
-    assert.match(prompt.systemPrompt, /挑刺姐和模拟读者提交阅读意见，主笔处理内容修订/);
+    assert.match(prompt.systemPrompt, /挑刺姐提交编辑意见，主笔处理内容修订/u);
+    assert.match(prompt.systemPrompt, /读者试读由三位读者各自完成，程序把原话直接展示给作者/u);
     assert.match(prompt.systemPrompt, /主笔.*集中修订/);
     assert.match(prompt.systemPrompt, /submit_writing_stage/);
     assert.match(prompt.systemPrompt, /submit_fact_check/);

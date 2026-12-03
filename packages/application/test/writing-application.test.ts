@@ -1620,7 +1620,9 @@ describe("WritingApplicationService draft closure", () => {
         return typeof execution === "object" && execution !== null && !Array.isArray(execution) &&
           (execution as Readonly<Record<string, unknown>>).toolName === "read_artifact_version";
       });
-      assert.equal(restoredContextReads.length, 16, 'each confirmation restores bound inputs, including the polished body for publication');
+      assert.equal(restoredContextReads.length, 15, 'continue with bound writing inputs without reading the trial reactions');
+      const readerVersionId = storage.listArtifactVersions('project-1', 'review', `review_reader:${first.runId}`).at(-1)!.id;
+      assert.ok(restoredContextReads.every(event => !JSON.stringify(event.payload).includes(readerVersionId)));
       const repeatedMaterialReads = storage.listRunEvents(first.runId).filter((event) => {
         if (event.type !== "tool.completed") return false;
         const execution = event.payload.result;
