@@ -30,7 +30,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
 export const FOCUSED_REVISION_INSTRUCTIONS = [
   ADVICE_ROLE_FIT,
   '正文只写读者需要知道的事实、判断和做法。revisionFeedback 和 revisionReviews 里的诊断、改法示例、事实状态标签、反例和例外只供判断怎么修，不能抄写或改述成正文里的补充说明，也不能当作出处。relatedEdits.reason 只记录这次改动的理由。',
-  'revisionFeedback 的每条编号对应一项修改。有人从不同角度指出同一原句时，结合意见一次改准；导演的任务说明用于判断作者的取舍和轻重。模拟读者的原话只供理解阅读感受。可以保留已经成立的表述，没有必要修改时提交空 edits。',
+  'revisionFeedback 的每条编号对应一项修改。有人从不同角度指出同一原句时，结合意见一次改准；导演的任务说明用于判断作者的取舍和轻重。可以保留已经成立的表述，没有必要修改时提交空 edits。',
   '原文确实在教人办事，一条做法范围太宽时，把它实际适用的对象直接写进原句。读者要办成这件事所必需的步骤、联系人和条件仍可写进正文。',
   REVISION_SCOPE,
   '原地收窄归因。短期观察写到当时的表现即可，不能通过换主语、写成作者感受或加“至少”保留同一个结论。用 relatedEdits 同步处理后文重提的断言。',

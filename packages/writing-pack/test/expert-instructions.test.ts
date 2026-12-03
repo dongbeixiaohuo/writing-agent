@@ -42,7 +42,7 @@ describe("expert instruction migration", () => {
       assert.match(instruction, /指代不明.*重复.*没有新增信息/u, role);
     }
     assert.doesNotMatch(buildExpertInstructions('review_reader'), /可以质疑.*提纲.*文风/u);
-    assert.equal(buildExpertInstructions('review_reader'), '读完这篇文章，说说你自己的感受。');
+    assert.match(buildExpertInstructions('review_reader'), /想划走就停.*没感觉也可以直说/u);
   });
 
   it('prioritizes removing repetition over a director-generated word-count target', () => {

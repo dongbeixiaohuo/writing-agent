@@ -106,7 +106,7 @@ export const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStageId, stri
   draft: '完整初稿',
   review_editor: '编辑审校',
   review_publish: '发布审校',
-  review_reader: '模拟读者',
+  review_reader: '读者试读',
   central_revision: '集中修订',
   language_review: '语言终审',
   fact_check: '事实核查',

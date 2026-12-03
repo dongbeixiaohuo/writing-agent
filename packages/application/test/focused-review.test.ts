@@ -1407,8 +1407,8 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         assert.match(systemPrompt, /显性免责最多两处.*跨节只解释一次.*不同研究的必要样本.*末 200 字不展开三项或更多变量/u);
         assert.match(systemPrompt, /可以转述.*不能把摘要当原文引用.*工作论文.*不用破折号/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
-        assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_reader']);
-        assert.match(state.revisionReviews[0].content, /模拟读者 A/u);
+        assert.deepEqual(state.revisionReviews, []);
+        assert.doesNotMatch(JSON.stringify(state), /SECRET_OPINION|模拟读者 A/u);
         const target = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === claim);
         assert.deepEqual(state.paragraphScope.directParagraphIds, severity ? [target.id] : []);
         assert.deepEqual(state.sources, sources);

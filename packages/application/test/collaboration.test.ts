@@ -2529,7 +2529,7 @@ it('delivers anti-filler guidance through real stage requests while retaining ex
   } finally { f.close(); }
 });
 
-it('requires a separate author decision after each independent review, including after restart', async () => {
+it('keeps the author checkpoints through the reader trial, including after restart', async () => {
   const provider = new CollaborationProvider();
   const f = setup(provider, 'co_creation', 0, 'deep');
   try {
@@ -2573,7 +2573,7 @@ it('treats a short affirmative outline reply as confirmation, not a rework reque
   } finally { f.close(); }
 });
 
-for (const phrase of ['认同', '认可；', '我觉得你说的这些都挺对的，往下做吧']) it(`reader approval through the real bridge resumes the same saved workflow: ${phrase}`, async () => {
+for (const phrase of ['认同', '认可；', '我觉得你说的这些都挺对的，往下做吧']) it(`continuing after reader trial through the real bridge resumes the same saved workflow: ${phrase}`, async () => {
   const provider = new CollaborationProvider();
   const f = setup(provider, 'co_creation');
   const bridge = createApplicationBridge({ service: f.app, workspaceId: 'semantic-reader', model: { model: 'mock', parameters: {}, providerLabel: 'mock', credentialReference: 'test' } });
@@ -3233,7 +3233,7 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
   try {
     const result = await f.app.runDraft(f.input);
     await bridge.selectSession('p', result.sessionId);
-    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '发布审校的建议你认可吗？', '这三个模拟读者的感受，你怎么看？', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
+    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '发布审校的建议你认可吗？', '试读结束。你可以直接继续', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
       if (index > 0) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: result.runId, operationId: `inline-confirm-${index}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       if (index === 6) {
         const listEvents = f.storage.listEvents.bind(f.storage);
@@ -3246,7 +3246,8 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
       await bridge.refresh();
       const check = () => {
         const timeline = bridge.getSnapshot().timelineBySession[result.sessionId]!;
-        const questions = timeline.filter(item => item.kind === 'message' && item.body.includes(phrase));
+        const questions = timeline.filter(item => item.kind === 'message' &&
+          (item.body.includes(phrase) || item.checkpointQuestion?.includes(phrase)));
         assert.equal(questions.length, 1, JSON.stringify({ phrase, run: f.storage.getRun(result.runId)?.stopReason, waiting: f.storage.listRunEvents(result.runId).filter(e => e.type === 'run.waiting_user').map(e => e.payload) }));
         assert.ok(questions[0]?.kind === 'message' && questions[0].body.startsWith('**') && questions[0].body.includes('已保存**'), 'question belongs to the saved result, not an extra card or message');
         if (index === 6) {
@@ -3706,7 +3707,7 @@ it("uses real director decisions and independent same-draft reviews before compl
     assert.ok(editor); assert.ok(reader);
     for (const request of provider.requests) {
       const role = collaborationState(request)?.actor;
-      if (role === 'review_reader') assert.match(request.messages[0]!.content, /你叫.*岁，.*\n读完这篇文章，说说你自己的感受。$/u);
+      if (role === 'review_reader') assert.match(request.messages[0]!.content, /你叫.*岁，.*\n.*想划走就停.*没感觉也可以直说/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
       else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);

@@ -38,7 +38,7 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.deepEqual(packageJson, {
     ...packageJson,
     name: "writing-agent-desktop",
-    version: "1.0.0-rc.139",
+    version: "1.0.0-rc.140",
     productName: "Writing Agent",
     main: "dist/main.cjs",
   });
@@ -64,6 +64,7 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.equal(config.nsis.guid, "c03d2689-78a4-57b7-813e-a5d1cf38cbb8");
   assert.equal(config.nsis.include, "../../build/installer.nsh");
   assert.equal(config.nsis.oneClick, false);
+  assert.equal(config.nsis.runAfterFinish, true);
   assert.equal(config.nsis.perMachine, false);
   assert.equal(config.nsis.allowToChangeInstallationDirectory, true);
   assert.equal(config.nsis.deleteAppDataOnUninstall, false);

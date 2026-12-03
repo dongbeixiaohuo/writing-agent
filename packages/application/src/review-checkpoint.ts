@@ -1,7 +1,7 @@
 import type { WritingApplicationStorage } from './index.js';
 import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
 
-export const reviewStages = ['review_editor', 'review_publish', 'review_reader'] as const;
+export const reviewStages = ['review_editor', 'review_publish'] as const;
 export type ReviewStage = typeof reviewStages[number];
 export function isReviewStage(stage: unknown): stage is ReviewStage {
   return reviewStages.some(value => value === stage);

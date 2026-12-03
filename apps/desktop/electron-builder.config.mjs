@@ -29,6 +29,7 @@ export default {
     guid: 'c03d2689-78a4-57b7-813e-a5d1cf38cbb8',
     include: '../../build/installer.nsh',
     oneClick: false,
+    runAfterFinish: true,
     perMachine: false,
     allowElevation: true,
     allowToChangeInstallationDirectory: true,

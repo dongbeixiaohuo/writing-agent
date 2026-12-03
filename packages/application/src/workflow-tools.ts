@@ -169,7 +169,6 @@ const CO_CREATION_CHECKPOINT_STAGES = new Set<ContentStage>([
   "language_review",
 ]);
 export const RESTORED_APPROVED_CENTRAL_REVISION = 'workflow-stage-restored-approved-central-revision';
-const ADDITIONAL_REVIEW_STAGES = ['review_publish', 'review_reader'] as const;
 
 export function usesFinalPublicationReview(storage: Pick<WorkflowStorage, 'getRun'>, runId: string): boolean {
   return storage.getRun(runId)?.planVersion === FINAL_PUBLICATION_PLAN;
@@ -516,7 +515,6 @@ function continuationContextStages(
       "draft",
       "review_editor",
       ...(finalPublication ? [] : ["review_publish"] as const),
-      "review_reader",
     ];
   }
   if (nextStage === "language_review") return ["research", "central_revision"];
@@ -2934,11 +2932,6 @@ export function createWritingWorkflowTools(options: {
             return closure ? [...closure.reviewVersionIds, ...closure.reportVersionIds].map(artifactVersionId => ({
               stage: 'central_revision' as const, artifactVersionId })) : [];
           })() : []),
-          ...(nextStage === 'central_revision' ? ADDITIONAL_REVIEW_STAGES.flatMap(stage => {
-            if (stage === 'review_publish' && usesFinalPublicationReview(storage, runId)) return [];
-            const version = stageArtifact(storage, projectId, runId, stage);
-            return version ? [{ stage, artifactVersionId: version.id }] : [];
-          }) : []),
           ...(nextStage === 'language_review' && revisionCandidates(runId) ? [{ stage: 'draft' as const,
             artifactVersionId: revisionCandidates(runId)!.original.id }] : []),
           ...initialContextIds(runId).map((artifactVersionId) => ({

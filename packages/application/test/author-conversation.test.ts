@@ -193,7 +193,7 @@ it('retests current body and selected title with three isolated concurrent reade
     assert.match(report.reply, /contentHash/u);
     const history = authorConversationHistory(f.storage, 'p', result.sessionId);
     assert.ok(history.some(item => item.role === 'assistant' && item.content === report.reply));
-    assert.match(report.reply, /正文未自动改动/);
+    assert.match(report.reply, /^# 读者试读/u);
     assert.doesNotMatch(report.reply, /交给修订主笔|2\/3|必须修改/);
     assert.deepEqual(f.storage.getFactCheckStatus('p'), before);
     assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, bodyId);

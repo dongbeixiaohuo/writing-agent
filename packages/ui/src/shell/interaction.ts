@@ -70,7 +70,7 @@ const STAGE_ROLE_COPY: Readonly<Record<WorkflowStageView['id'], StageRoleCopy>> 
   draft: { role: '内容主笔', action: '完成第一版全文' },
   review_editor: { role: '编辑审校', action: '看文章的角度、特色和读感' },
   review_publish: { role: '发布审校', action: '复核成稿的逻辑与语病' },
-  review_reader: { role: '模拟读者', action: '分别阅读文章，分享各自的感受' },
+  review_reader: { role: '读者三人组', action: '各自试读，留下当时的感受' },
   central_revision: { role: '内容主笔', action: '集中处理审校意见' },
   language_review: { role: '终审与文字打磨', action: '去掉工作腔和复读，保留作者声音' },
   title: { role: '标题策划', action: '为成稿拟定标题与发布文案' },
@@ -223,14 +223,14 @@ export function checkpointCopy(
       : completedStage === 'draft'
         ? '第一版全文已经完成，要按这个方向审校吗？'
         : completedStage === 'review_reader'
-          ? '三个模拟读者的感受，你怎么看？'
+          ? '读者试读结束'
         : completedStage?.startsWith('review_')
           ? `${completed?.role}已经完成，先核对这一轮建议好吗？`
           : '当前阶段已经完成，是否继续？',
     description: completedStage === 'language_review'
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。还想改哪里，可以告诉周一稿。'
       : completedStage === 'review_reader'
-      ? '托尼老师会结合你的取舍看这三份感受，再交给周一稿。你可以先聊聊，也可以认可后继续。'
+      ? '三位读者各自的原话在上面。你可以直接继续，也可以说说你想改哪里。'
       : next === null
       ? '请先查看当前成果；确认后继续下一步。'
       : `下一步由${agentPersonas[personaForActor(nextStage) ?? 'assistant']}${next.action}。你可以直接认可，也可以先提出修改要求。`,
@@ -239,9 +239,10 @@ export function checkpointCopy(
       : completedStage === 'draft'
         ? '例如：压到 3000 字，开头更直接，结尾不要喊口号'
         : completedStage === 'review_reader'
-          ? '例如：我更希望保留现在的开头，只处理第二位读者没看懂的地方'
+          ? '有想改的地方，可以告诉我。'
         : '例如：优先处理事实边界和结构问题，保留现在的语气',
     primaryAction: completedStage === 'language_review' ? '认可当前阶段，交给标题策划'
+      : completedStage === 'review_reader' ? '继续下一步'
       : next ? `认可当前阶段，交给${next.role}` : '认可当前阶段，继续',
   }
 }

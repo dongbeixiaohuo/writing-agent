@@ -1597,7 +1597,7 @@ export class WritingApplicationService {
       researchSearch,
       supplementSearch,
       researchConfirmationRequired: this.#researchConfirmationRequired,
-      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId),
+      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId, false),
       systemPrompt: prompt.systemPrompt, directorMessage: assembledUserMessage,
       expertMessage: [prompt.userMessage, latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join("\n\n"),
       factInstruction: [latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join('\n\n'),

@@ -146,7 +146,7 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
       remediation: '如果所有读者都没有返回，可以稍后再试读。',
     }
     if (code === 'PARALLEL_TEXT_INVALID') return {
-      title: '这位模拟读者没有给出可用的读后感',
+      title: '这位模拟读者没有留下可用的试读反馈',
       detail: '这位读者的结果被略过，其他读者可以继续。',
       remediation: '如果所有读者都没有返回，可以稍后再试读。',
     }

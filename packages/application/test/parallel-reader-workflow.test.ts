@@ -12,6 +12,12 @@ import { WritingApplicationService } from '../src/index.js';
 import { collaborationState, readerSimulationFixtureEvents, readerSimulationFixtureIdentity } from './collaboration-fixture.js';
 import { withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
 
+const plainReactions = {
+  a: '刚看两句就划走了，早高峰真没心情看这个。',
+  b: '看完了，没什么感觉。',
+  c: '第二部分的68%、24%读着有点绕，我停下来想了想。\n\n最后一句我倒挺喜欢。',
+};
+
 class ReadersProvider extends ImmediateWorkflowProvider {
   requests: ModelRequest[] = [];
   active = 0; peak = 0; aborted = 0;
@@ -27,15 +33,10 @@ class ReadersProvider extends ImmediateWorkflowProvider {
   }
   protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
     this.requests.push(structuredClone(request));
-    if (request.messages[0]?.content.includes('以写作导演的身份与作者讨论已保存的模拟读者感受')) {
-      yield { type: 'text_delta', delta: '林秋提到那些比例读起来有点绕。我觉得可以保留数字，先说明它们之间的关系。' };
-      yield { type: 'completed', finishReason: 'stop' };
-      return;
-    }
     const customIndex = customReaders.findIndex(reader => reader.prompt === request.messages[0]?.content);
     const reaction = customIndex >= 0 ? [{ type:'text_delta' as const, delta:`自定义感受 ${customIndex}` }, { type:'completed' as const, finishReason:'stop' as const }] : readerSimulationFixtureEvents(request);
     if (!reaction) { yield* super.providerStream(request); return; }
-    const isReaderC = readerSimulationFixtureIdentity(request)?.id === 'c';
+    const readerId = readerSimulationFixtureIdentity(request)?.id;
     this.active++; this.peak = Math.max(this.peak, this.active);
     if (this.active === 3) { this.markReady(); if (!this.hold) this.release(); }
     let abort!: () => void;
@@ -45,12 +46,12 @@ class ReadersProvider extends ImmediateWorkflowProvider {
     });
     try {
       await Promise.race([this.gate, cancelled]);
-      if (this.failure === 'all' || this.failure === 'c' && isReaderC) {
+      if (this.failure === 'all' || this.failure === 'c' && readerId === 'c') {
         this.failed = true;
         yield { type:'error', error:{ code:'NETWORK_ERROR', message:'test unavailable', retryable:true } };
       } else {
-        for (const event of reaction) yield event.type === 'text_delta' && isReaderC
-          ? { ...event, delta: '第二部分的68%、24%读着有点绕，我停下来想了想。\n\n最后一句我倒挺喜欢。' } : event;
+        for (const event of reaction) yield event.type === 'text_delta' && readerId
+          ? { ...event, delta: plainReactions[readerId] } : event;
       }
     } finally { request.signal!.removeEventListener('abort', abort); this.active--; }
   }
@@ -81,9 +82,7 @@ async function reachReader(f: ReturnType<typeof setup>) {
   await f.resume(first.runId, 'approve-outline').result;
   await f.resume(first.runId, 'approve-draft').result;
   assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_editor');
-  await f.resume(first.runId, 'approve-editor').result;
-  assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_publish');
-  return { first, handle:f.resume(first.runId, 'approve-publish') };
+  return { first, handle:f.resume(first.runId, 'approve-editor') };
 }
 const report = (f:ReturnType<typeof setup>, runId:string) => f.storage.listArtifactVersions('p', 'report', `workflow:${runId}:review_reader`);
 
@@ -151,6 +150,8 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     const artifact = f.storage.getArtifactVersion(marker.artifactVersionId)!;
     const recordedReview = JSON.parse(artifact.content);
     assert.match(recordedReview.content, /模拟读者 A · 陈悦.*模拟读者 B · 周远.*模拟读者 C · 林秋/su);
+    assert.ok(recordedReview.content.includes(plainReactions.a));
+    assert.ok(recordedReview.content.includes(plainReactions.b));
     assert.equal(recordedReview.runId, first.runId);
     assert.equal(recordedReview.bodyVersionId, body.id);
     const requestsById = new Map(children.map(request => [request.requestId, request]));
@@ -179,41 +180,48 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     assert.equal(waits.length, 1);
     assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
     assert.equal(f.app.getLiveActivity('p', first.sessionId, first.runId), null);
-    if (failure === 'none') {
-      const discussion = await f.app.startAuthorTurn({ projectId: 'p', sessionId: first.sessionId, model: 'mock',
-        parameters: {}, userInstruction: '先聊聊林秋看到数字时的感受，先别改稿。' }).result;
-      assert.equal(discussion.ok, true, JSON.stringify(discussion));
-      const request = provider.requests.find(item => item.messages[0]?.content.includes('以写作导演的身份与作者讨论已保存的模拟读者感受'))!;
-      assert.match(request.messages[0]!.content, /ACTOR=director/u);
-      assert.match(request.messages[1]!.content, /第二部分的68%、24%读着有点绕/u);
-      const turn = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${discussion.runId}`).at(-1)!.content);
-      assert.equal(turn.role, 'director');
-      assert.match(turn.reply, /林秋提到那些比例读起来有点绕/u);
-      assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body.id);
-      assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
-    }
+    const bridge = createApplicationBridge({service:f.app, workspaceId:'reader-display', model:{model:'mock', parameters:{}, providerLabel:'test', credentialReference:null}});
+    try {
+      await bridge.selectSession('p', first.sessionId);
+      const message = bridge.getSnapshot().timelineBySession[first.sessionId]?.find(item => item.kind === 'message' && item.stage === 'review_reader');
+      assert.ok(message?.kind === 'message');
+      assert.equal(message.body, `**读者试读 · 已保存**\n\n${recordedReview.content}`);
+      assert.doesNotMatch(message.body, /导演解读|交给修订主笔/u);
+      assert.match(message.checkpointQuestion ?? '', /可以直接继续/u);
+    } finally { bridge.dispose(); }
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body.id);
+    assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 0);
     const restarted = new WritingApplicationService({storage:f.storage, provider:withIntentFixture(provider)});
     if (failure === 'none') {
       restarted.readerLibrary({ action: 'save', group: { ...DEFAULT_READER_GROUP, readers: customReaders } });
       assert.deepEqual(f.storage.listRequestSnapshots(first.runId).filter(snapshot => requestsById.has(snapshot.request.requestId)), snapshots);
       assert.equal(f.storage.getArtifactVersion(artifact.id)!.content, artifact.content);
     }
-    await f.resume(first.runId, 'approve-readers-after-restart', restarted).result;
+    const requestCount = provider.requests.length;
+    await f.resume(first.runId, 'continue-after-trial', restarted).result;
     assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 3);
     assert.equal(report(f, first.runId).length, 1);
     const revisionRequests = provider.requests.map(collaborationState).filter(state => state?.actor === 'central_revision');
-    assert.ok(revisionRequests.some(state => state?.revisionReviews?.some(review =>
-      review.stage === 'review_reader' && review.bodyVersionId === body.id && review.content === recordedReview.content)));
+    assert.ok(revisionRequests.length > 0);
+    assert.ok(revisionRequests.every(state => !state?.inputVersionIds.includes(artifact.id) &&
+      !state?.revisionReviews?.some(review => review.stage === 'review_reader')));
+    for (const request of provider.requests.slice(requestCount)) {
+      const messages = JSON.stringify(request.messages);
+      for (const reaction of Object.values(plainReactions)) assert.ok(!messages.includes(reaction.split('\n')[0]!));
+      assert.doesNotMatch(messages, /导演解读（非读者原话）/u);
+      assert.ok(!messages.includes(artifact.id));
+    }
     const events = f.storage.listRunEvents(first.runId);
     const revision = events.find(e => e.type === 'tool.completed' &&
       (e.payload.result as any)?.result?.collaboration?.stage === 'central_revision');
-    assert.match((revision?.payload.result as any)?.result?.collaboration?.reason ?? '', /导演解读（非读者原话）/);
+    assert.doesNotMatch((revision?.payload.result as any)?.result?.collaboration?.reason ?? '', /导演解读（非读者原话）/u);
     const succeeded = (stage: string) => events.find(e => e.type === 'tool.completed' &&
       (e.payload.result as any)?.ok === true && (e.payload.result as any)?.result?.stage === stage);
-    const publishReceipt = succeeded('review_publish');
     const readerReceipt = succeeded('review_reader');
-    assert.ok(publishReceipt && readerReceipt && revision);
-    assert.ok(publishReceipt.projectSeq < readerReceipt.projectSeq && readerReceipt.projectSeq < revision.projectSeq);
+    const editorReceipt = succeeded('review_editor');
+    assert.ok(editorReceipt && readerReceipt && revision);
+    assert.ok(editorReceipt.projectSeq < readerReceipt.projectSeq && readerReceipt.projectSeq < revision.projectSeq);
+    assert.equal(succeeded('review_publish'), undefined);
   } finally { provider.release(); f.close(); }
 });
 
@@ -264,7 +272,7 @@ it('all missing readers fail without an empty report; explicit retry resumes onl
     } finally { bridge.dispose(); }
     const before = f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_editor`).map(a=>a.id);
     const publicationBefore = f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:review_publish`).map(a=>a.id);
-    assert.equal(publicationBefore.length, 1);
+    assert.equal(publicationBefore.length, 0);
     const retry = await f.app.resumeDraft({...f.input, expectedProjectRevision:f.storage.inspectProject('p')!.revision,
       runId:first.runId, operationId:'explicit-retry', decision:'resume'}).result;
     assert.equal(retry.ok, false);
