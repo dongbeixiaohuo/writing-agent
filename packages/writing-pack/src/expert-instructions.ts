@@ -182,7 +182,7 @@ const CORE_DEFINITIONS = {
   review_reader: define(
     {
       role: "review_reader",
-      displayName: "模拟读者",
+      displayName: "读者试读",
       aliases: ["wechat-reader-test", "wechat_reader_test", "platform_reader_test"],
       sourceFiles: ["claude-runtime/agents/wechat-reader-test.md"],
     },

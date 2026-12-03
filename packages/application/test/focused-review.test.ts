@@ -54,6 +54,148 @@ test('source form is checked in rendered prose while quotations, document titles
   }
 });
 
+test('shared inference goes to the writer once while publication attribution and both reviews survive', async () => {
+  const earlier = '从工资区间就能倒推出奖金。';
+  const next = '工资区间只能告诉我固定工资的范围。';
+  const overstated = `公告已经证明，${claim}`;
+  const article = [title, opening, earlier, overstated, attribution].join('\n\n');
+  const ledger = JSON.parse(fixture.researchLedger);
+  ledger.claims[0].evidence_id = 'E042';
+  ledger.editorialPlan = editorialPlanFixture(['E042']);
+  const publicationConcern = '材料里的工资范围只覆盖固定工资。';
+  const wrongAttribution = { quote: attribution, kind: 'attribution', severity: 'required',
+    issue: '把固定工资写成了奖金。', repairTarget: '写准公司公布的内容。', evidenceIds: ['E042'] };
+  const overstatedAttribution = { ...wrongAttribution, quote: overstated, issue: '公告没有声称能算出奖金。' };
+  const publicationFindings = [{
+    ...diagnosis, quote: overstated, severity: 'suggestion', issue: publicationConcern,
+    repairTarget: '保留固定工资和奖金的区别。', evidenceIds: ['E042'],
+  }, wrongAttribution, overstatedAttribution];
+  const correctedAttribution = '公告列出了固定工资的区间。';
+  const expected = article.replace(earlier, next).replace(overstated, correction).replace(attribution, correctedAttribution);
+  const replay = await replayReadingHandoff({ ...fixture, researchLedger: JSON.stringify(ledger) }, 'not_authorized', {
+    body: article,
+    publicationAnswer(request) {
+      assert.match(request.messages[0]!.content, /专查会误导读者的证据用法与具体发布风险/u);
+      return { content: '两处需要核对来源范围。', findings: publicationFindings };
+    },
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') {
+        assert.match(request.messages[0]!.content, /各节是否推进、推理是否成立/u);
+        return { findings: [{ ...diagnosis, quote: overstated, originQuote: earlier }] };
+      }
+      if (stage === 'central_revision') {
+        const [shared, source, sameSentenceRisk] = state.revisionFeedback.findings;
+        assert.equal(state.revisionFeedback.findings.length, 3);
+        assert.equal(shared.quote, overstated);
+        assert.equal(shared.severity, 'required');
+        assert.deepEqual(shared.evidenceIds, ['E042']);
+        assert.ok(shared.issue.includes(diagnosis.issue) && shared.issue.includes(publicationConcern) && shared.issue.includes(earlier));
+        assert.equal(source.kind, 'attribution');
+        assert.deepEqual(source.evidenceIds, ['E042']);
+        assert.equal(sameSentenceRisk.quote, shared.quote);
+        assert.equal(sameSentenceRisk.kind, 'attribution');
+        const paragraphId = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === earlier).id;
+        return { reviewEdits: patch([
+          { findingId: shared.id, kind: 'paragraph', paragraphId: shared.targetParagraphIds[0], replacement: correction,
+            alsoResolves: [sameSentenceRisk.id],
+            relatedEdits: [{ paragraphId, quote: earlier, replacement: next, reason: '前文也混淆了固定工资和奖金。' }] },
+          { findingId: source.id, kind: 'sentence', replacement: correctedAttribution },
+        ], state.baseBodyVersionId) };
+      }
+      assert.equal(state.body, expected);
+      assert.match(request.messages[0]!.content, /读起来已经顺畅时，直接提交空 edits/u);
+      return { lintEdits: patch([], state.baseBodyVersionId) };
+    },
+  });
+  assert.equal(replay.finalBody, expected);
+  assert.equal(replay.bodyVersions.length, 2);
+  assert.deepEqual(JSON.parse(replay.reviewArtifacts.find(review => review.reason === 'workflow:review_publish')!.content).findings,
+    publicationFindings);
+  const central = replay.runEvents.filter(event => event.type === 'tool.requested' && event.payload.actor === 'central_revision');
+  assert.equal(central.length, 1);
+});
+
+test('an already finished article keeps its exact text through review, revision and language approval', async () => {
+  const article = [title, '公司先发了一张表，上面只有固定工资的区间。',
+    '要知道奖金多少，还得等另一张表。工资区间再精细，也填不了奖金单上的那个空。'].join('\n\n');
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', {
+    body: article,
+    publicationAnswer: () => ({ content: '归属和范围都清楚。', findings: [] }),
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { findings: [] };
+      if (stage === 'central_revision') {
+        assert.deepEqual(state.revisionFeedback.findings, []);
+        return { reviewEdits: patch([], state.baseBodyVersionId) };
+      }
+      assert.equal(state.body, article);
+      return { lintEdits: patch([], state.baseBodyVersionId) };
+    },
+  });
+  assert.deepEqual(replay.completedStages.slice(3),
+    ['review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review']);
+  assert.equal(replay.bodyVersions.length, 1);
+  assert.equal(replay.finalBody, article);
+});
+
+for (const situation of ['clean', 'wording', 'core'] as const) {
+  test(`final publication cold-reads the polished body before fact checking (${situation})`, async () => {
+    const sentence = situation === 'core' ? '公告没有说奖金怎么算，只要看公告就能算出奖金。'
+      : situation === 'wording' ? '拿到公告以后之后，我先查了工资的区间。' : '拿到公告以后，我先查了工资的区间。';
+    const revised = situation === 'core' ? '公告列了工资区间，奖金怎么定还得等另一份通知。'
+      : '拿到公告以后，我先查了工资的区间。';
+    const aside = '归根结底，值得一提的是，等奖金单到了，这笔账才能算。';
+    const closing = '等奖金单到了，这笔账才能算。';
+    const draft = [title, opening, sentence, aside].join('\n\n');
+    let publicationCalls = 0;
+    let revisionCalls = 0;
+    const replay = await replayReadingHandoff(fixture, 'not_authorized', {
+      body: draft, finalPublication: true,
+      publicationAnswer(request) {
+        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+        assert.match(request.messages[0]!.content, /前后明确矛盾.*明显错误/u);
+        assert.deepEqual(request.tools ?? [], []);
+        assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
+        publicationCalls++;
+        if (situation === 'core' && publicationCalls === 1) {
+          return { content: '前后两句对公告的作用判断相反。', findings: [{ quote: sentence, kind: 'inference', severity: 'required',
+            issue: '前半句说公告没写算法，后半句却说看公告就能算。', repairTarget: '把公告写到的内容和奖金算法分开。', evidenceIds: [] }],
+          lintEdits: patch([], state.baseBodyVersionId) };
+        }
+        const edits = situation === 'wording' ? [{ kind: 'wording', quote: '以后之后', replacement: '以后', reason: '去掉时间连词重复。' }] : [];
+        return { content: '发布审校已完成。', findings: [], lintEdits: patch(edits, state.baseBodyVersionId) };
+      },
+      answer(request, stage) {
+        const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+        if (stage === 'review_editor') {
+          assert.match(request.messages[0]!.content, /角度有没有自己的发现.*热文的潜力/u);
+          return { content: '可以保留等奖金单再算账的落点。', findings: [] };
+        }
+        if (stage === 'central_revision') {
+          const findings = state.revisionFeedback.findings;
+          revisionCalls++;
+          assert.equal(findings.length, revisionCalls === 1 ? 0 : 1);
+          if (revisionCalls === 1) return { reviewEdits: patch([], state.baseBodyVersionId) };
+          assert.equal(findings[0].quote, sentence);
+          return { reviewEdits: patch([{ findingId: findings[0].id, kind: 'sentence', replacement: revised }], state.baseBodyVersionId) };
+        }
+        const edits = state.body.includes(aside) ? [{ kind: 'wording', quote: aside, replacement: closing, reason: '删去机械过渡。' }] : [];
+        return { lintEdits: patch(edits, state.baseBodyVersionId) };
+      },
+    });
+    assert.deepEqual(replay.completedStages.slice(3),
+      ['review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish'],
+      JSON.stringify(replay.runEvents.slice(-8).map(event => [event.type,
+        event.type === 'tool.failed' ? event.payload.result : event.payload.error ?? event.payload.stopReason])));
+    assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised));
+    assert.equal(publicationCalls, situation === 'core' ? 2 : 1);
+    assert.equal(revisionCalls, situation === 'core' ? 2 : 1);
+    assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' ? 'workflow:review_publish'
+      : situation === 'core' ? 'workflow:central_revision' : 'workflow:language_review');
+  });
+}
+
 test('the caveat budget spans sections and counts three markers even within one sentence', () => {
   const two = '这不是收入的保证。\n\n## 边界\n\n成交未必会自动发生。';
   assert.deepEqual(articleProseFindings(two), []);
@@ -1265,8 +1407,8 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         assert.match(systemPrompt, /显性免责最多两处.*跨节只解释一次.*不同研究的必要样本.*末 200 字不展开三项或更多变量/u);
         assert.match(systemPrompt, /可以转述.*不能把摘要当原文引用.*工作论文.*不用破折号/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
-        assert.deepEqual(state.revisionReviews.map(({ stage }: { stage: string }) => stage), ['review_reader']);
-        assert.match(state.revisionReviews[0].content, /模拟读者 A/u);
+        assert.deepEqual(state.revisionReviews, []);
+        assert.doesNotMatch(JSON.stringify(state), /SECRET_OPINION|模拟读者 A/u);
         const target = state.paragraphScope.paragraphs.find((p: { text: string }) => p.text === claim);
         assert.deepEqual(state.paragraphScope.directParagraphIds, severity ? [target.id] : []);
         assert.deepEqual(state.sources, sources);

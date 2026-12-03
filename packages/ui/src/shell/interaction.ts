@@ -16,11 +16,11 @@ const workingTasks: Readonly<Record<string, WorkingCopy>> = {
   research: { title: '在翻手头的材料', detail: '我挑挑里面有哪些人、哪些事，能让这个题写得更具体。' },
   outline: { title: '在排文章顺序', detail: '从哪儿讲起，哪件事放后面读着更有劲，我先排一版给你看。' },
   draft: { title: '在写第一版', detail: '按你选的路子落笔。写到哪儿，你就能看到哪儿。' },
-  review_editor: { title: '在读初稿', detail: '哪段讲得挺好，哪段说了半天还在原地，我都给你圈出来。' },
-  review_publish: { title: '在看发出去的效果', detail: '我站在头一回看这篇文章的读者那边，看看哪句话容易被读岔。' },
+  review_editor: { title: '在读初稿', detail: '我看看这个角度有没有新意，读到哪里会想继续，还有哪段最值得留住。' },
+  review_publish: { title: '在复核成稿', detail: '我读一遍成稿，检查前后有没有打架，句子有没有明显毛病。' },
   review_reader: { title: '在各看各的', detail: '看看谁读到哪儿想划走，谁看到哪儿又想往下翻。' },
   central_revision: { title: '在回头改稿', detail: '按你定下来的改法，先动那几处最影响阅读的地方。' },
-  language_review: { title: '在读修订稿', detail: '上轮说的问题，我回头看看是不是真改顺了。顺手收掉稿子里的工作备注，把你的语气留住。' },
+  language_review: { title: '在读修订稿', detail: '我顺一顺拗口和重复的地方，把稿子里的工作备注收掉，把你的语气留住。' },
   title: { title: '在憋标题', detail: '我拟几个给你挑。得让人想点开，点开后也得是这么回事。' },
   fact_extract: { title: '在挑需要核对的句子', detail: '我把稿子里的年份、数字、引语和具体说法挑出来，看看哪些还拿不准。' },
   fact_check: { title: '在对材料', detail: '手头的原文先对一遍。还有哪句存疑，就接着查哪句。' },
@@ -68,11 +68,11 @@ const STAGE_ROLE_COPY: Readonly<Record<WorkflowStageView['id'], StageRoleCopy>> 
   research: { role: '资料研究', action: '整理参考资料与写作依据' },
   outline: { role: '选题策划', action: '形成文章方向与提纲' },
   draft: { role: '内容主笔', action: '完成第一版全文' },
-  review_editor: { role: '编辑审校', action: '检查结构与论证' },
-  review_publish: { role: '发布审校', action: '检查平台与发布风险' },
-  review_reader: { role: '模拟读者', action: '分别阅读文章，分享各自的感受' },
+  review_editor: { role: '编辑审校', action: '看文章的角度、特色和读感' },
+  review_publish: { role: '发布审校', action: '复核成稿的逻辑与语病' },
+  review_reader: { role: '读者三人组', action: '各自试读，留下当时的感受' },
   central_revision: { role: '内容主笔', action: '集中处理审校意见' },
-  language_review: { role: '终审与文字打磨', action: '复核修订结果，清理工作备注和机械表达，保留作者声音' },
+  language_review: { role: '终审与文字打磨', action: '去掉工作腔和复读，保留作者声音' },
   title: { role: '标题策划', action: '为成稿拟定标题与发布文案' },
   fact_check: { role: '事实核查', action: '核对文章中的重要事实' },
 }
@@ -223,14 +223,14 @@ export function checkpointCopy(
       : completedStage === 'draft'
         ? '第一版全文已经完成，要按这个方向审校吗？'
         : completedStage === 'review_reader'
-          ? '三个模拟读者的感受，你怎么看？'
+          ? '读者试读结束'
         : completedStage?.startsWith('review_')
           ? `${completed?.role}已经完成，先核对这一轮建议好吗？`
           : '当前阶段已经完成，是否继续？',
     description: completedStage === 'language_review'
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。还想改哪里，可以告诉周一稿。'
       : completedStage === 'review_reader'
-      ? '托尼老师会结合你的取舍看这三份感受，再交给周一稿。你可以先聊聊，也可以认可后继续。'
+      ? '三位读者各自的原话在上面。你可以直接继续，也可以说说你想改哪里。'
       : next === null
       ? '请先查看当前成果；确认后继续下一步。'
       : `下一步由${agentPersonas[personaForActor(nextStage) ?? 'assistant']}${next.action}。你可以直接认可，也可以先提出修改要求。`,
@@ -239,9 +239,10 @@ export function checkpointCopy(
       : completedStage === 'draft'
         ? '例如：压到 3000 字，开头更直接，结尾不要喊口号'
         : completedStage === 'review_reader'
-          ? '例如：我更希望保留现在的开头，只处理第二位读者没看懂的地方'
+          ? '有想改的地方，可以告诉我。'
         : '例如：优先处理事实边界和结构问题，保留现在的语气',
     primaryAction: completedStage === 'language_review' ? '认可当前阶段，交给标题策划'
+      : completedStage === 'review_reader' ? '继续下一步'
       : next ? `认可当前阶段，交给${next.role}` : '认可当前阶段，继续',
   }
 }

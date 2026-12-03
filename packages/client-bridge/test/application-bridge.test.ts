@@ -1009,10 +1009,10 @@ describe("Application Service client bridge", () => {
           ["outline", "completed"],
           ["draft", "completed"],
           ["review_editor", "completed"],
-          ["review_publish", "completed"],
           ["review_reader", "completed"],
           ["central_revision", "completed"],
           ["language_review", "completed"],
+          ["review_publish", "completed"],
           ["fact_check", "completed"],
         ],
       );
@@ -1026,14 +1026,15 @@ describe("Application Service client bridge", () => {
       assert.match(process.outline?.content ?? "", /提纲/u);
       assert.deepEqual(
         process.reviews.map((review) => review.stage),
-        ["review_editor", "review_publish", "review_reader"],
+        ["review_editor", "review_reader", "review_publish"],
       );
       const draftVersionId = snapshot.revisionWorkspace.versions[0]?.id;
       assert.notEqual(draftVersionId, undefined);
-      assert.equal(
-        process.reviews.every((review) => review.bodyVersionId === draftVersionId),
-        true,
-      );
+      assert.equal(process.reviews[0]?.bodyVersionId, draftVersionId);
+      assert.equal(process.reviews[1]?.bodyVersionId, draftVersionId);
+      assert.equal(process.reviews[1]?.label, '读者试读');
+      assert.notEqual(snapshot.previewDocument.id, draftVersionId);
+      assert.equal(process.reviews[2]?.bodyVersionId, snapshot.previewDocument.id);
 
       const second = await bridge.sendMessage("基于同一简报重新生成一版", {
         operationId: "start-second-run",
@@ -1043,7 +1044,7 @@ describe("Application Service client bridge", () => {
       const latestProcess = bridge.getSnapshot().materialProcessWorkspace;
       assert.deepEqual(
         latestProcess.reviews.map((review) => review.stage),
-        ["review_editor", "review_publish", "review_reader"],
+        ["review_editor", "review_reader", "review_publish"],
       );
       assert.equal(
         latestProcess.reviews.every((review) => review.runId === second.runId),

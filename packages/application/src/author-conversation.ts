@@ -39,7 +39,7 @@ function value<T>(result: MutationResult<T>): T {
   return result.result;
 }
 
-export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string) {
+export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true) {
   const readOutline = createSavedOutlineReader(storage, projectId);
   const runs = new Map(storage.listRuns(projectId, sessionId).map(run => [run.id, run.sessionId]));
   const pendingQuestions = new Map<string, string[]>();
@@ -61,7 +61,8 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
       return [{ sequence: event.projectSeq, role: 'user', content, ...(inReplyTo ? { inReplyTo } : {}) }];
     }
     if (event.type !== 'tool.completed') return [];
-    const envelope = event.payload.result as { toolName?: string; result?: { reply?: string; stage?: string; artifactVersionId?: string } } | undefined;
+    const envelope = event.payload.result as { toolName?: string; result?: { reply?: string; stage?: string; role?: string; artifactVersionId?: string } } | undefined;
+    if (!includeReaderReactions && (envelope?.result?.stage === 'review_reader' || envelope?.result?.role === 'review_reader')) return [];
     const reply = envelope?.result?.reply;
     if (typeof reply === 'string') return [{ sequence: event.projectSeq, role: 'assistant', content: reply }];
     // Preserve previous plans/review alternatives without replaying private model transcripts.
@@ -73,8 +74,8 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
   });
 }
 
-export function recentAuthorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string) {
-  const history = authorConversationHistory(storage, projectId, sessionId);
+export function recentAuthorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true) {
+  const history = authorConversationHistory(storage, projectId, sessionId, includeReaderReactions);
   const recent: typeof history = [];
   let remaining = 60_000;
   for (const item of [...history].reverse().slice(0, 30)) {
@@ -111,12 +112,9 @@ export function startAuthorConversation(options: {
   const recentHistory = pendingReview ? history.slice(-30) : recentAuthorConversationHistory(storage, project.id, input.sessionId);
   const pendingPublicationSelection = storage.listRuns(project.id, input.sessionId).some(run => run.status === 'waiting_user' &&
     isPublicationSelectionWait(storage.listRunEvents(run.id).filter(event => event.type === 'run.waiting_user').at(-1)?.payload));
-  const discussingReaderReactions = pendingReview?.stage === 'review_reader';
   let assignment: { role: string; task: string; id: string } | null = pendingReview ? {
-    role: discussingReaderReactions ? 'director' : pendingReview.stage,
-    task: discussingReaderReactions
-      ? '以写作导演的身份与作者讨论已保存的模拟读者感受。引用时标清是哪位读者的原话，你自己的解读另说。回应作者这次的问题，保留作者已明确的取舍。'
-      : `围绕你已提交的这份审校回应作者意见：${input.userInstruction}。只讨论和更新本轮建议，不交接下一位，不声称已改正文。已明确的保留、拒绝和范围不要重复询问；作者只保留一处，不代表拒绝所有其他建议。“先沟通，不进入下一位”表示这次讨论不推进，不是永久取消流程。直接解释问题、列出本轮意见如何调整，最多3个短点，不复述完整报告。不要求作者确认“是否保存本轮回复”，不要写“你回某个字我再保存”；本轮回复应立即respond_author保存。不要自行追加确认问题，程序会在回复末尾统一询问是否认可并进入下一位。`,
+    role: pendingReview.stage,
+    task: `围绕你已提交的这份审校回应作者意见：${input.userInstruction}。只讨论和更新本轮建议，不交接下一位，不声称已改正文。已明确的保留、拒绝和范围不要重复询问；作者只保留一处，不代表拒绝所有其他建议。“先沟通，不进入下一位”表示这次讨论不推进，不是永久取消流程。直接解释问题、列出本轮意见如何调整，最多3个短点，不复述完整报告。不要求作者确认“是否保存本轮回复”，不要写“你回某个字我再保存”；本轮回复应立即respond_author保存。不要自行追加确认问题，程序会在回复末尾统一询问是否认可并进入下一位。`,
     id: `review-discussion:${pendingReview.runId}`,
   } : null;
   let response: { reply: string; artifactVersionId: string } | null = null;
@@ -136,14 +134,12 @@ export function startAuthorConversation(options: {
       }
     }
     if (pendingReview && requestedAction === null) {
-      const next = pendingReview.stage === 'review_editor' ? '发布审校专家'
-        : pendingReview.stage === 'review_publish' ? '模拟读者' : '修订主笔';
+      const next = pendingReview.stage === 'review_editor' ? (pendingReview.finalPublication ? '读者三人组' : '发布审校专家')
+        : pendingReview.finalPublication ? '事实核查' : '读者三人组';
       // Replace only a redundant generic handoff question, never substantive
       // review questions or findings. One program-owned question names the recipient.
       const discussion = reply.trim().replace(/(?:要不要|是否|可以)(?:继续|进入|交给)(?:下一位(?:专家)?|下一步)[？?]$/u, '').trim();
-      const question = discussingReaderReactions
-        ? '你可以继续讨论想采纳哪些感受。你确认后，我会把你的取舍交给修订主笔。'
-        : `这一轮的意见这样调整可以吗？你可以继续讨论；明确认可后才交给${next}。`;
+      const question = `这一轮的意见这样调整可以吗？你可以继续讨论；明确认可后才交给${next}。`;
       reply = `${discussion}\n\n**${question}**`;
     }
     if (response) throw new ToolExecutionFault('AUTHOR_ALREADY_RESPONDED', 'Only one response per turn');
@@ -162,7 +158,7 @@ export function startAuthorConversation(options: {
         reply = '这组标题先保留。你想用哪一个？告诉我序号、标题或描述你喜欢的那个即可，也可以继续调整。确认标题后再继续核查，正文不重写。';
       }
     }
-    if (!readerRetestBinding && !/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者审校、事实核查），不要求用户填写它们。');
+    if (!readerRetestBinding && !/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者试读、事实核查），不要求用户填写它们。');
     const saved = value(storage.commitArtifactVersion({ operationId: context.operationId, projectId: project.id,
       expectedProjectRevision: storage.inspectProject(project.id)!.revision, kind: 'report', logicalKey: `author-turn:${context.runId}`,
       baseVersionId: null, content: JSON.stringify({ reply, role: assignment?.role ?? 'director', task: assignment?.task ?? input.userInstruction,
@@ -425,7 +421,8 @@ export function startAuthorConversation(options: {
       bodyChangedSinceCandidates: selectedCandidates?.bodyVersionId !== body?.versionId,
       interpretationRule: '先理解对当前问题的回答。历史已处理的写作争论、假设的将来改主意、正文版本变化不否定本轮明确选择。版本变化由保存与核查层处理。否定、追问或要求改标题才是讨论/修改，不能把完整选定标题降级为仅表达倾向。',
     } : checkpoint ? {
-      currentQuestion: savedResearch ? '是否认可用这版研究资料开始做提纲？作者也可以要求针对具体缺口补查。'
+      currentQuestion: checkpoint.stage === 'review_reader' ? '读者的原话已在对话显示。作者可以直接继续，或明确提出自己想改的地方。'
+        : savedResearch ? '是否认可用这版研究资料开始做提纲？作者也可以要求针对具体缺口补查。'
         : '是否认可刚保存的当前阶段成果并继续？当前回复针对下面这个新成果；之前已经执行的修改不是本轮新要求。',
       currentCheckpoint: checkpoint,
       savedResult: savedResearch?.content ?? pendingReview?.artifact?.content ?? (checkpoint.stage === 'outline'
@@ -436,7 +433,7 @@ export function startAuthorConversation(options: {
       discussionSinceResult: history.filter(item => item.sequence > checkpoint.eventSeq),
       interpretationRule: '只判定 currentUserMessage 本轮意图。当前成果之前的修改已经处理，不能把旧要求当成本轮要求；如果作者继续追问或要求新修改，保留其完整要求。自然语言认可无需固定措辞。',
     } : authorContext(state, 'intent'), allowedIntents: [
-      ...(checkpoint ? ['approve_checkpoint', ...(!pendingReview ? ['revise_checkpoint' as const] : [])] as const : []),
+      ...(checkpoint ? ['approve_checkpoint', ...(!pendingReview && checkpoint.stage !== 'review_reader' ? ['revise_checkpoint' as const] : [])] as const : []),
       'discuss', ...(!checkpoint ? ['select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'full_writing', 'remember_preference', 'forget_preferences'] as const : []),
       ...(!checkpoint && body ? ['defer_fact_check' as const] : []),
       ...(factRevision ? ['revise_fact_check' as const] : []),

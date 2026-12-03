@@ -4,7 +4,7 @@ import { conversationWithPreview } from '../src/shell/conversation-stream.js';
 import type { ChatMessage } from '../../client-bridge/src/protocol.js';
 
 test('each readable review output has a human label during streaming', () => {
-  for (const [stage, label] of [['review_editor', '编辑审校'], ['review_publish', '发布审校'], ['review_reader', '读者审校']]) {
+  for (const [stage, label] of [['review_editor', '编辑审校'], ['review_publish', '发布审校'], ['review_reader', '读者试读']]) {
     const items = conversationWithPreview([], { runId: 'r', requestId: 'q', id: stage, stage, text: '建议缩短开头' }, 'r');
     assert.match((items[0] as ChatMessage).body, new RegExp(label + '.*生成中'));
     assert.equal((items[0] as ChatMessage).stage, stage, 'role header must be program-bound, not guessed from prose');

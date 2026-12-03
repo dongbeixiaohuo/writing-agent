@@ -5,6 +5,7 @@ param(
     [string]$InstallerPath,
     [string]$PreviousInstallerPath,
     [string]$EvidencePath = 'output/desktop-installer-test.json',
+    [switch]$VerifyInteractiveAutoLaunch,
     [int]$TimeoutSeconds = 120
 )
 
@@ -19,7 +20,7 @@ if ($PreviousInstallerPath) {
 }
 $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
 $nonce = ([Guid]::NewGuid().ToString('N')).Substring(0, 12)
-$installRoot = Join-Path $env:LOCALAPPDATA "Temp\writing-agent-installer-test-$nonce 中文 安装"
+$installRoot = Join-Path $env:LOCALAPPDATA "Temp\Writing Agent installer test-$nonce 中文 安装"
 if (Test-Path -LiteralPath $installRoot) {
     throw "Refusing to reuse installer test directory: $installRoot"
 }
@@ -92,6 +93,39 @@ function Get-ExistingWritingAgentShortcutTargets {
     return @($targets | Select-Object -Unique)
 }
 
+function Stop-TestApplication([string]$ApplicationPath) {
+    Get-Process -Name 'Writing Agent' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $ApplicationPath } | Stop-Process -ErrorAction SilentlyContinue
+}
+
+function Test-InteractiveInstallerAutoLaunch([string]$ApplicationPath) {
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($resolvedInstaller)
+    $startInfo.UseShellExecute = $false
+    # Skip the setup choices while keeping the installer on its interactive path.
+    # In particular, omit both /S and --force-run so a completion page will block this test.
+    # NSIS reads /D= as the final, unquoted argument, including spaces.
+    $startInfo.Arguments = "--updated --currentuser /D=$installRoot"
+    $installer = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        if (-not $installer.WaitForExit($TimeoutSeconds * 1000)) { throw 'Interactive installer did not close automatically after installation' }
+        if ($installer.ExitCode -ne 0) { throw "Interactive installer exited with $($installer.ExitCode)" }
+        $launchDeadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            $launched = Get-Process -Name 'Writing Agent' -ErrorAction SilentlyContinue | Where-Object {
+                $_.Path -eq $ApplicationPath
+            }
+            if ($launched) { return }
+            Start-Sleep -Milliseconds 250
+        } while ([DateTime]::UtcNow -lt $launchDeadline)
+        throw 'Installation closed without automatically starting the installed Writing Agent'
+    }
+    finally {
+        if (-not $installer.HasExited) { $installer.Kill($true); $installer.WaitForExit() }
+        $installer.Dispose()
+        Stop-TestApplication -ApplicationPath $ApplicationPath
+    }
+}
+
 if (@(Get-ExistingWritingAgentInstallations).Count -ne 0 -or @(Get-ExistingWritingAgentShortcutTargets).Count -ne 0) {
     throw 'A Writing Agent installation already exists; refusing to replace the user installation during an isolated installer test'
 }
@@ -99,8 +133,9 @@ if (@(Get-ExistingWritingAgentInstallations).Count -ne 0 -or @(Get-ExistingWriti
 $smokeEvidencePath = Join-Path $env:TEMP "writing-agent-installer-smoke-$nonce.json"
 $smokeResultPath = $null
 try {
-    Invoke-And-Wait -FileName $resolvedInstaller -Arguments @('/S', "/D=$installRoot")
     $application = Join-Path $installRoot 'Writing Agent.exe'
+    if ($VerifyInteractiveAutoLaunch) { Test-InteractiveInstallerAutoLaunch -ApplicationPath $application }
+    else { Invoke-And-Wait -FileName $resolvedInstaller -Arguments @('/S', "/D=$installRoot") }
     $uninstaller = Join-Path $installRoot 'Uninstall Writing Agent.exe'
     if (-not (Test-Path -LiteralPath $application) -or -not (Test-Path -LiteralPath $uninstaller)) {
         throw 'Installer did not create the application and uninstaller'
@@ -124,6 +159,7 @@ try {
         installerSha256 = Get-Sha256Hex -LiteralPath $resolvedInstaller
         installRoot = $installRoot
         install = 'PASS'
+        interactiveAutoLaunch = if ($VerifyInteractiveAutoLaunch) { 'PASS' } else { 'not-tested' }
         packagedSmoke = 'PASS'
         uninstall = 'PASS'
         smoke = Get-Content -Raw -LiteralPath $smokeEvidencePath | ConvertFrom-Json

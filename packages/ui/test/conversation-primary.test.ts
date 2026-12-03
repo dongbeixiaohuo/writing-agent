@@ -41,15 +41,16 @@ test('incomplete stage output and saved draft reconciliation expose the retry ac
   }
 });
 
-test('reader confirmation invites author reactions rather than editorial instructions', () => {
+test('after reader trial the author sees the original reactions and can continue directly', () => {
   const recovery:RecoverableRunSummary = {runId:'r', sessionId:'s', status:'waiting_user', stopReason:'CO_CREATION_CHECKPOINT',
     checkpointStage:'review_reader', nextStage:'central_revision'};
   const copy = checkpointCopy(recovery, undefined);
   assert.equal(copy.persona, 'readers');
-  assert.match(copy.title, /感受.*怎么看/);
-  assert.doesNotMatch(copy.title, /建议/);
-  assert.match(copy.description, /托尼老师.*你的取舍/);
-  assert.match(copy.feedbackPlaceholder, /我更希望/);
+  assert.equal(copy.title, '读者试读结束');
+  assert.match(copy.description, /原话.*直接继续/u);
+  assert.doesNotMatch(copy.description, /托尼老师|交给|解读/u);
+  assert.match(copy.feedbackPlaceholder, /想改的地方/u);
+  assert.equal(copy.primaryAction, '继续下一步');
 })
 
 test('live timer names execution accumulation rather than the current stage and resets at resume boundary', () => {

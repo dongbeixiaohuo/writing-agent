@@ -29,6 +29,8 @@ export default {
     guid: 'c03d2689-78a4-57b7-813e-a5d1cf38cbb8',
     include: '../../build/installer.nsh',
     oneClick: false,
+    // The NSIS success callback launches the application and closes the assisted wizard.
+    runAfterFinish: false,
     perMachine: false,
     allowElevation: true,
     allowToChangeInstallationDirectory: true,

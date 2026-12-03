@@ -196,6 +196,7 @@ export type ParallelTextResult = { readonly id: string; readonly actor: string; 
   ({ readonly ok: true; readonly text: string } | { readonly ok: false; readonly code: string });
 
 export interface AgentRunInput {
+  readonly planVersion?: string;
   readonly projectId: string;
   readonly sessionId?: string;
   readonly purpose: string;
@@ -496,7 +497,7 @@ export class AgentRuntime {
       runId,
       sessionId,
       projectId,
-      planVersion: RUN_PLAN_VERSION,
+      planVersion: input.planVersion ?? RUN_PLAN_VERSION,
       purpose: input.purpose,
       ...(input.factCheckProtocol === undefined ? {} : { factCheckProtocol: input.factCheckProtocol }),
       ...(input.budget === undefined ? {} : { budget: input.budget }),

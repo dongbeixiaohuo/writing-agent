@@ -87,6 +87,42 @@ export type BoundReviewFinding = ReviewFinding & {
   readonly reviewVersionId: string;
 };
 
+/** Keep both reports intact. In the repair request, the same inference at the
+ * same location gets one edit target and carries both reviewers' reasoning. */
+export function groupSharedReviewFindings(findings: BoundReviewFinding[], body: { id: string; content: string },
+  editorReviewId: string, publicationReviewId: string): BoundReviewFinding[] {
+  const local = findings.filter(finding => finding.bodyVersionId === body.id && finding.kind === 'inference' && !finding.recovery);
+  const editor = local.filter(finding => finding.reviewVersionId === editorReviewId);
+  const publication = local.filter(finding => finding.reviewVersionId === publicationReviewId);
+  if (!editor.length || !publication.length) return findings;
+
+  const paragraphs = articleParagraphs(body.content);
+  const merged = new Map<string, BoundReviewFinding>();
+  const included = new Set<string>();
+  for (const review of editor) {
+    const [target, other] = publication.filter(candidate => candidate.quote === review.quote);
+    if (!target || other || editor.filter(candidate => candidate.quote === review.quote).length !== 1) continue;
+    const start = body.content.indexOf(review.quote);
+    if (start < 0 || body.content.indexOf(review.quote, start + 1) >= 0 ||
+        reviewTargetParagraphs(body.content, review.quote, paragraphs).length !== 1) continue;
+    const earlier = reviewOriginQuote(body.content, review.quote, review.originQuote);
+    if (target.originQuote && earlier && target.originQuote !== earlier) continue;
+    const notes = [...new Set([review.issue, review.repairTarget, target.issue, target.repairTarget])];
+    if (earlier && earlier !== target.quote && earlier !== target.originQuote) {
+      notes.push(`同一判断在前文的原句是「${earlier}」。如该断言仍会误导，一并用 relatedEdits 处理。`);
+    }
+    // Keep publication's exact edit location and stable ID. The editor's
+    // earlier occurrence remains visible without forcing a second edit there.
+    merged.set(target.id, {
+      ...target, issue: notes.join('\n'),
+      severity: review.severity === 'required' ? 'required' : target.severity,
+      evidenceIds: [...new Set([...target.evidenceIds, ...review.evidenceIds])],
+    });
+    included.add(review.id);
+  }
+  return findings.filter(finding => !included.has(finding.id)).map(finding => merged.get(finding.id) ?? finding);
+}
+
 export function needsArticleRedevelopment(findings: readonly ReviewFinding[]): boolean {
   return findings.some(finding => finding.kind === 'reader_value' && finding.severity === 'required');
 }

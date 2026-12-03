@@ -13,7 +13,6 @@ export function createReaderTextTasks(input: {
   article: string;
   title?: string;
   distributionCopy?: string;
-  confirmationRequired?: boolean;
   standalone?: boolean;
   readerGroup?: ReaderGroup | undefined;
 }): NonNullable<AgentRequestPolicy['parallelTextTasks']> {
@@ -37,8 +36,7 @@ export function createReaderTextTasks(input: {
     })),
     validate: text => text.trim().length > 0,
     combine: results => [
-      '# 模拟读者反应',
-      '以下是三位模拟读者各自读完同一篇文章的感受。',
+      ...(input.standalone ? ['# 读者试读'] : []),
       ...readers.map(reader => {
         const heading = `## 模拟读者 ${reader.id.toUpperCase()} · ${reader.name}`;
         const result = results.find(item => item.id === reader.id);
@@ -51,11 +49,6 @@ export function createReaderTextTasks(input: {
           : result?.code === 'PARALLEL_TEXT_INVALID' ? '这位读者的反馈暂时无法使用。' : '这位读者暂时没能完成反馈。';
         return `${heading} · 反馈未完成\n\n${reason}`;
       }),
-      input.standalone
-        ? '正文未自动改动。下一步，你可以保留现稿，也可以告诉我哪些感受值得参考、哪里想改。'
-        : input.confirmationRequired === false
-          ? '下一步由写作导演结合文章目标解读这些感受，再交给修订主笔。'
-          : '你可以说说自己的看法。确认后，写作导演会结合文章目标和你的取舍解读这些感受，再交给修订主笔。',
     ].join('\n\n'),
   };
 }

@@ -41,12 +41,14 @@ import {
   createBuiltinReadTools,
 } from "../../runtime/tools/src/index.js";
 import {
+  FINAL_PUBLICATION_PLAN,
   WRITING_PACK_CAPABILITIES,
   buildWritingPrompt,
   createWritingPlan,
 } from "../../writing-pack/src/index.js";
 import {
   createFactCheckOnlyTools,
+  usesFinalPublicationReview,
   createWritingWorkflowTools,
   hasPendingFixedFactAssignment,
   pendingStageCheckpoint,
@@ -1513,6 +1515,7 @@ export class WritingApplicationService {
       mode: project.mode,
       brief: briefVersion.brief,
       materials,
+      finalPublication: recoveringRunId === null || usesFinalPublicationReview(this.#storage, recoveringRunId),
     });
     const recoveryProgress = recoveringRunId === null
       ? null
@@ -1594,7 +1597,7 @@ export class WritingApplicationService {
       researchSearch,
       supplementSearch,
       researchConfirmationRequired: this.#researchConfirmationRequired,
-      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId),
+      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId, false),
       systemPrompt: prompt.systemPrompt, directorMessage: assembledUserMessage,
       expertMessage: [prompt.userMessage, latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join("\n\n"),
       factInstruction: [latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join('\n\n'),
@@ -1728,6 +1731,7 @@ export class WritingApplicationService {
       input: {
         projectId,
         purpose: "writing-pack:draft",
+        planVersion: FINAL_PUBLICATION_PLAN,
         factCheckProtocol: 'fixed-v1',
         model: input.model,
         systemPrompt: prompt.systemPrompt,

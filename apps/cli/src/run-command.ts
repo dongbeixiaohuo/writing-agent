@@ -125,11 +125,25 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
       reviewClosure?: { findings: readonly unknown[] };
       revisionReturn?: { reportId: string; bodyVersionId: string };
       revisionComparison?: { originalVersionId: string; revisedVersionId: string };
-      artifacts?: Array<{ id: string; content: string }>;
+      baseBodyVersionId?: string;
+      artifacts?: Array<{ id: string; kind?: string; content: string }>;
     };
     const expert = collaboration !== null && collaboration.actor !== "director";
     const reading = (article: string) => ({ verdict: 'delivered', takeaway: '理解作者的散步感受。',
       quote: article.trim().slice(0, 200), reason: '离线流程演示，不评价真实文章质量。', repairTarget: '保留当前合成文本。', queries: [], questions: [] });
+    const boundBody = collaboration?.artifacts?.find(artifact => artifact.kind === 'body')?.content;
+    if (collaboration?.stage === 'review_editor' && !request.tools?.some(tool => tool.name === 'submit_writing_stage')) {
+      const content = '保留克制的第一人称和散步时的具体感受。';
+      yield { type: 'text_delta', delta: collaboration.reviewFindingsRequired ? JSON.stringify({ content, findings: [],
+        ...(collaboration.readerValueRequired && boundBody ? { reading: reading(boundBody) } : {}) }) : content };
+      yield { type: 'completed', finishReason: 'stop' }; return;
+    }
+    if ((collaboration?.stage === 'language_review' || collaboration?.stage === 'review_publish') && collaboration.baseBodyVersionId) {
+      const lintEdits = { baseBodyVersionId: collaboration.baseBodyVersionId, edits: [] };
+      const output = collaboration.stage === 'review_publish' ? { content: '已复核成稿。', findings: [], lintEdits } : { lintEdits };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' }; return;
+    }
     if (collaboration?.stage === 'research' && collaboration.editorialPlanRequired) {
       yield { type: 'tool_call_delta', index: 0, id: `mock-research-${request.requestId}`, name: 'submit_writing_stage',
         argumentsDelta: JSON.stringify({ stage: 'research', content: { sources: [], claims: [], notes: '离线合成材料，仅测试流程。',
@@ -212,9 +226,10 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
       result?: { content?: unknown };
     };
     const materialContent = payload.result?.content;
-    if (typeof materialContent !== "string") {
+    if (typeof materialContent !== "string" && boundBody === undefined) {
       throw new Error("Mock fixture received an invalid material result");
     }
+    const savedDraft = boundBody ?? this.draftTemplate.replaceAll("{{material}}", String(materialContent));
     const readinessAssessed = toolMessages.some(
       (message) =>
         message.role === "tool" && message.name === "assess_writing_readiness",
@@ -247,14 +262,14 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
     const stages: readonly (readonly [string, string])[] = [
       ["research", "# 研究与证据\n\n已读取并仅使用用户授权的本地材料。"],
       ["outline", "# 结构\n\n1. 下班后的现场\n2. 散步中的感受\n3. 留给读者的余味"],
-      ["draft", this.draftTemplate.replaceAll("{{material}}", materialContent)],
+      ["draft", savedDraft],
       ["review_editor", "必须修改：无。\n\n可选优化：可补充一个环境细节。\n\n建议保留：克制的第一人称。"],
       ...(deepMode
         ? [["review_publish", "必须修改：无。\n\n可选优化：发布前检查标题。\n\n建议保留：不夸大材料。"]] as const
         : []),
       ["review_reader", "# 模拟读者反应\n\n离线模拟：还行，能读懂，可能留着再读。"],
-      ["central_revision", this.draftTemplate.replaceAll("{{material}}", materialContent)],
-      ["language_review", this.draftTemplate.replaceAll("{{material}}", materialContent)],
+      ["central_revision", savedDraft],
+      ["language_review", savedDraft],
     ];
     const next = expert ? stages.find(([stage]) => stage === collaboration.stage) : stages[submittedStages.length];
     if (next !== undefined) {
@@ -270,7 +285,7 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
         yield { type: 'text_delta', delta: prewriting ? JSON.stringify({ content: next[1], prewriting })
           : (next[0] === 'review_editor' || next[0] === 'review_publish') && collaboration?.reviewFindingsRequired
           ? JSON.stringify({ content: next[1], findings: [], ...(next[0] === 'review_editor' && collaboration.readerValueRequired
-            ? { reading: reading(this.draftTemplate.replaceAll("{{material}}", materialContent)) } : {}) })
+            ? { reading: reading(savedDraft) } : {}) })
           : next[0] === 'central_revision' && collaboration?.reviewClosure ? JSON.stringify({ content: next[1], resolutions: [] })
           : next[0] === 'language_review' && collaboration?.reviewClosure ? JSON.stringify({ content: next[1], audit: { checks: [], newFindings: [] } }) : next[1] };
         yield { type: 'completed', finishReason: 'stop' }; return;
@@ -284,7 +299,7 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
           ...(prewriting ? { prewriting } : {}),
           ...((next[0] === 'review_editor' || next[0] === 'review_publish') && collaboration?.reviewFindingsRequired ? { findings: [] } : {}),
           ...(next[0] === 'review_editor' && collaboration?.readerValueRequired
-            ? { reading: reading(this.draftTemplate.replaceAll("{{material}}", materialContent)) } : {}),
+            ? { reading: reading(savedDraft) } : {}),
           ...(next[0] === 'central_revision' && collaboration?.reviewClosure ? { resolutions: [] } : {}),
           ...(next[0] === 'language_review' && collaboration?.reviewClosure ? { audit: { checks: [], newFindings: [] } } : {}),
         }),

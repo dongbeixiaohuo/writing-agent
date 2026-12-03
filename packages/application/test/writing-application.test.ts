@@ -1512,10 +1512,10 @@ describe("WritingApplicationService draft closure", () => {
       );
       const review = provider.requests.find(request => collaborationState(request)?.stage === 'review_publish')!;
       const context = JSON.parse(review.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-      assert.equal(context.writingRequirements.genre, brief.genre);
-      assert.deepEqual(context.firsthandMaterialIds, ['material-1']);
-      assert.deepEqual(context.artifacts.find((artifact: { kind: string }) => artifact.kind === 'evidence').content, { claims: [] });
-      assert.match(review.messages[0]!.content, /个人感受无需外部研究引句/u);
+      assert.equal(context.artifacts.length, 1);
+      assert.equal(context.artifacts[0].kind, 'body');
+      assert.equal(context.baseBodyVersionId, storage.inspectProject('project-1')!.latestBodyVersionId);
+      assert.match(review.messages[0]!.content, /冷读已润色的成稿/u);
     } finally {
       storage.close();
       rmSync(workspacePath, { recursive: true, force: true });
@@ -1594,17 +1594,17 @@ describe("WritingApplicationService draft closure", () => {
       assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 0);
       const afterEditor = await resume("resume-after-editor");
       assert.equal(afterEditor.ok, false);
-      assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_publish');
-      assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 0);
-      const afterPublish = await resume("resume-after-publish");
-      assert.equal(afterPublish.ok, false);
+      assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_reader');
+      assert.equal(storage.listArtifactVersions("project-1", "review", `review_publish:${first.runId}`).length, 0);
       assert.equal(storage.listArtifactVersions("project-1", "review", `review_reader:${first.runId}`).length, 1);
 
       await resume("resume-after-reviews");
       assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'central_revision');
       await resume("resume-after-revision");
       assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'language_review');
-      const awaitingTitle = await resume("resume-after-language");
+      await resume("resume-after-language");
+      assert.equal(storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_publish');
+      const awaitingTitle = await resume("resume-after-publish");
       assert.equal(awaitingTitle.ok, false);
       assert.equal(storage.inspectProject('project-1')!.currentTitleVersionId, null);
       const publication = getPublicationCandidates(storage, 'project-1')!;
@@ -1620,7 +1620,9 @@ describe("WritingApplicationService draft closure", () => {
         return typeof execution === "object" && execution !== null && !Array.isArray(execution) &&
           (execution as Readonly<Record<string, unknown>>).toolName === "read_artifact_version";
       });
-      assert.equal(restoredContextReads.length, 18, 'each confirmation restores currently bound inputs; the cold editor only needs its draft');
+      assert.equal(restoredContextReads.length, 15, 'continue with bound writing inputs without reading the trial reactions');
+      const readerVersionId = storage.listArtifactVersions('project-1', 'review', `review_reader:${first.runId}`).at(-1)!.id;
+      assert.ok(restoredContextReads.every(event => !JSON.stringify(event.payload).includes(readerVersionId)));
       const repeatedMaterialReads = storage.listRunEvents(first.runId).filter((event) => {
         if (event.type !== "tool.completed") return false;
         const execution = event.payload.result;
@@ -1713,7 +1715,7 @@ describe("WritingApplicationService draft closure", () => {
         };
         assert.equal(envelope.schemaVersion, "writing-review-v1");
         assert.equal(envelope.reviewType, reviewStage);
-        assert.equal(envelope.bodyVersionId, draftVersionId);
+        assert.equal(envelope.bodyVersionId, reviewStage === 'review_publish' ? version?.id : draftVersionId);
         assert.match(envelope.content ?? "", /结构|发布边界|读者/u);
       }
       assert.equal(storage.inspectProject("project-1")?.factGateStatus, "passed");
@@ -1744,13 +1746,13 @@ describe("WritingApplicationService draft closure", () => {
           "assess_writing_readiness",
           "review_editor",
           "assess_writing_readiness",
-          "review_publish",
-          "assess_writing_readiness",
           "review_reader",
           "assess_writing_readiness",
           "central_revision",
           "assess_writing_readiness",
           "language_review",
+          "assess_writing_readiness",
+          "review_publish",
           "assess_writing_readiness",
           "prepare_fact_check",
           "record_fact_judgment",
