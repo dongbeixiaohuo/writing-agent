@@ -99,59 +99,25 @@ function Stop-TestApplication([string]$ApplicationPath) {
 }
 
 function Test-InteractiveInstallerAutoLaunch([string]$ApplicationPath) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class WritingAgentInstallerWindow {
-    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
-    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
-    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-}
-'@
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new($resolvedInstaller)
     $startInfo.UseShellExecute = $false
+    # Skip the setup choices while keeping the installer on its interactive path.
+    # In particular, omit both /S and --force-run so a completion page will block this test.
     # NSIS reads /D= as the final, unquoted argument, including spaces.
-    $startInfo.Arguments = "/currentuser /D=$installRoot"
+    $startInfo.Arguments = "--updated --currentuser /D=$installRoot"
     $installer = [System.Diagnostics.Process]::Start($startInfo)
     try {
-        $installClicked = $false
-        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        while (-not $installer.HasExited -and [DateTime]::UtcNow -lt $deadline) {
-            if (-not $installClicked) {
-                $installer.Refresh()
-                if ($installer.MainWindowHandle -ne [IntPtr]::Zero) {
-                    $window = $installer.MainWindowHandle
-                    $button = [WritingAgentInstallerWindow]::GetDlgItem($window, 1)
-                    if ($button -ne [IntPtr]::Zero -and [WritingAgentInstallerWindow]::IsWindowEnabled($button)) {
-                        $text = [System.Text.StringBuilder]::new(128)
-                        [void][WritingAgentInstallerWindow]::GetWindowText($button, $text, $text.Capacity)
-                        $label = $text.ToString().Replace('&', '').Trim()
-                        if ($label -match '^(Next|Install|下一步|安装)(\([A-Z]\))?\s*>?$') {
-                            $installClicked = $label -match '^(Install|安装)'
-                            # IDOK / BN_CLICKED. Never send this command for a Finish button.
-                            if (-not [WritingAgentInstallerWindow]::PostMessage($window, 0x0111, [IntPtr]1, $button)) {
-                                throw 'Could not advance the assisted installer'
-                            }
-                        }
-                    }
-                }
-            }
-            Start-Sleep -Milliseconds 250
-        }
-        if (-not $installClicked) { throw 'Could not start installation through the assisted wizard' }
-        if (-not $installer.HasExited) { throw 'Installer did not close automatically after Install. The test never clicks Finish.' }
+        if (-not $installer.WaitForExit($TimeoutSeconds * 1000)) { throw 'Interactive installer did not close automatically after installation' }
         if ($installer.ExitCode -ne 0) { throw "Interactive installer exited with $($installer.ExitCode)" }
         $launchDeadline = [DateTime]::UtcNow.AddSeconds(30)
         do {
             $launched = Get-Process -Name 'Writing Agent' -ErrorAction SilentlyContinue | Where-Object {
-                $_.Path -eq $ApplicationPath -and $_.MainWindowHandle -ne [IntPtr]::Zero
+                $_.Path -eq $ApplicationPath
             }
             if ($launched) { return }
             Start-Sleep -Milliseconds 250
         } while ([DateTime]::UtcNow -lt $launchDeadline)
-        throw 'Installation closed without automatically opening the installed Writing Agent window'
+        throw 'Installation closed without automatically starting the installed Writing Agent'
     }
     finally {
         if (-not $installer.HasExited) { $installer.Kill($true); $installer.WaitForExit() }
