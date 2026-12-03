@@ -582,7 +582,7 @@ it('recovers legacy misclassified approval at central revision through a bound U
   let bridge: ReturnType<typeof createApplicationBridge> | undefined;
   try {
     const first = await f.app.runDraft(f.input);
-    for (let n = 0; n < 5; n++) await approveCurrentCheckpoint(f, first.runId, `step-${n}`);
+    for (let n = 0; n < 4; n++) await approveCurrentCheckpoint(f, first.runId, `step-${n}`);
     assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'central_revision');
     await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId, operationId: 'legacy-wrong-intent',
       decision: 'resume', userInstruction: '提纲改成对比结构', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
@@ -605,7 +605,7 @@ it('sends the explicitly approved central revision to language review after requ
   let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
   try {
     const run = await f.app.runDraft(f.input);
-    for (let n = 0; n < 5; n++) await approveCurrentCheckpoint(f, run.runId, `advance-to-revision-${n}`);
+    for (let n = 0; n < 4; n++) await approveCurrentCheckpoint(f, run.runId, `advance-to-revision-${n}`);
     const marker = stageMarker(f.storage, 'p', run.runId, 'central_revision')!;
     const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
     assert.equal(JSON.parse(marker.content).artifactVersionId, bodyId);
@@ -617,7 +617,7 @@ it('sends the explicitly approved central revision to language review after requ
     await waitForRun(f.storage, run.runId);
     const requests = f.provider.requests.slice(requestCount);
     assert.equal(collaborationState(requests[0]!)?.actor, 'language_review');
-    assert.ok(collaborationState(requests[0]!)?.inputVersionIds.includes(bodyId));
+    assert.equal(collaborationState(requests[0]!)?.baseBodyVersionId, bodyId);
     const events = f.storage.listRunEvents(run.runId);
     const resumed = events.findLast(event => event.type === 'run.resumed')!;
     const after = events.filter(event => event.projectSeq > resumed.projectSeq);
@@ -634,7 +634,7 @@ for (const laterChange of ['none', 'resume', 'author-turn'] as const) it(`only r
   let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
   try {
     const run = await f.app.runDraft(f.input);
-    for (let n = 0; n < 5; n++) await approveCurrentCheckpoint(f, run.runId, `advance-for-legacy-${n}`);
+    for (let n = 0; n < 4; n++) await approveCurrentCheckpoint(f, run.runId, `advance-for-legacy-${n}`);
     const marker = stageMarker(f.storage, 'p', run.runId, 'central_revision')!;
     const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
     const recorded = withCheckpointIntent(f.storage, { ...f.input, runId: run.runId, operationId: 'legacy-approved-revision', decision: 'resume',
@@ -688,7 +688,7 @@ for (const laterChange of ['none', 'resume', 'author-turn'] as const) it(`only r
       assert.equal(last?.reason, 'workflow-stage-restored-approved-central-revision');
       assert.equal(JSON.parse(last!.content).artifactVersionId, bodyId);
       assert.equal(requests[0]?.actor, 'language_review');
-      assert.ok(requests[0]?.inputVersionIds.includes(bodyId));
+      assert.equal(requests[0]?.baseBodyVersionId, bodyId);
       assert.equal(requests.some(request => request?.actor === 'central_revision'), false);
       await connected!.desktop.refresh();
       assert.equal(revisionStatus(), 'completed');
@@ -754,7 +754,7 @@ it("accepts carried reviews only through their persisted source-run envelope", a
   try {
     const first = await f.app.runDraft(f.input);
     let lastResult: unknown;
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 3; index += 1) {
       lastResult = await approveCurrentCheckpoint(f, first.runId, `source-approve-${index}`);
     }
     assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader", JSON.stringify({ lastResult, run: f.storage.getRun(first.runId), tail: f.storage.listRunEvents(first.runId).slice(-5) }));
@@ -812,7 +812,7 @@ it("invalidates stale reviews after a confirmed manual edit and then advances af
     assert.equal(JSON.parse(replacement.content).bodyVersionId, edited.result.versionId);
 
     await approveCurrentCheckpoint(f, first.runId, "approve-replacement-review");
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_publish");
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
   } finally {
     f.close();
   }

@@ -26,7 +26,7 @@ import { formatIntakeReply } from '../../application/src/conversation-intake.js'
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
-  workflowStageSequence,
+  FINAL_PUBLICATION_PLAN, workflowStageSequence,
   type WritingWorkflowStage,
 } from "../../writing-pack/src/index.js";
 import {
@@ -915,7 +915,7 @@ function runRecordView(
   const factCheckOnly = purpose === 'writing-pack:fact-check' || displayInstruction === "重新核查当前稿件";
   const planned: readonly WritingWorkflowStage[] = ['writing-pack:intake', 'writing-pack:author-conversation'].includes(purpose ?? '') ? [] : factCheckOnly
     ? ["fact_check"]
-    : workflowStageSequence(projection.project.mode);
+    : workflowStageSequence(projection.project.mode, run.planVersion === FINAL_PUBLICATION_PLAN);
   const state = new Map<WorkflowStageView['id'], WorkflowStageView["status"]>();
   const carriedStages = new Set<WritingWorkflowStage>();
   const operationStages = new Map<string, WorkflowStageView['id']>();

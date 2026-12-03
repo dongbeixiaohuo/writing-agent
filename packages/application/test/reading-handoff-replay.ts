@@ -17,6 +17,7 @@ import type { ResearchReading } from '../src/research-readings.js';
 import { createOutlineSupplement } from '../src/research-supplement.js';
 import { saveProjectStyleSelection } from '../src/style-selection.js';
 import { createWritingWorkflowTools } from '../src/workflow-tools.js';
+import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
 import { publicStageFixtureEvents, readerSimulationFixtureEvents } from './collaboration-fixture.js';
 
 type ReplaySearchHit = { title: string; url: string; content: string; published_date?: string };
@@ -57,6 +58,7 @@ interface PostDraftReplay {
   publicationAnswer?(request: ModelRequest): Record<string, unknown>;
   reviewExcerpt?: ReviewExcerptSelection;
   stopAfterCentralRevision?: boolean;
+  finalPublication?: boolean;
   answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown>;
 }
 
@@ -196,6 +198,13 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           return;
         }
         if (postDraft && state.stage === 'review_publish') {
+          if (postDraft.finalPublication) {
+            reviewRequests.push(structuredClone(request));
+            yield { type: 'text_delta', delta: JSON.stringify(postDraft.publicationAnswer?.(request) ??
+              { content: '发布审校通过。', findings: [], lintEdits: { baseBodyVersionId: state.baseBodyVersionId, edits: [] } }) };
+            yield { type: 'completed', finishReason: 'stop' };
+            return;
+          }
           yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'review_publish',
             ...(postDraft.publicationAnswer?.(request) ??
               { content: '发布审校已读同一初稿；发布说明应保留正文中的适用边界。', findings: [] }) })!;
@@ -207,7 +216,8 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
             yield { type: 'completed', finishReason: 'stop' };
             return;
           }
-          yield* tool(request, 'director_decide', { action: state.nextStage === null ? 'finish' : 'dispatch', stage: state.nextStage, questions: [],
+          yield* tool(request, 'director_decide', { action: state.revisionReturn ? 'rework' : state.nextStage === null ? 'finish' : 'dispatch',
+            stage: state.revisionReturn ? 'central_revision' : state.nextStage, questions: [],
             reason: '继续作者已确认的方向。', readinessReason: '已有本阶段输入。' });
         } else if (state.stage === 'research') {
           const runId = storage.listRuns(projectId)[0]!.id;
@@ -275,7 +285,9 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
       }
     }
     const runtime = new AgentRuntime({ provider: new ReplayProvider(), tools, sessions: storage, requestPolicy: collaboration.requestPolicy });
-    const handle = runtime.start({ projectId, purpose: 'writing-pack:draft', model: fixture.model ?? 'offline', systemPrompt: '回放', userMessage: '回放',
+    const handle = runtime.start({ projectId, purpose: 'writing-pack:draft', ...(postDraft?.finalPublication ? { planVersion: FINAL_PUBLICATION_PLAN,
+      budget: { maxModelRequests: 64, maxToolCalls: 96, maxRetriesPerRequest: 2, maxMajorRevisions: 2 } } : {}),
+      model: fixture.model ?? 'offline', systemPrompt: '回放', userMessage: '回放',
       parameters: fixture.parameters ?? {}, grantedPermissions: postDraft?.factAnswer ? [...permissions, 'fact:submit'] : permissions,
       expectedBodyVersionId: null, signal: stop.signal });
     const result = await handle.result;
@@ -292,7 +304,8 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
       if (!postDraft.sectionAnchors) assert.equal(bodyVersions[0]?.content, postDraft.body);
       assert.ok(completedStages.includes(postDraft.stopAfterCentralRevision ? 'central_revision' : 'language_review'),
         JSON.stringify({ result, lastEvents: storage.listRunEvents(handle.runId).slice(-8) }));
-      assert.deepEqual(completedStages.slice(3, 7), ['review_editor', 'review_publish', 'review_reader', 'central_revision']);
+      assert.deepEqual(completedStages.slice(3, postDraft.finalPublication ? 6 : 7), postDraft.finalPublication
+        ? ['review_editor', 'review_reader', 'central_revision'] : ['review_editor', 'review_publish', 'review_reader', 'central_revision']);
     } else if (fixture.savedDraft) {
       assert.equal(bodyVersions[0]?.content, fixture.savedDraft);
       assert.ok(completedStages.includes('draft'));

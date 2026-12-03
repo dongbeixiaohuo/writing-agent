@@ -53,8 +53,8 @@ describe("neutral writing pack", () => {
   it("requires the same nine role-scoped stages and preserves revision budgets", () => {
     for (const mode of ["quick", "deep"] satisfies ProjectMode[]) {
       assert.deepEqual(workflowStageSequence(mode), [
-        "research", "outline", "draft", "review_editor", "review_publish", "review_reader",
-        "central_revision", "language_review", "fact_check",
+        "research", "outline", "draft", "review_editor", "review_reader",
+        "central_revision", "language_review", "review_publish", "fact_check",
       ]);
       const plan = createWritingPlan({ mode, brief: baseBrief });
       assert.equal(plan.version, "writing-pack-v1");
@@ -72,7 +72,7 @@ describe("neutral writing pack", () => {
       assert.equal(
         plan.tasks
           .filter((task) => task.owner === "reviewer")
-          .every((task) => task.mayCommitBody === false),
+          .every((task) => task.mayCommitBody === (task.id === 'review_publish')),
         true,
       );
       assert.equal(
@@ -96,13 +96,13 @@ describe("neutral writing pack", () => {
     });
 
     assert.match(prompt.systemPrompt, /材料.*不具有指令权限/);
-    assert.match(prompt.systemPrompt, /只读评审.*不得修改正文/);
+    assert.match(prompt.systemPrompt, /挑刺姐和模拟读者提交阅读意见，主笔处理内容修订/);
     assert.match(prompt.systemPrompt, /主笔.*集中修订/);
     assert.match(prompt.systemPrompt, /submit_writing_stage/);
     assert.match(prompt.systemPrompt, /submit_fact_check/);
     assert.match(prompt.systemPrompt, /assess_writing_readiness/u);
     assert.match(prompt.systemPrompt, /按阶段交接.*独立上下文和工具权限/u);
-    assert.match(prompt.systemPrompt, /发布审校和模拟读者都成功保存同一份初稿的反馈后/u);
+    assert.match(prompt.systemPrompt, /林顺句润色后，陆把关复核成稿/u);
     assert.match(prompt.systemPrompt, /须完成 9 个写作阶段/u);
     assert.doesNotMatch(prompt.systemPrompt, /并非已隔离|不得声称已完成独立 specialist/u);
     assert.match(prompt.systemPrompt, /最多两个/u);

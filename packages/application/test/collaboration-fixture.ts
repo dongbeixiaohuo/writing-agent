@@ -101,6 +101,18 @@ function structuredStageFixtureArgs(state: CollaborationFixtureState, args: Reco
       development: '作者从自己的生活经验出发，说明这个选择为什么让自己感到安静。', evidenceIds: [] },
   } };
   if (state.stage === 'research' && state.editorialPlanRequired) return { ...args, content: plannedResearchContent(args.content) };
+  if (state.stage === 'review_publish' && state.baseBodyVersionId) {
+    return { ...args, findings: args.findings ?? [], lintEdits: args.lintEdits ?? { baseBodyVersionId: state.baseBodyVersionId, edits: [] } };
+  }
+  if (state.stage === 'language_review' && state.baseBodyVersionId) {
+    const before = state.body?.split('\n\n') ?? [];
+    const after = typeof args.content === 'string' ? args.content.split('\n\n') : [];
+    const edits = before.length === after.length ? before.flatMap((quote, index) =>
+      quote !== after[index] && !quote.startsWith('#') ? [{
+        kind: 'wording', quote, replacement: after[index], reason: '按夹具保存可定位的措辞变化。',
+      }] : []) : [];
+    return { stage: state.stage, lintEdits: args.lintEdits ?? { baseBodyVersionId: state.baseBodyVersionId, edits } };
+  }
   if ((state.stage === 'review_editor' || state.stage === 'review_publish') && state.reviewFindingsRequired) {
     const body = state.artifacts?.find(a => a.kind === 'body')?.content;
     return { ...args, findings: args.findings === undefined ? [] : args.findings,
@@ -147,6 +159,8 @@ export interface CollaborationFixtureState {
   readerValueRequired?: boolean;
   factCheck?: { status: string };
   reviewFindingsRequired?: boolean;
+  baseBodyVersionId?: string;
+  body?: string;
   reviewClosure?: { findings: BoundReviewFinding[]; reviewVersionIds: string[]; reportVersionIds: string[]; evidenceIds: string[] };
   revisionReviews?: { stage: string; versionId: string; bodyVersionId: string; content: string }[];
   revisionReturn?: { reportId: string; bodyVersionId: string };

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { buildExpertInstructions } from '../../writing-pack/src/expert-instructions.js';
+import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
+import { RUN_PLAN_VERSION } from '../../runtime/agent/src/index.js';
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -407,9 +409,15 @@ it('keeps saved numbered excerpts when selection times out and resumes writing w
   } finally { globalThis.fetch = original; f.close(); }
 });
 
-function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation') {
+function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation', finalPublication = false) {
   const path = mkdtempSync(join(tmpdir(), "writing-collaboration-"));
   const storage = openWorkspaceStorage({ workspacePath: path });
+  if (!finalPublication) {
+    // The archived collaboration fixtures submit the original review and audit contracts.
+    const startRun = storage.startRun.bind(storage);
+    storage.startRun = input => startRun(input.planVersion === FINAL_PUBLICATION_PLAN
+      ? { ...input, planVersion: RUN_PLAN_VERSION } : input);
+  }
   const app = new WritingApplicationService({ storage, provider });
   const actor = { kind: "user", id: "u" } as const;
   app.createProject({ operationId: "project", projectId: "p", name: "test", mode, actor });
@@ -423,6 +431,70 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   const project = storage.inspectProject("p")!;
   return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
 }
+
+for (const interrupted of [false, true]) it(`runs editorial review, final polish, publication and fact checking in the new application order (interrupted=${interrupted})`, async () => {
+  class FinalPublicationProvider extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (interrupted && state?.stage === 'review_publish' && state.baseBodyVersionId) {
+        this.requests.push(request);
+        yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'review_publish', content: '已校正一个用词。',
+          findings: [], lintEdits: { baseBodyVersionId: state.baseBodyVersionId,
+            edits: [{ kind: 'wording', quote: '这样的安静', replacement: '这份安静', reason: '局部修正。' }] } })!;
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new FinalPublicationProvider();
+  const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  let interruptedWrite = false;
+  const commit = f.storage.commitArtifactVersion.bind(f.storage);
+  if (interrupted) f.storage.commitArtifactVersion = input => {
+    const result = commit(input);
+    if (result.ok && input.kind === 'body' && input.reason === 'workflow:review_publish' && !interruptedWrite) {
+      interruptedWrite = true;
+      throw new Error('interrupted after publication proofreading saved its body');
+    }
+    return result;
+  };
+  try {
+    const first = await f.app.runDraft(f.input);
+    const result = first.ok ? first : await f.app.resumeDraft({ ...f.input, runId: first.runId,
+      operationId: 'continue-publication', decision: 'resume',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
+    assert.equal(result.ok, true, JSON.stringify({ result, tail: f.storage.listRunEvents(result.runId).slice(-3).map(event =>
+      [event.type, event.type === 'tool.failed' || event.type === 'run.waiting_user' ? event.payload : null]),
+      actors: provider.requests.map(request => collaborationState(request)?.actor) }));
+    assert.equal(f.storage.getRun(result.runId)?.planVersion, FINAL_PUBLICATION_PLAN);
+    const stages = provider.requests.map(request => collaborationState(request)?.actor);
+    const editor = stages.indexOf('review_editor');
+    const reader = stages.indexOf('review_reader');
+    const revision = stages.indexOf('central_revision');
+    const language = stages.indexOf('language_review');
+    const publish = stages.indexOf('review_publish');
+    const fact = stages.indexOf('fact_extract');
+    assert.ok(editor >= 0 && editor < reader && reader < revision && revision < language && language < publish && publish < fact, stages.join(', '));
+    const published = collaborationState(provider.requests[publish]!)!;
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
+    const reviewed = published.artifacts?.find(artifact => artifact.kind === 'body');
+    const finalBody = f.storage.getArtifactVersion(bodyId!)!;
+    assert.equal(interruptedWrite, interrupted);
+    assert.equal(finalBody.content, interrupted ? String(reviewed?.content).replace('这样的安静', '这份安静') : reviewed?.content);
+    assert.equal(factInputForModel(provider.requests[fact]!.messages[1]!.content).body, finalBody.content);
+    const receipts = f.storage.listArtifactVersions('p', 'review', `review_publish:${result.runId}`);
+    assert.equal(receipts.length, 1);
+    assert.equal(JSON.parse(receipts[0]!.content).bodyVersionId, reviewed?.id);
+    assert.equal(stages.filter(stage => stage === 'review_publish').length, 1);
+    assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
+    const bridge = createApplicationBridge({ service: f.app, workspaceId: 'final-publication', initialProjectId: 'p',
+      model: { model: 'mock', parameters: {}, providerLabel: 'mock', credentialReference: 'test' } });
+    try {
+      const record = bridge.getSnapshot().runRecords.find(item => item.id === result.runId)!;
+      assert.deepEqual(record.stages.map(stage => stage.id).slice(-4), ['central_revision', 'language_review', 'review_publish', 'fact_check']);
+    } finally { bridge.dispose(); }
+  } finally { f.close(); }
+});
 
 it('passes only the replacement opening approved at the current outline checkpoint to the writer and publication reviewer', async () => {
   const oldOpening = '从第一次报价说起。';

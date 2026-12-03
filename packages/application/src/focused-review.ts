@@ -14,7 +14,7 @@ export const MAX_PERSUASION_FINDINGS = 2;
 const MAX_REVIEW_EDITS = 100;
 
 export const PERSUASION_REVIEW_INSTRUCTIONS = [
-  '你是目标读者中熟悉这个话题的人。只挑最影响文章说服力的现实反例或论点漏洞，最多两条，没有就留空。',
+  '你是编辑挑刺姐。站在熟悉这个话题的读者角度，判断全文是否兑现主问题、各节是否推进、推理是否成立。只挑最影响文章说服力的两处。读者已有足够理由信服时，findings 留空。',
   '逐字引用一个完整原句（含句末标点）。建议本身走不通，quote 就圈出让读者去做那件事的指令；只有结果被夸大时才圈结果句。在 issue 写明推断缺了哪一步或建议缺了哪个前提。只给诊断，不给替换句。',
   '按文章已经限定的读者和处境审，先读清“有时”“往往”“在这件事上”等范围。只有原场景中常见、足以动摇主要判断或让读者照做时踩坑的情况才值得报。换到别的人群、任务或特殊条件才成立的边缘反例直接略过。没有出处的反例只供诊断，不当成真实案例。',
   'severity 用 required 标记足以影响中心判断或读者行动的硬伤；有帮助但省略后正文仍成立才标 suggestion，可少报或不报。检查实际建议能否支持它作出的承诺即可，别要求普通读者另设对照、重复试验或证明长期能力。正文已有一个行动落点时，不要求为收尾再设计练习。',
@@ -22,6 +22,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
   '分清引出主题的场景、问句和作者实际作出的推断。引出问题的反差可以保留。若后文把一种反应直接当成能力或动机的证据，定位到作出该推断的原句，说明哪一步越界。举例只需解释漏洞，无需列全例外。',
   '一句就能收窄的过强归因，在 originQuote 逐字引用首次作出该断言的单句，可与 quote 相同。quote 仍可引用后文受影响的句子。找不到准确原句就省略 originQuote。',
   '保留作者确认的选题、立场和有效表达。不审语气、节奏、用词或指代，不另写结尾、不提换题或补查。',
+  '假定已经注明出处的材料如正文所述，判断现有前提是否推得出结论。来源归属、转引、样本和适用范围由发布审校对照材料。',
   '有 confirmedFocus 时，论点和反例必须与其中的主问题相关，不能让举例涉及的次要议题变成文章主题。',
   '只按 reviewOutputSchema 回复 JSON。论点问题的 kind 为 inference，evidenceIds 省略即可，issue 用读者能看懂的中文。提交前核对 quote 是否与稿件逐字相同。没有意见时 findings 留空。',
 ].join('\n');
@@ -29,6 +30,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
 export const FOCUSED_REVISION_INSTRUCTIONS = [
   ADVICE_ROLE_FIT,
   '正文只写读者需要知道的事实、判断和做法。revisionFeedback 和 revisionReviews 里的诊断、改法示例、事实状态标签、反例和例外只供判断怎么修，不能抄写或改述成正文里的补充说明，也不能当作出处。relatedEdits.reason 只记录这次改动的理由。',
+  'revisionFeedback 的每条编号对应一项修改。有人从不同角度指出同一原句时，结合意见一次改准；导演的任务说明用于判断作者的取舍和轻重。模拟读者的原话只供理解阅读感受。可以保留已经成立的表述，没有必要修改时提交空 edits。',
   '原文确实在教人办事，一条做法范围太宽时，把它实际适用的对象直接写进原句。读者要办成这件事所必需的步骤、联系人和条件仍可写进正文。',
   REVISION_SCOPE,
   '原地收窄归因。短期观察写到当时的表现即可，不能通过换主语、写成作者感受或加“至少”保留同一个结论。用 relatedEdits 同步处理后文重提的断言。',
@@ -71,6 +73,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     '删掉对作者交代写法的工作备注。删例子前的标签时，保住原句的假设条件。真实引语、出处、数字口径和影响文意的限定照留，存疑的事实留给事实核查。小标题应与本节已有内容相符。',
+    '这一轮只处理读者实际读到的语言：去掉工作腔、前后复述和语句卡顿，保留主笔已定的论点、力度和结构。出处和语气已交代清楚时，删掉段尾重复解释证据等级的一句；必要的样本、时间、条件照留。读起来已经顺畅时，直接提交空 edits。',
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     'quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
