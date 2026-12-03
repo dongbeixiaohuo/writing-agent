@@ -8,7 +8,8 @@ import { join, resolve } from 'node:path';
 import { checkpointCopy, conversationWorkingCopy, stageRoleCopy } from '../src/shell/interaction.js';
 
 test('reader simulation and final review responsibilities are explicit', () => {
-  assert.match(stageRoleCopy('review_reader').action, /分别阅读文章/);
+  assert.equal(stageRoleCopy('review_reader').role, '读者三人组');
+  assert.match(stageRoleCopy('review_reader').action, /各自试读.*当时的感受/u);
   assert.match(stageRoleCopy('review_editor').action, /角度、特色和读感/);
   assert.match(stageRoleCopy('language_review').role, /终审/);
   assert.match(stageRoleCopy('language_review').action, /去掉工作腔.*保留作者声音/);
