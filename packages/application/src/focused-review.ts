@@ -6,7 +6,7 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
 import { articleProseFindings, repeatedContrastExamples } from './article-prose-lint.js';
-import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
+import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
 export const MAX_PERSUASION_FINDINGS = 2;
 const MAX_REVIEW_EDITS = 100;
@@ -26,36 +26,22 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
 ].join('\n');
 
 export const FOCUSED_REVISION_INSTRUCTIONS = [
+  '## 编辑优先级',
+  '只处理本轮审校原句涉及的问题。先修成立的 required 意见，suggestion 有明确收益才采纳。按作者的方向和取舍修稿，保留声音、标题、必要细节和已经成立的判断。',
   ADVICE_ROLE_FIT,
-  '正文只写读者需要知道的事实、判断和做法。revisionFeedback 和 revisionReviews 里的诊断、改法示例、事实状态标签、反例和例外只供判断怎么修，不能抄写或改述成正文里的补充说明，也不能当作出处。relatedEdits.reason 只记录这次改动的理由。',
-  'revisionFeedback 的每条编号对应一项修改。有人从不同角度指出同一原句时，结合意见一次改准；导演的任务说明用于判断作者的取舍和轻重。可以保留已经成立的表述，没有必要修改时提交空 edits。',
-  '原文确实在教人办事，一条做法范围太宽时，把它实际适用的对象直接写进原句。读者要办成这件事所必需的步骤、联系人和条件仍可写进正文。',
   REVISION_SCOPE,
-  '原地收窄归因。短期观察写到当时的表现即可，不能通过换主语、写成作者感受或加“至少”保留同一个结论。用 relatedEdits 同步处理后文重提的断言。',
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
-  '通读最后一节和它前面的判断，看每段是否多给了一个后果、选择或感受。几段换着说同一结论时，留最有力量的收束，把重复的整段删掉或将独有内容合到一处。回到开头的情景而让读者看出变化、形成有意的呼应，可以保留。不把重复的解释搬到前面，也不添待办、复述已有操作或凑字数。',
-  '逐条看 findingId。带 originQuote 时用 kind=sentence 修改归因原句。没有 originQuote 时，quote 已圈出完整原句、且收窄这一句就足够，也用 kind=sentence。replacement 只填改好的这一句，程序保留同段其余原文。保留原文的叙述视角和已获授权的亲历，泛指、假设或第二人称体验不能新增为作者亲历。两句以上确实需要联动才用 paragraph。',
-  '审稿引文跨段时，用 kind=paragraph，从这条意见的 targetParagraphIds 中选一个填入 paragraphId，replacement 只写该段改好的全文。其余确需改动的段落列在 relatedEdits。每处关联修改都要改动引用的文字。',
-  '每条 required 意见都要交代处理结果。一个段落需要合并处理多条意见时只交一次 paragraph，用 alsoResolves 列同段一起改到的其他 findingId。只改小标题用 section_heading，replacement 只填新标题文字。若有依据要保留原文，用 retain 并在 reason 写出具体理由。',
-  '本轮只解决 revisionFeedback 列出的问题。逐条以审稿原句为定位起点，找最早的推断和后来再用它的正文，核对 paragraphScope.endingParagraphIds。两节说同一个道理时，后一节只展开它独有的判断、动作或后果。作者借短句表态、借问句转向新问题时，保留这层作用。',
-  '先修 severity=required 中确实成立的硬伤。severity=suggestion 可跳过，尤其是需要另换人群、场景或给正文加一串条件才能用的建议。反例用来检验原判断；修稿优先在已有的处境里收窄判断或删掉推不出的那句，不把诊断里的反例、假设和验证条件当成要写进正文的素材。',
-  '无依据的推断可以单独删时用 drop_claim。审稿一次引了好几句，例如先写读者做得到的事、再对结果下结论，quote 只填其中有问题的完整原句，程序保留同段其余文字。整条引文都应删时可省略 quote。只在另一处也作出了同一断言时用 relatedEdits；作者用同一话题打比方、表态或发问，可以原样留着。删后确实接不上时才用 paragraph。',
-  '未经证实的旁例若删后论证仍成立，就删原句或原段。例子确有作用时，在正文的具体人物、环境和动作中明确设下条件，只说条件成立时会怎样。加“有些”“通常”、改成作者见闻或贴用途标签都不能补上来源。已有出处、适用条件、授权亲历和明确的假设边界照留。',
-  '发布审校指出作者设想挨着研究、读起来像研究发现或现实里的常见做法时，找到暗示普遍性的原句和紧接着继续断言的句子。删掉无依据的频率或因果，例子需要保留就从具体条件写起。研究能证明什么仍用研究的实际对象和数据说清；转场直接进入读者能辨认的处境，用不着插入关于哪些内容不是研究记录、哪些内容是作者设想的说明。',
-  '以 confirmedFocus 为准。每条意见先找一个最影响结论的读者疑问，把那一步讲清楚。材料回答的是相邻问题时，写清读者能感受到的差别。无需把审稿列出的反例、条件或术语逐项写进正文。',
-  '需要连动多句时用 paragraph，replacement 写完整的目标段落。建议的前提站不住时，直接改原来的操作句，或删掉它和依赖它的结论。原文没有给读者布置任务的地方，保留作者讨论问题的角度。',
-  'relatedEndingCandidates 只提示结尾哪些段落重提了审稿涉及的信号。看正文时也要找同一信号推出来的正反两种评价。有了某个念头，不能据此说能力退化，也不能据此说能力仍在。开场只用来引出问题的问句照留。',
-  'paragraphScope.directParagraphIds 是直接引用的段落。某段写出了同一推断的起点或在后来复述它时，即使隔了小标题，也放进对应 findingId 的 relatedEdits。每项填 paragraphId、连续原文 quote 和关联理由 reason。drop_claim 引用可直接删掉的原文整句。paragraph 的 replacement 填整段。sentence 的关联修改也可引用唯一完整原句，只填改后一句。确需整段删除时用 paragraph 或 relatedEdits 将 replacement 设为空字符串，relatedEdits 的 quote 须逐字引用整段。保留各节需要的正文、小标题和事实限定。',
-  '同一条意见涉及相邻段落时，按 revisionNeighbors 对照两段在 paragraphScope.paragraphs 中的原文。完整的限定只放在一处，由最需要它的原句承接。另一段用短回指接自己的判断、例子或行动。两段都要改时，把另一段放入同一个 findingId 的 relatedEdits。保留各段原有的判断、必要限制和作者的主论点。',
-  '把材料边界写成正文里的具体判断，例如说清某项数据统计了谁、能算出什么。不要写成向作者汇报“材料没写什么”。文章讨论公开披露本身时，保留读者需要知道的未披露事项和出处；不把可能的归因写成事实。',
-  '有材料支持的订正用 source。source.id 和 source.quote 指向已提供的原文依据，replacement 是改好的整个段落。用自己的话把新信息接进段落，已说过的事实只说一次；写判例时，可以把案情、法院理由和结果合起来写。不要把原文当补丁贴回去，不增加无来源的新事实。',
-  '前文已经说清的一组数字、案情或例子，在修改段落中只留读者理解后续判断所需的一句回指，把篇幅留给本段新增的判断。',
-  '校准同一项研究的样本、方法或自报口径时，先通过 revisionNeighbors 读问题段的前后正文。新增范围放进首次介绍这项研究的句子，下一段只留新的判断或必要短回指。问题段和首次介绍都要改时，用同一条 paragraph 的 relatedEdits 定位相邻正文。保留样本变化、自报归属和必要限定，别在阐释段把结果完整复述一遍。',
-  '研究已有必要口径，后文回指时直接收窄那一句的判断到观察所及。只有本段新增判断确实需要的条件才随句写入。修正重复判断时，只保留本段独有的动作、代价或现实区别，前文展开过的步骤用短回指接上。',
-  '一个段落总共只提交一次。已有直接修改的段落合并到那次修改。其余段落如有多条意见指向同一个问题，只选一个 findingId 关联。保留标题、顺序、作者的方向、语气和其余原文。',
-  '按 revisionOutputSchema 提交 reviewEdits，复制 baseBodyVersionId 和要修的 findingId。没有需要改的原句则提交空数组。',
+  ARTICLE_NO_WORK_NOTES,
+  '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
+  '## 跨段修订',
+  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
+  '同一问题涉及的其他段落用 relatedEdits 一起处理。研究口径写进首次介绍研究的句子，后面只保留新判断所需的部分。每段只改一次，保留各节顺序和正常衔接。',
+  '## 选择改法',
+  '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
+
+export const FOCUSED_REVISION_CONTRACT = '按 revisionOutputSchema 提交 reviewEdits，引用本次绑定的稿件和意见。每条 required 意见都要有处置；确实无需修改时可提交空 edits。';
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
@@ -215,8 +201,8 @@ const revisedParagraph = shortText(20_000).regex(/^[^\r\n]+$/u);
 const relatedAnchor = z.strictObject({ paragraphId: shortText(40), quote: span, reason: shortText(400) });
 const paragraphReplacement = z.union([z.literal(''), revisedParagraph]);
 const headingText = shortText(200).regex(/^(?![\t ]*#)(?!.*[\t ]+#+[\t ]*$)[^\r\n]+$/u);
-const headingEdit = z.strictObject({ findingId, kind: z.literal('section_heading'), replacement: headingText });
-const retainFinding = z.strictObject({ findingId, kind: z.literal('retain'), reason: shortText(500) });
+const headingEdit = z.strictObject({ findingId, kind: z.literal('section_heading'), replacement: headingText.describe('只填新小标题文字，不含 Markdown 标记。') });
+const retainFinding = z.strictObject({ findingId, kind: z.literal('retain'), reason: shortText(500).describe('写明现稿可以保留的具体理由。') });
 const relatedParagraphEdit = relatedAnchor.extend({
   quote: shortText(20_000).describe('逐字引用本段正文。删除整段时须引用完整段落。'),
   replacement: paragraphReplacement.describe('相关整段修订填整段；删整段时填空字符串。主修改是 sentence 时，可引用唯一完整原句并只填改好的这一句。reason 留作审校记录。'),
@@ -231,9 +217,11 @@ const sentenceEdit = paragraphEdit.omit({ paragraphId: true, alsoResolves: true 
 const dropClaim = z.strictObject({ findingId, kind: z.literal('drop_claim'),
   quote: span.describe('只删审稿引文中一条完整原句时，逐字填这句。省略时删除整条审稿引文。').optional(),
   relatedEdits: z.array(relatedAnchor).max(100).describe('同时删除其它段中重复使用错误推断的一句或几句完整原文。').optional() });
-const sourceEdit = z.strictObject({ findingId, kind: z.literal('source'), source: sourceReference, replacement: revisedParagraph });
-const reviewEdits = z.strictObject({ baseBodyVersionId: shortText(200),
-  edits: z.array(z.discriminatedUnion('kind', [dropClaim, paragraphEdit, sentenceEdit, sourceEdit, headingEdit, retainFinding])).max(MAX_REVIEW_EDITS) });
+const sourceEdit = z.strictObject({ findingId, kind: z.literal('source'),
+  source: sourceReference.describe('绑定已提供的来源编号和逐字原文。'), replacement: revisedParagraph.describe('写出把核实的信息接入正文后的整段。') });
+const reviewEdits = z.strictObject({ baseBodyVersionId: shortText(200).describe('复制本次绑定的正文版本编号。'),
+  edits: z.array(z.discriminatedUnion('kind', [dropClaim, paragraphEdit, sentenceEdit, sourceEdit, headingEdit, retainFinding])).max(MAX_REVIEW_EDITS)
+    .describe('每项 findingId 复制本次审校意见编号，同一段只提交一次修改。') });
 // Keep interrupted writes with legacy sentence edits recoverable.
 const recordedReviewEdits = reviewEdits.extend({ edits: z.array(z.discriminatedUnion('kind', [
   dropClaim, paragraphEdit, sentenceEdit, sourceEdit.partial({ replacement: true }), headingEdit, retainFinding,

@@ -86,6 +86,11 @@ test('saves a zero-heading draft by locating sections once and retains them thro
     },
   });
   assert.equal(layouts, 1);
+  const draftPrompt = replay.draftRequest.messages[0]!.content;
+  assert.match(draftPrompt, /用已有的具体动作、处境和结果立住判断/u);
+  assert.match(draftPrompt, /材料缺口、来源可靠性、核实难度和改稿过程留在记录里/u);
+  assert.equal([...draftPrompt.matchAll(/Markdown 二级小标题/gu)].length, 1);
+  assert.doesNotMatch(draftPrompt, /sceneContrast|framing=hypothetical/u);
   assert.deepEqual(stateOf(replay.draftRequest).writingPlan.narrativePlan.analysisSections, sections);
   assert.equal(replay.runEvents.filter(event => event.type === 'tool.failed' && JSON.stringify(event.payload).includes('BODY_SECTION_LAYOUT_REQUIRED')).length, 1);
   assert.equal(replay.bodyVersions[0]?.content, expected);
@@ -100,6 +105,20 @@ test('a writer draft with already aligned short headings saves without a repair 
   const replay = await replayReadingHandoff({ ...fixture, savedDraft: short }, 'not_authorized');
   assert.equal(replay.finalBody, short);
   assert.equal(replay.runEvents.some(event => JSON.stringify(event.payload).includes('BODY_SECTION_LAYOUT_REQUIRED')), false);
+});
+
+test('the draft request includes scene guidance only for a scene handed off to the writer', async () => {
+  const sceneContrast = {
+    sharedTask: '两个人都得在交接前核对验收记录。', detailToConfirm: '最后一轮验收到底签了字没有？',
+    first: { firstAction: '翻采购最近一次发来的邮件。', blocker: '附件里的签名页没有扫描。' },
+    second: { firstAction: '打开供应商发来的验收系统。', blocker: '旧账号已被停用。' },
+    framing: 'hypothetical',
+  } as const;
+  const replay = await replayReadingHandoff({ ...fixture, savedDraft: expected,
+    assessment: { ...assessment, narrativePlan: { ...assessment.narrativePlan!, sceneContrast } } }, 'not_authorized');
+  assert.deepEqual(stateOf(replay.draftRequest).writingPlan.narrativePlan.sceneContrast, sceneContrast);
+  assert.match(replay.draftRequest.messages[0]!.content, /framing=hypothetical 时，用自然的假设语境引入/u);
+  assert.doesNotMatch(replay.draftRequest.messages[0]!.content, /明确说是“设想”/u);
 });
 
 test('an explicit author request for no subheadings overrides a saved analysis plan', async () => {

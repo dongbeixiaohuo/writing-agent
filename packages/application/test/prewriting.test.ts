@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, type PrewritingAssessment } from '../src/prewriting.js';
+import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
@@ -102,12 +102,6 @@ it('shows the translation to the author and keeps the exact bookmark for checkin
   }
 });
 
-it('assigns source assessment to research and fact checking instead of the article', () => {
-  assert.match(READING_DRAFT_INSTRUCTIONS, /正文不写来源可靠性、核实难度、材料缺口、推断边界/u);
-  assert.match(READING_DRAFT_INSTRUCTIONS, /即使书签或风格资料提到也不转述/u);
-  assert.doesNotMatch(READING_DRAFT_INSTRUCTIONS, /材料限制并入相关叙述/u);
-});
-
 it('hands off the author’s title question, opening situation and ending without an old practical takeaway', () => {
   const direction = '谁在给下班失联定价';
   const narrativePlan = {
@@ -184,9 +178,8 @@ it('keeps a complete two-person scene in the writer handoff without blocking leg
   assert.ok('narrativePlan' in handoff);
   assert.deepEqual(handoff.narrativePlan?.sceneContrast, sceneContrast);
   assert.match(JSON.stringify(READING_SELECTION_JSON_SCHEMA), /同一件具体任务.*那一条具体判断或承诺/u);
-  assert.match(READING_DRAFT_INSTRUCTIONS, /两人都要去查这一条/u);
-  assert.match(READING_DRAFT_INSTRUCTIONS, /第一个人的卡点改成“时间不够”/u);
-  assert.match(READING_DRAFT_INSTRUCTIONS, /framing=hypothetical.{0,50}“设想”/u);
+  assert.doesNotMatch(READING_DRAFT_INSTRUCTIONS, /sceneContrast|framing=hypothetical/u);
+  assert.match(DRAFT_SCENE_CONTRAST_GUIDANCE, /两人都要核对的那条判断或承诺.*在哪一步卡住.*framing=hypothetical 时，用自然的假设语境引入/u);
 
   const incomplete = { ...submitted, narrativePlan: { ...narrativePlan,
     sceneContrast: { ...sceneContrast, second: { firstAction: '打开摘要。' } } } };
