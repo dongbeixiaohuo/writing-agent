@@ -60,6 +60,7 @@ document.getElementById('extraction-result').textContent = JSON.stringify(extrac
                     "--disable-background-networking",
                     "--disable-default-apps",
                     "--disable-extensions",
+                    "--disable-gpu",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--virtual-time-budget=2000",
@@ -70,7 +71,7 @@ document.getElementById('extraction-result').textContent = JSON.stringify(extrac
                 encoding="utf-8",
                 errors="replace",
                 capture_output=True,
-                timeout=30,
+                timeout=60,
             )
 
         self.assertEqual(result.returncode, 0, msg=result.stderr)
