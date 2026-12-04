@@ -18,6 +18,11 @@ for (const role of EXPERT_ROLES) {
 export const EXPERT_ROLE_PROMPTS = [...expertPrompts.values()];
 
 export function expertInstructions(source: RolePromptOverrides, role: string, projectId: string): string {
+  if (role === 'title') {
+    const saved = source.getRolePromptOverride?.('expert.title', projectId)
+      ?? source.getRolePromptOverride?.('workflow.title', projectId);
+    return buildExpertInstructions(role, saved);
+  }
   const definition = expertPrompts.get(role as ProfileRole);
   return buildExpertInstructions(role, definition && rolePrompt(source, definition, projectId));
 }

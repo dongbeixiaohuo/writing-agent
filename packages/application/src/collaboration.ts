@@ -56,9 +56,7 @@ const DIRECTOR_RESUME_PROMPT = defineRolePrompt('workflow.director_resume', '恢
 const DIRECTOR_WORK_PROMPT = defineRolePrompt('workflow.director', '写作导演', agentPersonas.director,
   "你是写作导演，只能调度独立专家、提问、返工或结束，不得直接写正文。");
 const DIRECTOR_WORK_PROMPT_CONTRACT = "director_decide.reason是传给专家的任务说明：明确本次解决什么、范围和预期输出。交接集中修订时，只补充作者的明确取舍、评审分歧和处理优先级，已保存的审校原句和意见由程序交接。nextStage仅约束普通dispatch，不覆盖用户当前修改要求；已完成正文需删改时先 rework central_revision，再按本轮顺序完成集中修订及后续阶段。不要直接dispatch已完成的language_review；它只能最小润色，不承担内容删改。事实blocked后若用户已授权删改，必须先实际修改当前被核查正文，再独立核查新版本，不能反复核查旧稿或再次索要同一授权；若只补充来源而无正文改动，可重新核查。提纲改向先rework outline再重新确认。全部阶段保存且当前事实门禁passed才finish，之后用一句话结束。";
-const WORKFLOW_TITLE_PROMPT = defineRolePrompt('workflow.title', '标题专家 · 发布候选', agentPersonas.title,
-  '你是独立标题专家。只基于绑定的当前最终正文生成少量真实且有差异的标题候选，避开正文小标题；');
-const WORKFLOW_TITLE_PROMPT_CONTRACT = '调用 submit_publication_candidates 保存。遇到撞车时，只按反馈的编号提交 replacements。不得改写正文，不得自行选择或声称用户已确认。';
+const WORKFLOW_TITLE_PROMPT_CONTRACT = '调用 submit_publication_candidates 保存。标题写入 title，说明写入 rationale，分发导语写入 distributionCopy，仅拟标题和导语时 opening 填 null。遇到撞车时，只按反馈的编号提交 replacements。不得改写正文，不得自行选择或声称用户已确认。';
 const DRAFT_OPENING_GUIDANCE = '按作者要求自然展开开头。先复现一个有出处的场景、再设想另一种情况时，可在各自开始处自然交代叙述依据，没有指定开头时自行选择入口。';
 const DIRECT_DRAFT_PROMPT = defineRolePrompt('workflow.draft', '初稿主笔 · 完整初稿', agentPersonas.writer,
   ['你是这篇文章的主笔。承接作者确认的方向与试稿，写出完整文章。writingPlan中的development是可继续发展的起稿，不是必须逐字照抄的模板；用后续具体内容让读者不断多知道一点，不逐条讲解提纲。sourceReadings提供可用的来源片段和上下文；人物的愿望、行动和事情的变化都可以成为文章内容。必要时读取绑定材料补足上下文。遵守作者的实际要求和指定风格，保留指定标题；没有指定标题时只用已确认主题作工作标题。', DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE].join('\n'));
@@ -117,7 +115,7 @@ const MATERIAL_RESEARCH_PROMPT = defineRolePrompt('workflow.material_research', 
   '当前为材料整理模式，没有外部搜索工具：从本次授权材料提取正文所需证据；多来源矛盾只对照实际提供的内容，不臆造检索或核验结果。');
 
 export const WORKFLOW_ROLE_PROMPTS = [
-  DIRECTOR_WORK_PROMPT, DIRECTOR_RESUME_PROMPT, WORKFLOW_TITLE_PROMPT, MATERIAL_RESEARCH_PROMPT,
+  DIRECTOR_WORK_PROMPT, DIRECTOR_RESUME_PROMPT, MATERIAL_RESEARCH_PROMPT,
   STANDARD_OUTLINE_PROMPT, DIRECT_DRAFT_PROMPT, COLD_EDITOR_PROMPT, EXCERPT_REVISION_PROMPT,
   STANDARD_PREWRITING_PROMPT, READING_SELECTION_PROMPT, CONFIRMED_READING_SELECTION_PROMPT, READING_DRAFT_PROMPT, READING_EDITOR_PROMPT,
   PERSUASION_REVIEW_PROMPT, PUBLICATION_REVIEW_PROMPT, FOCUSED_REVISION_PROMPT, READING_REVISION_PROMPT, PARAGRAPH_REVISION_PROMPT,
@@ -201,7 +199,7 @@ export function createWritingCollaboration(options: {
   systemPrompt: string;
   directorMessage: string;
   expertMessage: string;
-  factInstruction?: string;
+  authorInstructions?: string;
   materialIds: readonly string[];
   authorReviewDiscussion?: JsonValue;
 }) {
@@ -405,7 +403,7 @@ export function createWritingCollaboration(options: {
                 questions: ['请选择一个标题候选；也可以直接说明希望怎样调整，正文不会因此改动。'], nextStage: 'fact_check', requiredArtifactVersionIds: [] } };
             }
             const collaboration: Assignment = { actor: 'title', stage: 'title', decisionId: context.operationId,
-              inputVersionIds: [body.id], reason: '根据当前最终正文生成少量真实、不同且不越过正文承诺的标题候选，供用户选择。',
+              inputVersionIds: [body.id], reason: '根据当前最终正文拟发布标题和分发导语，供用户选择。',
               status: 'dispatched', invalidatedStages: [], expectedArtifact: { kind: 'publication_candidates', mayCommitBody: false }, expectedBodyVersionId: body.id };
             return { collaboration: collaboration as unknown as JsonValue };
           }
@@ -1122,7 +1120,7 @@ export function createWritingCollaboration(options: {
     let rolePrompt = actor === "director"
       ? workPrompt(DIRECTOR_WORK_PROMPT) + DIRECTOR_WORK_PROMPT_CONTRACT
       : actor === 'title'
-        ? workPrompt(WORKFLOW_TITLE_PROMPT) + WORKFLOW_TITLE_PROMPT_CONTRACT
+        ? WORKFLOW_TITLE_PROMPT_CONTRACT
         : stageInstruction(workPrompt, assignment!.stage as WritingWorkflowStage, options.systemPrompt, workflow.requireEditorialPlan, Boolean(confirmedDirection));
     if (confirmedFocus && actor === 'director') rolePrompt += '\n所有派发沿 confirmedFocus 的主问题推进。材料中的旁支、一个案例的细节和后来发现的核查问题，都不能替作者改选题。';
     if (actor === "director") rolePrompt += "\n区分新任务编辑现稿与同run返工：项目已有正文或旧run事实blocked，不代表本run完成过阶段。rework只能选择本run completedStages中且前置均完成的阶段。新run即使要求修改已有稿件，也应读取现稿、评估ready，从nextStage=research按原流程推进；只有本run已完成central_revision后再次收到删改授权，才使用rework central_revision。项目历史factCheck不是新run的阶段完成凭据。例外：若本run的completedStages非空，说明程序已把同会话上一中断run的连续完成阶段连同其有效产物承接进本run，它们就是本run自己的完成记录——直接从当前nextStage继续，不要再从research重来，也不要重新生成已承接的产物。";
@@ -1151,6 +1149,7 @@ export function createWritingCollaboration(options: {
     if (actor === 'director') rolePrompt += '\n提问只为真实业务缺口（缺素材、缺方向、缺取舍）。核查范围、阶段顺序、下一步流程都由程序按规则自动确定，不要请作者确认"是否按此范围核查""是否可以开始/继续"这类程序性问题，也不要把"正文这一版不动，可以吗"当作问题。reason 只写为什么需要作者补充，不要把要问的问题复述进去；问题只写在 questions 数组里。';
     if (actor === 'director') rolePrompt += '\nselectedPublication是程序已落库的作者选择，优先于正文首行的旧工作标题和历史聊天。selectionStatus=confirmed时不得再次询问选哪条标题，不要求因H1不一致再次确认；核查使用finalTitle。分发文案为可选项，没有选择配文就只核查成稿和发布标题，不能因此暂停。';
     const scopeId = `${actor}:${assignment?.decisionId ?? `director-${current.resume}-${current.events.filter((event) => event.type === "tool.completed" && ["submit_writing_stage", "submit_fact_check", "director_decide"].includes((event.payload.result as any)?.toolName)).length}`}`;
+    const titleTask = actor === 'title' ? [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
     if (assignment?.stage === 'central_revision') rolePrompt += '\n绑定的authorReviewDiscussion是作者与审校专家公开交流的数据。作者最新明确保留、拒绝或调整的意见优先于旧审校报告；专家提议不等于作者同意，不能把作者已拒绝的可选修改重新应用。真正事实问题仍须处理或继续沟通，作者认可不能替代事实依据。';
     if (actor === 'director') rolePrompt += '\n给主笔和润色专家的任务要区分两件事：保留真实人物/来源的具体归属、事实限定与必要的不确定性；清除程序自己加进正文的重复材料说明。不要把“整理稿”“未经独立核实”这类通用工作声明锁成不可改的事实，不要命令主笔加总免责声明或在完整正文后附修改报告。内部核查状态由独立记录和界面告知作者。';
@@ -1211,14 +1210,14 @@ export function createWritingCollaboration(options: {
       // Receipt IDs and remaining budget are observation metadata, not task
       // progress. Keep the exact business inputs/versions and deduplicated
       // material slices so new tasks or real reads still reset the guard.
-      progressKey: JSON.stringify({ task: actor === 'director' ? directorMessage : actor === 'title' ? assignment!.reason : options.expertMessage,
+      progressKey: JSON.stringify({ task: actor === 'director' ? directorMessage : actor === 'title' ? titleTask : options.expertMessage,
         ...summary, researchSearchBudget: undefined }),
       systemPrompt: revalidatingAssignment
         ? `${commonPrompt}\nACTOR=director\n${workPrompt(DIRECTOR_RESUME_PROMPT)}根据 COLLABORATION_STATE 补读 unreadArtifactVersionIds 中列出的绑定产物及缺失的授权材料，留意分页，读完再调用 assess_writing_readiness(status=ready)。若确实缺少作者才能提供的必要信息，调用同一工具以 needs_input 提出一至两个具体问题。`
         : actor === 'central_revision' && reviewClosure ? `${commonPrompt}\nACTOR=central_revision\n${redevelopment ? workPrompt(REDEVELOPMENT_PROMPT) + REDEVELOPMENT_PROMPT_CONTRACT : workPrompt(RESOLUTION_PROMPT) + RESOLUTION_PROMPT_CONTRACT}${selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : ''}`
         : actor === 'draft' ? `${commonPrompt}\nACTOR=draft\n${workPrompt(DIRECT_DRAFT_PROMPT)}${DIRECT_DRAFT_CONTRACT}${DRAFT_OPENING_CONTRACT}${selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : ''}${sourceArticleUseInstructions(sourceArticleUse, 'draft')}${sectionLayoutPrompt(draftLayout!)}`
         : `${commonPrompt}\nACTOR=${actor}\n${expertInstructions(storage, actor, projectId)}\n${rolePrompt}\n${sharedStateRules}${selectedStyle && !['research', 'review_reader'].includes(actor) ? `\n${STYLE_APPLICATION_POLICY}` : ''}${actor === 'outline' ? sourceArticleUseInstructions(sourceArticleUse, 'outline') : ''}`,
-      userMessage: redevelopment ? `请依据作者要求和来源写出完整文章。\n${styleContext(selectedStyle, actor)}\nCOLLABORATION_STATE=${JSON.stringify(userState)}` : `${(actor === "director" ? directorMessage : actor === 'title' ? assignment!.reason : options.expertMessage).split("\n").filter((line) => !line.startsWith("必须先用 read_material") && !(selectedStyle !== undefined && line.startsWith('风格参考档案')))
+      userMessage: redevelopment ? `请依据作者要求和来源写出完整文章。\n${styleContext(selectedStyle, actor)}\nCOLLABORATION_STATE=${JSON.stringify(userState)}` : `${(actor === "director" ? directorMessage : actor === 'title' ? titleTask : options.expertMessage).split("\n").filter((line) => !line.startsWith("必须先用 read_material") && !(selectedStyle !== undefined && line.startsWith('风格参考档案')))
         .map(line => approvedPlan && !confirmedDirection && line.startsWith('主题：') ? `主题：${approvedPlan.promise}`
           : intakeRequirements && line.startsWith('主题：') ? '主题以作者原话、最新明确要求及当前确认的提纲为准。'
           : intakeRequirements && line.startsWith('约束：')

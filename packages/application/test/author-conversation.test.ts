@@ -9,7 +9,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
 import { buildExpertInstructions } from '../../writing-pack/src/expert-instructions.js';
-import { savePublicationCandidates, choosePublicationCandidate, publicationSelectionIndex, selectedPublicationContext } from '../src/publication-choice.js';
+import { savePublicationCandidates, getPublicationCandidates, choosePublicationCandidate, publicationSelectionIndex, selectedPublicationContext } from '../src/publication-choice.js';
 import { withIntentFixture } from './intent-fixture.js';
 import { getApprovedAuthorPreferences } from '../src/author-preferences.js';
 import { authorConversationHistory } from '../src/author-conversation.js';
@@ -761,18 +761,26 @@ it('attaches the exact supplementary user message as untrusted material, without
 });
 
 it('delegates a scoped expert without inheriting the director tool transcript', async () => {
+  const candidates = ['窗边留一刻', '安静能留多久？', '把早晨还给自己']
+    .map(title => ({ title, opening: null, distributionCopy: null, rationale: '保留作者声音' }));
   const provider = new AuthorProvider([
     { name: 'delegate_author_expert', args: { role: 'title', task: '给三个标题并说明承诺差异' } },
-    { name: 'propose_publication_choices', args: { candidates: [{ title: '安静', opening: null, distributionCopy: null, rationale: '保留作者声音' }] } },
+    { name: 'propose_publication_choices', args: { candidates } },
     { name: 'respond_author', args: { reply: '三个标题方案，等待你选择。' } },
   ]);
-  const f = setup(provider);
+  const f = setup(provider, ['generate_titles', null]);
   try {
+    savePublicationCandidates(f.storage, 'p', 'old-title-list', f.storage.inspectProject('p')!.latestBodyVersionId!,
+      [{ title: '旧的候选', opening: null, distributionCopy: '上一轮导语', rationale: '上一轮冗长的命名分析' }]);
     assert.equal(typeof f.service.startAuthorTurn, 'function');
     assert.equal((await f.service.startAuthorTurn(input('给三个不同标题，我来选')).result).ok, true);
     const expert = provider.requests[1]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
+    assert.match(expert.messages[1]!.content, /给三个不同标题/u);
+    assert.match(expert.messages[1]!.content, /旧的候选.*上一轮导语/u);
+    assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析/u);
+    assert.deepEqual(getPublicationCandidates(f.storage, 'p')?.candidates, candidates);
     assert.equal(expert.messages.some(m => m.role === 'tool'), false);
     assert.equal(expert.tools?.some(t => t.name === 'delegate_author_expert'), false);
     assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, null);
