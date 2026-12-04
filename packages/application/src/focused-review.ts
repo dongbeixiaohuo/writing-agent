@@ -1,13 +1,11 @@
-import { agentPersonas } from '../../writing-core/src/agent-personas.js';
 import { HUMANIZER_INSTRUCTIONS } from '../../writing-pack/src/expert-instructions.js';
-import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 import { z } from 'zod';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
-import { articleProseFindings } from './article-prose-lint.js';
+import { articleProseFindings, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
 export const MAX_PERSUASION_FINDINGS = 2;
@@ -59,21 +57,19 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '按 revisionOutputSchema 提交 reviewEdits，复制 baseBodyVersionId 和要修的 findingId。没有需要改的原句则提交空数组。',
 ].join('\n');
 
-export const FINAL_LINT_PROMPT = defineRolePrompt('workflow.final_lint', '语言终审 · 逐句检查', agentPersonas['final-review'], HUMANIZER_INSTRUCTIONS);
-
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
-  resolve: (prompt: RolePrompt) => string = prompt => prompt.text, audience?: string) {
+  humanizer = HUMANIZER_INSTRUCTIONS, audience?: string) {
   const proseFindings = articleProseFindings(body);
+  const repeatedContrasts = repeatedContrastExamples(body);
   const packedParagraphs = articleParagraphs(body).flatMap((p, index) =>
     p.packedInto && isArticleBodyBlock(p, index) ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
-    resolve(FINAL_LINT_PROMPT),
+    humanizer,
+    ...(repeatedContrasts ? ['repeatedContrasts 是全文里相似对照句的例子。对照 body 找出重复的节奏，保留确有作用的区别和条件，把机械复述改成直接叙述。例子只用于定位，不是必须删改的清单。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
-    '删掉对作者交代写法的工作备注。删例子前的标签时，保住原句的假设条件。真实引语、出处、数字口径和影响文意的限定照留，存疑的事实留给事实核查。小标题应与本节已有内容相符。',
-    '这一轮只处理读者实际读到的语言：去掉工作腔、前后复述和语句卡顿，保留主笔已定的论点、力度和结构。出处和语气已交代清楚时，删掉段尾重复解释证据等级的一句；必要的样本、时间、条件照留。读起来已经顺畅时，直接提交空 edits。',
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     'quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
@@ -81,6 +77,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   return { systemPrompt, userMessage: `请通读这篇稿件。\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body,
     ...(audience ? { audience } : {}),
+    ...(repeatedContrasts ? { repeatedContrasts } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
     ...(packedParagraphs.length ? { packedParagraphs } : {}),
     ...(revisionGroups.length ? { revisionGroups } : {}),

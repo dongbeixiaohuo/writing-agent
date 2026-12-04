@@ -22,10 +22,10 @@ import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchIn
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
-import { finalLintMessages, FINAL_LINT_PROMPT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
+import { finalLintMessages, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
   REVIEW_EDITS_SCHEMA, REVIEW_EXCERPT_SCHEMA, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
-  REVISION_AUDIT_PROMPTS, READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
+  READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
 import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
 import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
@@ -105,8 +105,6 @@ const RESOLUTION_PROMPT_CONTRACT = RESOLUTION_SUBMISSION.slice(RESOLUTION_SUBMIS
 const STANDARD_OUTLINE_PROMPT = defineRolePrompt('workflow.outline', '大纲架构 · 常规提纲', agentPersonas.outline,
   "只提交可供确认的文体化提纲，体现用户要求和材料边界，不要提前写正文。");
 const STANDARD_OUTLINE_CONTRACT = "提纲是写给作者看的确认稿：禁止出现 E001/E002 这类证据编号和 use_boundary、illustrative 等内部字段名；证据与观点的对应关系由研究账本承担，不在提纲里标注；需要说明来源性质时用自然语言（如「这是作者的亲历观察」「这一点按既有事实写」）。";
-const WORKFLOW_LANGUAGE_PROMPT = defineRolePrompt('workflow.language', '语言润色', agentPersonas['final-review'],
-  "你是主笔的最终语言润色环节，不是撰写评审报告的审稿人。只对绑定的集中修订稿作有收益的最小语言润色，不做第二次结构重写，不增删事实或改变文意。");
 const WORKFLOW_LANGUAGE_CONTRACT = "submit_writing_stage.content必须是可直接交付的完整文章正文。只处理实际影响阅读的工作腔、复述和语句卡顿，保留论点、证据强度和必要口径。原稿已顺时逐字提交原文。禁止在正文附评审意见或过程说明。保留真实标题（Markdown或纯文本均可）及全部正文。";
 const WORKFLOW_REVISION_PROMPT = defineRolePrompt('workflow.revision', '集中修订 · 综合意见', agentPersonas.writer,
   ['你是主笔。按taskInstruction综合各独立评审的分歧与必要修改，完成一次集中修订。', ADVICE_ROLE_FIT, REVISION_SCOPE, COLUMN_PROSE_LIMITS].join('\n'));
@@ -120,8 +118,7 @@ export const WORKFLOW_ROLE_PROMPTS = [
   STANDARD_PREWRITING_PROMPT, READING_SELECTION_PROMPT, CONFIRMED_READING_SELECTION_PROMPT, READING_DRAFT_PROMPT, READING_EDITOR_PROMPT,
   PERSUASION_REVIEW_PROMPT, PUBLICATION_REVIEW_PROMPT, FOCUSED_REVISION_PROMPT, READING_REVISION_PROMPT, PARAGRAPH_REVISION_PROMPT,
   EDITORIAL_QUALITY_PROMPT, FINAL_PUBLICATION_PROMPT,
-  REDEVELOPMENT_PROMPT, RESOLUTION_PROMPT, WORKFLOW_LANGUAGE_PROMPT, WORKFLOW_REVISION_PROMPT,
-  FINAL_LINT_PROMPT, ...REVISION_AUDIT_PROMPTS,
+  REDEVELOPMENT_PROMPT, RESOLUTION_PROMPT, WORKFLOW_REVISION_PROMPT,
 ];
 
 type Decision = { action: "dispatch" | "ask" | "rework" | "finish"; stage: WritingWorkflowStage | null; reason: string; questions: string[]; inputVersionIds?: string[]; readinessReason?: string };
@@ -178,7 +175,7 @@ function stageInstruction(resolve: (prompt: ReturnType<typeof defineRolePrompt>)
     + '成稿后仍须独立事实核查。不要设计开头、结尾、标题或提纲；明确排除的材料只在notes简记理由和必要风险，不另造完整证据条目。';
   if (stage === "outline") return resolve(STANDARD_OUTLINE_PROMPT) + STANDARD_OUTLINE_CONTRACT;
   if (stage.startsWith("review_")) return "你是只读独立评审。只审阅绑定的同一初稿，不得读取其他初审意见，不得提交正文或重写文章。面向普通作者交流，不交一份冗长内部报告：先用1—2句给结论，再按‘优先讨论的问题’‘可选优化’‘建议保留’分段；优先列最多3个最重要的讨论点，每点用短句说明位置、影响和建议。确有更多重要风险不能省略，但不要为凑条目逐段复述全文、重复夸赞或展开后台检查清单。不得显示正文UUID、review_publish等内部字段。不要声称已交接下一位；共创模式会由程序在你保存后等待作者讨论和确认。";
-  if (stage === "language_review") return resolve(WORKFLOW_LANGUAGE_PROMPT) + WORKFLOW_LANGUAGE_CONTRACT;
+  if (stage === "language_review") return WORKFLOW_LANGUAGE_CONTRACT;
   if (stage === "fact_check") return [
     ...basePrompt.split("\n").filter((line) => line.startsWith("事实核查：")),
     `claimType 只能使用 ${FactClaimTypeSchema.options.join(' / ')}。引语、解读、场景等不属于前九类时使用 other，不新增 quote/interpretation 等分类。每次提交完整 claims 数组和每条所有必填字段，不提交差异补丁。validEvidenceIds 是程序按实际保存账本提取的唯一可引用 ID 清单；notes 文字中出现的 E### 不代表已登记证据。列表为空或找不到匹配时 matchedEvidenceId 必须是 JSON null，sourceReference 可填写真正可复核的来源定位；缺少支持仍标 UNSUPPORTED 或 NEEDS_USER_SOURCE，不能猜测为支持。`,
@@ -926,7 +923,8 @@ export function createWritingCollaboration(options: {
       return {
         scopeId: `language-lint:${assignment.decisionId}:${body.id}`, actor: 'language_review', expectedBodyVersionId: body.id,
         disableConfiguredThinking: true,
-        ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body), workPrompt, writingBrief?.audience),
+        ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
+          expertInstructions(storage, 'language_review', projectId), writingBrief?.audience),
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object' },
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'lintEdits'], required: ['lintEdits'], stringFields: ['content'] } },
@@ -955,7 +953,7 @@ export function createWritingCollaboration(options: {
       return {
         scopeId: `language-audit:${assignment.decisionId}:${revised.id}`, actor: 'language_review', expectedBodyVersionId: revised.id,
         disableConfiguredThinking: true,
-        systemPrompt: `${readingFirst ? readingAuditPrompt(workPrompt) : finalRevisionAuditPrompt(auditOnly, workPrompt)}\n${auditOnly ? REVISION_COMPARISON_INSTRUCTIONS.split('\n').slice(0, 3).join('\n') : REVISION_COMPARISON_INSTRUCTIONS}`,
+        systemPrompt: `${readingFirst ? readingAuditPrompt() : finalRevisionAuditPrompt(auditOnly)}\n${auditOnly ? REVISION_COMPARISON_INSTRUCTIONS.split('\n').slice(0, 3).join('\n') : REVISION_COMPARISON_INSTRUCTIONS}`,
         userMessage: `请独立核对修订后的实际文章。\nCOLLABORATION_STATE=${JSON.stringify({
           actor: 'language_review', stage: 'language_review', nextStage: current.nextStage, ready: true, finished: false,
           readerValueRequired, auditOnly,

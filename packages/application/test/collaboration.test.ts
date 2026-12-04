@@ -448,6 +448,8 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
   }
   const provider = new FinalPublicationProvider();
   const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  f.storage.getRolePromptOverride = id => id === 'expert.language_review' ? '测试用去 AI 味提示词。'
+    : id === 'workflow.final_revision_audit' || id === 'workflow.reading_audit' ? '旧版验收提示词。' : undefined;
   let interruptedWrite = false;
   const commit = f.storage.commitArtifactVersion.bind(f.storage);
   if (interrupted) f.storage.commitArtifactVersion = input => {
@@ -475,6 +477,10 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
     const publish = stages.indexOf('review_publish');
     const fact = stages.indexOf('fact_extract');
     assert.ok(editor >= 0 && editor < reader && reader < revision && revision < language && language < publish && publish < fact, stages.join(', '));
+    assert.equal(stages.filter(stage => stage === 'language_review').length, 1);
+    const humanizerRequest = provider.requests[language]!;
+    assert.match(humanizerRequest.messages[0]!.content, /测试用去 AI 味提示词/u);
+    assert.doesNotMatch(humanizerRequest.messages[0]!.content, /旧版验收提示词|audit\.consistency|finalOutputSchema/u);
     const published = collaborationState(provider.requests[publish]!)!;
     const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
     const reviewed = published.artifacts?.find(artifact => artifact.kind === 'body');
@@ -596,7 +602,6 @@ it('sends the selected role text to each writing stage and preserves its actual 
     ['workflow.cold_editor', (request: ModelRequest) => collaborationState(request)?.actor === 'review_editor', undefined],
     ['workflow.publication_review', (request: ModelRequest) => collaborationState(request)?.actor === 'review_publish', undefined],
     ['workflow.resolution', (request: ModelRequest) => collaborationState(request)?.actor === 'central_revision', 'revisionOutputSchema'],
-    ['workflow.final_revision_audit', (request: ModelRequest) => collaborationState(request)?.actor === 'language_review', 'finalOutputSchema'],
     ['fact.extraction', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"extract"'), 'matchedEvidenceIds'],
     ['fact.judgment', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"verify"'), 'evidenceIds'],
   ] as const;
@@ -604,6 +609,8 @@ it('sends the selected role text to each writing stage and preserves its actual 
   assert.equal(catalog.size, getRolePromptCatalog().length);
   assert.equal(catalog.get('workflow.confirmed_reading_selection')?.group, '提纲师段小纲');
   assert.deepEqual([...catalog.values()].filter(row => row.group === '标题策划何起名').map(row => row.id), ['expert.title']);
+  assert.deepEqual([...catalog.values()].filter(row => row.group === '终审林顺句').map(row => [row.id, row.name]),
+    [['expert.language_review', '去 AI 味']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
     assert.equal(projectId, 'p');
     return roles.some(([roleId]) => id === roleId) ? `已选版本【${id}】` : undefined;

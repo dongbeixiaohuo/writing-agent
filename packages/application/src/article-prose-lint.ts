@@ -35,6 +35,28 @@ function collectBlocks(nodes: RootContent[], blocks: ArticleBlock[], quoted = fa
   }
 }
 
+function articleText(body: string) {
+  const blocks: ArticleBlock[] = [];
+  const nodes = markdown.parse(body).children;
+  collectBlocks(nodes, blocks);
+  if (nodes[0]?.type === 'paragraph' && blocks[0] && isPlainArticleTitle(blocks[0].text)) blocks[0].prose = false;
+  const prose = blocks.map(block => block.text).join('\n');
+  const voice = blocks.map(block => block.prose ? block.text.replace(
+    /“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"]*"/gu, span => ' '.repeat(span.length),
+  ) : ' '.repeat(block.text.length)).join('\n');
+  return { prose, voice };
+}
+
+// Individual contrasts may be essential. Surface a cluster to the humanizer
+// without treating rhetorical density as a publication gate.
+const contrastForm = /不等于|不是[^，,；;]{1,56}[，,；;]\s*(?:而|就|只|才)?是|(?:是|在于)[^，,；;]{1,56}[，,；;]\s*(?:而|却|并)?不是|的是[^，,；;]{1,48}[，,；;]\s*[^，,；;]{1,24}的是/u;
+export function repeatedContrastExamples(body: string) {
+  const { prose, voice } = articleText(body);
+  const examples = [...voice.matchAll(/[^。！？!?\n]+[。！？!?]?/gu)].flatMap(match => contrastForm.test(match[0])
+    ? [prose.slice(match.index, match.index + match[0].length).trim()] : []);
+  return examples.length >= 4 ? { count: examples.length, examples: examples.slice(0, 10).map(sentence => sentence.slice(0, 100)) } : null;
+}
+
 // A closing list is actionable only when the writer presents alternative explanations.
 // Definite attribution ("原因包括", "缘于") is also how authors report established facts.
 const speculativeAttribution = /(?:原因(?:可能|也许|或许)(?:包括|有|在于|是)|(?:可能|也许|或许)(?:的原因(?:包括|有|在于|是)|是(?:因为)?|因为|由于|只是|缘于|归因于))/u;
@@ -61,17 +83,9 @@ function hasClosingCauseList(sentence: string, previous: string): boolean {
 }
 
 export function articleProseFindings(body: string): ProseFinding[] {
-  const blocks: ArticleBlock[] = [];
-  const nodes = markdown.parse(body).children;
-  collectBlocks(nodes, blocks);
-  // The workflow also accepts an unmarked first-line title and locks it during lint.
-  if (nodes[0]?.type === 'paragraph' && blocks[0] && isPlainArticleTitle(blocks[0].text)) blocks[0].prose = false;
-  const prose = blocks.map(block => block.text).join('\n');
+  const { prose, voice } = articleText(body);
   const tail = Array.from(prose.slice(-2 * endingCharacters)).slice(-endingCharacters).join('');
   const tailStart = prose.length - tail.length;
-  const voice = blocks.map(block => block.prose ? block.text.replace(
-    /“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|《[^《》]*》|"[^"]*"/gu, span => ' '.repeat(span.length),
-  ) : ' '.repeat(block.text.length)).join('\n');
   const sources: string[] = [];
   const caveats: string[] = [];
   const endings: string[] = [];

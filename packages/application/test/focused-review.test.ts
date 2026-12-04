@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { articleProseFindings } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
@@ -12,6 +12,26 @@ import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-hand
 const topic = '奖金到底怎么算';
 const url = 'https://report.example.org/pay';
 const sourceText = '公司向员工公布固定工资的区间，岗位奖金另算。';
+
+test('humanizer sees repeated contrast in the manuscript without enforcing a quota or scoring the article', () => {
+  const first = '柜台上堆着待签的快递单。';
+  const contrast = [
+    '不是单子不够，是等着签字的人还没回来。',
+    '客户排得更长，不等于店里的人更多。',
+    '店员缺的是时间，不是耐心。',
+    '被省下的是录入，仍要店员承担的是赔偿。',
+  ];
+  const quote = '> 他说：“不是不会签，是还要等。”';
+  const body = [first, ...contrast, quote].join('\n\n');
+  const request = finalLintMessages(body, 'current', false);
+  const state = JSON.parse(request.userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.equal(state.body, body);
+  assert.deepEqual(state.repeatedContrasts, { count: 4, examples: contrast });
+  assert.match(request.systemPrompt, /保留确有作用的区别和条件/u);
+  assert.doesNotMatch(request.systemPrompt, /audit\.consistency|finalOutputSchema|阅读体验验收/u);
+  assert.equal(articleProseFindings(body).length, 0);
+  assert.doesNotMatch(finalLintMessages([first, contrast[1], quote].join('\n\n'), 'current', false).userMessage, /repeatedContrasts/u);
+});
 const firstReading = { url, finalUrl: url, text: sourceText, bodyHash: 'fixture', truncated: false, instructionAuthority: 'none' as const };
 const fixture: ReadingHandoffFixture = {
   brief: { schemaVersion: 1, topic, genre: 'explanatory_analysis', audience: '职场读者', lengthTarget: { targetCharacters: 800 },
@@ -104,7 +124,7 @@ test('shared inference goes to the writer once while publication attribution and
         ], state.baseBodyVersionId) };
       }
       assert.equal(state.body, expected);
-      assert.match(request.messages[0]!.content, /读起来已经顺畅时，直接提交空 edits/u);
+      assert.match(request.messages[0]!.content, /确实无需改动时 edits 可为空/u);
       return { lintEdits: patch([], state.baseBodyVersionId) };
     },
   });
@@ -712,7 +732,7 @@ test('language review repairs a stale subheading and combines repeated policy ex
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
       if (stage === 'central_revision') return { reviewEdits: patch([], state.baseBodyVersionId) };
       assert.deepEqual(state, { actor: 'language_review', stage: 'language_review', audience: fixture.brief.audience, baseBodyVersionId: state.baseBodyVersionId, body: article });
-      assert.match(request.messages[0]!.content, /小标题应与本节已有内容相符/u);
+      assert.match(request.messages[0]!.content, /改小标题用 section_heading/u);
       const badContext = { kind: 'context', quote: opening, replacement: '这是一则后人记述，细节未必都能核实。', reason: '试图插入审校说明。' };
       return { lintEdits: patch([null, merge, { ...subheading, quote: title }, badContext, subheading, conclusion], state.baseBodyVersionId) };
     },
@@ -1152,7 +1172,7 @@ test('final lint can remove a research note and clean an ending using only the b
         return { reviewEdits: patch([], state.baseBodyVersionId) };
       }
       assert.equal(state.body, article);
-      assert.match(request.messages[0]!.content, /删例子前的标签时，保住原句的假设条件/u);
+      assert.match(request.messages[0]!.content, /假设仍然写成假设/u);
       return { lintEdits: patch([
         { kind: 'wording', quote: note, replacement: '', reason: '删去研究待办。' },
         { kind: 'context', quote: repeated, replacement: close, reason: '结尾回到开篇这笔账。' },
@@ -1190,8 +1210,8 @@ test('one responsibility finding leaves the legal scope and the employee’s act
         }], state.baseBodyVersionId) };
       }
       assert.equal(state.body, revised);
-      assert.match(instructions, /原文已有的做法可以说得更顺.*别替读者安排下一步/u);
-      assert.match(instructions, /保住原句的假设条件/u);
+      assert.match(instructions, /不强行补建议或另写结尾/u);
+      assert.match(instructions, /假设仍然写成假设/u);
       return { lintEdits: patch([{ kind: 'context', quote: returnToScene, replacement: leanClosing,
         reason: '改准发出的方案已有工作目的，删掉缺少独立作用的补发邮件。' }], state.baseBodyVersionId) };
     },
@@ -1262,8 +1282,8 @@ test('a changed instruction reaches the action sentence and its section heading 
     },
   });
   assert.match(revisionPrompt, /原来的操作句/u);
-  assert.match(lintPrompt, /去 AI 味、保住作者的声音/u);
-  assert.match(lintPrompt, /评论可以停在问题上.*别替读者安排下一步/u);
+  assert.match(lintPrompt, /去 AI 味，保住作者的语气/u);
+  assert.match(lintPrompt, /追问，不强行补建议或另写结尾/u);
   assert.doesNotMatch(lintPrompt, /先看文章给的办法能不能照做|主管验收|核对执行所需的权限/u);
   assert.equal(replay.finalBody, [title, opening, '## ' + newHeading, revisedAdvice, next, limit].join('\n\n'));
   assert.deepEqual(replay.publicQueries, []);
@@ -1358,8 +1378,8 @@ test('the saved workshop example is deleted without copying review labels, and t
           { findingId: ids.get(exampleQuote), kind: 'paragraph', replacement: '' },
         ], state.baseBodyVersionId) };
       }
-      assert.match(instructions, /删掉对作者交代写法的工作备注/u);
-      assert.match(instructions, /回到开头有了新含义，就都保留/u);
+      assert.match(instructions, /删去工作备注/u);
+      assert.match(instructions, /有新意的照应照留/u);
       assert.match(instructions, /跨节.*待删改的段落分别提交/u);
       assert.ok(state.body.includes(narrowed));
       assert.ok(state.body.includes(decision));
@@ -1419,7 +1439,7 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
           edits: noEdits ? [] : [{ findingId: state.revisionFeedback.findings[0].id, kind: 'source',
             source: { id: url, quote: sourceText }, replacement: correction }] } };
       }
-      assert.match(systemPrompt, /真实引语、出处、数字口径和影响文意的限定照留/u);
+      assert.match(systemPrompt, /数字口径和真实引语/u);
       assert.equal(state.body, noEdits ? body : body.replace(claim, correction));
       assert.deepEqual(Object.keys(state).sort(), ['actor', 'audience', 'baseBodyVersionId', 'body', 'stage']);
       const { source: _source, ...wording } = materialEdit;
