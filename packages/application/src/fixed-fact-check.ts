@@ -535,8 +535,11 @@ function pairVerdicts(groups: readonly Group[], raw: unknown): Evaluated[] {
     if (ledgerComparison) {
       if (!cited.length) fault('FACT_EVIDENCE_REQUIRED', '台账判断须引用本条用于比对的证据编号。', evidenceDetails);
     }
-    if (verdict.status === 'UNSUPPORTED' && (ledgerComparison || verdict.partial) &&
-        (!verdict.partial || !verdict.uncoveredPoint || !verdict.gapQuote || !group.articleQuote.includes(verdict.gapQuote))) {
+    const localComparison = group.evidence.some(row => !isLedger(row) && !!row.localKind);
+    const missingLocalGap = (ledgerComparison || (localComparison && verdict.partial)) &&
+      (!verdict.partial || !verdict.uncoveredPoint || !verdict.gapQuote);
+    const misboundGap = verdict.partial && verdict.gapQuote && !group.articleQuote.includes(verdict.gapQuote);
+    if (verdict.status === 'UNSUPPORTED' && (missingLocalGap || misboundGap)) {
       // An unbound gap cannot authorize a search. Keep the rest of this report
       // and mark this very claim as unverified, with no fabricated conclusion.
       return { group, cited: [], limitations: group.searchLimitations, verdict: {
