@@ -598,7 +598,6 @@
 }
 
 .run-trace-notice,
-.run-trace-private-note,
 .run-trace-missing,
 .run-trace-missing-history,
 .run-trace-load-error,
@@ -611,10 +610,6 @@
   background: var(--dsw-alias-interactive-bg-hover);
   font-size: 11px;
   line-height: 1.55;
-}
-
-.run-trace-private-note {
-  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 32%, var(--dsw-alias-border-l3));
 }
 
 .run-trace-missing-history,

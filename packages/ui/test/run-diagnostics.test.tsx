@@ -72,15 +72,13 @@ test('run trace presents chronological live work instead of repeated run summary
   assert.match(html, /当前活动/u)
   assert.match(html, /读取参考材料/u)
   assert.match(html, /40 毫秒/u)
-  assert.match(html, /连接.*12 毫秒/u)
-  assert.match(html, /推理活动.*120 毫秒.*3 分 10 秒.*37 次/u)
-  assert.match(html, /首个有效内容.*3 分 14 秒/u)
-  assert.match(html, /总耗时.*3 分 15 秒/u)
+  assert.match(html, /开始返回内容.*3 分 14 秒/u)
+  assert.doesNotMatch(html, /响应头|推理活动|有效内容事件|37 次/u)
   assert.doesNotMatch(html, /查看旧版分段统计|run-trace-legacy/u)
   assert.doesNotMatch(html, /模型请求 2\s*\/\s*24|工具调用 1\s*\/\s*32/u)
 })
 
-test('live trace distinguishes private model activity from visible content and hands off to the active tool', () => {
+test('live trace shows activity and elapsed time without a stream-event count', () => {
   const startedAt = Date.parse('2026-10-02T07:17:09.000Z')
   const records = [{
     id: 'run-live', status: 'running' as const, displayInstruction: '核查事实', startedAt: new Date(startedAt).toISOString(), completedAt: null,
@@ -94,9 +92,15 @@ test('live trace distinguishes private model activity from visible content and h
     runId: 'run-live', requestId: 'request-live', actor: 'fact_check', phase: 'receiving', startedAt, lastActivityAt: startedAt + 2000,
     lastEventKind: 'reasoning', receivedEvents: 3,
   }} now={startedAt + 4000} />)
-  assert.match(reasoning, /模型内部处理中/u)
-  assert.match(reasoning, /不展示私有推理/u)
-  assert.doesNotMatch(reasoning, /正在返回可展示内容/u)
+  assert.match(reasoning, /模型正在处理.*已进行 4 秒/u)
+  assert.doesNotMatch(reasoning, /正在接收结果|响应事件/u)
+
+  const receiving = renderToStaticMarkup(<RunTrace records={records} activeRunId="run-live" liveActivity={{
+    runId: 'run-live', requestId: 'request-live', actor: 'language_review', phase: 'receiving', startedAt, lastActivityAt: startedAt + 120000,
+    lastEventKind: 'content', receivedEvents: 4707,
+  }} now={startedAt + 120000} />)
+  assert.match(receiving, /正在接收结果.*已进行 120 秒/u)
+  assert.doesNotMatch(receiving, /4707|响应事件|正在返回可展示内容/u)
 
   const tool = renderToStaticMarkup(<RunTrace records={records} activeRunId="run-live" liveActivity={{
     runId: 'run-live', requestId: 'request-live', actor: 'fact_check', phase: 'receiving', startedAt, lastActivityAt: startedAt + 2000,
