@@ -159,11 +159,11 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
       if (!stage || stage.detail === '沿用已保存成果' || (stage.status === 'pending' && !stage.metrics)) return []
       const start = entry.trace.find(step => stage.metrics?.traceStepIds.includes(step.id))?.occurredAt ?? entry.run.startedAt
       const status = stage.status !== 'completed' && entry.run.status === 'cancelled' ? 'failed' : stage.status
-      return [{ runId: entry.run.id, status, detail: stage.detail, start }]
+      return [{ runId: entry.run.id, status, detail: stage.detail, rework: stage.rework, start }]
     }).sort((left, right) => Date.parse(left.start) - Date.parse(right.start))
     return {
       id, label: stage?.label ?? WORKFLOW_STAGE_LABELS[id], status: currentActivity ? 'running' as const : stage?.status ?? 'pending' as const,
-      detail: stage?.detail, usage, roles: runRoles(usage, currentActivity), current: currentActivity, slices, notes, attempts,
+      detail: stage?.detail, rework: stage?.rework, usage, roles: runRoles(usage, currentActivity), current: currentActivity, slices, notes, attempts,
     }
   })
   return {

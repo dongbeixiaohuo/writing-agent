@@ -41,7 +41,11 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
 
-export const FOCUSED_REVISION_CONTRACT = '按 revisionOutputSchema 提交 reviewEdits，引用本次绑定的稿件和意见。每条 required 意见都要有处置；确实无需修改时可提交空 edits。';
+export const FOCUSED_REVISION_CONTRACT = [
+  '只输出 JSON {"reviewEdits":{"baseBodyVersionId":"本次正文版本号","edits":[]}}。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
+  'sentence、section_heading 填 replacement。paragraph 填 replacement（删整段用空串），跨段引文须填 paragraphId；一段同时解决其他意见时加 alsoResolves。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 可填 quote，逐字定位要删的一句。',
+  '同一意见确需连带修改时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]；drop_claim 的 relatedEdits 不带 replacement。选择对应改法的字段，确实没有修改时 edits 留空。',
+].join('\n');
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
@@ -573,7 +577,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     const p = paragraphs.find(p => p.start <= clash.start && p.end > clash.start);
     return fail(`两条局部修改不能覆盖同一处原文（${p?.id ?? '同一段'}）。该段只交一份修改，涉及多条段落意见时用 alsoResolves 关联其他 findingId。`);
   }
-  const revised = replaceSpans(content, changes, fail);
+  const revised = replaceSpans(content, changes, fail, reconcileRecorded ? [] : paragraphs);
   for (const finding of retained) {
     const quote = reviewOriginQuote(content, finding.quote, finding.originQuote) ?? finding.quote;
     if (quote && revised.split(quote).length < content.split(quote).length) {
@@ -592,12 +596,24 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
 }
 
 function replaceSpans(content: string, changes: { start: number; end: number; replacement: string }[],
-  fail: (message: string) => never) {
+  fail: (message: string) => never, paragraphs: readonly { start: number; end: number }[] = []) {
   let result = content;
   let boundary = content.length;
   for (const { start, end, replacement } of [...changes].sort((a, b) => b.start - a.start)) {
     if (end > boundary) return fail('两条局部修改不能覆盖同一处原文。');
-    result = result.slice(0, start) + replacement + result.slice(end);
+    const before = result.slice(0, start);
+    const after = result.slice(end);
+    if (replacement === '' && paragraphs.some(p => p.start === start && p.end === end)) {
+      // The text is gone, so its surrounding separators now describe one paragraph break.
+      const leftGap = before.match(/(?:\r?\n[\t ]*)+$|^[\t ]+$/u)?.[0] ?? '';
+      const rightGap = after.match(/^(?:[\t ]*\r?\n)+/u)?.[0] ?? '';
+      const left = before.slice(0, before.length - leftGap.length);
+      const right = after.slice(rightGap.length);
+      const eol = (leftGap || rightGap).startsWith('\r\n') ? '\r\n' : '\n';
+      result = left + (left && right ? eol + eol : '') + right;
+    } else {
+      result = before + replacement + after;
+    }
     boundary = start;
   }
   return result;
@@ -615,6 +631,30 @@ export function isArticleBodyBlock(paragraph: { text: string; title?: boolean; p
 
 const sectionHeadingLine = /^(#{2,6}[\t ]+)([^#\s][^\r\n]*?)([\t ]+#+[\t ]*|[\t ]*)$/u;
 const sectionOrdinal = /^(?:\d{1,3}(?:[｜|、．][\t ]*|\.[\t ]+)|[一二三四五六七八九十百]+[、．｜|][\t ]*|[（(](?:\d{1,3}|[一二三四五六七八九十百]+)[）)][\t ]*)/u;
+
+/** Collapse surplus blank lines between top-level Markdown blocks only. */
+export function normalizeArticleBlockSpacing(body: string): string {
+  const nodes = markdown.parse(body).children;
+  let result = body;
+  for (let i = nodes.length - 1; i > 0; i--) {
+    const left = nodes[i - 1]?.position?.end.offset;
+    const right = nodes[i]?.position?.start.offset;
+    if (left === undefined || right === undefined) continue;
+    const gap = body.slice(left, right);
+    const clean = gap.replace(/^(?:[\t ]*(\r?\n)){3,}/u, (_, eol: string) => eol + eol);
+    if (clean !== gap) result = result.slice(0, left) + clean + result.slice(right);
+  }
+  return result;
+}
+
+export function isParagraphSpacingEdit(edit: { quote?: unknown; replacement?: unknown }): boolean {
+  if (typeof edit.quote !== 'string' || typeof edit.replacement !== 'string') return false;
+  const decoded = (value: string) => value.replace(/\\r\\n|\\n|\r\n/gu, '\n');
+  const quote = decoded(edit.quote);
+  const replacement = decoded(edit.replacement);
+  return quote !== replacement && quote.includes('\n\n\n') &&
+    quote.replace(/\n{3,}/gu, '\n\n') === replacement;
+}
 
 function replaceHeadingText(line: string, text: string, preserveNumber: boolean, fail: (message: string) => never) {
   const heading = sectionHeadingLine.exec(line)!;
@@ -785,7 +825,8 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       const change = locateEdit(edit);
       const conflict = accepted.find(prior => change.start < prior.change.end && prior.change.start < change.end);
       if (conflict) fail(`修改范围和已接受的第 ${conflict.index} 条重叠。`);
-      const candidate = replaceSpans(content, [...accepted.map(prior => prior.change), change], fail);
+      const candidate = replaceSpans(content, [...accepted.map(prior => prior.change), change], fail,
+        options.preserveBoundaries === false ? [] : paragraphs);
       const nextBaseline = edit.kind === 'section_heading'
         ? replaceSpans(content, [...accepted.filter(prior => prior.edit.kind === 'section_heading').map(prior => prior.change), change], fail)
         : headingBaseline;

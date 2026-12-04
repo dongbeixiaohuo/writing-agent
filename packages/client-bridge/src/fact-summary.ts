@@ -93,6 +93,8 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   const coverage = record(payload.coverage);
   const problems = claims.filter(isProblem);
   const blocked = assessmentRecord.status === 'blocked' || problems.length > 0;
+  const unverified = claims.filter(claim => !isProblem(claim) &&
+    (['UNSUPPORTED', 'BROKEN_LINK', 'NEEDS_USER_SOURCE'].includes(String(claim.status)) || claim.supportScope === 'partial'));
   const coverageLabels = [
     coverage?.body === true ? '文章正文' : null,
     coverage?.title === true ? '标题' : null,
@@ -122,7 +124,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
     return lines.join('\n\n');
   }
 
-  lines.push(`核查结果：共核对 ${claims.length} 条可核实信息，${problems.length === 0 ? '未发现需要纠正的事实问题' : `有 ${problems.length} 条需要处理`}。`);
+  lines.push(`核查结果：列出 ${claims.length} 条待核信息。${problems.length === 0 ? '未发现有明确反证的重大问题' : `有 ${problems.length} 条需要处理`}${unverified.length ? `，另有 ${unverified.length} 条尚未完全核实` : ''}。`);
   const followUps = claims.flatMap(claim => {
     const prior = record(claim.priorBlocker);
     if (!prior) return [];
@@ -136,8 +138,8 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   if (followUps.length) lines.push('此前阻断项复核：\n\n' + followUps.join('\n'));
   const keyFacts = claims.filter(claim => !isProblem(claim) && (claim.checkReason === 'key_fact' || claim.checkReason === 'suspected_error'));
   if (keyFacts.length) {
-    lines.push('已核对的重点：\n\n' + keyFacts.slice(0, MAX_KEY_FACTS).map(claim =>
-      `- ${bounded(text(claim.claimText) ?? '未保存主张原文', 160)} — ${statusLabel(claim)}`
+    lines.push('重点条目：\n\n' + keyFacts.slice(0, MAX_KEY_FACTS).map(claim =>
+      `- ${bounded(text(claim.articleQuote) ?? text(claim.claimText) ?? '未保存主张原文', 160)} — ${statusLabel(claim)}`
     ).join('\n'));
   }
   for (const [index, claim] of problems.slice(0, MAX_DISPLAYED_CLAIMS).entries()) {
@@ -171,7 +173,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   if (modelOnlyCount === claims.length) {
     lines.push('方式与限制：本次仅模型复核，未联网验证；模型知识不是外部证据。这次核查通过不代表事实绝对正确。');
   } else if (modelOnlyCount > 0) {
-    lines.push(`方式与限制：其中 ${modelOnlyCount} 条仅由模型知识复核、未联网验证，不构成外部证据；这次核查通过不代表事实绝对正确。`);
+    lines.push(`方式与限制：其中 ${modelOnlyCount} 条仅由模型复核、未联网验证，不构成外部证据；这次核查通过不代表事实绝对正确。`);
   } else {
     lines.push('方式与限制：以上结论依据已保存的材料或来源；这次核查通过不代表事实绝对正确，时效性信息仍应在发布前复验。');
   }

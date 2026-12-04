@@ -483,14 +483,14 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
     assert.doesNotMatch(humanizerRequest.messages[0]!.content, /旧版验收提示词|audit\.consistency|finalOutputSchema/u);
     const published = collaborationState(provider.requests[publish]!)!;
     const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
-    const reviewed = published.artifacts?.find(artifact => artifact.kind === 'body');
     const finalBody = f.storage.getArtifactVersion(bodyId!)!;
     assert.equal(interruptedWrite, interrupted);
-    assert.equal(finalBody.content, interrupted ? String(reviewed?.content).replace('这样的安静', '这份安静') : reviewed?.content);
+    assert.equal(published.artifacts, undefined, 'the cold review sends the bound body only once');
+    assert.equal(finalBody.content, interrupted ? published.body?.replace('这样的安静', '这份安静') : published.body);
     assert.equal(factInputForModel(provider.requests[fact]!.messages[1]!.content).body, finalBody.content);
     const receipts = f.storage.listArtifactVersions('p', 'review', `review_publish:${result.runId}`);
     assert.equal(receipts.length, 1);
-    assert.equal(JSON.parse(receipts[0]!.content).bodyVersionId, reviewed?.id);
+    assert.equal(JSON.parse(receipts[0]!.content).bodyVersionId, published.baseBodyVersionId);
     assert.equal(stages.filter(stage => stage === 'review_publish').length, 1);
     assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
     const bridge = createApplicationBridge({ service: f.app, workspaceId: 'final-publication', initialProjectId: 'p',

@@ -212,6 +212,17 @@ test('the stage table follows the writing run plan while a late publication revi
   assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]), order)
   assert.match(html, /data-stage-id="review_publish" data-stage-status="pending"/u)
   assert.match(html, /5\/9 阶段已保存/u)
+
+  const afterReturn: RunRecordView = {
+    ...run,
+    stages: run.stages.map(stage => stage.id === 'review_publish'
+      ? { ...stage, rework: 'returned', metrics: stageMetrics(['review_publish'], [], { modelRequests: 2, toolCalls: 2 }) }
+      : stage.id === 'language_review' ? { ...stage, status: 'running', rework: 'required' } : stage),
+  }
+  const afterReturnHtml = renderToStaticMarkup(<RunRecords records={[afterReturn]} activeRunId={run.id} />)
+  assert.match(afterReturnHtml, /data-stage-id="language_review"[^>]*>(?:(?!<\/tr>).)*重新处理中/u)
+  assert.match(afterReturnHtml, /data-stage-id="review_publish"[^>]*>(?:(?!<\/tr>).)*待复审 · 上轮已退回(?:(?!<\/tr>).)*发布编辑陆把关(?:(?!<\/tr>).)*<td>2<\/td><td>2<\/td>/u)
+  assert.match(afterReturnHtml, /data-stage-id="fact_check"[^>]*>(?:(?!<\/tr>).)*未开始/u)
 })
 
 test('stage inspector only includes its recorded steps and retains the reader perspective', () => {

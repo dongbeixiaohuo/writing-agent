@@ -73,7 +73,9 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
     const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: { preparationId?: string } } | undefined;
     if (event.type !== 'tool.completed' || event.projectSeq >= assessment.createdEventSeq || !preparation ||
         receipt?.toolName !== 'record_fact_judgment' || !receipt.ok || receipt.result?.preparationId !== preparation.preparationId) return [];
-    const dispatch = requests.get(event.payload.requestId);
+    const recovered = typeof event.payload.recoveryOfOperationId === 'string' && events.find(row =>
+      row.operationId === event.payload.recoveryOfOperationId && row.type === 'tool.failed' && row.projectSeq < event.projectSeq);
+    const dispatch = requests.get(recovered ? recovered.payload.requestId : event.payload.requestId);
     const id = dispatch?.payload.snapshotId;
     const snapshot = typeof id === 'string' ? storage.getRequestSnapshot(id) : null;
     if (snapshot?.projectId !== assessment.projectId || snapshot.runId !== (actor.kind === 'agent' ? actor.runId : null)) return [];

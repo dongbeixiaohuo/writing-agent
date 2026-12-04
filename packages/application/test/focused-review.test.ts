@@ -160,15 +160,16 @@ test('an already finished article keeps its exact text through review, revision 
   assert.equal(replay.finalBody, article);
 });
 
-for (const situation of ['clean', 'wording', 'core'] as const) {
+for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as const) {
   test(`final publication cold-reads the polished body before fact checking (${situation})`, async () => {
     const sentence = situation === 'core' ? '公告没有说奖金怎么算，只要看公告就能算出奖金。'
-      : situation === 'wording' ? '拿到公告以后之后，我先查了工资的区间。' : '拿到公告以后，我先查了工资的区间。';
+      : situation === 'wording' || situation === 'archived-spacing' ? '拿到公告以后之后，我先查了工资的区间。' : '拿到公告以后，我先查了工资的区间。';
     const revised = situation === 'core' ? '公告列了工资区间，奖金怎么定还得等另一份通知。'
       : '拿到公告以后，我先查了工资的区间。';
     const aside = '归根结底，值得一提的是，等奖金单到了，这笔账才能算。';
     const closing = '等奖金单到了，这笔账才能算。';
-    const draft = [title, opening, sentence, aside].join('\n\n');
+    const spacing = situation === 'archived-spacing' ? '\n\n\n\n\n' : '\n\n';
+    const draft = [title, opening, sentence, aside].join(spacing);
     let publicationCalls = 0;
     let revisionCalls = 0;
     const replay = await replayReadingHandoff(fixture, 'not_authorized', {
@@ -176,6 +177,8 @@ for (const situation of ['clean', 'wording', 'core'] as const) {
       publicationAnswer(request) {
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         assert.match(request.messages[0]!.content, /前后明确矛盾.*明显错误/u);
+        assert.equal(request.parameters.lightReasoning, true);
+        assert.equal(JSON.stringify(state).split(closing).length, 2, 'the cold reviewer receives the manuscript only once');
         assert.deepEqual(request.tools ?? [], []);
         assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
         publicationCalls++;
@@ -184,7 +187,10 @@ for (const situation of ['clean', 'wording', 'core'] as const) {
             issue: '前半句说公告没写算法，后半句却说看公告就能算。', repairTarget: '把公告写到的内容和奖金算法分开。', evidenceIds: [] }],
           lintEdits: patch([], state.baseBodyVersionId) };
         }
-        const edits = situation === 'wording' ? [{ kind: 'wording', quote: '以后之后', replacement: '以后', reason: '去掉时间连词重复。' }] : [];
+        const edits = situation === 'wording' || situation === 'archived-spacing'
+          ? [{ kind: 'wording', quote: '以后之后', replacement: '以后', reason: '去掉时间连词重复。' }] : [];
+        if (situation === 'archived-spacing') edits.unshift({ kind: 'wording',
+          quote: `区间。${'\\n'.repeat(5)}等奖金单`, replacement: '区间。\\n\\n等奖金单', reason: '收敛删段留下的空行。' });
         return { content: '发布审校已完成。', findings: [], lintEdits: patch(edits, state.baseBodyVersionId) };
       },
       answer(request, stage) {
@@ -196,12 +202,15 @@ for (const situation of ['clean', 'wording', 'core'] as const) {
         }
         if (stage === 'central_revision') {
           const findings = state.revisionFeedback.findings;
+          assert.equal(state.revisionOutputSchema, undefined);
+          assert.match(request.messages[0]!.content, /只输出 JSON.*reviewEdits/u);
           revisionCalls++;
           assert.equal(findings.length, revisionCalls === 1 ? 0 : 1);
           if (revisionCalls === 1) return { reviewEdits: patch([], state.baseBodyVersionId) };
           assert.equal(findings[0].quote, sentence);
           return { reviewEdits: patch([{ findingId: findings[0].id, kind: 'sentence', replacement: revised }], state.baseBodyVersionId) };
         }
+        assert.equal(request.parameters.lightReasoning, true);
         const edits = state.body.includes(aside) ? [{ kind: 'wording', quote: aside, replacement: closing, reason: '删去机械过渡。' }] : [];
         return { lintEdits: patch(edits, state.baseBodyVersionId) };
       },
@@ -210,10 +219,10 @@ for (const situation of ['clean', 'wording', 'core'] as const) {
       ['review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish'],
       JSON.stringify(replay.runEvents.slice(-8).map(event => [event.type,
         event.type === 'tool.failed' ? event.payload.result : event.payload.error ?? event.payload.stopReason])));
-    assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised));
+    assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised).split(spacing).join('\n\n'));
     assert.equal(publicationCalls, situation === 'core' ? 2 : 1);
     assert.equal(revisionCalls, situation === 'core' ? 2 : 1);
-    assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' ? 'workflow:review_publish'
+    assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' || situation === 'archived-spacing' ? 'workflow:review_publish'
       : situation === 'core' ? 'workflow:central_revision' : 'workflow:language_review');
   });
 }
@@ -273,7 +282,7 @@ test('an explicit paragraph ID can repair an identical caveat or the prose immed
   const body = ['# 标题', duplicate, '## 第二节', duplicate].join('\n\n');
   const drop = { kind: 'context', quote: duplicate, replacement: '', reason: '上节已交代。' };
   const apply = (text: string, edit: unknown) => applyLintEdits(text, 'body', patch([edit]), []);
-  assert.equal(apply(body, { ...drop, paragraphId: 'p4' }).content, body.slice(0, -duplicate.length));
+  assert.equal(apply(body, { ...drop, paragraphId: 'p4' }).content, ['# 标题', duplicate, '## 第二节'].join('\n\n'));
   assert.equal(apply(body, { ...drop, paragraphId: 'p3' }).content, body);
   const packed = '# 标题\n报告摘录里给出这个数字。';
   assert.equal(apply(packed, { ...drop, quote: '报告摘录里给出这个数字。', replacement: '报告给出这个数字。', paragraphId: 'p1' }).content,
@@ -314,8 +323,8 @@ test('the column draft must pass the whole-article checks before the final body 
   assert.match(replay.outlineRequest!.messages[0]!.content, /目标读者在日常岗位上能否执行/u);
   assert.equal(replay.bodyVersions.length, 3);
   assert.ok(replay.completedStages.includes('language_review'));
-  assert.equal(replay.finalBody, article.replace(advice, feasible).replace(report, naturalReport)
-    .replace(repeated, '').replace(hedge, '').replace(echo, '').replace(causes, ''));
+  assert.equal(replay.finalBody, [title, '## 价格怎样变', qualified, naturalReport,
+    '## 回到手头的工作', task, feasible, ending].join('\n\n'));
 });
 
 for (const separator of ['\r\n', '\r\n\r\n']) test(`the workflow saves a review repair and final list edits with ${separator.length === 2 ? 'a tight heading' : 'a blank line'}`, async () => {
@@ -382,6 +391,27 @@ test('cross-paragraph reviews bind one explicit body paragraph within the unique
   assert.throws(() => apply([{ ...edit, paragraphId: 'p6' }, { ...edit, findingId: 'publication:2' }]),
     error => error instanceof Error && error.message.includes('publication:1') && error.message.includes('publication:2'));
   assert.throws(() => applyReviewEdits(article + '\n\n' + quote, 'body', patch([edit]), findings, []), /唯一定位/);
+});
+
+test('deleting whole paragraphs closes only the affected blank lines in revision and lint', () => {
+  const first = '这段重复解释工资规则。';
+  const second = '这里又解释了一次。';
+  const heading = '## 看工资单';
+  const example = '次月到账的是夜班补贴。';
+  const last = '这句收尾重复了。';
+  const start = '# 夜班工资\r\n\r\n\r\n夜里十点才换班。';
+  const content = [start, first, second, heading, example, last].join('\r\n\r\n');
+  const findings = [{ id: 'review:1', quote: first, severity: 'required' as const }];
+  const revision = applyReviewEdits(content, 'body', patch([{
+    findingId: findings[0]!.id, kind: 'paragraph', paragraphId: 'p3', replacement: '',
+    relatedEdits: [{ paragraphId: 'p4', quote: second, replacement: '', reason: '同一处重复。' }],
+  }]), findings, []);
+  assert.equal(revision.content, [start, heading, example, last].join('\r\n\r\n'));
+  const lint = applyLintEdits(revision.content, 'body', patch([{
+    kind: 'context', quote: last, replacement: '', reason: '删掉重复的最后一段。',
+  }]), []);
+  assert.deepEqual(lint.appliedIndexes, [1]);
+  assert.equal(lint.content, [start, heading, example].join('\r\n\r\n'));
 });
 const rejectedIndexes = (result: ReturnType<typeof applyLintEdits>, code = 'FINAL_LINT_INVALID') =>
   result.rejected.filter(item => item.code === code).map(item => item.index);
@@ -1047,7 +1077,7 @@ test('drops independently removable claims in the body and ending and preserves 
     const cited = anchor + joiner + repeated;
     const body = [title, cited, '末段保留。'].join('\n\n');
     assert.equal(applyReviewEdits(body, 'body', removeConclusion, [{ id: 'f1', quote: cited }], []).content,
-      body.replace(repeated, ''));
+      [title, anchor, '末段保留。'].join('\n\n'));
     assert.throws(() => applyReviewEdits(body, 'body', removeConclusion, anchors, []), /本条意见引文/u);
   }
   assert.throws(() => applyReviewEdits(draft, 'body', patch([{ findingId: 'f1', kind: 'drop_claim', quote: '更熟悉流程。' }]),
@@ -1060,7 +1090,7 @@ test('a closing question can stand after dropping its unsupported answer while a
   const overclaim = '只要有了空位，所有读者都能约到。';
   const article = [title, '夜间阅览室换了一张新的预约表。', '## 怎么改约', instruction,
     '## 空位和机会', question, overclaim, '再看下一张预约表就知道了。'].join('\n\n');
-  const expected = article.replace(overclaim, '');
+  const expected = article.replace(`\n\n${overclaim}`, '');
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
     answer(request, stage) {
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);

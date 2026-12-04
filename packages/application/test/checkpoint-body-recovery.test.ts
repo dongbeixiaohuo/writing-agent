@@ -472,6 +472,7 @@ it('explicit approval bypasses semantic classification, persists across restart 
     assert.equal(restarted.continuePendingHandoffs(f.input).length, 1);
     for (let n = 0; n < 200 && f.storage.getRun(first.runId)?.status === 'running'; n++) await new Promise(r => setTimeout(r, 5));
     assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'draft');
+    assert.deepEqual(f.provider.requests.slice(count).map(request => collaborationState(request)?.actor), ['draft']);
     bridge = createApplicationBridge({ service: restarted, workspaceId: 'approval', model: {
       model: 'mock', providerLabel: 'mock', credentialReference: null, parameters: {},
     } });

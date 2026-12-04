@@ -51,7 +51,7 @@ import { researchReadings } from './research-readings.js';
 import { usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, linkedRevisionParagraphs, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
@@ -955,6 +955,7 @@ const CARRY_SOURCE_STATUSES: ReadonlySet<string> = new Set(["failed", "cancelled
 
 interface ConfirmedCheckpointDecision {
   readonly intent: "approve_checkpoint" | "revise_checkpoint";
+  readonly decisionSource: unknown;
   readonly bodyVersionId: string | null;
   readonly receiptId: string;
   readonly resumeEventId: string;
@@ -997,13 +998,28 @@ function confirmedCheckpointDecision(
           data.sessionId !== run.sessionId || data.userMessage !== resumed.payload.displayInstruction ||
           (data.bodyVersionId !== null && typeof data.bodyVersionId !== "string") || sourceRun?.projectId !== marker.projectId ||
           sourceRun.sessionId !== run.sessionId || sourceRun.status !== "completed") continue;
-        return { intent, bodyVersionId: data.bodyVersionId, receiptId: receipt.id, resumeEventId: resumed.id,
+        return { intent, decisionSource: data.decisionSource, bodyVersionId: data.bodyVersionId, receiptId: receipt.id, resumeEventId: resumed.id,
           resumeEventSeq: resumed.projectSeq, briefVersionId: data.briefVersionId,
           instruction: data.userMessage };
       } catch { /* Ignore malformed legacy receipts. */ }
     }
   }
   return null;
+}
+
+export function explicitlyApprovedNextStage(
+  storage: WorkflowStorage, projectId: string, runId: string, nextStage: WritingWorkflowStage, resume: RuntimeEvent,
+): boolean {
+  if (resume.type !== 'run.resumed' || resume.payload.preservePendingAssignment === true) return false;
+  const project = storage.inspectProject(projectId);
+  if (!project) return false;
+  const sequence = runWritingStages(storage, project.mode, runId);
+  const previous = sequence[sequence.indexOf(nextStage) - 1];
+  const marker = previous && stageMarker(storage, projectId, runId, previous);
+  const approval = marker && confirmedCheckpointDecision(storage, marker);
+  return !!approval && approval.intent === 'approve_checkpoint' && approval.decisionSource === 'explicit_checkpoint_button' &&
+    approval.resumeEventId === resume.id && approval.bodyVersionId === project.latestBodyVersionId &&
+    approval.briefVersionId === project.currentBriefVersionId;
 }
 
 function stageDecision(storage: WorkflowStorage, marker: ArtifactVersion): string | null {
@@ -2100,7 +2116,7 @@ export function createWritingWorkflowTools(options: {
     },
   };
 
-  function submitFinalPublication(args: SubmitWritingStageArgs, context: StageWriteContext): JsonValue {
+  function submitFinalPublication(args: SubmitWritingStageArgs, context: StageWriteContext, recovering = false): JsonValue {
     const base = stageArtifact(storage, projectId, context.runId, 'language_review');
     const current = storage.inspectProject(projectId)!;
     const previous = storage.listArtifactVersions(projectId, 'body', 'main')
@@ -2116,7 +2132,7 @@ export function createWritingWorkflowTools(options: {
     if (findings.length > 3 || findings.some(finding => finding.recovery || !['inference', 'other'].includes(finding.kind))) {
       throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '只提交正文已明确定位的逻辑硬伤，最多三条。', true);
     }
-    const patch = args.lintEdits as { edits?: { kind?: string }[] } | undefined;
+    const patch = args.lintEdits as { edits?: { kind?: string; quote?: unknown; replacement?: unknown }[] } | undefined;
     if (!Array.isArray(patch?.edits) || patch.edits.some(edit => edit?.kind !== 'wording')) {
       throw new ToolExecutionFault('FINAL_LINT_INVALID', '仅用 wording 提交明显语病的局部修改。', true);
     }
@@ -2127,7 +2143,16 @@ export function createWritingWorkflowTools(options: {
       return { handoff: { kind: 'revision_required', reportId: report.id, bodyVersionId: base.id },
         message: '陆把关发现会影响文章结论的硬伤，已交回主笔。当前成稿已保留。' };
     }
-    const lint = applyLintEdits(base.content, base.id, args.lintEdits, []);
+    const edits = patch.edits.flatMap((edit, index) => isParagraphSpacingEdit(edit) ? [] : [{ edit, index: index + 1 }]);
+    let lint = applyLintEdits(base.content, base.id, { ...patch, edits: edits.map(item => item.edit) }, []);
+    lint = { ...lint, content: normalizeArticleBlockSpacing(lint.content),
+      appliedIndexes: lint.appliedIndexes.map(index => edits[index - 1]!.index),
+      rejected: lint.rejected.map(rejection => ({ ...rejection, index: edits[rejection.index - 1]?.index ?? rejection.index })) };
+    // An older receipt can already have saved the exact unnormalized body.
+    if (recovering && lint.content !== (previous?.content ?? base.content)) {
+      const legacy = applyLintEdits(base.content, base.id, args.lintEdits, []);
+      if (!legacy.rejected.length && legacy.content === (previous?.content ?? base.content)) lint = legacy;
+    }
     if (lint.rejected.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请重新提交可定位且保留文章原意的局部改动。', true,
       { lintRejectedEdits: lint.rejected });
     if (previous && previous.content !== lint.content) throw new ToolExecutionFault('IDEMPOTENCY_CONFLICT', '已保存的成稿纠正与这次提交不一致。');
@@ -2158,7 +2183,7 @@ export function createWritingWorkflowTools(options: {
     if ((!repaired && !savedReview) || storage.inspectProject(projectId)?.latestBodyVersionId !== (repaired?.id ?? base.id)) return null;
     const args = request.payload.arguments as unknown as SubmitWritingStageArgs;
     if (args?.stage !== 'review_publish') return null;
-    submitFinalPublication(args, { projectId, runId, operationId: request.operationId, expectedBodyVersionId: base.id });
+    submitFinalPublication(args, { projectId, runId, operationId: request.operationId, expectedBodyVersionId: base.id }, true);
     return stageMarker(storage, projectId, runId, 'review_publish');
   }
 

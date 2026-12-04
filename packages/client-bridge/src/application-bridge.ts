@@ -917,6 +917,7 @@ function runRecordView(
     ? ["fact_check"]
     : workflowStageSequence(projection.project.mode, run.planVersion === FINAL_PUBLICATION_PLAN);
   const state = new Map<WorkflowStageView['id'], WorkflowStageView["status"]>();
+  const rework = new Map<WritingWorkflowStage, NonNullable<WorkflowStageView['rework']>>();
   const carriedStages = new Set<WritingWorkflowStage>();
   const operationStages = new Map<string, WorkflowStageView['id']>();
   const receipt = projection.authorApprovedStages?.[run.id];
@@ -927,6 +928,7 @@ function runRecordView(
   const invalidate = (stages: readonly unknown[]) => {
     for (const stage of planned) {
       if (!stages.includes(stage)) continue;
+      if (state.has(stage) && state.get(stage) !== 'pending' && !rework.has(stage)) rework.set(stage, 'required');
       state.set(stage, 'pending');
       carriedStages.delete(stage);
       if (stage === 'fact_check') passedFactSnapshotId = null;
@@ -941,10 +943,12 @@ function runRecordView(
         if (event.payload.reason === `workflow-stage-carried:${stage}`) {
           carriedStages.add(stage);
           state.set(stage, 'completed');
+          rework.delete(stage);
         } else if (event.payload.reason === `workflow-stage-complete:${stage}` ||
             (stage === 'central_revision' && event.payload.reason === RESTORED_APPROVED_CENTRAL_REVISION)) {
           carriedStages.delete(stage);
           state.set(stage, 'completed');
+          rework.delete(stage);
         }
       }
     }
@@ -986,6 +990,7 @@ function runRecordView(
       }
       const handoff = result?.handoff as { kind?: string } | undefined;
       if (handoff?.kind === 'revision_required' || handoff?.kind === 'prewriting_required') {
+        if (stage !== 'title') rework.set(stage, 'returned');
         state.set(stage, 'pending');
         continue;
       }
@@ -993,6 +998,7 @@ function runRecordView(
       state.set(stage, stage === 'fact_check' && result?.status !== 'passed'
         ? 'failed'
         : mergeWorkflowStageStatus(state.get(stage), "completed"));
+      if (stage !== 'title' && state.get(stage) === 'completed') rework.delete(stage);
     }
     if (event.type === "tool.failed" || event.type === "tool.outcome_unknown") {
       state.set(stage, mergeWorkflowStageStatus(state.get(stage), "failed"));
@@ -1020,21 +1026,25 @@ function runRecordView(
         const savedStatus = state.get(stage) ?? "pending";
         const status = savedStatus === 'running' && ended ? 'failed' : savedStatus;
         const metrics = activity.stages.get(stage);
+        const priorResult = stage === 'title' ? undefined : rework.get(stage);
         return {
           id: stage,
           label: stage === 'title' ? '标题策划' : WORKFLOW_STAGE_LABELS[stage],
           status,
           countsTowardsProgress: stage !== 'title',
           ...(metrics === undefined ? {} : { metrics }),
+          ...(priorResult ? { rework: priorResult } : {}),
           activeDurationMs: metrics?.activeDurationMs ?? null,
           detail:
             status === "completed"
               ? stage !== 'title' && carriedStages.has(stage) ? "沿用已保存成果" : "已保存"
               : status === "running"
-                ? "正在处理"
+                ? priorResult ? '正在处理修改后的稿件' : "正在处理"
                 : status === "failed"
                   ? run.status === 'cancelled' ? '已停止' : stage === 'fact_check' ? '核查问题待处理；正文问题需返回集中修订后重新核查（返工）' : "未完成"
-                  : ended ? (activity.stageWorkOrder.has(stage) ? '未完成' : '未执行') : "等待前序阶段",
+                  : priorResult === 'returned' ? '上轮已退回修改，等待重新处理'
+                    : priorResult ? '前序成果已调整，本阶段需要重新处理'
+                      : ended ? (activity.stageWorkOrder.has(stage) ? '未完成' : '未执行') : "等待前序阶段",
         };
       })
     : [];

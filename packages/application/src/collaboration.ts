@@ -23,10 +23,10 @@ import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } f
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
 import { finalLintMessages, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
-  REVIEW_EDITS_SCHEMA, REVIEW_EXCERPT_SCHEMA, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
+  REVIEW_EXCERPT_SCHEMA, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
-import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
+import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
 import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
@@ -286,7 +286,7 @@ export function createWritingCollaboration(options: {
         !versions.some(version => version?.id === project.currentEvidenceVersionId && version.kind === 'evidence')) return;
     return current.inputs;
   };
-  const localDirectorDecision = (runId: string, current: ReturnType<typeof state>): Decision | undefined => {
+  const localDirectorDecision = (runId: string, current: ReturnType<typeof state>, localContinuation: boolean): Decision | undefined => {
     if (current.approvedCentralRevision && (current.ready ||
         (!workflow.unreadReadinessArtifactIds(runId).length && !workflow.unreadReadinessMaterialIds(runId).length))) {
       return { action: 'dispatch', stage: 'language_review', reason: '作者已认可这版集中修订。请复核问题是否解决，再做语言终审。',
@@ -301,6 +301,16 @@ export function createWritingCollaboration(options: {
     if ((!current.current || !current.ready) && confirmedFactInputs(current)) {
       return { action: 'dispatch', stage: 'fact_check', reason: '作者已选定发布标题，核查当前保存稿件中的重要事实。',
         readinessReason: '正文、发布标题和材料均已绑定。', questions: [] };
+    }
+    if (current.revisionReturn && !current.editorialRecovery && usesFinalPublicationReview(storage, runId) &&
+        current.expectedBodyVersionId === storage.inspectProject(projectId)?.latestBodyVersionId) {
+      return { action: 'rework', stage: 'central_revision', reason: '成稿有需修改的硬伤，交主笔按审校原句集中修订。', questions: [] };
+    }
+    if (localContinuation && current.nextStage && (current.ready ||
+        (!workflow.unreadReadinessArtifactIds(runId).length && !workflow.unreadReadinessMaterialIds(runId).length))) {
+      return { action: 'dispatch', stage: current.nextStage,
+        reason: current.latest ? '请按本轮已保存的退回意见修订当前稿件。' : '作者已确认上一步成果，继续处理当前稿件。',
+        readinessReason: '已核对本阶段所需的材料和当前版本。', questions: [] };
     }
   };
   const definition: ToolDefinition<Decision, JsonValue> = {
@@ -467,16 +477,27 @@ export function createWritingCollaboration(options: {
     const actor = assignment?.actor ?? "director";
     // A retry keeps the persisted handoff, while readiness must still be checked for this execution.
     const revalidatingAssignment = actor === 'director' && current.current !== null;
-    const localDecision = revalidatingAssignment ? undefined : localDirectorDecision(runId, current);
+    const resumed = current.events[current.resume];
+    const approvedNextStage = !current.latest && current.nextStage !== null && resumed !== undefined &&
+      !current.prewritingReturn && !current.revisionReturn && !current.editorialRecovery &&
+      storage.inspectProject(projectId)?.latestBodyVersionId === current.expectedBodyVersionId &&
+      explicitlyApprovedNextStage(storage, projectId, runId, current.nextStage, resumed);
+    const returnedRevision = current.nextStage === 'central_revision' && assignmentFor(current.latest)?.status === 'rework' &&
+      current.events.some(event => event.type === 'tool.requested' && event.operationId === current.latest?.operationId &&
+        event.payload.origin === 'harness_workflow' && event.payload.toolName === 'director_decide') &&
+      !!workflow.revisionWork(runId, current.expectedBodyVersionId)?.returnReportId;
+    const localContinuation = approvedNextStage || returnedRevision;
+    const localDecision = revalidatingAssignment ? undefined : localDirectorDecision(runId, current, localContinuation);
     const inputs = pendingResearch && !current.ready ? current.inputs : assignment?.inputVersionIds ?? current.inputs;
     // Read oversized bound ledgers locally. The director receives its catalog and the
     // expert receives selected sources; a partial or failed read never clears readiness.
     if (!current.ready && (actor === 'director' || pendingResearch)) {
       for (const id of workflow.unreadReadinessArtifactIds(runId)) {
-        if (!current.approvedCentralRevision && !inputs.includes(id)) continue;
+        if (!current.approvedCentralRevision && !localContinuation && !inputs.includes(id)) continue;
         const version = storage.getArtifactVersion(id);
         if (!version || version.projectId !== projectId ||
-            (!current.approvedCentralRevision && ((!pendingResearch && version.kind !== 'evidence') || !artifactReadNeedsPaging(version)))) continue;
+            (!current.approvedCentralRevision && !localContinuation &&
+              ((!pendingResearch && version.kind !== 'evidence') || !artifactReadNeedsPaging(version)))) continue;
         const progress = resumedArtifactReadProgress(current.events, key => storage.getArtifactVersion(key)).get(id);
         const offset = progress?.nextOffset ?? 0;
         return { scopeId: `read-bound-version:${actor}:${id}:${offset}`, actor, expectedBodyVersionId: current.expectedBodyVersionId,
@@ -758,15 +779,14 @@ export function createWritingCollaboration(options: {
         }
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
-          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错用 kind=wording、quote、replacement、reason。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。',
+          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。',
           userMessage: `请冷读当前成稿。\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_publish', stage: 'review_publish', body: body.content, baseBodyVersionId: body.id,
-            artifacts: [{ id: body.id, kind: 'body', content: body.content }],
             reviewOutputSchema: { type: 'object', properties: { content: { type: 'string' },
               findings: { ...COLD_FINDINGS_JSON_SCHEMA, maxItems: 3 }, lintEdits: LINT_SUBMISSION_SCHEMA },
               required: ['content', 'findings', 'lintEdits'], additionalProperties: false },
           })}`,
-          allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none', disableConfiguredThinking: true,
+          allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none', lightReasoning: true, disableConfiguredThinking: true,
           textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object' },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'findings', 'lintEdits'], required: ['content', 'findings', 'lintEdits'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'review_publish',
@@ -907,8 +927,8 @@ export function createWritingCollaboration(options: {
             targetParagraphIds: reviewTargetParagraphs(repairBody.content, originQuotes.get(id) ?? quote, reviewParagraphs).map(p => p.id),
             sectionHeading: reviewHeadingTarget(repairBody.content, quote, reviewParagraphs)?.line,
             ...(originQuotes.has(id) ? { originQuote: originQuotes.get(id) } : {}) })) : findings },
-          revisionOutputSchema: { type: 'object', properties: { [field]: focusedReview
-            ? REVIEW_EDITS_SCHEMA : paragraphEditsOutputSchema(repairBody.id, scope) }, required: [field], additionalProperties: false },
+          ...(!focusedReview ? { revisionOutputSchema: { type: 'object',
+            properties: { [field]: paragraphEditsOutputSchema(repairBody.id, scope) }, required: [field], additionalProperties: false } } : {}),
           ...(relatedEndingCandidates.length ? { relatedEndingCandidates } : {}),
           ...(revisionNeighbors.length ? { revisionNeighbors } : {}),
         })}`,
@@ -925,6 +945,7 @@ export function createWritingCollaboration(options: {
       }
       return {
         scopeId: `language-lint:${assignment.decisionId}:${body.id}`, actor: 'language_review', expectedBodyVersionId: body.id,
+        lightReasoning: true,
         disableConfiguredThinking: true,
         ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
           expertInstructions(storage, 'language_review', projectId), writingBrief?.audience),
@@ -1277,7 +1298,7 @@ export function createWritingCollaboration(options: {
     if (recovery) return recovery;
     const current = state(runId);
     const policy = buildRequestPolicy(runId, current, interruption);
-    if (policy.actor === 'outline') return { ...policy, pauseOnModelFailure: ['MODEL_OUTPUT_TRUNCATED'] };
+    if (policy.actor === 'outline') return { ...policy, lightReasoning: true, pauseOnModelFailure: ['MODEL_OUTPUT_TRUNCATED'] };
     if (policy.actor === 'draft') return withRetryFeedback({ ...policy, pauseOnModelFailure: ['MODEL_OUTPUT_TRUNCATED'],
       recoverAfterToolFailure: operationId => workflow.draftSubmissionRecoveryPolicy(runId)?.localTool?.recoveryOfOperationId === operationId });
     if (policy.actor === 'research') return { ...policy, pauseOnModelFailure: ['MODEL_REQUIRED_TOOL_MISSING'] };

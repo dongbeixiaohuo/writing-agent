@@ -708,6 +708,33 @@ test('rework clears downstream stage completion instead of retaining a misleadin
   } finally { f.close(); }
 });
 
+test('publication review preserves a return for revision until the revised draft is reviewed', async () => {
+  const f = await fixture();
+  try {
+    const submit = (id: string, stage: string, result: Record<string, unknown> = {}) => {
+      f.event('tool.requested', id, { toolName: 'submit_writing_stage', arguments: { stage } });
+      f.event('tool.completed', id, { result: { ok: true, toolName: 'submit_writing_stage', result: { stage, ...result } } });
+    };
+    submit('first-language', 'language_review');
+    submit('first-publication', 'review_publish', { handoff: { kind: 'revision_required' } });
+    f.event('tool.completed', 'return', { result: { ok: true, toolName: 'director_decide', result: {
+      collaboration: { status: 'rework', stage: 'central_revision', invalidatedStages: ['central_revision', 'language_review', 'review_publish', 'fact_check'] },
+    } } });
+    f.event('request.dispatch_attempted', 'second-language', { actor: 'language_review', requestId: 'second-language' });
+    const stages = (await f.snapshot()).runRecords[0]!.stages;
+    const publication = stages.find(stage => stage.id === 'review_publish');
+    assert.deepEqual([publication?.status, publication?.rework], ['pending', 'returned']);
+    assert.equal(publication?.metrics?.toolCalls, 1);
+    assert.deepEqual(stages.filter(stage => ['language_review', 'fact_check'].includes(stage.id)).map(stage => [stage.id, stage.status, stage.rework]),
+      [['language_review', 'running', 'required'], ['fact_check', 'pending', undefined]]);
+    submit('second-language-receipt', 'language_review');
+    submit('second-publication', 'review_publish');
+    const saved = (await f.snapshot()).runRecords[0]!.stages.find(stage => stage.id === 'review_publish');
+    assert.deepEqual([saved?.status, saved?.rework], ['completed', undefined]);
+    assert.equal(saved?.metrics?.toolCalls, 2);
+  } finally { f.close(); }
+});
+
 test('historical completed runs without a passed gate never announce complete delivery', async () => {
   const f = await fixture();
   try {
