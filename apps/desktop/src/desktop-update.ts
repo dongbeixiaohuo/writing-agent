@@ -5,12 +5,14 @@ const REPOSITORY = 'dongbeixiaohuo/writing-agent';
 export const DESKTOP_RELEASES_API = `https://api.github.com/repos/${REPOSITORY}/releases?per_page=30`;
 const RELEASES_URL = `https://github.com/${REPOSITORY}/releases`;
 export const UPDATE_INTERVAL_MS = 30 * 60 * 1000;
+const MAX_RELEASE_NOTES_CHARS = 8_000;
 
 export interface DesktopRelease {
   readonly version: string;
   readonly installer: string;
   readonly installerBytes: number;
   readonly hasUpdateManifest: boolean;
+  readonly releaseNotes?: string;
 }
 
 export function releaseUrl(release: DesktopRelease, kind: 'tag' | 'download'): string {
@@ -35,7 +37,11 @@ export function selectDesktopRelease(value: unknown, currentVersion: string): De
     }
     const installerBytes = uploaded.get(installer);
     if (!installerBytes || !uploaded.has('SHA256SUMS.txt')) continue;
-    latest = { version, installer, installerBytes, hasUpdateManifest: uploaded.has('latest.yml') };
+    const releaseNotes = typeof entry.body === 'string' ? entry.body.trim().slice(0, MAX_RELEASE_NOTES_CHARS) : '';
+    latest = {
+      version, installer, installerBytes, hasUpdateManifest: uploaded.has('latest.yml'),
+      ...(releaseNotes && { releaseNotes }),
+    };
   }
   return latest;
 }
@@ -90,14 +96,16 @@ export class DesktopUpdate {
     this.#lastCheckAt = now;
     const work = this.#work = new AbortController();
     const previous = this.#state;
-    if (manual || previous.phase === 'available') this.#publish({ phase: 'checking' });
+    if (manual) this.#publish({ phase: 'checking' });
     try {
       const offer = selectDesktopRelease(await this.#options.listReleases(work.signal), this.#options.version);
       if (this.#stopped) return;
       this.#offer = offer;
       this.#publish(offer === null ? { phase: 'current' } : {
-        phase: 'available', version: offer.version, installInApp: this.#options.canInstallInApp && offer.hasUpdateManifest,
+        phase: 'available', currentVersion: this.#options.version, version: offer.version,
+        installInApp: this.#options.canInstallInApp && offer.hasUpdateManifest,
         deferred: this.#deferredVersion === offer.version,
+        ...(offer.releaseNotes === undefined ? {} : { releaseNotes: offer.releaseNotes }),
       });
     } catch (error) {
       if (this.#stopped) return;

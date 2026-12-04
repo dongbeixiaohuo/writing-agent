@@ -2,7 +2,7 @@ import clsx from 'clsx'
 import { draftKey, readDraft, saveDraft, removeProjectDrafts } from './draft-storage.ts'
 import { useConversationCreation } from './conversation-creation.js'
 import { FailureAnalysisSettings } from './FailureAnalysisSettings.tsx'
-import { DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
+import { DesktopUpdateEntry, DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
 import { RunRecords } from './RunRecords.tsx'
 import './RunRecords.css'
 import './RunTrace.css'
@@ -1108,7 +1108,7 @@ function SettingsDialog({
                 </div>
               </section>
               <p className={css.aboutCopy}>{ABOUT_PRODUCT_DESCRIPTION}</p>
-              <DesktopUpdates update={update} about />
+              <DesktopUpdates update={update} />
               {aboutVersion?.releaseExplanation && <p className={css.aboutReleaseExplanation}>{aboutVersion.releaseExplanation}</p>}
               {aboutError !== null && <div className={css.editorError} role="alert">{aboutError}</div>}
               <p className={css.aboutCopy}>{snapshot.mode === 'mock'
@@ -1404,15 +1404,19 @@ export function WritingAgentShell({
     >
       <aside className={appFrameCss.sidebarCol} aria-label="会话列表">
         <div className={clsx(sidebarCss.root, sidebarCollapsed && sidebarCss.collapsed)}>
-          <div className={sidebarCss.logoRow}>
-            {!sidebarCollapsed && <button className={sidebarCss.brand} type="button" onClick={beginNewConversation}>
-              <span className={sidebarCss.brandIdentity}>
+          <div className={clsx(sidebarCss.logoRow, update.enabled && !sidebarCollapsed && css.brandUpdateRow)}>
+            {!sidebarCollapsed && <button className={clsx(sidebarCss.brand, update.enabled && css.updateBrand)} type="button" onClick={beginNewConversation}>
+              <span className={clsx(sidebarCss.brandIdentity, update.enabled && css.updateBrandIdentity)}>
                 <span className={sidebarCss.brandMark}><BrandMark /></span>
-                <span className={clsx(sidebarCss.brandName, css.brandText)}>{brand.productName} <span className={css.brandTag}>{snapshot.mode === 'mock' ? '演示' : '本地'}</span></span>
+                <span className={clsx(sidebarCss.brandName, css.brandText, update.enabled && css.updateBrandText)}>
+                  {brand.productName}
+                  {!update.enabled && <span className={css.brandTag}>{snapshot.mode === 'mock' ? '演示' : '本地'}</span>}
+                </span>
               </span>
             </button>}
+            {update.enabled && !sidebarCollapsed && <DesktopUpdateEntry update={update} />}
             <button
-              className={clsx(sidebarCss.iconButton, sidebarCss.toggle)}
+              className={clsx(sidebarCss.iconButton, sidebarCss.toggle, update.enabled && !sidebarCollapsed && css.updateCollapseToggle)}
               type="button"
               aria-label={sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}
               onClick={() => narrow ? setNarrowExpanded(value => !value) : setSidebarClosed(value => !value)}
@@ -1424,6 +1428,7 @@ export function WritingAgentShell({
           <button className={sidebarCss.newSession} type="button" aria-label="新建创作" onClick={beginNewConversation}>
             <PlusIcon /><span className={sidebarCss.newSessionLabel}>新建创作</span>
           </button>
+          {update.enabled && sidebarCollapsed && <DesktopUpdateEntry update={update} collapsed />}
           <div className={sidebarCss.panelList}>
             {extensions.listLaunchers('sidebar.primary').map(launcher => (
               <button
@@ -1506,7 +1511,6 @@ export function WritingAgentShell({
             ? `本地服务连接已中断${snapshot.lastError === null ? '' : `：${snapshot.lastError.code}`}`
             : snapshot.environmentNotice}
         </div>
-        <DesktopUpdates update={update} />
         {snapshot.startupNotices?.map(notice => <div key={notice} className={css.modelSetupNotice} role="status">{notice}</div>)}
         {(creation.pending || creation.notice) && <div className={css.modelSetupNotice} role="status" aria-label="新建回执">
           {creation.pending && <span>{creation.project

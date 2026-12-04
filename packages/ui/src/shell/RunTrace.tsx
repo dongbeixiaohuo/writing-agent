@@ -98,11 +98,11 @@ function metric(ms: number | null): string {
 }
 
 function liveModelLabel(activity: RunTraceLiveActivity): string {
-  if (activity.lastEventKind === 'reasoning') return '模型内部处理中'
-  if (activity.lastEventKind === 'content') return '正在返回可展示内容'
+  if (activity.lastEventKind === 'reasoning') return '模型正在处理'
+  if (activity.lastEventKind === 'content') return '正在接收结果'
   if (activity.lastEventKind === 'tool_arguments') return '正在准备工具调用'
   if (activity.phase === 'waiting') return '等待模型响应'
-  if (activity.phase === 'connected') return '模型已连接，等待有效内容'
+  if (activity.phase === 'connected') return '已连接，等待结果'
   return '模型正在返回响应'
 }
 
@@ -432,7 +432,7 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
             const isActivePending = runOngoing && activeRunId === record.id && step.status === 'pending' && step.id === latestPendingId
             const activeElapsed = Math.max(0, currentTime - Date.parse(step.occurredAt))
             const label = liveModel ? liveModelLabel(liveModel) : step.label
-            const liveDetail = liveModel ? `${liveModel.lastEventKind === 'reasoning' ? '检测到模型内部处理活动；不展示私有推理内容。' : ''}${liveModel.receivedEvents ? ` 已接收 ${liveModel.receivedEvents} 个响应事件。` : ''}`.trim() : ''
+            const activeDuration = `${step.kind === 'model' && liveModel?.phase !== 'receiving' ? '已等待' : '已进行'} ${Math.floor(activeElapsed / 1000)} 秒`
             const stoppedDetail = stoppedPending ? `运行已结束，未记录${step.kind === 'model' ? '模型响应' : step.kind === 'tool' ? '工具完成' : 'Agent 调度完成'}结果。` : ''
             const stoppedElapsed = record.completedAt ? traceDuration(Math.max(0, Date.parse(record.completedAt) - Date.parse(step.occurredAt))) : '结束耗时未记录'
             const actor = traceActorName(step.actorLabel, true)
@@ -446,12 +446,10 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
                 <span className="run-trace-content">
                   <span className="run-trace-context" title={record.displayInstruction}>任务：{compactTask(record.displayInstruction)} · {segmentLabel}</span>
                   <span className="run-trace-summary"><strong>{actor ? `${actor} · ` : ''}{label}</strong><span className="run-trace-status">{stoppedPending ? '已停止等待' : STATUS[step.status]}</span>
-                    {isActivePending && <span className="run-trace-current-label">当前活动</span>}<span>{stoppedPending ? stoppedElapsed : isActivePending ? `${step.kind === 'model' ? '已等待' : '已进行'} ${Math.floor(activeElapsed / 1000)} 秒` : traceDuration(step.durationMs)}</span></span>
-                  {liveDetail && <span className="run-trace-live-detail">{liveDetail}</span>}{stoppedDetail && <span className="run-trace-live-detail">{stoppedDetail}</span>}
+                    {isActivePending && <span className="run-trace-current-label">当前活动</span>}<span>{stoppedPending ? stoppedElapsed : isActivePending ? activeDuration : traceDuration(step.durationMs)}</span></span>
+                  {stoppedDetail && <span className="run-trace-live-detail">{stoppedDetail}</span>}
                   {step.inputPreview && <span className="run-trace-preview"><b>输入</b>{step.inputPreview}</span>}{step.outputPreview && !failure && <span className="run-trace-preview"><b>输出</b>{step.outputPreview}</span>}
-                  {step.stream && <span className="run-trace-stream">连接（响应头） {metric(step.stream.headersMs)}
-                    {step.stream.reasoningEvents !== undefined && <> · 推理活动：首次 {metric(step.stream.firstReasoningMs ?? null)} · 最后 {metric(step.stream.lastReasoningMs ?? null)} · {step.stream.reasoningEvents} 次</>}
-                    {' · '}首个有效内容 {metric(step.stream.firstContentMs)} · 最后有效内容 {metric(step.stream.lastContentMs)} · 有效内容事件 {step.stream.contentEvents} 次 · 总耗时 {traceDuration(step.durationMs)}</span>}
+                  {step.stream?.firstContentMs != null && <span className="run-trace-stream">开始返回内容 {metric(step.stream.firstContentMs)}</span>}
                   {failure && <FailureSummary failure={failure} />}
                 </span>
               </button>
@@ -495,7 +493,6 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
               </dl>
               {detail && detail.notes.length > 0 && <ul className="run-trace-notes">{detail.notes.map((note, index) => <li key={`${String(index)}:${note}`}>{note}</li>)}</ul>}
             </details>
-            {selectedLive?.lastEventKind === 'reasoning' && <p className="run-trace-private-note">检测到模型内部处理活动。检查器不会展示或请求私有推理内容。</p>}
           </div>}
           {selectedEntry && (activeTab === 'input' || activeTab === 'output' || activeTab === 'schema') && <>{detailState.key === selectedKey && detailState.status === 'loading'
             ? <p className="run-trace-notice" role="status">正在读取{TABS.find(tab => tab.id === activeTab)?.label}…</p>
@@ -508,8 +505,9 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
             {selectedStep!.stream && <dl className="run-trace-waterfall"><div><dt>连接（响应头）</dt><dd>{metric(selectedStep!.stream.headersMs)}</dd></div>
               {selectedStep!.stream.reasoningEvents !== undefined && <><div><dt>首次推理活动</dt><dd>{metric(selectedStep!.stream.firstReasoningMs ?? null)}</dd></div><div><dt>最后推理活动</dt><dd>{metric(selectedStep!.stream.lastReasoningMs ?? null)}</dd></div><div><dt>推理活动</dt><dd>{selectedStep!.stream.reasoningEvents} 次</dd></div></>}
               <div><dt>首个有效内容</dt><dd>{metric(selectedStep!.stream.firstContentMs)}</dd></div><div><dt>最后有效内容</dt><dd>{metric(selectedStep!.stream.lastContentMs)}</dd></div><div><dt>有效内容事件</dt><dd>{selectedStep!.stream.contentEvents} 次</dd></div></dl>}
+            {selectedLive?.receivedEvents != null && <dl className="run-trace-waterfall"><div><dt>响应事件</dt><dd>{selectedLive.receivedEvents} 次</dd></div></dl>}
             {selectedStep!.transport && <div className="run-trace-transport"><strong>等待停止</strong><p>{selectedStep!.transport.phase === 'first_response' ? '首次有效响应超时' : '流式内容停滞'} · 本地时限 {traceDuration(selectedStep!.transport.timeoutMs)}</p></div>}
-            {!selectedStep!.stream && !selectedStep!.transport && <p className="run-trace-missing">该步骤没有更细的流式时序。</p>}
+            {!selectedStep!.stream && !selectedStep!.transport && selectedLive?.receivedEvents == null && <p className="run-trace-missing">该步骤没有更细的流式时序。</p>}
           </div>}
         </div>
       </aside>

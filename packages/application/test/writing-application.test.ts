@@ -1512,9 +1512,10 @@ describe("WritingApplicationService draft closure", () => {
       );
       const review = provider.requests.find(request => collaborationState(request)?.stage === 'review_publish')!;
       const context = JSON.parse(review.messages[1]!.content.split('\nCOLLABORATION_STATE=')[1]!);
-      assert.equal(context.artifacts.length, 1);
-      assert.equal(context.artifacts[0].kind, 'body');
-      assert.equal(context.baseBodyVersionId, storage.inspectProject('project-1')!.latestBodyVersionId);
+      const bodyVersionId = storage.inspectProject('project-1')!.latestBodyVersionId!;
+      assert.equal(context.baseBodyVersionId, bodyVersionId);
+      assert.equal(context.body, storage.getArtifactVersion(bodyVersionId)!.content);
+      assert.equal(context.artifacts, undefined, 'the manuscript is supplied once');
       assert.match(review.messages[0]!.content, /冷读已润色的成稿/u);
     } finally {
       storage.close();

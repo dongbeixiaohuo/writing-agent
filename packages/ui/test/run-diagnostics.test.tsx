@@ -3,6 +3,7 @@ import test from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { RunActivityMetrics, RunDiagnosticsView, RunRecordView } from '../../client-bridge/src/protocol.ts'
+import { WORKFLOW_STAGE_LABELS } from '../../client-bridge/src/protocol.ts'
 import { RunDiagnostics } from '../src/shell/RunDiagnostics.tsx'
 import { RunRecords } from '../src/shell/RunRecords.tsx'
 import { RunTrace } from '../src/shell/RunTrace.tsx'
@@ -71,15 +72,13 @@ test('run trace presents chronological live work instead of repeated run summary
   assert.match(html, /当前活动/u)
   assert.match(html, /读取参考材料/u)
   assert.match(html, /40 毫秒/u)
-  assert.match(html, /连接.*12 毫秒/u)
-  assert.match(html, /推理活动.*120 毫秒.*3 分 10 秒.*37 次/u)
-  assert.match(html, /首个有效内容.*3 分 14 秒/u)
-  assert.match(html, /总耗时.*3 分 15 秒/u)
+  assert.match(html, /开始返回内容.*3 分 14 秒/u)
+  assert.doesNotMatch(html, /响应头|推理活动|有效内容事件|37 次/u)
   assert.doesNotMatch(html, /查看旧版分段统计|run-trace-legacy/u)
   assert.doesNotMatch(html, /模型请求 2\s*\/\s*24|工具调用 1\s*\/\s*32/u)
 })
 
-test('live trace distinguishes private model activity from visible content and hands off to the active tool', () => {
+test('live trace shows activity and elapsed time without a stream-event count', () => {
   const startedAt = Date.parse('2026-10-02T07:17:09.000Z')
   const records = [{
     id: 'run-live', status: 'running' as const, displayInstruction: '核查事实', startedAt: new Date(startedAt).toISOString(), completedAt: null,
@@ -93,9 +92,15 @@ test('live trace distinguishes private model activity from visible content and h
     runId: 'run-live', requestId: 'request-live', actor: 'fact_check', phase: 'receiving', startedAt, lastActivityAt: startedAt + 2000,
     lastEventKind: 'reasoning', receivedEvents: 3,
   }} now={startedAt + 4000} />)
-  assert.match(reasoning, /模型内部处理中/u)
-  assert.match(reasoning, /不展示私有推理/u)
-  assert.doesNotMatch(reasoning, /正在返回可展示内容/u)
+  assert.match(reasoning, /模型正在处理.*已进行 4 秒/u)
+  assert.doesNotMatch(reasoning, /正在接收结果|响应事件/u)
+
+  const receiving = renderToStaticMarkup(<RunTrace records={records} activeRunId="run-live" liveActivity={{
+    runId: 'run-live', requestId: 'request-live', actor: 'language_review', phase: 'receiving', startedAt, lastActivityAt: startedAt + 120000,
+    lastEventKind: 'content', receivedEvents: 4707,
+  }} now={startedAt + 120000} />)
+  assert.match(receiving, /正在接收结果.*已进行 120 秒/u)
+  assert.doesNotMatch(receiving, /4707|响应事件|正在返回可展示内容/u)
 
   const tool = renderToStaticMarkup(<RunTrace records={records} activeRunId="run-live" liveActivity={{
     runId: 'run-live', requestId: 'request-live', actor: 'fact_check', phase: 'receiving', startedAt, lastActivityAt: startedAt + 2000,
@@ -191,6 +196,33 @@ test('task history shows one canonical stage table and actual usage, with other 
   const history = taskRunHistory([record], null, null)
   assert.deepEqual(history.other[0]?.stepIds, ['unassigned'])
   assert.equal(history.other[0]?.usage.reportedTokens, null)
+})
+
+test('the stage table follows the writing run plan while a late publication review is still pending', () => {
+  const order = ['research', 'outline', 'draft', 'review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const
+  const run: RunRecordView = {
+    ...stagedRun(), status: 'running', completedAt: null, publicationReady: false, completedStages: 5, totalStages: 9,
+    stages: order.map((id, index) => ({
+      id, label: WORKFLOW_STAGE_LABELS[id],
+      status: index < 5 ? 'completed' : index === 5 ? 'running' : 'pending',
+      detail: index < 5 ? '已保存' : index === 5 ? '正在处理' : '等待前序阶段',
+    })),
+  }
+  const html = renderToStaticMarkup(<RunRecords records={[run]} activeRunId={run.id} />)
+  assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]), order)
+  assert.match(html, /data-stage-id="review_publish" data-stage-status="pending"/u)
+  assert.match(html, /5\/9 阶段已保存/u)
+
+  const afterReturn: RunRecordView = {
+    ...run,
+    stages: run.stages.map(stage => stage.id === 'review_publish'
+      ? { ...stage, rework: 'returned', metrics: stageMetrics(['review_publish'], [], { modelRequests: 2, toolCalls: 2 }) }
+      : stage.id === 'language_review' ? { ...stage, status: 'running', rework: 'required' } : stage),
+  }
+  const afterReturnHtml = renderToStaticMarkup(<RunRecords records={[afterReturn]} activeRunId={run.id} />)
+  assert.match(afterReturnHtml, /data-stage-id="language_review"[^>]*>(?:(?!<\/tr>).)*重新处理中/u)
+  assert.match(afterReturnHtml, /data-stage-id="review_publish"[^>]*>(?:(?!<\/tr>).)*待复审 · 上轮已退回(?:(?!<\/tr>).)*发布编辑陆把关(?:(?!<\/tr>).)*<td>2<\/td><td>2<\/td>/u)
+  assert.match(afterReturnHtml, /data-stage-id="fact_check"[^>]*>(?:(?!<\/tr>).)*未开始/u)
 })
 
 test('stage inspector only includes its recorded steps and retains the reader perspective', () => {

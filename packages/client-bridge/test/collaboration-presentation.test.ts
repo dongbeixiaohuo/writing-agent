@@ -362,6 +362,42 @@ test('a recovered research checkpoint uses its saved ledger when the submission 
   } finally { f.close(); }
 });
 
+test('research cards turn saved HTML tables into readable text while retaining the exact evidence and URL', async () => {
+  const f = await fixture();
+  try {
+    const url = 'https://intelligence.insightbridge.global/example';
+    const title = '<table><tr><td>国家/地区</td><td>最新企业AI采用率</td></tr></table>';
+    const quote = '<table>上行残留</td></tr><tr><td>中国</td><td>个人普及率42.8%</td></tr><tr><td>德国</td><td>企业采用率26%<';
+    f.event('tool.completed', 'research', { result: { ok: true, toolName: 'director_decide',
+      result: { collaboration: { stage: 'research', status: 'dispatched' } } } });
+    f.event('tool.completed', 'search', { result: { ok: true, toolName: 'run_research_searches',
+      result: { searches: [{ query: '企业 AI 采用率', status: 'completed', originals: [
+        { title: '&lt;b&gt;企业 AI&lt;/b&gt;', url, excerpt: quote + 'script>alert(1)</script>' },
+      ] }] } } });
+    const content = JSON.stringify({ claims: [{ evidence_id: 'E006', source_title: title,
+      source_publisher: 'intelligence.insightbridge.global', source_quote: quote, source_url: url,
+      claim_text: '个人普及率和企业采用率口径不同。', use_boundary: '保留口径 a < b。' }] });
+    const saved = f.storage.commitArtifactVersion({
+      projectId: 'project', operationId: 'ledger', expectedProjectRevision: f.storage.inspectProject('project')!.revision,
+      kind: 'evidence', logicalKey: 'main', baseVersionId: null, content,
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' },
+    });
+    assert.ok(saved.ok);
+    f.storage.pauseRun({ projectId: 'project', runId: 'run', operationId: 'research-pause', reason: 'CO_CREATION_CHECKPOINT',
+      payload: { stage: 'research', nextStage: 'outline', artifactVersionId: saved.result.versionId } });
+
+    const card = (await f.snapshot()).timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message');
+    const plainQuote = '上行残留\n中国 ｜ 个人普及率42.8%\n德国 ｜ 企业采用率26%';
+    assert.deepEqual(card.researchLedger?.sources, [{
+      title: '国家/地区 ｜ 最新企业AI采用率', publisher: 'intelligence.insightbridge.global', url,
+      claims: [{ id: 'E006', point: '个人普及率和企业采用率口径不同。', quote: plainQuote, boundary: '保留口径 a < b。' }],
+    }]);
+    assert.deepEqual(card.researchLedger?.searches?.[0]?.results, [{ title: '企业 AI', url, excerpt: plainQuote }]);
+    assert.equal(f.storage.getArtifactVersion(saved.result.versionId)?.content, content);
+  } finally { f.close(); }
+});
+
 test('recovery explains the current model interruption and an accepted reply without reusing old failures', async () => {
   const f = await fixture();
   try {
@@ -669,6 +705,33 @@ test('rework clears downstream stage completion instead of retaining a misleadin
     f.event('tool.completed', 'rework', { result: { ok: true, toolName: 'director_decide', result: { collaboration: { actor: 'planner', stage: 'outline', decisionId: 'rework', status: 'rework', reason: '按用户新方向重做提纲', inputVersionIds: [], invalidatedStages: ['outline', 'draft', 'review_editor', 'review_reader', 'central_revision', 'language_review', 'fact_check'] } } } });
     const snapshot = await f.snapshot();
     assert.notEqual(snapshot.runRecords[0]?.stages.find(stage => stage.id === 'outline')?.status, 'completed');
+  } finally { f.close(); }
+});
+
+test('publication review preserves a return for revision until the revised draft is reviewed', async () => {
+  const f = await fixture();
+  try {
+    const submit = (id: string, stage: string, result: Record<string, unknown> = {}) => {
+      f.event('tool.requested', id, { toolName: 'submit_writing_stage', arguments: { stage } });
+      f.event('tool.completed', id, { result: { ok: true, toolName: 'submit_writing_stage', result: { stage, ...result } } });
+    };
+    submit('first-language', 'language_review');
+    submit('first-publication', 'review_publish', { handoff: { kind: 'revision_required' } });
+    f.event('tool.completed', 'return', { result: { ok: true, toolName: 'director_decide', result: {
+      collaboration: { status: 'rework', stage: 'central_revision', invalidatedStages: ['central_revision', 'language_review', 'review_publish', 'fact_check'] },
+    } } });
+    f.event('request.dispatch_attempted', 'second-language', { actor: 'language_review', requestId: 'second-language' });
+    const stages = (await f.snapshot()).runRecords[0]!.stages;
+    const publication = stages.find(stage => stage.id === 'review_publish');
+    assert.deepEqual([publication?.status, publication?.rework], ['pending', 'returned']);
+    assert.equal(publication?.metrics?.toolCalls, 1);
+    assert.deepEqual(stages.filter(stage => ['language_review', 'fact_check'].includes(stage.id)).map(stage => [stage.id, stage.status, stage.rework]),
+      [['language_review', 'running', 'required'], ['fact_check', 'pending', undefined]]);
+    submit('second-language-receipt', 'language_review');
+    submit('second-publication', 'review_publish');
+    const saved = (await f.snapshot()).runRecords[0]!.stages.find(stage => stage.id === 'review_publish');
+    assert.deepEqual([saved?.status, saved?.rework], ['completed', undefined]);
+    assert.equal(saved?.metrics?.toolCalls, 2);
   } finally { f.close(); }
 });
 

@@ -17,11 +17,13 @@ function release(version: string, manifest = true) {
 }
 
 test('discovery chooses a newer public complete Windows desktop RC by semantic version', () => {
-  const entries = [release('1.0.0-rc.99'), release('1.0.0-rc.115'), { ...release('1.0.0-rc.999'), draft: true },
-    { ...release('1.0.0-rc.777'), assets: [] }, { ...release('1.0.0-rc.500'), tag_name: 'v1.0.0-rc.500' },
-    { ...release('1.0.0-rc.255'), assets: [{ ...release('1.0.0-rc.255').assets[0], state: 'starter' }] }, release('1.0.0-rc.124')];
+  const entries = [release('1.0.0-rc.99'), release('1.0.0-rc.115'), { ...release('1.0.0-rc.999'), draft: true, body: 'Draft notes' },
+    { ...release('1.0.0-rc.777'), assets: [], body: 'Incomplete release notes' }, { ...release('1.0.0-rc.500'), tag_name: 'v1.0.0-rc.500' },
+    { ...release('1.0.0-rc.255'), assets: [{ ...release('1.0.0-rc.255').assets[0], state: 'starter' }] },
+    { ...release('1.0.0-rc.124'), body: '  - Notes for RC124\n' }];
   assert.deepEqual(selectDesktopRelease(entries, '1.0.0-rc.116'), {
-    version: '1.0.0-rc.124', installer: 'Writing-Agent-Setup-1.0.0-rc.124-x64.exe', installerBytes: 42, hasUpdateManifest: true,
+    version: '1.0.0-rc.124', installer: 'Writing-Agent-Setup-1.0.0-rc.124-x64.exe', installerBytes: 42,
+    hasUpdateManifest: true, releaseNotes: '- Notes for RC124',
   });
   assert.equal(selectDesktopRelease(entries, '1.0.0-rc.124'), null);
 });
@@ -41,14 +43,17 @@ test('while a window stays open, polling or resuming discovers a newly published
   });
   await update.check();
   assert.deepEqual(states.at(-1), { phase: 'current' });
-  entries = [release('1.0.0-rc.117')];
+  entries = [{ ...release('1.0.0-rc.117'), body: '- Notes for RC117' }];
   now += UPDATE_INTERVAL_MS - 1;
   await update.check();
   assert.equal(checks, 1);
   now++;
   await Promise.all([update.check(), update.check(), update.request('check')]);
   assert.equal(checks, 2);
-  assert.deepEqual(states.at(-1), { phase: 'available', version: '1.0.0-rc.117', installInApp: false, deferred: false });
+  assert.deepEqual(states.at(-1), {
+    phase: 'available', currentVersion: '1.0.0-rc.116', version: '1.0.0-rc.117',
+    installInApp: false, deferred: false, releaseNotes: '- Notes for RC117',
+  });
   await update.request('download');
   await update.request('open-release');
   update.stop();
@@ -112,21 +117,23 @@ test('offline checks, bad downloads and a failed launch leave actionable retry s
 
 test('signed build offers a release missing update metadata as a manual download', async () => {
   const update = new DesktopUpdate({
-    version: '1.0.0-rc.116', canInstallInApp: true, listReleases: async () => [release('1.0.0-rc.117', false)],
+    version: '1.0.0-rc.116', canInstallInApp: true, listReleases: async () => [{ ...release('1.0.0-rc.117', false), body: null }],
     download: async () => assert.fail('no update metadata'), safeToRestart: () => true, install: async () => assert.fail('must not install'),
     openRelease: async () => {}, publish: () => {}, logFailure: (_, error) => assert.fail(String(error)),
   });
-  assert.deepEqual(await update.request('check'), { phase: 'available', version: '1.0.0-rc.117', installInApp: false, deferred: false });
+  assert.deepEqual(await update.request('check'), {
+    phase: 'available', currentVersion: '1.0.0-rc.116', version: '1.0.0-rc.117', installInApp: false, deferred: false,
+  });
   assert.equal((await update.request('download')).phase, 'available');
 });
 
-test('deferring a release suppresses its banner across app launches without hiding newer releases', async () => {
+test('deferral is tied to the version and retains its release notes', async () => {
   let latest = '1.0.0-rc.117';
   let saved: string | null = null;
   const openApp = () => new DesktopUpdate({
     version: '1.0.0-rc.116', canInstallInApp: false, deferredVersion: saved,
     saveDeferredVersion: version => { saved = version; },
-    listReleases: async () => [release(latest)],
+    listReleases: async () => [{ ...release(latest), body: `Notes for ${latest}` }],
     download: async () => assert.fail('must not download'),
     safeToRestart: () => true, install: async () => assert.fail('must not install'),
     openRelease: async () => {}, publish: () => {}, logFailure: (_, error) => assert.fail(String(error)),
@@ -136,9 +143,15 @@ test('deferring a release suppresses its banner across app launches without hidi
   await first.request('defer');
   assert.equal(saved, latest);
   const reopened = openApp();
-  assert.deepEqual(await reopened.request('check'), { phase: 'available', version: latest, installInApp: false, deferred: true });
+  assert.deepEqual(await reopened.request('check'), {
+    phase: 'available', currentVersion: '1.0.0-rc.116', version: latest,
+    installInApp: false, deferred: true, releaseNotes: `Notes for ${latest}`,
+  });
   latest = '1.0.0-rc.118';
-  assert.deepEqual(await reopened.request('check'), { phase: 'available', version: latest, installInApp: false, deferred: false });
+  assert.deepEqual(await reopened.request('check'), {
+    phase: 'available', currentVersion: '1.0.0-rc.116', version: latest,
+    installInApp: false, deferred: false, releaseNotes: `Notes for ${latest}`,
+  });
 });
 
 test('update metadata can only point at the exact version and asset discovered on GitHub', () => {

@@ -20,7 +20,9 @@ let checks = 0;
 let window;
 const version = '1.0.0-rc.9999';
 const asset = name => ({ name, state: 'uploaded', size: 16 });
-const fakeRelease = { tag_name: `desktop-v${version}`, draft: false, published_at: '2026-11-26', assets: [
+const releaseSummary = '读者试读显示三人的原话。';
+const fakeRelease = { tag_name: `desktop-v${version}`, draft: false, published_at: '2026-11-26',
+  body: `- **读者试读**｜${releaseSummary}\n- [外部链接](https://example.com/)\n- ![图示](https://example.com/image.png)`, assets: [
   asset(`Writing-Agent-Setup-${version}-x64.exe`), asset('SHA256SUMS.txt'), asset('latest.yml'),
 ] };
 
@@ -72,6 +74,10 @@ app.once('browser-window-created', (_event, browserWindow) => {
   window.webContents.once('did-finish-load', async () => {
     const js = code => window.webContents.executeJavaScript(code);
     const bodyIncludes = text => js(`document.body.innerText.includes(${JSON.stringify(text)})`);
+    const updateButton = label => `button[aria-label="${label}"][aria-haspopup="dialog"]`;
+    const updateDialog = '[role="dialog"][aria-label="软件更新"]';
+    const exists = selector => js(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+    const clickSelector = selector => js(`document.querySelector(${JSON.stringify(selector)}).click()`);
     const click = text => js(`(() => {
       const button = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === ${JSON.stringify(text)});
       if (!button) throw new Error('Button missing'); button.click();
@@ -98,20 +104,35 @@ app.once('browser-window-created', (_event, browserWindow) => {
         return;
       }
 
-      await update.check();
+      await until(() => exists(updateButton('检查更新')), 'manual update entry');
+      await clickSelector(updateButton('检查更新'));
+      await until(() => bodyIncludes('当前已是最新版本。'), 'manual check on current app');
+      await clickSelector('button[aria-label="关闭更新说明"]');
       assert.equal(await bodyIncludes('发现新版本'), false);
       published = true;
       now += UPDATE_INTERVAL_MS;
       await update.check();
-      await until(() => bodyIncludes(`发现新版本 ${version}`), 'proactive update on already open window');
+      await until(() => exists(updateButton('有更新')), 'proactive update on already open window');
+      assert.equal(await exists(updateDialog), false);
+      await clickSelector(updateButton('有更新'));
+      await until(() => bodyIncludes('发现新版本 RC9999'), 'new version in the update panel');
+      assert.ok(await bodyIncludes('当前 RC116 → RC9999'));
+      assert.ok(await bodyIncludes(releaseSummary));
+      assert.equal(await exists(`${updateDialog} a, ${updateDialog} img`), false);
+      assert.ok(await js(`(() => {
+        const dialog = document.querySelector(${JSON.stringify(updateDialog)});
+        const rect = dialog.getBoundingClientRect();
+        return dialog.contains(document.elementFromPoint(rect.right - 16, rect.top + 16));
+      })()`), 'update panel is visible beyond the sidebar edge');
       await click('稍后');
-      await until(async () => !await bodyIncludes('发现新版本'), 'dismissed banner');
+      await until(async () => !await exists(updateDialog), 'dismissed panel');
       now += UPDATE_INTERVAL_MS;
       await update.check();
+      assert.ok(await exists(updateButton('有更新')));
       assert.equal(await bodyIncludes('发现新版本'), false);
       await click('设置');
       await click('关于');
-      await until(() => bodyIncludes(`发现新版本 ${version}`), 'same update still available in About');
+      await until(() => bodyIncludes(releaseSummary), 'same update still available in About');
       await js(`(() => {
         window.savedSetItem = Storage.prototype.setItem;
         Storage.prototype.setItem = () => { throw new Error('fixture quota failure'); };

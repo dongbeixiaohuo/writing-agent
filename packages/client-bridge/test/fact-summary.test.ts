@@ -21,6 +21,7 @@ describe('fact-check completion summary', () => {
     ]));
     assert.doesNotMatch(summary, /整理稿反复|职业背景转述|需要处理|暂不能/u);
     assert.match(summary, /中低风险.*不阻断/u);
+    assert.match(summary, /2 条尚未完全核实/u);
     assert.match(summary, /下一步.*查看当前稿件/u);
   });
   it('discloses declined searching without erasing successful external checks or actual blockers', () => {
@@ -104,7 +105,7 @@ describe('fact-check completion summary', () => {
 
     assert.match(summary, /^这版文章已完成事实核查，可以导出。/u);
     assert.match(summary, /核查范围：文章正文、标题和发布配文/u);
-    assert.match(summary, /共核对 1 条可核实信息/u);
+    assert.match(summary, /列出 1 条待核信息/u);
     assert.match(summary, /该标准于 2025 年发布/u);
     assert.match(summary, /外部来源核对/u);
     assert.doesNotMatch(summary, /外部来源支持/u, 'fetch provenance is not a deterministic semantic guarantee');

@@ -48,6 +48,43 @@ class ModelProbe(BaseHTTPRequestHandler):
             pass
 
 
+def exercise_writer(dialog, roster, reopen):
+    writer = roster.get_by_role("button", name="主笔周一稿", exact=True)
+    writer.click()
+    expect(dialog.locator("textarea:visible")).to_have_count(2)
+    expect(dialog.locator("textarea")).to_have_count(14)
+    draft = dialog.get_by_label("写初稿", exact=True)
+    revision = dialog.get_by_label("集中修订", exact=True)
+    other = dialog.get_by_text("其他用途", exact=False)
+    layout = dialog.get_by_label("分节位置修复", exact=True)
+    expect(draft).to_be_editable()
+    expect(revision).to_be_editable()
+    assert "每段往前走一步" in draft.input_value()
+    assert "## 跨段修订" in revision.input_value()
+    expect(layout).to_be_hidden()
+    dialog.get_by_role("button", name="新建一套").click()
+    dialog.get_by_label("组名", exact=True).fill("专栏主笔")
+    dialog.get_by_role("button", name="创建", exact=True).click()
+    draft.fill("专栏主笔：从具体动作写起。")
+    other.click()
+    expect(layout).to_be_editable()
+    layout.fill("沿用作者确认的顺序标出分节。")
+    other.click()
+    expect(dialog.locator("textarea:visible")).to_have_count(2)
+    dialog.get_by_role("button", name="保存", exact=True).click()
+    expect(dialog.get_by_role("status")).to_contain_text("已保存")
+    dialog.get_by_role("button", name="设为默认", exact=True).click()
+    reopen()
+    writer.click()
+    expect(dialog.locator("textarea:visible")).to_have_count(2)
+    expect(draft).to_have_value("专栏主笔：从具体动作写起。")
+    expect(dialog.get_by_role("button", name=re.compile("专栏主笔.*默认"))).to_have_attribute("aria-pressed", "true")
+    other.click()
+    expect(layout).to_have_value("沿用作者确认的顺序标出分节。")
+    dialog.get_by_role("button", name="常用方案", exact=True).click()
+    expect(draft).not_to_have_value("专栏主笔：从具体动作写起。")
+
+
 def exercise(page, prompts):
     dialog = page.get_by_role("dialog", name="角色提示词")
     open_library = page.get_by_role("button", name="角色提示词", exact=True)
@@ -74,6 +111,9 @@ def exercise(page, prompts):
         expect(role_button).to_have_attribute("aria-current", "true")
         expect(dialog.locator("textarea").first).to_be_editable()
         assert all(field.input_value().strip() for field in dialog.locator("textarea").all())
+
+    exercise_writer(dialog, roster, reopen)
+
     roster.get_by_role("button", name="读者三人组", exact=True).click()
     expect(dialog.locator("textarea")).to_have_count(3)
     dialog.locator("textarea").first.fill("读者甲只说自己的感受。")
@@ -117,7 +157,7 @@ def exercise(page, prompts):
     expect(dialog.locator("textarea")).to_have_count(3)
     expect(dialog.locator("textarea").first).to_have_value("读者甲只说自己的感受。")
     close_library.click()
-    print(f"{len(roles)} roles, manual and automatic readback, two selected prompts on the wire: passed.")
+    print(f"{len(roles)} roles, writer disclosure and hidden-use readback, manual and automatic readback, selected prompts on the wire: passed.")
 
 
 def run(electron, root, server):

@@ -15,6 +15,15 @@ const STAGE_STATUS: Readonly<Record<WorkflowStageView['status'], string>> = {
   pending: '未开始', running: '进行中', completed: '已保存', failed: '已停止',
 }
 
+function stageStatus(id: StageRow['id'], { status, rework }: Pick<StageRow, 'status' | 'rework'>): string {
+  if (rework && status === 'pending') {
+    const label = id.startsWith('review_') || id === 'language_review' ? '待复审' : '待重新处理'
+    return rework === 'returned' ? `${label} · 上轮已退回` : label
+  }
+  if (rework && status === 'running') return '重新处理中'
+  return STAGE_STATUS[status]
+}
+
 function runKind(run: RunRecordView): string {
   switch (run.purpose) {
     case 'writing-pack:intake': return '需求交流'
@@ -75,7 +84,7 @@ function RecordedSteps({ slices, traceProps }: { slices: readonly RunDetailsSlic
 function WritingStageRow({ row, expanded, toggle, traceProps }: { row: StageRow; expanded: boolean; toggle: () => void; traceProps: RunRecordProps }) {
   const panelId = useId()
   const skipped = row.detail === '未执行' && !row.current
-  const status = skipped ? '未执行' : STAGE_STATUS[row.status]
+  const status = skipped ? '未执行' : stageStatus(row.id, row)
   const duration = row.usage.activeDurationMs === null ? '—' : traceDuration(row.usage.activeDurationMs)
   return <>
     <tr className="run-stage" data-stage-id={row.id} data-stage-status={skipped ? 'skipped' : row.status}>
@@ -95,9 +104,11 @@ function WritingStageRow({ row, expanded, toggle, traceProps }: { row: StageRow;
     <tr id={panelId} hidden={!expanded} className="run-stage-detail-row"><td colSpan={6}>
       {expanded && <div className="run-stage-content">
         <p className="run-stage-note">{stageRoleCopy(row.id).action}。{row.detail && row.detail !== status ? ` ${row.detail}` : ''}</p>
-        {row.attempts.length > 1 && <ol className="run-stage-notes" aria-label="阶段执行记录">{row.attempts.map(attempt => <li key={attempt.runId}>
-          <time dateTime={attempt.start}>{displayTime(attempt.start)}</time><span>{STAGE_STATUS[attempt.status]}{attempt.detail !== STAGE_STATUS[attempt.status] ? ` · ${attempt.detail}` : ''}</span>
-        </li>)}</ol>}
+        {row.attempts.length > 1 && <ol className="run-stage-notes" aria-label="阶段执行记录">{row.attempts.map(attempt => {
+          const label = stageStatus(row.id, attempt)
+          return <li key={attempt.runId}><time dateTime={attempt.start}>{displayTime(attempt.start)}</time>
+            <span>{label}{attempt.detail !== label ? ` · ${attempt.detail}` : ''}</span></li>
+        })}</ol>}
         {row.notes.length > 0 && <ul className="run-stage-notes">{row.notes.map(note => <li key={note.id}>
           <span>{note.label}</span>{note.occurredAt && <time dateTime={note.occurredAt}>{displayTime(note.occurredAt)}</time>}
         </li>)}</ul>}

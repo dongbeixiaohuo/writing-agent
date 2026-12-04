@@ -448,6 +448,8 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
   }
   const provider = new FinalPublicationProvider();
   const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  f.storage.getRolePromptOverride = id => id === 'expert.language_review' ? '测试用去 AI 味提示词。'
+    : id === 'workflow.final_revision_audit' || id === 'workflow.reading_audit' ? '旧版验收提示词。' : undefined;
   let interruptedWrite = false;
   const commit = f.storage.commitArtifactVersion.bind(f.storage);
   if (interrupted) f.storage.commitArtifactVersion = input => {
@@ -475,16 +477,20 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
     const publish = stages.indexOf('review_publish');
     const fact = stages.indexOf('fact_extract');
     assert.ok(editor >= 0 && editor < reader && reader < revision && revision < language && language < publish && publish < fact, stages.join(', '));
+    assert.equal(stages.filter(stage => stage === 'language_review').length, 1);
+    const humanizerRequest = provider.requests[language]!;
+    assert.match(humanizerRequest.messages[0]!.content, /测试用去 AI 味提示词/u);
+    assert.doesNotMatch(humanizerRequest.messages[0]!.content, /旧版验收提示词|audit\.consistency|finalOutputSchema/u);
     const published = collaborationState(provider.requests[publish]!)!;
     const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
-    const reviewed = published.artifacts?.find(artifact => artifact.kind === 'body');
     const finalBody = f.storage.getArtifactVersion(bodyId!)!;
     assert.equal(interruptedWrite, interrupted);
-    assert.equal(finalBody.content, interrupted ? String(reviewed?.content).replace('这样的安静', '这份安静') : reviewed?.content);
+    assert.equal(published.artifacts, undefined, 'the cold review sends the bound body only once');
+    assert.equal(finalBody.content, interrupted ? published.body?.replace('这样的安静', '这份安静') : published.body);
     assert.equal(factInputForModel(provider.requests[fact]!.messages[1]!.content).body, finalBody.content);
     const receipts = f.storage.listArtifactVersions('p', 'review', `review_publish:${result.runId}`);
     assert.equal(receipts.length, 1);
-    assert.equal(JSON.parse(receipts[0]!.content).bodyVersionId, reviewed?.id);
+    assert.equal(JSON.parse(receipts[0]!.content).bodyVersionId, published.baseBodyVersionId);
     assert.equal(stages.filter(stage => stage === 'review_publish').length, 1);
     assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
     const bridge = createApplicationBridge({ service: f.app, workspaceId: 'final-publication', initialProjectId: 'p',
@@ -596,13 +602,15 @@ it('sends the selected role text to each writing stage and preserves its actual 
     ['workflow.cold_editor', (request: ModelRequest) => collaborationState(request)?.actor === 'review_editor', undefined],
     ['workflow.publication_review', (request: ModelRequest) => collaborationState(request)?.actor === 'review_publish', undefined],
     ['workflow.resolution', (request: ModelRequest) => collaborationState(request)?.actor === 'central_revision', 'revisionOutputSchema'],
-    ['workflow.final_revision_audit', (request: ModelRequest) => collaborationState(request)?.actor === 'language_review', 'finalOutputSchema'],
     ['fact.extraction', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"extract"'), 'matchedEvidenceIds'],
     ['fact.judgment', (request: ModelRequest) => request.messages[1]?.content.startsWith('{"factPhase":"verify"'), 'evidenceIds'],
   ] as const;
   const catalog = new Map(getRolePromptCatalog().map(row => [row.id, row]));
   assert.equal(catalog.size, getRolePromptCatalog().length);
   assert.equal(catalog.get('workflow.confirmed_reading_selection')?.group, '提纲师段小纲');
+  assert.deepEqual([...catalog.values()].filter(row => row.group === '标题策划何起名').map(row => row.id), ['expert.title']);
+  assert.deepEqual([...catalog.values()].filter(row => row.group === '终审林顺句').map(row => [row.id, row.name]),
+    [['expert.language_review', '去 AI 味']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
     assert.equal(projectId, 'p');
     return roles.some(([roleId]) => id === roleId) ? `已选版本【${id}】` : undefined;
@@ -3579,7 +3587,7 @@ it('waits for co-author title selection before fact-checking and preserves that 
   const f = setup(provider, 'co_creation');
   f.storage.getRolePromptOverride = (id, projectId) => projectId === 'p' && id === 'workflow.title' ? '候选标题要体现不同的阅读入口。' : undefined;
   try {
-    const first = await f.app.runDraft(f.input);
+    const first = await f.app.runDraft({ ...f.input, userInstruction: '标题请给 3 个。' });
     for (let index = 0; index < 7; index++) {
       const project = f.storage.inspectProject('p')!;
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, expectedProjectRevision: project.revision, runId: first.runId, operationId: `continue-${index}`, decision: 'resume', userInstruction: '继续' })).result;
@@ -3591,6 +3599,7 @@ it('waits for co-author title selection before fact-checking and preserves that 
     assert.ok(titleRequest);
     assert.match(titleRequest.messages[0]!.content, /候选标题要体现不同的阅读入口。.*submit_publication_candidates/su);
     assert.doesNotMatch(titleRequest.messages[0]!.content, /你是独立标题专家/u);
+    assert.match(titleRequest.messages[1]!.content, /标题请给 3 个/u);
     const candidate = getPublicationCandidates(f.storage, 'p')!;
     choosePublicationCandidate(f.storage, 'p', 'choose', '确认标题：安静', candidate.id, 1);
     const titleVersion = f.storage.inspectProject('p')!.currentTitleVersionId;
@@ -3661,7 +3670,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.equal(candidates.bodyVersionId, bodyId);
     assert.deepEqual(candidates.candidates.map(candidate => candidate.title), ['把安静留在窗边', '安静不是空白']);
     assert.equal(candidates.candidates.some(candidate => candidate.title === body.split(/\r?\n/u)[0]), false);
-    assert.ok(provider.requests.some(request => collaborationState(request)?.actor === 'title'));
+    const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
+    assert.ok(titleRequest?.messages[0]!.content.includes(buildExpertInstructions('title')));
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });

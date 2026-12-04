@@ -23,7 +23,7 @@ const bareParagraphs = new Map([
 ]);
 const interruption = 'stop at fixed fact receipt';
 type RequestInput =
-  | { factPhase: 'extract'; body?: string; paragraphs?: Record<string, string>; part?: { index: number; start: number; end: number }; bodyVersionId: string }
+  | { factPhase: 'extract'; body?: string; paragraphs?: Record<string, string>; sentenceStarts?: Record<string, string>; part?: { index: number; start: number; end: number }; bodyVersionId: string }
   | { factPhase: 'verify'; claims: { claimId: string; articleQuote: string; claimText: string }[]; bodyVersionId: string };
 
 function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) {
@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -65,6 +65,8 @@ class FactProvider extends ModelProviderBase {
       }
       if (this.scenario === 'paragraphs') {
         assert.deepEqual(input.paragraphs, { P1: '# 稿件\r\n\r\n', P2: '星海研究院发布了一份报告。报告涵盖了54人。数据采集在2025年结束。' });
+        assert.match(input.sentenceStarts?.['P2.2'] ?? '', /^报告涵盖了54人/u);
+        assert.match(input.sentenceStarts?.['P2.3'] ?? '', /^数据采集在2025/u);
         assert.equal(request.parameters.lightReasoning, true);
         assert.equal('body' in input, false);
         yield { type: 'text_delta', delta: JSON.stringify({ claims: [
@@ -91,10 +93,13 @@ class FactProvider extends ModelProviderBase {
           matchedEvidenceIds: [], suggestedQuery: '示例项目 发布年份' };
       }), noFactualClaimsReason: quotes.length ? '' : '本段只有个人观点。' };
     } else {
+      assert.equal(request.parameters.lightReasoning, true);
       const attempt = this.requests.filter(request => request.input.factPhase === 'verify').length;
       const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
-      output = { judgments: input.claims.map(claim => ({ claimId: claim.claimId, status,
-        important: true, summary: '材料不足。', action: '补充原始材料。', evidenceIds: [] })) };
+      output = { judgments: input.claims.map((claim, index) => ({
+        claimId: claim.claimId, status, important: true, summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
+        ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
+      })) };
     }
     yield { type: 'text_delta', delta: JSON.stringify(output) };
     yield { type: 'completed', finishReason: 'stop' };
@@ -202,6 +207,22 @@ function receipts(storage: WorkspaceStorage, runId: string, toolName: string) {
     return event.type === 'tool.completed' && result?.ok && result.toolName === toolName;
   });
 }
+
+it('completes the report without rejudging other claims when a partial gap quotes a neighboring claim', async t => {
+  const provider = new FactProvider('unbound-gap');
+  const f = fixture([headQuotes[0], headQuotes[1]].join('\n\n'));
+  t.after(() => f.close());
+  const run = f.start(provider);
+  assert.ok((await run.result).ok);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'verify']);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims ?? [];
+  assert.equal(claims.length, 2);
+  assert.equal(claims[0]?.articleQuote, headQuotes[0]);
+  assert.equal(claims[0]?.externalGap, undefined);
+  assert.match(claims[0]?.evidenceSummary ?? '', /未能对应到所选成稿原句/u);
+  assert.equal(claims[1]?.evidenceSummary, '材料不足。');
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
 
 for (const scenario of ['quote', 'json'] as const) {
   it(`returns the same assessment stage's ${scenario} validation without sending the rejected response as conversation`, async t => {

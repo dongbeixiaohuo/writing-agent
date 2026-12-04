@@ -42,6 +42,10 @@ const readerUses = DEFAULT_READER_GROUP.readers.map((reader, index) => ({
   group: readerRoleGroup,
   text: reader.prompt,
 }))
+const writerMainUses: Readonly<Record<string, string>> = {
+  'workflow.reading_draft': '写初稿',
+  'workflow.focused_revision': '集中修订',
+}
 const savedStatus: SaveStatus = { kind: 'saved', text: '已保存' }
 const dirtyStatus: SaveStatus = { kind: 'dirty', text: '有待保存的修改' }
 
@@ -108,6 +112,7 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
   const role = books.find(book => book.group === activeGroup) ?? (!loading && !loadError ? books[0] : undefined)
   const group = role?.group
   const isReaders = group === readerRoleGroup
+  const isWriter = group === agentPersonas.writer
   const ready = Boolean(role && (!isReaders || readerLibrary?.ready))
   const person = group ? rolePerson(group) : undefined
   const selectedId = group ? selections[group] ?? (isReaders ? readerLibrary?.selectedId : role?.defaultId) : undefined
@@ -389,6 +394,27 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
   const controlsLocked = transitionPending || !ready
   const fieldsLocked = transitionPending && status.kind !== 'saving'
   const readerLoadError = isReaders && !ready ? readerLibrary?.error : undefined
+  const mainUses = role?.uses.filter(use => !isWriter || Object.hasOwn(writerMainUses, use.id)) ?? []
+  const otherUses = isWriter ? role?.uses.filter(use => !Object.hasOwn(writerMainUses, use.id)) ?? [] : []
+  const renderUse = (use: Role['uses'][number], index: number) => {
+    if (!shownSet) return null
+    const compact = use.id === 'conversation.proposal' || use.id === 'conversation.intake_save'
+    const fieldId = 'role-prompt-entry-' + use.id
+    return <section key={use.id} className={clsx(css.block, !compact && css.full)}>
+      {isReaders && <label className={css.readerName}>{use.name}姓名<input value={shownSet.readerNames?.[index] ?? ''} disabled={fieldsLocked}
+        maxLength={100} onChange={event => {
+          const current = draftRef.current ?? shownSet
+          changeDraft({ ...current, readerNames: (current.readerNames ?? []).map((name, slot) => slot === index ? event.target.value : name) })
+        }} /></label>}
+      <label htmlFor={fieldId}>{isWriter ? writerMainUses[use.id] ?? use.name : use.name}{isReaders ? '提示词' : ''}</label>
+      <textarea id={fieldId} value={shownSet.values[use.id] ?? use.text} disabled={fieldsLocked} spellCheck={false}
+        rows={compact ? 2 : use.text.length > 200 ? 4 : 3} maxLength={isReaders ? 12_000 : rolePromptTextLimit(use.id)}
+        onChange={event => {
+          const current = draftRef.current ?? shownSet
+          changeDraft({ ...current, values: { ...current.values, [use.id]: event.target.value } })
+        }} />
+    </section>
+  }
   return <dialog ref={dialog} className={css.dialog} aria-labelledby="role-prompts-title"
     onCancel={event => {
       event.preventDefault()
@@ -472,27 +498,13 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
                   {displayedSetId !== DEFAULT_READER_GROUP.id && <button className={css.newSet} type="button" disabled={controlsLocked} onClick={deleteReaders}>删除读者组</button>}
                 </div>}
               </section>
-              <div className={css.blocksHeading}><h4>各用途提示词</h4><span>{role.uses.length} 项用途</span></div>
-              <div className={css.blocks}>
-                {role.uses.map((use, index) => {
-                  const compact = use.id === 'conversation.proposal' || use.id === 'conversation.intake_save'
-                  const fieldId = 'role-prompt-entry-' + index
-                  return <section key={use.id} className={clsx(css.block, !compact && css.full)}>
-                    {isReaders && <label className={css.readerName}>{use.name}姓名<input value={shownSet.readerNames?.[index] ?? ''} disabled={fieldsLocked}
-                      maxLength={100} onChange={event => {
-                        const current = draftRef.current ?? shownSet
-                        changeDraft({ ...current, readerNames: (current.readerNames ?? []).map((name, slot) => slot === index ? event.target.value : name) })
-                      }} /></label>}
-                    <label htmlFor={fieldId}>{use.name}{isReaders ? '提示词' : ''}</label>
-                    <textarea id={fieldId} value={shownSet.values[use.id] ?? use.text} disabled={fieldsLocked} spellCheck={false}
-                      rows={compact ? 2 : use.text.length > 200 ? 4 : 3} maxLength={isReaders ? 12_000 : rolePromptTextLimit(use.id)}
-                      onChange={event => {
-                        const current = draftRef.current ?? shownSet
-                        changeDraft({ ...current, values: { ...current.values, [use.id]: event.target.value } })
-                      }} />
-                  </section>
-                })}
-              </div>
+              <div className={css.blocksHeading}><h4>{isWriter ? '常用提示词' : '各用途提示词'}</h4>
+                {!isWriter && <span>{role.uses.length} 项用途</span>}</div>
+              <div className={css.blocks}>{mainUses.map(renderUse)}</div>
+              {otherUses.length > 0 && <details className={css.otherUses}>
+                <summary>其他用途 <span>{otherUses.length} 项</span></summary>
+                <div className={css.blocks}>{otherUses.map(renderUse)}</div>
+              </details>}
             </>}
           </div>
         </section>

@@ -119,7 +119,7 @@ jobs:
         run: |
           $installers = @(Get-ChildItem -LiteralPath $env:INSTALLER_DIRECTORY -Filter 'Writing-Agent-Setup-*-x64.exe' -File)
           if ($installers.Count -ne 1) { throw "Expected exactly one installer, found $($installers.Count)" }
-          & apps/desktop/scripts/test_desktop_installer.ps1 -InstallerPath $installers[0].FullName -EvidencePath (Join-Path $env:INSTALLER_DIRECTORY 'installer-test.json')
+          & apps/desktop/scripts/test_desktop_installer.ps1 -InstallerPath $installers[0].FullName -EvidencePath (Join-Path $env:INSTALLER_DIRECTORY 'installer-test.json') -VerifyInteractiveAutoLaunch
       - name: Check out the explicitly selected prior RC
         if: inputs.previous_ref != ''
         uses: actions/checkout@v4

@@ -19,9 +19,9 @@ describe("expert instruction migration", () => {
     assert.match(editor, /不列为建议保留/);
     assert.match(editor, /不检查每节是否凑齐风格卡动作/);
     const humanizer = buildExpertInstructions('language_review');
-    assert.match(humanizer, /理由留在内部/);
-    assert.match(humanizer, /删标签不等于改成真实发生/);
-    assert.match(humanizer, /不能一见括号.*就删/);
+    assert.match(humanizer, /假设仍然写成假设/);
+    assert.match(humanizer, /数字口径和真实引语/);
+    assert.match(humanizer, /不要把对称句换成另一种对称句/);
     assert.doesNotMatch(humanizer, /并说明保留了什么|先指出具体问题/);
   });
   it('plans information progression instead of turning limited personal material into abstract filler', () => {
@@ -53,7 +53,7 @@ describe("expert instruction migration", () => {
       assert.match(instruction, /用户明确要求.*不能擅自/u, role);
     }
     assert.match(buildExpertInstructions('director'), /提纲.*需要改变.*重新确认/u);
-    assert.match(buildExpertInstructions('language_review'), /指代不明.*残句/u);
+    assert.match(buildExpertInstructions('language_review'), /只做局部语言修改/u);
   });
 
   it('separates publishable prose from internal material audit notes without erasing factual uncertainty', () => {
@@ -159,7 +159,7 @@ describe("expert instruction migration", () => {
 
     assert.match(buildExpertInstructions("position"), /推翻.*最强反例.*适用边界/u);
     assert.match(buildExpertInstructions("draft"), /作者声音.*禁止第一人称亲历/u);
-    assert.match(buildExpertInstructions("language_review"), /只有在收益明确.*局部最小修改/u);
+    assert.match(buildExpertInstructions("language_review"), /已经自然的地方原样留下[\s\S]*只做局部语言修改/u);
     assert.match(buildExpertInstructions("fact_check"), /完整正文.*最终标题.*分发文案/u);
     assert.match(buildExpertInstructions("style_modeler"), /不凑条数/u);
     assert.match(buildExpertInstructions("style_modeler"), /连续原文示范/u);

@@ -1,6 +1,6 @@
 export type DesktopUpdateState =
   | { readonly phase: 'disabled' | 'idle' | 'checking' | 'current' }
-  | { readonly phase: 'available'; readonly version: string; readonly installInApp: boolean; readonly deferred: boolean }
+  | { readonly phase: 'available'; readonly currentVersion: string; readonly version: string; readonly releaseNotes?: string; readonly installInApp: boolean; readonly deferred: boolean }
   | { readonly phase: 'downloading'; readonly version: string; readonly percent: number }
   | { readonly phase: 'ready' | 'installing'; readonly version: string }
   | { readonly phase: 'error'; readonly operation: 'check' | 'download' | 'install'; readonly message: string };

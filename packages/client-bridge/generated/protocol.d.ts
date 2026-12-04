@@ -94,6 +94,7 @@ export interface WorkflowStageView {
     label: string;
     status: 'pending' | 'running' | 'completed' | 'failed';
     detail: string;
+    rework?: 'returned' | 'required';
     countsTowardsProgress?: boolean;
     metrics?: RunActivityMetrics;
     /** Recorded model/tool active time, accumulated across resumes; null for legacy missing actor data. */
