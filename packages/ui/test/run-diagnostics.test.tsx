@@ -3,6 +3,7 @@ import test from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { RunActivityMetrics, RunDiagnosticsView, RunRecordView } from '../../client-bridge/src/protocol.ts'
+import { WORKFLOW_STAGE_LABELS } from '../../client-bridge/src/protocol.ts'
 import { RunDiagnostics } from '../src/shell/RunDiagnostics.tsx'
 import { RunRecords } from '../src/shell/RunRecords.tsx'
 import { RunTrace } from '../src/shell/RunTrace.tsx'
@@ -191,6 +192,22 @@ test('task history shows one canonical stage table and actual usage, with other 
   const history = taskRunHistory([record], null, null)
   assert.deepEqual(history.other[0]?.stepIds, ['unassigned'])
   assert.equal(history.other[0]?.usage.reportedTokens, null)
+})
+
+test('the stage table follows the writing run plan while a late publication review is still pending', () => {
+  const order = ['research', 'outline', 'draft', 'review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const
+  const run: RunRecordView = {
+    ...stagedRun(), status: 'running', completedAt: null, publicationReady: false, completedStages: 5, totalStages: 9,
+    stages: order.map((id, index) => ({
+      id, label: WORKFLOW_STAGE_LABELS[id],
+      status: index < 5 ? 'completed' : index === 5 ? 'running' : 'pending',
+      detail: index < 5 ? '已保存' : index === 5 ? '正在处理' : '等待前序阶段',
+    })),
+  }
+  const html = renderToStaticMarkup(<RunRecords records={[run]} activeRunId={run.id} />)
+  assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]), order)
+  assert.match(html, /data-stage-id="review_publish" data-stage-status="pending"/u)
+  assert.match(html, /5\/9 阶段已保存/u)
 })
 
 test('stage inspector only includes its recorded steps and retains the reader perspective', () => {

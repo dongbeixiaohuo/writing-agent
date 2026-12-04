@@ -362,6 +362,42 @@ test('a recovered research checkpoint uses its saved ledger when the submission 
   } finally { f.close(); }
 });
 
+test('research cards turn saved HTML tables into readable text while retaining the exact evidence and URL', async () => {
+  const f = await fixture();
+  try {
+    const url = 'https://intelligence.insightbridge.global/example';
+    const title = '<table><tr><td>国家/地区</td><td>最新企业AI采用率</td></tr></table>';
+    const quote = '<table>上行残留</td></tr><tr><td>中国</td><td>个人普及率42.8%</td></tr><tr><td>德国</td><td>企业采用率26%<';
+    f.event('tool.completed', 'research', { result: { ok: true, toolName: 'director_decide',
+      result: { collaboration: { stage: 'research', status: 'dispatched' } } } });
+    f.event('tool.completed', 'search', { result: { ok: true, toolName: 'run_research_searches',
+      result: { searches: [{ query: '企业 AI 采用率', status: 'completed', originals: [
+        { title: '&lt;b&gt;企业 AI&lt;/b&gt;', url, excerpt: quote + 'script>alert(1)</script>' },
+      ] }] } } });
+    const content = JSON.stringify({ claims: [{ evidence_id: 'E006', source_title: title,
+      source_publisher: 'intelligence.insightbridge.global', source_quote: quote, source_url: url,
+      claim_text: '个人普及率和企业采用率口径不同。', use_boundary: '保留口径 a < b。' }] });
+    const saved = f.storage.commitArtifactVersion({
+      projectId: 'project', operationId: 'ledger', expectedProjectRevision: f.storage.inspectProject('project')!.revision,
+      kind: 'evidence', logicalKey: 'main', baseVersionId: null, content,
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' },
+    });
+    assert.ok(saved.ok);
+    f.storage.pauseRun({ projectId: 'project', runId: 'run', operationId: 'research-pause', reason: 'CO_CREATION_CHECKPOINT',
+      payload: { stage: 'research', nextStage: 'outline', artifactVersionId: saved.result.versionId } });
+
+    const card = (await f.snapshot()).timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message');
+    const plainQuote = '上行残留\n中国 ｜ 个人普及率42.8%\n德国 ｜ 企业采用率26%';
+    assert.deepEqual(card.researchLedger?.sources, [{
+      title: '国家/地区 ｜ 最新企业AI采用率', publisher: 'intelligence.insightbridge.global', url,
+      claims: [{ id: 'E006', point: '个人普及率和企业采用率口径不同。', quote: plainQuote, boundary: '保留口径 a < b。' }],
+    }]);
+    assert.deepEqual(card.researchLedger?.searches?.[0]?.results, [{ title: '企业 AI', url, excerpt: plainQuote }]);
+    assert.equal(f.storage.getArtifactVersion(saved.result.versionId)?.content, content);
+  } finally { f.close(); }
+});
+
 test('recovery explains the current model interruption and an accepted reply without reusing old failures', async () => {
   const f = await fixture();
   try {

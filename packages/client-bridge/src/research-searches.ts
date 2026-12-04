@@ -1,3 +1,4 @@
+import { load } from 'cheerio'
 import { RESEARCH_BATCH_SEARCH_ORIGIN, savedNumberedSearchResults } from '../../application/src/fact-search.js'
 import type { ArtifactVersion, DomainEvent } from '../../writing-core/src/index.js'
 import type { ResearchLedgerView } from './protocol.js'
@@ -15,12 +16,32 @@ export function sourceWebAddress(raw: unknown): string | null {
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? raw : null
 }
 
+// Search providers can return HTML fragments in both titles and excerpts.
+// Format only the view; saved excerpts still anchor evidence and replay.
+export function researchSourceDisplayText(value: string): string {
+  const markup = value.replace(/(?:&lt;|&#60;|&#x3c;)(\/?[a-z][\w:-]*(?:\s[^<>&]*?)?\/?)(?:&gt;|&#62;|&#x3e;)/giu, '<$1>')
+  if (!/<\/?[a-z][\w:-]*(?:\s[^<>]*|\/)?>|<!--/iu.test(markup)) return value
+
+  // Fragment parsing keeps cells and surrounding excerpt text in source order,
+  // even when the search service starts or stops partway through a table.
+  const complete = markup
+    .replace(/<(?:\/?[a-z][\w:-]*(?:\s[^<>]*)?)?$/iu, '')
+    .replace(/<tr\b/giu, '\n$&')
+  const $ = load(complete, { xml: { xmlMode: false } }, false)
+  $('script, style, template, iframe, object, embed, noscript, svg, math').remove()
+  $('br').replaceWith('\n')
+  $('td, th').filter((_, cell) => $(cell).next().is('td, th')).append(' ｜ ')
+  $('tr, table, p, div, li, blockquote, h1, h2, h3, h4, h5, h6').append('\n')
+  return $.root().text().split(/\r?\n/u).map(line => line.replace(/[\t\u00a0 ]+/gu, ' ').trim()).filter(Boolean).join('\n')
+}
+
 function sourceResult(value: unknown): Result[] {
   const row = record(value)
   const url = sourceWebAddress(row?.url)
   if (!row || !url) return []
-  return [{ title: typeof row.title === 'string' && row.title ? row.title : new URL(url).hostname,
-    url, excerpt: typeof row.excerpt === 'string' ? row.excerpt.slice(0, 180) : '' }]
+  const title = typeof row.title === 'string' ? researchSourceDisplayText(row.title) : ''
+  return [{ title: title || new URL(url).hostname, url,
+    excerpt: typeof row.excerpt === 'string' ? researchSourceDisplayText(row.excerpt).slice(0, 180) : '' }]
 }
 
 /** A later supplement or another run must never change what the author sees for a saved ledger. */

@@ -1016,7 +1016,7 @@
 
 .researchResults details { margin: 0.5rem 0 0.5rem 1rem; }
 .researchResults ol { padding-inline-start: 1.5rem; }
-.researchResults p { margin-block: 0.25rem; overflow-wrap: anywhere; }
+.researchResults p { margin-block: 0.25rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 .researchAddress { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; font-size: 0.85em; }
 .researchAddress span { overflow-wrap: anywhere; user-select: all; }
 

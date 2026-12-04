@@ -18,7 +18,7 @@ import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from 
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
-import { researchSearchesForLedger, sourceWebAddress } from './research-searches.js';
+import { researchSearchesForLedger, researchSourceDisplayText, sourceWebAddress } from './research-searches.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
@@ -1149,17 +1149,19 @@ function savedResearchLedger(artifact: WritingProjectProjection['workflowArtifac
     const sources = new Map<string, Omit<ResearchLedgerView['sources'][number], 'claims'> & { claims: Claim[] }>();
     for (const value of data.claims) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-      const title = textPayload(value, 'source_title') ?? '未记录来源标题';
-      const publisher = textPayload(value, 'source_publisher') ?? '';
-      const point = textPayload(value, 'claim_text') ?? textPayload(value, 'claimText') ?? '';
-      const quote = textPayload(value, 'source_quote') ?? '';
+      const rawTitle = textPayload(value, 'source_title') ?? '';
+      const rawPublisher = textPayload(value, 'source_publisher') ?? '';
+      const point = researchSourceDisplayText(textPayload(value, 'claim_text') ?? textPayload(value, 'claimText') ?? '');
+      const quote = researchSourceDisplayText(textPayload(value, 'source_quote') ?? '');
       if (!point && !quote) continue;
       const rawUrl = textPayload(value, 'source_url') ?? textPayload(value, 'sourceReference') ?? textPayload(value, 'url');
       const url = sourceWebAddress(rawUrl);
-      const key = url ?? JSON.stringify([title, publisher]);
+      const title = researchSourceDisplayText(rawTitle) || (url ? new URL(url).hostname : '未记录来源标题');
+      const publisher = researchSourceDisplayText(rawPublisher);
+      const key = url ?? JSON.stringify([rawTitle, rawPublisher]);
       const source = sources.get(key) ?? { title, publisher, url, claims: [] };
       source.claims.push({ id: textPayload(value, 'evidence_id') ?? String(source.claims.length + 1),
-        point, quote, boundary: textPayload(value, 'use_boundary') ?? '' });
+        point, quote, boundary: researchSourceDisplayText(textPayload(value, 'use_boundary') ?? '') });
       sources.set(key, source);
     }
     const searches = researchSearchesForLedger(events, artifact);
