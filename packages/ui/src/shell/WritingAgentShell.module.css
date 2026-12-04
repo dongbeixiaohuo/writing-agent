@@ -2881,34 +2881,186 @@ label.searchProviderCard, .searchProviderToggle { grid-template-columns: minmax(
   color: var(--dsw-alias-label-primary);
   font-weight: 600;
 }
-.updateBanner,
-.aboutUpdate {
-  display: flex;
+.shell .brandUpdateRow {
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.brandUpdateRow .updateBrand { flex: 0 1 auto; }
+.brandUpdateRow .updateBrandIdentity { gap: 7px; }
+.brandUpdateRow .updateBrandText { font-size: 17px; letter-spacing: 0.01em; }
+.brandUpdateRow .updateCollapseToggle { width: 24px; margin-left: auto; }
+
+.updateTrigger {
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  padding: 10px 16px;
-  background: var(--dsw-specific-popover);
+  gap: 5px;
+  min-height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.updateTrigger:hover,
+.updateClose:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.updateTrigger[data-available="true"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-link) 22%, transparent);
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-link);
+  font-weight: 600;
+}
+
+.updateRailTrigger {
+  position: relative;
+  align-self: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-top: 4px;
+}
+
+.updateDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.updateRailTrigger .updateDot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+}
+
+.updateTrigger:focus-visible,
+.updatePopover button:focus-visible {
+  outline: 2px solid var(--dsw-alias-link);
+  outline-offset: 2px;
+}
+
+.updatePopover {
+  position: fixed;
+  z-index: 140;
+  box-sizing: border-box;
+  width: min(388px, calc(100vw - 24px));
+  max-height: calc(100dvh - 120px);
+  overflow: auto;
+  padding: 18px 20px 16px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 13px;
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-medium);
+  outline: none;
+}
+
+.updatePanel,
+.aboutUpdate {
+  display: grid;
+  gap: 12px;
   color: var(--dsw-alias-label-primary);
   font-size: 0.875rem;
 }
 
-.updateBanner {
-  justify-content: space-between;
-  border-bottom: 1px solid var(--dsw-alias-border-l3);
+.updatePanel .updateStatus {
+  padding-right: 24px;
+}
+
+.updateClose {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
 }
 
 .aboutUpdate {
+  padding: 10px 16px;
   border: 1px solid var(--dsw-alias-border-l3);
   border-radius: 10px;
 }
 
+.updateHeading {
+  font-size: 18px;
+  font-weight: 620;
+}
+
+.updateInstalledVersion {
+  margin-top: 5px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.updateNotes {
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.updateNotes h3 {
+  margin: 0 0 5px;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.updateNotes p {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.updateNotes .updateNotesBody {
+  max-height: min(250px, 45vh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-right: 4px;
+  font: inherit;
+}
+
+.updateNotesBody :is(h1, h2, h3) {
+  margin: 8px 0 4px;
+  font: inherit;
+  font-weight: 620;
+}
+
+.updateNotesBody ul,
+.updateNotesBody ol {
+  margin: 7px 0;
+  padding-left: 20px;
+}
+
+.updateNotesBody li + li {
+  margin-top: 4px;
+}
+
 .updateActions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
-.updateBanner progress,
+.updatePanel .updateActions {
+  justify-content: flex-end;
+}
+
+.updatePanel progress,
 .aboutUpdate progress {
   width: 100px;
   vertical-align: middle;
