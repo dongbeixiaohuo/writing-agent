@@ -2537,7 +2537,7 @@ it('delivers anti-filler guidance through real stage requests while retaining ex
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_editor')!.messages[0]!.content,
       /不代主笔规定句式、段数或编造情节.*换掉了哪个人群或处境/su);
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_publish')!.messages[0]!.content,
-      /不同做法可以比较.*不靠免责声明保留错误/su);
+      /明确矛盾、读不通的句子和有实质影响的归属混淆.*不要求主笔在正文补免责/su);
     const outline = provider.requests.find(r => collaborationState(r)?.actor === 'outline')!;
     assert.match(outline.messages[0]!.content, /主问题也写到这个冲突.*核对首尾谈的是谁/u);
     const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
@@ -3538,7 +3538,7 @@ it('stops invalid language JSON after bounded recovery and retries only that exp
     await bridge.selectSession('p',first.sessionId);
     assert.equal(bridge.getSnapshot().recoverableRuns[0]?.stopReason,'STAGE_OUTPUT_NOT_SAVED');
     const rows = bridge.getSnapshot().timelineBySession[first.sessionId] ?? [];
-    assert.ok(rows.some(row=>row.kind==='tool' && row.detail.includes('没有保存')));
+    assert.ok(rows.some(row=>row.kind==='tool' && row.detail.includes('App 未能保存')));
     assert.ok(!rows.some(row=>row.kind==='tool' && row.detail.includes('存在结果未知的外部请求')));
     const resumedAt = provider.actors.length; provider.reject = false;
     await bridge.resumeRun(first.runId,'resume',{operationId:'retry-text-save'});
@@ -3805,10 +3805,10 @@ it("uses real director decisions and independent same-draft reviews before compl
       const role = collaborationState(request)?.actor;
       if (role === 'review_reader') assert.match(request.messages[0]!.content, /你叫.*岁，.*\n.*想划走就停.*没感觉也可以直说/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
-      else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
-      else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
-      else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /提取至多8条重要可查事实/u);
-      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /逐条比对成稿与所绑定的证据[\s\S]*每条只读本条 evidence\.ref/u);
+      else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布编辑陆把关.*查证、补搜索和报告交给事实核查/u);
+      else if (role === 'language_review') assert.match(request.messages[0]!.content, /旧稿的修订回执.*对照上轮指出的原句/u);
+      else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /最多选8条会影响读者理解的可查事实/u);
+      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /每条只读本条 evidence\.ref/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);
@@ -3836,15 +3836,14 @@ it("uses real director decisions and independent same-draft reviews before compl
     assert.match(draftRequest.messages[0]!.content, /已确认主题作工作标题/u);
     assert.doesNotMatch(draftRequest.messages[0]!.content, /带真实标题/u);
     assert.match(languageRequest.messages[0]!.content, /完整.*正文/u);
-    assert.match(languageRequest.messages[0]!.content, /工作说明应清除/u);
-    assert.match(languageRequest.messages[0]!.content, /真实归属与有依据的修辞可以保留/u);
+    assert.match(languageRequest.messages[0]!.content, /工作说明放在回执，正文自然的归属和有作用的修辞照留/u);
     assert.match(languageRequest.messages[0]!.content, /内部说明只写在audit\/comparison/u);
     const languageState = collaborationState(languageRequest) as any;
     assert.equal(languageState.bodyOutputContract.output, 'complete_article_only');
     assert.equal(languageState.bodyOutputContract.versions.length, 2);
     assert.doesNotMatch(languageRequest.messages[1]!.content, /taskInstruction|expectedArtifact|editorialPlan/u);
     const directorRequest = provider.requests.find(request => collaborationState(request)?.actor === 'director')!;
-    assert.match(directorRequest.messages[0]!.content, /不要.*整理稿/u);
+    assert.match(directorRequest.messages[0]!.content, /不要重复粘贴它们、逐条重述证据、写一份提纲再让提纲专家重写/u);
     const decisions = f.storage.listRunEvents(result.runId).filter((event) => event.type === "tool.completed" && (event.payload.result as any)?.toolName === "director_decide");
     assert.ok(decisions.length >= 9);
     const savedRequests = f.storage.listRequestSnapshots(result.runId);

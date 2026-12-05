@@ -127,7 +127,9 @@ test('waiting and interruption use the same persona for a workflow stage', () =>
     stopReason: 'UNKNOWN_EXTERNAL_OUTCOME', checkpointStage: null, nextStage: null,
     interruption: { source: 'model', cause: 'timeout', actorLabel: '语言终审', replyAccepted: false } }, undefined);
   assert.equal(paused.persona, running.persona);
-  assert.match(paused.title, /终审林顺句/);
+  assert.equal(paused.title, '等待模型回复超时');
+  assert.equal(paused.primaryAction, '重试这一步');
+  assert.match(paused.description, /已保存的稿件和确认仍在/);
   const reading = { ...activity, actor: 'research', activeTool: { name: 'read_fact_source', startedAt: 2000 } };
   assert.equal(conversationWorkingCopy(reading, 2500).persona, 'research');
   assert.equal(conversationWorkingCopy({ ...reading, actor: 'fact_check' }, 2500).persona, 'fact-check');
