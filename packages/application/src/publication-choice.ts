@@ -157,9 +157,11 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
   if (project.latestBodyVersionId !== bodyVersionId) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', 'The article changed; prepare candidates for its current version');
   const body = storage.getArtifactVersion(bodyVersionId);
   if (body?.kind !== 'body') throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', 'The bound article version is unavailable');
-  if (!candidates.length || candidates.length > 6 || candidates.some(c => !isUsablePublicationTitle(c.title, body.content) || (c.distributionCopy !== null && /[\r\n]/u.test(c.distributionCopy)))) {
+  if (!candidates.length || candidates.length > 6 || candidates.some(c => !isUsablePublicationTitle(c.title, body.content))) {
     throw new ToolExecutionFault('PUBLICATION_CANDIDATES_INVALID', 'Use 1–6 candidates with single-line titles and distribution copy');
   }
+  candidates = candidates.map(candidate => ({ ...candidate,
+    distributionCopy: candidate.distributionCopy?.replace(/[\t ]*[\r\n]+[\t \r\n]*/gu, ' ').trim() || null }));
   if (new Set(candidates.map(c => c.title.trim().normalize('NFKC'))).size !== candidates.length) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_AMBIGUOUS', '候选标题不能同名；请为不同方案使用不同标题，避免误选分发文案。');
   const collisions = collidingTitles(body.content, candidates);
   if (collisions.length) throw new ToolExecutionFault('PUBLICATION_TITLE_HEADING_COLLISION', '发布标题与正文小标题重复。只重出列出的候选标题。', true,

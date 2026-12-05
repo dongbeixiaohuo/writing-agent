@@ -3,6 +3,7 @@ import remarkParse from 'remark-parse';
 import { unified } from 'unified';
 import { MAX_SEARCH_LIMIT } from '../../writing-core/src/search-limits.js';
 import type { ArtifactVersion, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
+import type { JsonValue } from '../../runtime/llm/src/index.js';
 import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
 import { needsOutlineTranslation } from './outline-language.js';
 
@@ -106,6 +107,24 @@ const selectionSchema = PrewritingSchema.omit({ readerValue: true, premises: tru
 });
 const { $schema: _selectionMeta, ...selectionDefinition } = z.toJSONSchema(selectionSchema, { target: 'draft-07', io: 'input' });
 export const READING_SELECTION_JSON_SCHEMA = selectionDefinition;
+
+/** Some models put recognized plan fields next to prewriting instead of inside it. */
+export function normalizeOutlineSubmission(submitted: Readonly<Record<string, JsonValue>>,
+  schema: typeof PREWRITING_JSON_SCHEMA | typeof READING_SELECTION_JSON_SCHEMA) {
+  const prewriting = submitted.prewriting;
+  if (!prewriting || typeof prewriting !== 'object' || Array.isArray(prewriting)) return submitted;
+  const outer = { ...submitted };
+  delete outer.prewriting;
+  const plan = { ...prewriting } as Record<string, JsonValue>;
+  for (const [field, value] of Object.entries(outer)) {
+    if (!Object.hasOwn(schema.properties ?? {}, field)) continue;
+    if (Object.hasOwn(plan, field) && JSON.stringify(plan[field]) !== JSON.stringify(value)) return submitted;
+    plan[field] = value;
+    delete outer[field];
+  }
+  // A ready plan has no missing-input questions or research dispatches.
+  return { ...outer, prewriting: plan.decision === 'ready' ? { queries: [], questions: [], ...plan } : plan };
+}
 
 export function isPracticalGuide(brief: Pick<WritingBrief, 'genre'> | undefined) {
   return brief?.genre === 'practical_experience';

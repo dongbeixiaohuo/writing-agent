@@ -8,16 +8,15 @@ import {
 
 describe("expert instruction migration", () => {
   it('reviews process commentary semantically while preserving factual limits and real quotations', () => {
-    for (const role of ['outline', 'draft', 'review_editor', 'review_publish', 'central_revision', 'language_review'] as const) {
+    for (const role of ['outline', 'draft', 'central_revision'] as const) {
       const instruction = buildExpertInstructions(role);
       assert.match(instruction, /面向读者的解释与向作者汇报写作过程/);
       assert.match(instruction, /必要的研究范围、条件和不确定性.*不能.*删除/);
       assert.match(instruction, /引用他人原话.*作者明确要求的注释仍可保留/);
     }
     const editor = buildExpertInstructions('review_editor');
-    assert.match(editor, /案例是否成立.*材料是否支持/);
-    assert.match(editor, /不列为建议保留/);
-    assert.match(editor, /不检查每节是否凑齐风格卡动作/);
+    assert.match(editor, /末节与结尾是否接着回答这件事/);
+    assert.doesNotMatch(editor, /材料是否支持|逐段检查成稿中的工作备注/);
     const humanizer = buildExpertInstructions('language_review');
     assert.match(humanizer, /假设仍然写成假设/);
     assert.match(humanizer, /数字口径和真实引语/);
@@ -35,12 +34,10 @@ describe("expert instruction migration", () => {
     assert.match(draft, /用户明确要求的.*篇幅.*仍须尊重/u);
   });
 
-  it('lets professional reviewers challenge an unhelpful outline without replacing reader reactions', () => {
-    for (const role of ['review_editor', 'review_publish'] as const) {
-      const instruction = buildExpertInstructions(role);
-      assert.match(instruction, /可以质疑.*提纲.*文风/u, role);
-      assert.match(instruction, /指代不明.*重复.*没有新增信息/u, role);
-    }
+  it('keeps editorial focus, publication cold-read and reader reactions distinct', () => {
+    assert.match(buildExpertInstructions('review_editor'), /换掉了哪个人群或处境/u);
+    assert.match(buildExpertInstructions('review_publish'), /改变|句子难以理解的语病/u);
+    assert.doesNotMatch(buildExpertInstructions('review_publish'), /全文承诺兑现|逐段检查|传播目标/u);
     assert.doesNotMatch(buildExpertInstructions('review_reader'), /可以质疑.*提纲.*文风/u);
     assert.match(buildExpertInstructions('review_reader'), /想划走就停.*没感觉也可以直说/u);
   });
@@ -57,7 +54,7 @@ describe("expert instruction migration", () => {
   });
 
   it('separates publishable prose from internal material audit notes without erasing factual uncertainty', () => {
-    for (const role of ['director', 'draft', 'central_revision', 'language_review', 'review_editor', 'fact_check'] as const) {
+    for (const role of ['director', 'draft', 'central_revision', 'fact_check'] as const) {
       const instruction = buildExpertInstructions(role);
       assert.match(instruction, /正文面向最终读者.*材料审计报告/u);
       assert.match(instruction, /不自动变成文章开篇免责声明/u);
@@ -151,9 +148,9 @@ describe("expert instruction migration", () => {
     const publish = buildExpertInstructions("review_publish");
     const reader = buildExpertInstructions("review_reader");
     assert.match(buildExpertInstructions('fact_check'), /易错.*存疑[\s\S]*第一人称亲历叙事[\s\S]*不生成 C 编号/u);
-    assert.match(editor, /写作工艺.*结构.*作者声音/u);
+    assert.match(editor, /角度有没有自己的发现.*作者的声音/u);
     assert.doesNotMatch(editor, /CTR|完读率/u);
-    assert.match(publish, /读者价值.*全文承诺.*发布风险/u);
+    assert.match(publish, /前后明确矛盾.*关键推理断裂/u);
     assert.doesNotMatch(reader, /提出可讨论的调整建议|每个判断引用/u);
     assert.equal(new Set([editor, publish, reader]).size, 3);
 

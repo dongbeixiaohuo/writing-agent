@@ -112,7 +112,8 @@ interface RoleToolFields {
 }
 
 type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>> } & (
-  { readonly format?: 'text'; readonly contentArgument: string } | { readonly format: 'json_object' }
+  { readonly format?: 'text'; readonly contentArgument: string } | { readonly format: 'json_object';
+    readonly completeArguments?: (submitted: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>> | null }
 );
 
 export interface AgentRequestPolicy {
@@ -331,7 +332,9 @@ function textOutputCall(tool: TextOutputTool, text: string, requestId: string): 
           return 'STAGE_OUTPUT_FIXED_ARGUMENT_CHANGED';
         }
       }
-      args = { ...submitted, ...tool.arguments };
+      const completed = tool.completeArguments ? tool.completeArguments(submitted) : submitted;
+      if (!completed) return 'STAGE_OUTPUT_JSON_INVALID';
+      args = { ...completed, ...tool.arguments };
     } else {
       args = { ...tool.arguments, [tool.contentArgument]: text };
     }

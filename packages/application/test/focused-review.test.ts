@@ -180,7 +180,7 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
       body: draft, finalPublication: true,
       publicationAnswer(request) {
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
-        assert.match(request.messages[0]!.content, /前后明确矛盾.*明显错误/u);
+        assert.match(request.messages[0]!.content, /前后明确矛盾.*使句子难以理解的语病/u);
         assert.equal(request.parameters.lightReasoning, true);
         assert.equal(JSON.stringify(state).split(closing).length, 2, 'the cold reviewer receives the manuscript only once');
         assert.deepEqual(request.tools ?? [], []);
@@ -237,39 +237,52 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
   });
 }
 
-for (const failedAt of ['schema', 'sentence anchor'] as const) test(`a rejected edit retries only its finding and retains the other edit (${failedAt})`, async () => {
+for (const failedAt of ['schema', 'sentence anchor', 'multiple items'] as const) test(`rejected edits retry only their findings and retain valid edits (${failedAt})`, async () => {
   const untouched = '公司去年搬进了新的办公室。';
-  const draft = [title, opening, claim, '公告发布日期未变。', '通知还贴在大厅。', untouched, attribution].join('\n\n');
+  const notice = '公告发布日期未变。';
+  const revisedNotice = '通知的发布日期未变。';
+  const draft = [title, opening, claim, notice, '通知还贴在大厅。', untouched, attribution].join('\n\n');
   const second = '材料写的是固定工资区间。';
-  const reviewedQuote = failedAt === 'schema' ? claim : claim.slice(0, -1);
+  const multiple = failedAt === 'multiple items';
+  const reviewedQuote = failedAt === 'sentence anchor' ? claim.slice(0, -1) : claim;
   let attempts = 0;
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: draft, finalPublication: true,
     answer(request, stage) {
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
       if (stage === 'review_editor') return { content: '有两句需改准。', findings: [
         { ...finding, kind: 'other', quote: reviewedQuote, repairTarget: '收窄能从区间推出的判断。' },
-        { ...finding, kind: 'other', quote: attribution, repairTarget: '写清区间所指。' },
+        { ...finding, kind: 'other', quote: multiple ? notice : attribution,
+          repairTarget: multiple ? '统一对通知的称呼。' : '写清区间所指。' },
       ] };
       if (stage === 'language_review') return { lintEdits: patch([], state.baseBodyVersionId) };
       attempts++;
       if (attempts === 1) {
         const [first, other] = state.revisionFeedback.findings;
         assert.equal(first.repairTarget, '收窄能从区间推出的判断。');
-        assert.equal(other.repairTarget, '写清区间所指。');
         return { reviewEdits: patch([{ findingId: first.id, kind: 'sentence', replacement: '工资区间只能用于了解固定工资。',
-          ...(failedAt === 'schema' ? { unexpected: true } : {}) },
-          { findingId: other.id, kind: 'sentence', replacement: second }], state.baseBodyVersionId) };
+          ...(failedAt === 'sentence anchor' ? {} : { unexpected: true }) },
+          { findingId: other.id, kind: 'sentence', replacement: multiple ? revisedNotice : second,
+            ...(multiple ? { quote: notice } : {}) }], state.baseBodyVersionId) };
+      }
+      if (multiple) {
+        assert.deepEqual(state.rejectedEdits.map((item: { index: number }) => item.index), [0, 1]);
+        assert.deepEqual(state.revisionFeedback.findings.map((item: { quote: string }) => item.quote), [claim, notice]);
+        assert.doesNotMatch(request.messages[1]!.content, /写清区间所指|材料写的是固定工资区间/u);
+        return { edits: state.rejectedEdits.map(({ edit: { unexpected: _unexpected, quote: _quote, ...edit } }: { edit: Record<string, unknown> }) => edit) };
       }
       assert.equal(state.invalidIndex, 0);
       assert.equal(state.revisionFeedback.findings.length, 1);
       assert.equal(state.revisionFeedback.findings[0].quote, reviewedQuote);
       assert.doesNotMatch(JSON.stringify(state.paragraphScope), /公司去年搬进了新的办公室/u);
-      const [{ unexpected: _unexpected, ...corrected }, retained] = state.previousEdits;
-      return { reviewEdits: patch([failedAt === 'schema' ? corrected : { ...corrected, kind: 'paragraph' }, retained], state.baseBodyVersionId) };
+      assert.equal(state.previousEdits, undefined);
+      assert.doesNotMatch(request.messages[1]!.content, /写清区间所指|材料写的是固定工资区间/u);
+      const { unexpected: _unexpected, ...corrected } = state.rejectedEdit;
+      return { edit: failedAt === 'schema' ? corrected : { ...corrected, kind: 'paragraph' } };
     },
   });
   assert.equal(attempts, 2);
-  assert.equal(replay.finalBody, draft.replace(claim, '工资区间只能用于了解固定工资。').replace(attribution, second));
+  assert.equal(replay.finalBody, draft.replace(claim, '工资区间只能用于了解固定工资。').replace(attribution, multiple ? attribution : second)
+    .replace(notice, multiple ? revisedNotice : notice));
 });
 
 test('the caveat budget spans sections and counts three markers even within one sentence', () => {

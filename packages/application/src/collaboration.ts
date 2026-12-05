@@ -8,16 +8,17 @@ import { projectStyleSelection } from './style-selection.js';
 import { STYLE_APPLICATION_POLICY, styleContext } from '../../writing-core/src/style-package.js';
 import { isPublicStageOutput } from '../../writing-core/src/public-stage-output.js';
 import type { RuntimeEvent, SessionStore } from "../../runtime/session/src/index.js";
+import type { JsonValue as ModelJsonValue } from '../../runtime/llm/src/index.js';
 import { artifactReadNeedsPaging, ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
 import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
-import { canonicalJson, FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
+import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
-import { LANGUAGE_REVIEW_SEMANTIC_CONTRACT } from '../../writing-pack/src/expert-instructions.js';
-import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, READING_SELECTION_INSTRUCTIONS,
+import { EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT } from '../../writing-pack/src/expert-instructions.js';
+import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide } from './prewriting.js';
-import { fitResearchReadings, researchReadings } from './research-readings.js';
+import { fitResearchReadings, readingExcerpt, researchReadings } from './research-readings.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
@@ -32,7 +33,7 @@ import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
-import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment } from './review-closure.js';
+import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
 import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
@@ -45,10 +46,9 @@ import { draftLocalMaterialContext, inlineMaterialContext } from './material-con
 import { deduplicateReviewDiscussion, factStatusContext, projectInlineRead, stageArtifactContext } from './agent-context.js';
 import { factMaterialContext, createFactContextTools, type FactBinding } from './fact-context.js';
 import { createFixedFactCheck } from './fixed-fact-check.js';
-import { expectsIndependentEvidence, sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
+import { expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
 
 const OUTLINE_FOCUS = '从确认的主题和确实撑得起正文的材料，定一个具体的主问题。若开头和主体已经把宽题落到某群人遇到的具体冲突，主问题也写到这个冲突，末节不要退回宽泛的主题词。核对首尾谈的是谁、他们卡在哪一步。结尾给出正文已铺垫的判断、后果或自然生长出的追问；落点需要当事人并没有的权限或机会时，回到他们实际能做的事，或写清由谁改变这个处境。随笔可以收在同一个感受或动作上。';
-const EDITORIAL_FOCUS = '用一句话说清开头给读者的追问和正文最有发现的一层，再看末节与结尾是否接着回答这件事。只要实质跑题，就优先指出从哪一句开始、换掉了哪个人群或处境、该推进什么。宽泛回题或加一句过渡不能替代回答。能局部修就保留已经写好的章节。';
 const COLD_EDITOR_PROMPT = defineRolePrompt('workflow.cold_editor', '编辑审校 · 冷读', agentPersonas.editor,
   '你是第一次读到本文的编辑，判断这篇文章是否值得目标读者花时间。只读文章和作者原话，不继承写作计划。先说读完最值得带走的一点、哪个具体内容使你改变或加深了理解；再沿阅读过程找出最早失去兴趣的位置。重复开头的结论、用不同例子反复证明同一句常识，与越读越有新发现是两回事。最多指出三项影响阅读的根本问题，也说明哪些内容值得保留。reading专门记录阅读收获与继续阅读的动力，逻辑错误另放findings；不能把“限定更准确”当作阅读收获。提出希望文章解决的问题，不代主笔规定句式、段数或编造情节。这轮不查来源，不重写正文。\n' + ADVICE_ROLE_FIT_REVIEW + '\n' + EDITORIAL_FOCUS);
 const EXCERPT_REVISION_PROMPT = defineRolePrompt('workflow.excerpt_revision', '集中修订 · 原句修订', agentPersonas.writer,
@@ -88,9 +88,9 @@ const PUBLICATION_OPENING_FINDINGS = '\n已确认开头被擅自更换时用 kin
 const PUBLICATION_REVIEW_PROMPT = defineRolePrompt('workflow.publication_review', '发布审校', agentPersonas.publisher,
   PUBLICATION_REVIEW_INSTRUCTIONS.replace(PUBLICATION_REVIEW_PREFIX, '').replace(PUBLICATION_REVIEW_CONTRACT, ''));
 const EDITORIAL_QUALITY_PROMPT = defineRolePrompt('workflow.editorial_quality', '编辑审校 · 文章特色', agentPersonas.editor,
-  '你是挑刺姐，审的是一篇公众号文章。看角度有没有自己的发现，开头让人为什么愿意读，后半篇有没有带来新东西，读完记得住哪一句，作者的声音是否鲜明。后节用另一个场景重讲已经讲透的判断时，逐字引用后节真正重复的原句，说明它从哪里开始重复、本节独有的发现在哪里；短回扣能带出新意思时保留。判断有没有成为热文的潜力时，指出具体的阅读动力和可能想分享给谁。先说值得保住的一处，再只挑最有收益的一两处讲清楚。稿子已经成立时，可以直接通过。\n' + EDITORIAL_FOCUS);
+  EDITORIAL_QUALITY_INSTRUCTIONS);
 const FINAL_PUBLICATION_PROMPT = defineRolePrompt('workflow.final_publication_review', '发布审校 · 成稿冷读', agentPersonas.publisher,
-  '你是陆把关。冷读已润色的成稿，只抓前后明确矛盾、关键推理断裂、主语或指代明显错误，以及改变或妨碍读者理解的语病。只有这类局部错误才给改法。普通用词、节奏、逗号和口吻交给语言终审。涉及中心判断的硬伤逐字引用并交主笔处理。保留作者语气、结构、结论与证据强度。没有硬伤或实质语病时直接通过。事实由查有据核对。');
+  FINAL_PUBLICATION_INSTRUCTIONS);
 const FOCUSED_REVISION_PROMPT = defineRolePrompt('workflow.focused_revision', '集中修订 · 逐条处理意见', agentPersonas.writer, FOCUSED_REVISION_INSTRUCTIONS);
 const READING_REVISION_PROMPT = defineRolePrompt('workflow.reading_revision', '集中修订 · 阅读体验', agentPersonas.writer,
   READING_REVISION_INSTRUCTIONS.slice(0, READING_REVISION_INSTRUCTIONS.lastIndexOf('按revisionOutputSchema')));
@@ -316,7 +316,9 @@ export function createWritingCollaboration(options: {
     if (localContinuation && current.nextStage && (current.ready ||
         (!workflow.unreadReadinessArtifactIds(runId).length && !workflow.unreadReadinessMaterialIds(runId).length))) {
       return { action: 'dispatch', stage: current.nextStage,
-        reason: current.latest ? '请按本轮已保存的退回意见修订当前稿件。' : '作者已确认上一步成果，继续处理当前稿件。',
+        reason: assignmentFor(current.latest)?.status === 'rework' ? '请按本轮已保存的退回意见修订当前稿件。'
+          : current.nextStage === 'research' ? '作者已确认写作方向，按已授权的材料范围调研。'
+          : current.latest ? '上一步成果已保存，按当前阶段继续处理。' : '作者已确认上一步成果，继续处理当前稿件。',
         readinessReason: '已核对本阶段所需的材料和当前版本。', questions: [] };
     }
   };
@@ -495,7 +497,23 @@ export function createWritingCollaboration(options: {
       !!workflow.revisionWork(runId, current.expectedBodyVersionId)?.returnReportId;
     const returnedInspiration = current.nextStage === 'research' && assignmentFor(current.latest)?.status === 'rework' &&
       researchRework(storage, projectId, runId)?.independentEvidence === true;
-    const localContinuation = approvedNextStage || returnedRevision || returnedInspiration;
+    const project = storage.inspectProject(projectId);
+    const briefId = project?.currentBriefVersionId;
+    const draftBriefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
+    const writingBrief = draftBriefVersion?.brief;
+    const sourceArticleUse = writingBrief?.sourceArticleUse;
+    const confirmedDirection = confirmedWritingDirection(storage, projectId, draftBriefVersion);
+    const finalPublication = usesFinalPublicationReview(storage, runId);
+    const confirmedResearchStart = finalPublication && sourceArticleUse === 'inspiration' && !!confirmedDirection &&
+      current.nextStage === 'research' && !current.latest && !resumed && current.expectedBodyVersionId === null &&
+      !current.editorialRecovery && !current.prewritingReturn;
+    const previousStage = assignmentFor(current.latest)?.stage;
+    const completedMarker = previousStage && previousStage !== 'title' ? stageMarker(storage, projectId, runId, previousStage) : null;
+    const autonomousContinuation = finalPublication && writingBrief?.interactionMode === 'autonomous' && !!confirmedDirection &&
+      !current.current && current.nextStage !== previousStage && completedMarker && current.latest &&
+      completedMarker.createdEventSeq > current.latest.projectSeq && !current.prewritingReturn && !current.revisionReturn && !current.editorialRecovery &&
+      project?.latestBodyVersionId === current.expectedBodyVersionId;
+    const localContinuation = approvedNextStage || returnedRevision || returnedInspiration || confirmedResearchStart || Boolean(autonomousContinuation);
     const localDecision = revalidatingAssignment ? undefined : localDirectorDecision(runId, current, localContinuation);
     const inputs = pendingResearch && !current.ready ? current.inputs : assignment?.inputVersionIds ?? current.inputs;
     // Read oversized bound ledgers locally. The director receives its catalog and the
@@ -519,19 +537,14 @@ export function createWritingCollaboration(options: {
     const readerValueRequired = workflow.readerValueRequired(runId);
     const readingFirst = isReadingFirstRun(storage, projectId, runId);
     const focusedReview = usesFocusedReview(storage, projectId, runId);
-    const finalPublication = usesFinalPublicationReview(storage, runId);
     const draftLayout = actor === 'draft' ? workflow.sectionLayout(runId, current.events) : undefined;
-    const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
-    const draftBriefVersion = briefId ? storage.getWritingBriefVersion(briefId) : null;
-    const writingBrief = draftBriefVersion?.brief;
-    const sourceArticleUse = writingBrief?.sourceArticleUse;
     const authorizedMaterials = storage.listMaterials(projectId).filter(material => options.materialIds.includes(material.id));
     const sourceArticleMaterials = sourceArticleUse ? wechatArticleMaterials(authorizedMaterials) : [];
     const sourceArticles = sourceArticleReferences(sourceArticleMaterials);
     const responseArticles = sourceArticleUse === 'response' ? sourceArticleMaterials : [];
     const independentAnalysis = sourceArticleMaterials.length > 0 && expectsIndependentEvidence(writingBrief);
     const sourceArticleContext = sourceArticleUse ? { sourceArticles } : {};
-    const confirmedDirection = confirmedWritingDirection(storage, projectId, draftBriefVersion);
+    const inspirationReference = (url: string) => sourceArticleUse === 'inspiration' && isInspirationReferenceUrl(url, sourceArticles);
     const practicalGuide = Boolean(confirmedDirection) && isPracticalGuide(writingBrief);
     const conversationalBrief = ['conversation-user', 'conversation-intake'].includes(draftBriefVersion?.actor.id ?? '');
     const authorWords = authorizedMaterials.filter(material => material.id.startsWith('intake-user-') || material.role === 'user_firsthand')
@@ -616,8 +629,10 @@ export function createWritingCollaboration(options: {
       const authorContext = inlineMaterialContext(authorInputs);
       const sourceReadings = withResearchSupplement(storage, runId, research,
         researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection && readerValueRequired), practicalGuide,
-          responseArticles, independentAnalysis ? sourceArticleMaterials : []));
-      const sourceReadTools = materials.some(material => !authorContext.some(item => {
+          responseArticles, sourceArticleUse === 'inspiration' ? sourceArticleMaterials : []))
+        .map(reading => inspirationReference(reading.url) ? readingExcerpt(reading, undefined, 500) : reading);
+      const readableMaterials = materials.filter(material => !material.sourceReference || !inspirationReference(material.sourceReference));
+      const sourceReadTools = readableMaterials.some(material => !authorContext.some(item => {
         const slice = item as { materialId: string; truncated: boolean; content: string };
         return slice.materialId === material.id && !slice.truncated && slice.content === material.content;
       }) &&
@@ -649,14 +664,15 @@ export function createWritingCollaboration(options: {
           sourceReadings,
           ...researchWritingContext(research.content),
           recoveryFeedback: inputs.filter(id => id !== research.id).map(id => storage.getArtifactVersion(id)).filter(v => v?.kind === 'review' || v?.reason === 'revision-required').map(v => ({ id: v!.id, content: JSON.parse(v!.content) })),
-          materials: authorContext, materialCatalog: factMaterialContext(materials).materialCatalog,
+          materials: authorContext, materialCatalog: factMaterialContext(readableMaterials).materialCatalog,
           ...(!options.researchConfirmationRequired ? { supplementSearchBudget: supplementSearch.progress(runId), externalSearchEnabled: supplementSearch.enabled() } : {}),
           canSupplementResearch: canSupplementInspiration || Boolean(!options.researchConfirmationRequired && confirmedDirection && usesPublicSources(brief) &&
             supplementSearch.automatic() && supplementSearch.budget(runId).canSearch),
         })}`,
         allowedTools: ['submit_writing_stage', ...readTools], modelTools: sourceReadTools, toolChoice: sourceReadTools.length ? 'auto' : 'none',
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'prewriting'], required: ['prewriting'], stringFields: ['content'] } },
-        textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'outline' }, format: 'json_object' },
+        textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'outline' }, format: 'json_object',
+          completeArguments: submitted => normalizeOutlineSubmission(submitted, readerValueRequired ? READING_SELECTION_JSON_SCHEMA : PREWRITING_JSON_SCHEMA) },
         projectToolResult: message => {
           if (message.role === 'tool' && message.name === 'read_artifact_version') {
             try { const envelope = JSON.parse(message.content);
@@ -667,7 +683,7 @@ export function createWritingCollaboration(options: {
           return message.content;
         },
         authorizeTool: call => call.name === 'read_artifact_version' ? (call.arguments as {versionId?: string}).versionId === research.id
-          : call.name === 'read_material' ? options.materialIds.includes(String((call.arguments as {materialId?: string}).materialId))
+          : call.name === 'read_material' ? readableMaterials.some(item => item.id === call.arguments.materialId && item.contentVersionId === call.arguments.contentVersionId)
           : call.name === 'submit_writing_stage' && (call.arguments as {stage?: string}).stage === 'outline',
       };
     }
@@ -677,7 +693,7 @@ export function createWritingCollaboration(options: {
       const savedPlan = workflow.prewritingApproval(runId)!;
       const research = stageArtifact(storage, projectId, runId, 'research')!;
       const originalReadings = researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide,
-        responseArticles, independentAnalysis ? sourceArticleMaterials : []);
+        responseArticles, sourceArticleUse === 'inspiration' ? sourceArticleMaterials : []);
       const availableReadings = withResearchSupplement(storage, runId, research, originalReadings);
       const plannedMoments = savedPlan.readingRoute?.moments ?? [];
       const guideSources = new Set(savedPlan.guideSteps?.flatMap(step => step.moments.map(index => plannedMoments[index - 1]?.sourceUrl)));
@@ -687,10 +703,20 @@ export function createWritingCollaboration(options: {
       const plan = confirmedFocus ? bindConfirmedReadingPlan(savedPlan, { direction: confirmedFocus.question,
         sources: draftReadings, focus: confirmedFocus, authorWords, practicalGuide,
         ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) }) : savedPlan;
-      const sourceReadings = draftReadings.filter(reading => (!reading.candidateOnly && originalReadings.some(source => source.url === reading.url)) ||
-        plan.readingRoute?.moments.some(moment => moment.sourceUrl === reading.url));
+      const bookmarks = plan.readingRoute?.moments ?? [];
+      const sourceReadings = finalPublication && plan.readingRoute
+        ? bookmarks.length ? draftReadings.flatMap(reading => bookmarks.flatMap(moment =>
+          moment.sourceUrl === reading.url && reading.text.includes(moment.quote)
+            ? [responseArticles.some(article => article.sourceReference === reading.url) ? reading : readingExcerpt(reading, moment.quote)] : []))
+          .filter((reading, index, all) => all.findIndex(item => item.url === reading.url && item.text === reading.text) === index)
+          : draftReadings.filter(reading => !reading.candidateOnly && !inspirationReference(reading.url))
+            .slice(0, 4).map(reading => responseArticles.some(article => article.sourceReference === reading.url)
+              ? reading : readingExcerpt(reading, undefined, 400))
+        : draftReadings.filter(reading => (!reading.candidateOnly && originalReadings.some(source => source.url === reading.url)) ||
+          bookmarks.some(moment => moment.sourceUrl === reading.url));
       const localMaterials = draftLocalMaterialContext(materials.filter(material => !material.id.startsWith('intake-user-') &&
         (material.role !== 'user_firsthand' || writingBrief?.authorAuthorization.firsthandMaterialIds.includes(material.id)) &&
+        (!finalPublication || !plan.readingRoute || !material.sourceReference || !inspirationReference(material.sourceReference)) &&
         !sourceReadings.some(source => source.url === material.sourceReference)), research.content,
         [...plan.premises, ...plan.sections, ...(plan.readerValue ? [plan.readerValue] : [])].flatMap(item => item.evidenceIds));
       const paged = localMaterials.catalog.length > 0;
@@ -956,7 +982,8 @@ export function createWritingCollaboration(options: {
             .filter(id => authorized.some(material => material.id === id && material.role === 'user_firsthand')) ?? [] } : {}),
           baseBodyVersionId: repairBody.id, paragraphScope,
           ...(precedingBody.length ? { precedingBody } : {}),
-          ...(focusedReview ? { sources: workflow.lintSources(runId, finalPublication ? revisionEvidenceScope(findings) : undefined) } :
+          ...(focusedReview ? { sources: workflow.lintSources(runId, finalPublication ? revisionEvidenceScope(findings.filter(finding =>
+            finding.kind !== 'other' || finding.evidenceIds.length > 0)) : undefined) } :
             { sourceReadings: researchReadings(storage, projectId, research, authorized) }),
           revisionFeedback: { findings: focusedReview ? findings.map(({ id, quote, issue, repairTarget, severity, kind, evidenceIds, bodyVersionId, reviewVersionId }) => ({
             id, quote, issue, severity, kind, evidenceIds,
@@ -1088,7 +1115,7 @@ export function createWritingCollaboration(options: {
     // text. Keep author experience/requirements; source originals stay readable.
     const authorMaterialIds = new Set(authorizedMaterials.filter(m => m.role === 'user_firsthand' || m.id.startsWith('intake-user-') ||
       m.sourceKind !== 'web_snapshot' && m.trustLabel !== 'external_untrusted' && m.role !== 'source_verified').map(m => m.id));
-    const suppliedMaterials = actor === 'title' ? [] : downstream
+    const suppliedMaterials = actor === 'title' ? [] : downstream || actor === 'director' && finalPublication && !!confirmedDirection && sourceArticleUse === 'inspiration'
       ? materials.filter(m => authorMaterialIds.has(String((m as { materialId: string }).materialId))) : materials;
     const comparisonCandidates = assignment?.stage === 'language_review' ? workflow.revisionCandidates(runId) : null;
     const boundBody = comparisonCandidates?.revised.content ?? artifacts.find(item => item.kind === 'body')?.content;
@@ -1363,40 +1390,55 @@ export function createWritingCollaboration(options: {
           const position = /^\/reviewEdits\/edits\/(\d+)(?:\/|$)/u.exec(instancePath);
           return position ? [Number(position[1])] : [];
         }));
-        const invalidField = error?.code === 'REVIEW_EDITS_INVALID' ? /^reviewEdits\.edits\[(\d+)\]/u.exec(error.message ?? '') : null;
-        if (invalidField) invalidIndexes.add(Number(invalidField[1]));
-        const invalidIndex = [...invalidIndexes][0];
-        const invalidEdit = invalidIndex !== undefined && Array.isArray(patch?.edits) ? patch.edits[invalidIndex] : undefined;
+        if (error?.code === 'REVIEW_EDITS_INVALID') {
+          for (const match of (error.message ?? '').matchAll(/(?:^|\n)reviewEdits\.edits\[(\d+)\]/gu)) invalidIndexes.add(Number(match[1]));
+        }
+        const indexes = [...invalidIndexes].sort((a, b) => a - b);
         const rawState = policy.userMessage.split('\nCOLLABORATION_STATE=')[1];
-        if ((error?.code === 'TOOL_INPUT_INVALID' || invalidField) && invalidIndexes.size === 1 && invalidIndex !== undefined && invalidEdit &&
-            patch && patch.baseBodyVersionId === policy.expectedBodyVersionId && rawState) {
+        if (indexes.length && Array.isArray(patch?.edits) && patch.baseBodyVersionId === policy.expectedBodyVersionId && rawState) {
           const supplied = JSON.parse(rawState);
-          const finding = supplied.revisionFeedback?.findings?.find((item: { id: string }) => item.id === invalidEdit.findingId);
+          type RetryFinding = Pick<ReviewFinding, 'evidenceIds' | 'quote' | 'issue' | 'repairTarget'> &
+            { id: string; targetParagraphIds?: string[]; sectionHeading?: string };
+          const findings = supplied.revisionFeedback?.findings as RetryFinding[] | undefined;
           const paragraphs = supplied.paragraphScope?.paragraphs as { id: string; text: string }[] | undefined;
-          if (finding && paragraphs && finding.targetParagraphIds?.length) {
-            const targets = new Set<string>(finding.targetParagraphIds);
-            for (const related of Array.isArray(invalidEdit.relatedEdits) ? invalidEdit.relatedEdits : []) {
-              if (related && typeof related === 'object' && !Array.isArray(related) && typeof related.paragraphId === 'string') {
-                targets.add(related.paragraphId);
-              }
-            }
+          const rejected = indexes.flatMap(index => {
+            const edit = patch.edits[index];
+            const finding = findings?.find(item => item.id === edit?.findingId);
+            return edit && finding && (finding.targetParagraphIds?.length || finding.sectionHeading) ? [{ index, edit, finding }] : [];
+          });
+          if (paragraphs && rejected.length === indexes.length) {
+            const targets = new Set(rejected.flatMap(({ finding, edit }) => [
+              ...(finding.targetParagraphIds ?? []),
+              ...paragraphs.filter(p => finding.sectionHeading && p.text.split(/\r?\n/u, 1)[0] === finding.sectionHeading).map(p => p.id),
+              ...(Array.isArray(edit.relatedEdits) ? edit.relatedEdits : []).flatMap(related =>
+                related && typeof related === 'object' && !Array.isArray(related) && typeof related.paragraphId === 'string' ? [related.paragraphId] : []),
+            ]));
             const selected = paragraphs.filter((_, index) => paragraphs.slice(Math.max(0, index - 1), index + 2)
               .some(paragraph => targets.has(paragraph.id)));
+            const single = rejected.length === 1;
+            const outputField = single ? 'edit' : 'edits';
+            const outputShape = single ? '{"edit":{...}}' : '{"edits":[...]}';
             return { ...policy,
-              userMessage: '同一版本的一条修改未通过校验。只纠正出错的修改项，把其余项原样保留在原位置。\nCOLLABORATION_STATE=' + JSON.stringify({
-                actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: patch.baseBodyVersionId, invalidIndex,
-                validationFeedback: error?.message,
-                previousEdits: patch.edits, revisionFeedback: { findings: [finding] }, paragraphScope: { paragraphs: selected },
-                sources: supplied.sources,
+              scopeId: `${policy.scopeId}:repair-edit:${indexes.join(',')}`,
+              systemPrompt: `${policy.systemPrompt}\n这次只返回 JSON ${outputShape}，按给出的顺序修复出错项并保留各自的 findingId。其他修改由程序补齐。不要输出 reviewEdits、正文或版本编号。kind=sentence 的定位沿用审校原句，不要传 paragraphId 或 quote；需要指定段落时用 kind=paragraph 并提交替换后的完整段落。`,
+              userMessage: '部分修改未通过校验。只纠正列出的项。\nCOLLABORATION_STATE=' + JSON.stringify({
+                actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: patch.baseBodyVersionId,
+                ...(single ? { invalidIndex: indexes[0], rejectedEdit: rejected[0]!.edit }
+                  : { rejectedEdits: rejected.map(({ index, edit }) => ({ index, edit })) }),
+                validationFeedback: error?.message, revisionFeedback: { findings: rejected.map(item => item.finding) },
+                paragraphScope: { paragraphs: selected },
+                sources: workflow.lintSources(runId, revisionEvidenceScope(rejected.map(item => item.finding))),
               }),
-              toolValidationError: call => {
-                const submitted = (call.arguments.reviewEdits as { edits?: JsonValue[] } | undefined)?.edits;
-                return Array.isArray(submitted) && submitted.length === patch.edits.length && submitted.every((edit, index) =>
-                  index === invalidIndex ? (edit as { findingId?: JsonValue } | null)?.findingId === invalidEdit.findingId
-                    : canonicalJson(edit) === canonicalJson(patch.edits[index]!)) ? null : {
-                  code: 'REVIEW_EDITS_INVALID', retryable: true, message: '只修正出错的第 ' + (invalidIndex + 1) + ' 条，保留所有其他修订。', details: {},
-                };
-              },
+              textOutputTool: { ...policy.textOutputTool, completeArguments(submitted: Readonly<Record<string, ModelJsonValue>>) {
+                const value = submitted[outputField];
+                const edits = single ? [value] : value;
+                if (Object.keys(submitted).length !== 1 || !Array.isArray(edits) || edits.length !== rejected.length ||
+                    edits.some((edit, index) => !edit || typeof edit !== 'object' || !('findingId' in edit) ||
+                      edit.findingId !== rejected[index]!.edit.findingId)) return null;
+                const merged: ModelJsonValue[] = [...patch.edits];
+                for (const [index, item] of rejected.entries()) merged[item.index] = edits[index]!;
+                return { reviewEdits: { baseBodyVersionId: patch.baseBodyVersionId, edits: merged } };
+              } },
             };
           }
         }

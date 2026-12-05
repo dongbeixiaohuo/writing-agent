@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
+import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { confirmedWritingDirection } from '../src/conversation-intake.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
@@ -18,6 +18,17 @@ const ledger = { claims: [{ evidence_id: 'E001', claim_type: 'other', claim_text
   reliability: 'medium', use_boundary: '只说明住所设想，不证明事业布局。', verification_status: 'user_provided' }],
   notes: '研究备注：动机未明。', editorialPlan: editorialPlanFixture(['E001']) };
 const outline = '# 家庭安排\n\n## 居住安排\n讨论报道中的住所设想。';
+
+it('repairs the saved outline response shape without asking for another model output', () => {
+  const narrativePlan = { questionToAnswer: '怎样给新人留练习机会？', openingSituation: '从招聘变化写起。', ending: { focus: '回到真实任务中的反馈。' } };
+  const prewriting = { decision: 'ready', promise: '看清入行门槛。', readerPayoff: '分辨招聘与培训。',
+    reason: '材料可以支撑。', readingRoute: { question: '怎样给新人留练习机会？', moments: [] } };
+  const submitted = { content: '已安排提纲。', prewriting, narrativePlan, researchGaps: [] };
+  const fixed = normalizeOutlineSubmission(submitted, READING_SELECTION_JSON_SCHEMA);
+  assert.deepEqual(fixed, { content: submitted.content, prewriting: { ...prewriting, narrativePlan, queries: [], questions: [], researchGaps: [] } });
+  const conflict = { ...submitted, prewriting: { ...prewriting, narrativePlan: { ...narrativePlan, openingSituation: '另一处开头。' } } };
+  assert.equal(normalizeOutlineSubmission(conflict, READING_SELECTION_JSON_SCHEMA), conflict);
+});
 
 it('keeps an independent opening that cites the original as an example and rejects the old source-led opening', () => {
   const source = { url: 'https://mp.weixin.qq.com/s/example', title: '当智力离开肉身' };

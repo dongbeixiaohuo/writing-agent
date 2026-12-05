@@ -70,6 +70,28 @@ function setup(provider: AuthorProvider, intentOverride?: Parameters<typeof with
 }
 const input = (userInstruction: string) => ({ projectId: 'p', sessionId: 'conversation', model: 'mock', parameters: {}, userInstruction });
 
+for (const [role, instruction, focus] of [
+  ['review_editor', '请挑刺姐看看文章的特点。', /热文的潜力/u],
+  ['review_publish', '请陆把关看有没有逻辑硬伤。', /前后明确矛盾、关键推理断裂/u],
+  ['language_review', '请林顺句看看哪里有 AI 味。', /只给当前稿件去 AI 味/u],
+] as const) it(`uses the shared ${role} scope in a standalone turn`, async () => {
+  const provider = new AuthorProvider([
+    { name: 'delegate_author_expert', args: { role, task: instruction } },
+    { name: 'respond_author', args: { reply: '我看了当前稿件。' } },
+  ]);
+  const f = setup(provider);
+  try {
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
+    const result = await f.service.startAuthorTurn(input(instruction)).result;
+    assert.ok(result.ok, JSON.stringify(result));
+    const specialist = provider.requests.find(request => request.messages[0]!.content.includes(`ACTOR=${role}`))!;
+    assert.match(specialist.messages[0]!.content, focus);
+    assert.doesNotMatch(specialist.messages[0]!.content, /当前是作者的一轮交流|普通启发/u);
+    assert.equal(specialist.tools?.some(tool => tool.name === 'propose_author_revision') ?? false, role === 'language_review');
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, bodyId);
+  } finally { f.close(); }
+});
+
 it('keeps the clarification question with its answer without borrowing questions from another session', () => {
   const f = setup(new AuthorProvider([]));
   try {
@@ -760,28 +782,33 @@ it('attaches the exact supplementary user message as untrusted material, without
   } finally { f.close(); }
 });
 
-it('delegates a scoped expert without inheriting the director tool transcript', async () => {
+it('routes a saved title intent directly to the specialist and presents the saved batch without another request', async () => {
   const candidates = ['窗边留一刻', '安静能留多久？', '把早晨还给自己']
     .map(title => ({ title, opening: null, distributionCopy: null, rationale: '保留作者声音' }));
   const provider = new AuthorProvider([
-    { name: 'delegate_author_expert', args: { role: 'title', task: '给三个标题并说明承诺差异' } },
-    { name: 'propose_publication_choices', args: { candidates } },
-    { name: 'respond_author', args: { reply: '三个标题方案，等待你选择。' } },
+    { name: 'propose_publication_choices', args: { candidates: candidates.map((item, index) => index ? item : { ...item, distributionCopy: '早晨。\n去窗边。' }) } },
   ]);
   const f = setup(provider, ['generate_titles', null]);
   try {
     savePublicationCandidates(f.storage, 'p', 'old-title-list', f.storage.inspectProject('p')!.latestBodyVersionId!,
       [{ title: '旧的候选', opening: null, distributionCopy: '上一轮导语', rationale: '上一轮冗长的命名分析' }]);
     assert.equal(typeof f.service.startAuthorTurn, 'function');
-    assert.equal((await f.service.startAuthorTurn(input('给三个不同标题，我来选')).result).ok, true);
-    const expert = provider.requests[1]!;
+    const result = await f.service.startAuthorTurn(input('给三个不同标题，我来选')).result;
+    assert.equal(result.ok, true);
+    assert.equal(f.storage.getRun(result.runId)?.usage.modelRequests, 2);
+    assert.equal(provider.requests.length, 1);
+    const expert = provider.requests[0]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
     assert.match(expert.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
     assert.match(expert.messages[1]!.content, /给三个不同标题/u);
-    assert.match(expert.messages[1]!.content, /旧的候选.*上一轮导语/u);
-    assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析/u);
-    assert.deepEqual(getPublicationCandidates(f.storage, 'p')?.candidates, candidates);
+    assert.match(expert.messages[1]!.content, /旧的候选/u);
+    assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析|上一轮导语/u);
+    const batch = getPublicationCandidates(f.storage, 'p')!;
+    assert.deepEqual(batch.candidates.map(candidate => candidate.title), candidates.map(candidate => candidate.title));
+    assert.equal(batch.candidates[0]!.distributionCopy, '早晨。 去窗边。');
+    const reply = JSON.parse(f.storage.listArtifactVersions('p', 'report', `author-turn:${result.runId}`).at(-1)!.content).reply;
+    assert.match(reply, /首推｜窗边留一刻[\s\S]*早晨。 去窗边。/u);
     assert.equal(expert.messages.some(m => m.role === 'tool'), false);
     assert.equal(expert.tools?.some(t => t.name === 'delegate_author_expert'), false);
     assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, null);
@@ -1077,15 +1104,14 @@ it('queues a formal fact check as an explicit scoped handoff, not a full-writing
 for (const instruction of ['给我一个标题候选', '这不像标题，是正文开场。请重新拟一个简洁、能吸引人的标题，并说明区别；只讨论标题，正文不要改，不要替我选择。']) it(`rejects prose-only title candidates before saving the actual alternatives: ${instruction}`, async () => {
   const provider = new AuthorProvider([
     { name: 'respond_author', args: { reply: '标题候选已保存：窗边。' } },
-    { name: 'delegate_author_expert', args: { role: 'title', task: '给出并保存标题候选' } },
     { name: 'propose_publication_choices', args: { candidates: [{ title: '窗边', opening: null, distributionCopy: null, rationale: '具体意象' }] } },
-    { name: 'respond_author', args: { reply: '候选：窗边。请选择或提出调整。' } },
   ]);
-  const f = setup(provider);
+  const f = setup(provider, ['generate_titles', null]);
   try {
     const result = await f.service.startAuthorTurn(input(instruction)).result;
     assert.equal(result.ok, true);
-    assert.equal(provider.requests.length, 4);
+    assert.equal(f.storage.getRun(result.runId)?.usage.modelRequests, 3);
+    assert.equal(provider.requests.length, 2);
     assert.equal(f.storage.listArtifactVersions('p', 'report', 'author-publication-candidates').length, 1);
     assert.equal(f.storage.listArtifactVersions('p', 'report', `author-turn:${result.runId}`).length, 1);
   } finally { f.close(); }

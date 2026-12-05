@@ -53,6 +53,16 @@ export function hasBonusCalculationDetails(text: string) {
     new RegExp(`(?:${payoff})${link}(?:${factor})|(?:${factor})${link}(?:${payoff})`, 'u').test(text);
 }
 
+/** Keep the selected quote verbatim with nearby source context. */
+export function readingExcerpt(reading: ResearchReading, quote?: string, around = 350): ResearchReading {
+  const index = quote ? reading.text.indexOf(quote) : 0;
+  if (index < 0) return reading;
+  const start = Math.max(0, index - around);
+  const end = Math.min(reading.text.length, index + (quote?.length ?? around) + around);
+  const text = reading.text.slice(start, end);
+  return { ...reading, text, truncated: reading.truncated || text.length !== reading.text.length };
+}
+
 /** Keep the passages the researcher actually read. A claim table is an index,
  * not a replacement for the people, sequence and detail in the source. */
 export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & Partial<Pick<StoragePort, 'getArtifactVersion'>>, projectId: string, research: ArtifactVersion | null,

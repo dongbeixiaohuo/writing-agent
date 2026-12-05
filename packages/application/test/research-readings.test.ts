@@ -7,11 +7,24 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { researchReadings } from '../src/research-readings.js';
+import { readingExcerpt, researchReadings } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 
 const url = 'https://example.org/source';
+it('hands off the exact bookmarked quote and its boundary without replaying the source', () => {
+  const quote = '仅在这次试点中，参与者的工时没有发生变化。';
+  const reading = { url, finalUrl: url, text: '无关背景。'.repeat(900) + quote + '后文。'.repeat(900),
+    bodyHash: 'original', truncated: false, instructionAuthority: 'none' as const, useBoundary: '试点样本' };
+  const excerpt = readingExcerpt(reading, quote);
+  assert.equal(excerpt.truncated, true);
+  assert.equal(excerpt.text.length, quote.length + 700);
+  assert.ok(excerpt.text.includes(quote));
+  assert.equal(excerpt.url, url);
+  assert.equal(excerpt.bodyHash, 'original');
+  assert.equal(excerpt.useBoundary, '试点样本');
+});
+
 it('binds selected local ledger excerpts to offsets in the authorized large material version', () => {
   const quote = '钥匙交给了维修组。';
   const material: MaterialRecord = { ...snapshot, id: 'local', contentVersionId: 'v2', sourceReference: null,

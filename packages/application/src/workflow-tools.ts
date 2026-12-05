@@ -2001,17 +2001,39 @@ export function createWritingWorkflowTools(options: {
     ) === index,
   );
 
+  const unreadContextArtifacts = (runId: string, required: ReturnType<typeof requiredContextArtifacts>, delivered: readonly string[] = []) => {
+    const read = new Set([...(completedArtifactReadIds?.(runId) ?? []), ...delivered]);
+    const missing = required.filter(artifact => !read.has(artifact.artifactVersionId));
+    if (missing.length && usesFinalPublicationReview(storage, runId)) {
+      // An exact, complete receipt still covers that immutable version after the
+      // next checkpoint. Each stage still checks its own bound versions.
+      const ids = new Set(missing.map(artifact => artifact.artifactVersionId));
+      const progress = artifactReadProgress(storage.listRunEvents(runId), id => ids.has(id) ? storage.getArtifactVersion(id) : null);
+      return missing.filter(artifact => !progress.get(artifact.artifactVersionId)?.complete);
+    }
+    return missing;
+  };
+
   const unreadReadinessArtifactIds = (runId: string): readonly string[] => {
     // Later stages receive their exact bound artifacts in their independent
-    // request context. Explicit rereads are required only on entry/recovery.
+    // request context. Explicit reads are required only on entry/recovery.
     if (readyInputsByRun.has(runId)) return [];
-    const read = new Set(completedArtifactReadIds?.(runId) ?? []);
-    return requiredContextArtifacts({ projectId, runId }, nextStageForRun(runId))
-      .map(a => a.artifactVersionId).filter(id => !read.has(id));
+    return unreadContextArtifacts(runId, requiredContextArtifacts({ projectId, runId }, nextStageForRun(runId)))
+      .map(artifact => artifact.artifactVersionId);
   };
 
   const unreadReadinessMaterialIds = (runId: string): readonly string[] => {
     const completed = new Set(completedMaterialIds?.(runId) ?? []);
+    const project = storage.inspectProject(projectId);
+    const brief = project?.currentBriefVersionId ? storage.getWritingBriefVersion(project.currentBriefVersionId) : null;
+    if (usesFinalPublicationReview(storage, runId) && brief?.brief.sourceArticleUse === 'inspiration' &&
+        confirmedWritingDirection(storage, projectId, brief)) {
+      const bound = storage.listMaterials(projectId).filter(m => requiredMaterialIds.includes(m.id) && m.content.trim());
+      // Readiness follows the confirmed direction. Inspiration references remain
+      // version-bound, without requiring the director to read the whole article.
+      for (const material of wechatArticleMaterials(bound)) completed.add(material.id);
+      for (const material of bound) if (material.id.startsWith('intake-user-') && material.sourceKind === 'pasted_text') completed.add(material.id);
+    }
     return requiredMaterialIds.filter(id => !completed.has(id));
   };
 
@@ -2066,10 +2088,7 @@ export function createWritingWorkflowTools(options: {
     if (continuationEntryStageByRun.get(context.runId) !== stage) return;
     const requiredArtifacts = requiredContextArtifacts(context, stage);
     const delivered = stage === 'fact_check' && isReady(context.runId) ? readyInputsByRun.get(context.runId)?.factArtifacts : undefined;
-    const completed = new Set([...(completedArtifactReadIds?.(context.runId) ?? []), ...(delivered ?? [])]);
-    const unreadArtifacts = requiredArtifacts.filter(
-      (artifact) => !completed.has(artifact.artifactVersionId),
-    );
+    const unreadArtifacts = unreadContextArtifacts(context.runId, requiredArtifacts, delivered);
     if (unreadArtifacts.length === 0) return;
     throw new ToolExecutionFault(
       "CONTINUATION_CONTEXT_READ_REQUIRED",
@@ -2372,10 +2391,7 @@ export function createWritingWorkflowTools(options: {
         throw new ToolExecutionFault('STAGE_OUTPUT_IS_STATUS_ONLY', 'Return the complete stage deliverable, not an acknowledgement or promise to generate it.');
       }
       if (args.stage === "research" && requiredMaterialIds.length > 0) {
-        const completed = new Set(completedMaterialIds?.(context.runId) ?? []);
-        const unreadMaterialIds = requiredMaterialIds.filter(
-          (materialId) => !completed.has(materialId),
-        );
+        const unreadMaterialIds = unreadReadinessMaterialIds(context.runId);
         if (unreadMaterialIds.length > 0) {
           throw new ToolExecutionFault(
             "MATERIAL_READ_REQUIRED",
