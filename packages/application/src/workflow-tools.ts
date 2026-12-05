@@ -2223,6 +2223,10 @@ export function createWritingWorkflowTools(options: {
     const request = events.findLast(event => event.type === 'tool.requested' &&
       event.payload.actor === 'review_publish' && event.payload.toolName === 'submit_writing_stage');
     if (!request) return null;
+    // An invalidated receipt cannot complete the new review or reuse its marker operation.
+    const invalidated = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`)
+      .some(version => version.createdEventSeq > request.projectSeq && JSON.parse(version.content).invalidatedStages?.includes('review_publish'));
+    if (invalidated) return null;
     const base = stageArtifact(storage, projectId, runId, 'language_review');
     if (!base || request.projectSeq <= stageMarker(storage, projectId, runId, 'language_review')!.createdEventSeq) return null;
     const repaired = storage.listArtifactVersions(projectId, 'body', 'main').find(body => body.operationId === `${request.operationId}:proofread`);

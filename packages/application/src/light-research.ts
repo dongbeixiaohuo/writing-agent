@@ -15,7 +15,7 @@ import { sourceReferenceMetadata } from '../../writing-core/src/source-reference
 import { MAX_RESEARCH_BATCH_QUERIES } from '../../writing-core/src/search-limits.js';
 import { queryHasPrivateDetails } from './research-supplement.js';
 import { executeResearchBatch } from './research-batch.js';
-import { UNSELECTED_RESEARCH_BOUNDARY } from './research-readings.js';
+import { SELECTED_RESEARCH_EXCERPT_LIMIT, UNSELECTED_RESEARCH_BOUNDARY } from './research-readings.js';
 import { coversInspirationReference, independentInspirationQuote, wechatArticleMaterials } from './source-article-writing.js';
 
 const PLAN = 'plan_research_queries';
@@ -395,7 +395,7 @@ export function lightResearchPolicy(input: {
       candidateCounts.set(p.group, count + 1);
       return count < 3;
     })
-    .map((p) => ({ ...p, text: p.text.slice(0, 900) }));
+    .map((p) => ({ ...p, text: p.text.slice(0, SELECTED_RESEARCH_EXCERPT_LIMIT) }));
   const durableInterruption = segment
     .map((e) => e.payload.researchInterruption as ResearchInterruption | undefined)
     .find((i) => isResearchInterruption(assignment, i));

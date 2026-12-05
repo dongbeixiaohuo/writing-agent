@@ -33,7 +33,7 @@ import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SC
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment } from './review-closure.js';
-import { getPublicationCandidates, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle,
+import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
 import { usesPublicSources, withResearchSupplement } from './research-supplement.js';
@@ -1207,7 +1207,12 @@ export function createWritingCollaboration(options: {
     if (actor === 'director') rolePrompt += '\n提问只为真实业务缺口（缺素材、缺方向、缺取舍）。核查范围、阶段顺序、下一步流程都由程序按规则自动确定，不要请作者确认"是否按此范围核查""是否可以开始/继续"这类程序性问题，也不要把"正文这一版不动，可以吗"当作问题。reason 只写为什么需要作者补充，不要把要问的问题复述进去；问题只写在 questions 数组里。';
     if (actor === 'director') rolePrompt += '\nselectedPublication是程序已落库的作者选择，优先于正文首行的旧工作标题和历史聊天。selectionStatus=confirmed时不得再次询问选哪条标题，不要求因H1不一致再次确认；核查使用finalTitle。分发文案为可选项，没有选择配文就只核查成稿和发布标题，不能因此暂停。';
     const scopeId = `${actor}:${assignment?.decisionId ?? `director-${current.resume}-${current.events.filter((event) => event.type === "tool.completed" && ["submit_writing_stage", "submit_fact_check", "director_decide"].includes((event.payload.result as any)?.toolName)).length}`}`;
-    const titleTask = actor === 'title' ? [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
+    const titleRepair = actor === 'title' && assignment?.expectedBodyVersionId ? pendingPublicationTitleRepair(storage, {
+      projectId, runId, bodyVersionId: assignment.expectedBodyVersionId, toolName: 'submit_publication_candidates',
+    }) : null;
+    const titleTask = actor === 'title' ? titleRepair?.length
+      ? `只为这些撞到正文小标题的候选重拟标题。按原编号提交 replacements，每项只写 index 和 title。\n${JSON.stringify(titleRepair)}`
+      : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
     if (assignment?.stage === 'central_revision') rolePrompt += '\n绑定的authorReviewDiscussion是作者与审校专家公开交流的数据。作者最新明确保留、拒绝或调整的意见优先于旧审校报告；专家提议不等于作者同意，不能把作者已拒绝的可选修改重新应用。真正事实问题仍须处理或继续沟通，作者认可不能替代事实依据。';
     if (actor === 'director') rolePrompt += '\n给主笔和润色专家的任务要区分两件事：保留真实人物/来源的具体归属、事实限定与必要的不确定性；清除程序自己加进正文的重复材料说明。不要把“整理稿”“未经独立核实”这类通用工作声明锁成不可改的事实，不要命令主笔加总免责声明或在完整正文后附修改报告。内部核查状态由独立记录和界面告知作者。';

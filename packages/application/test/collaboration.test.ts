@@ -3632,8 +3632,11 @@ it('uses an isolated title expert when the final body has no explicit title inst
         const collision = request.messages.find(message => message.role === 'tool' && message.content.includes('PUBLICATION_TITLE_HEADING_COLLISION'));
         if (collision) {
           assert.deepEqual(JSON.parse(collision.content).error.details.collisions.map((item: { index: number }) => item.index), [1]);
+          assert.match(request.messages[1]!.content, /只为这些撞到正文小标题的候选重拟标题/u);
           yield { type: 'tool_call_delta', index: 0, id: 'title-repair', name: 'submit_publication_candidates',
-            argumentsDelta: JSON.stringify({ replacements: [{ index: 1, title: '把安静留在窗边' }] }) };
+            argumentsDelta: JSON.stringify({ candidates: [
+              { title: '把安静留在窗边', opening: null, distributionCopy: null, rationale: '模型多带的候选' },
+            ], replacements: [{ index: 1, title: '把安静留在窗边' }] }) };
           yield { type: 'completed', finishReason: 'tool_calls' };
           return;
         }

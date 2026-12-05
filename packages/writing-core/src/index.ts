@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { Lexer, type Token } from "marked";
 import { ReaderGroupIdSchema, type ReaderGroup } from './reader-group.js';
+import { countFactFindings, factFindingClass, factFindingLabel } from './fact-findings.js';
 
 const NonEmptyIdSchema = z.string().trim().min(1);
 
@@ -1299,6 +1300,7 @@ export function evaluateFactCheck(
     .map((claim) => claim.claimId);
   const status = blockers.length === 0 ? "passed" : "blocked";
   const claimsHash = contentHash(canonicalJson(payload));
+  const counts = countFactFindings(parsedClaims.data);
   const reportLines = [
     "# 事实核查报告",
     "",
@@ -1307,6 +1309,7 @@ export function evaluateFactCheck(
     `- 标题版本：${snapshot.titleVersionId}`,
     `- 输入快照：${snapshot.snapshotId}`,
     `- 阻断问题：${blockers.length}`,
+    `- 逐条结论：已核实 ${counts.verified} 条，部分核实 ${counts.partial} 条，未核实 ${counts.unverified} 条，与证据有出入 ${counts.contradicted} 条。`,
     "",
     snapshot.policyVersion === LEGACY_FACT_CHECK_POLICY_VERSION
       ? "历史严格策略：未完整支持的条目阻断。"
@@ -1315,10 +1318,12 @@ export function evaluateFactCheck(
   ];
   for (const claim of parsedClaims.data) {
     reportLines.push(
-      `## ${claim.claimId} · ${claim.status} · ${claim.supportScope}`,
+      `## ${claim.claimId} · ${factFindingLabel[factFindingClass(claim)]}`,
       ...(claim.articleQuote ? [`- 原文：${claim.articleQuote}`, `- 待核断言：${claim.claimText}`] : [`- 待核断言：${claim.claimText}`]),
       `- 位置：${claim.location}`,
       `- 依据：${claim.evidenceSummary}`,
+      ...(claim.ledgerComparison?.evidenceIds.length ? [`- 台账条目：${claim.ledgerComparison.evidenceIds.join('、')}`] : []),
+      ...(claim.sourceReference && claim.sourceReference !== 'model-knowledge:unverified' ? [`- 来源：${claim.sourceReference}`] : []),
       `- 建议：${claim.recommendedAction}`,
       ...(claim.verificationMethod ? [`- 核查方式：${claim.verificationMethod}`] : []),
       ...(claim.priorBlocker ? [

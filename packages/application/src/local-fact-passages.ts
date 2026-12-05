@@ -46,6 +46,10 @@ function namedAcronyms(text: string) {
   return Array.from(text.matchAll(/\b[A-Z]{3,}[A-Z0-9]*\b/gu), match => match[0].toLowerCase());
 }
 
+function namedSourceDomains(text: string) {
+  return Array.from(text.matchAll(/\b[A-Z](?:[A-Z0-9]{2,}|[a-zA-Z]{3,})\b/gu), match => match[0].toLowerCase());
+}
+
 function explicitPublisher(text: string) {
   // Organization names appear alongside attribution or as the report's subject.
   const match = text.match(/(?:^|[。；：“，、\s])([A-Z]{3,})(?=\s*(?:在|的?(?:工作论文|更新|研究|报告|统计|公告)|发布|提出|指出|称|表示|\d{4}\s*年))/u);
@@ -61,7 +65,7 @@ function focusFor(claim: FocusClaim, sources: readonly FocusSource[], preferredU
   const title = claim.claimText.match(/《([^》]+)》/u)?.[1];
   const domains = new Set(sources.map(source => organizationDomain(source.url)));
   const asserted = explicitPublisher(claim.claimText) ?? explicitPublisher(claim.articleQuote);
-  const named = namedAcronyms(claim.claimText + ' ' + claim.articleQuote).find(word => domains.has(word));
+  const named = namedSourceDomains(claim.claimText + ' ' + claim.articleQuote).find(word => domains.has(word));
   const publisher = asserted ?? named;
   const hintPublisher = !publisher ? namedAcronyms(claim.suggestedQuery ?? '').find(word => domains.has(word)) : undefined;
   const identifiers = [...new Set((claim.claimText + ' ' + claim.articleQuote).match(/\b(?:19|20)\d{2}\b/gu) ?? [])];
@@ -116,7 +120,14 @@ function passageScore(focus: Focus, source: FocusSource, query: readonly string[
     ? qualifier.test(text) : explicitQualification.test(text));
   const located = source.localKind !== 'material' && hasBoundPublisher(focus, source) &&
     hints.length >= Math.min(5, Math.max(4, query.length - 1)) && clustered && qualifiedPassage;
-  if (!direct && !located) return 0;
+  // A model-suggested ledger row narrows retrieval to its own saved URL. A
+  // cluster of specific terms in the original can then locate a translated claim.
+  const genericLocator = /^(?:ubi|basic|income|univers(?:al)?|experiment|result|report|study|research|data)$/u;
+  const scoped = source.localKind === 'research' && focus.preferredUrls.includes(source.url) && near.some(hit => {
+    const close = new Set(near.filter(other => other.index >= hit.index && other.index - hit.index <= 240).map(other => other.term));
+    return close.size >= 4 && [...close].filter(term => !genericLocator.test(term)).length >= 2;
+  });
+  if (!direct && !located && !scoped) return 0;
 
   const hintWeight = hints.reduce((sum, term) => sum + weight(term) * (specific.includes(term) ? 1.7 : 0.65), 0);
   const adjacent = query.slice(1).reduce((sum, term, index) => {
@@ -174,13 +185,15 @@ export function ledgerScopeAnchor(claim: FocusClaim, row: LedgerEntry): string |
 }
 
 export function bilingualLedgerAnchor(claim: FocusClaim,
-  row: LedgerEntry): string | undefined {
+  row: LedgerEntry, fromBoundReceipt = false): string | undefined {
   if (/释义|缩写|原话|逐字|引语|[“「"][^”」"]+[”」"]/u.test(claim.claimText)) return;
   const source = { url: row.url, text: row.source_quote };
-  const focus = focusFor(claim, [source]);
+  const focus = focusFor(claim, [source], fromBoundReceipt ? [row.url] : []);
   if (!sourceMatches(focus, source) || !hasBoundPublisher(focus, source)) return;
   const hit = selectWords(focus, source);
-  if (passageScore(focus, source, passageQuery(focus, source), source.text, hit, () => 1)) return row.source_quote.slice(hit[0]!.index, hit[0]!.index + 70);
+  if (passageScore(focus, { ...source, ...(fromBoundReceipt ? { localKind: 'research' } : {}) }, passageQuery(focus, source), source.text, hit, () => 1)) {
+    return row.source_quote.slice(hit[0]!.index, hit[0]!.index + 70);
+  }
   // A truncated ledger row can be a partial candidate when it matches both
   // the author's assertion in the ledger and several terms in the saved excerpt.
   const shared = words(row.claim_text).filter(word => focus.native.has(word.term) && focus.draft.has(word.term));
@@ -247,7 +260,8 @@ function sourcesFromResearchRun(storage: Store, projectId: string, runId: string
 // Search saved originals with corpus term rarity and continuous local context.
 export function localFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[] = []): FactWindow | undefined {
   const focus = focusFor(claim, sources, preferredUrls);
-  const corpus = sources.map(source => ({ source, hits: selectWords(focus, source) }));
+  const bound = sources.filter(source => preferredUrls.includes(source.url) && sourceMatches(focus, source));
+  const corpus = (bound.length ? bound : sources).map(source => ({ source, hits: selectWords(focus, source) }));
   const frequency = new Map<string, number>();
   for (const item of corpus) for (const word of new Set(item.hits.map(hit => hit.term))) {
     frequency.set(word, (frequency.get(word) ?? 0) + 1);

@@ -8,7 +8,7 @@ import type { ModelProvider, ModelRouteResolver } from '../../runtime/llm/src/in
 import { expertInstructions } from './expert-role-prompts.js';
 import { addConversationMaterialToBrief } from './conversation-materials.js';
 import { createAuthorWebTool, authorizedAuthorWebUrls, AUTHOR_WEB_INSTRUCTIONS, type AuthorWebFetcher } from './author-web.js';
-import { getPublicationCandidates, submitPublicationCandidates, publicationCandidateSubmissionSchema, choosePublicationCandidate, isPublicationSelectionWait, publicationCopySelectionIndex, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
+import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, choosePublicationCandidate, isPublicationSelectionWait, publicationCopySelectionIndex, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { listLegacyStyles, getLegacyStyle, getLegacyStyleMethodology } from '../../writing-pack/src/style-library.js';
 import { getApprovedAuthorPreferences, setAuthorPreferenceFromUserText } from './author-preferences.js';
 import { pendingReviewCheckpoint } from './review-checkpoint.js';
@@ -518,6 +518,9 @@ export function startAuthorConversation(options: {
         };
       }
       const previousTitles = role === 'title' && requiresTitleCandidates && !candidatesSaved ? state.publicationCandidates : null;
+      const titleRepair = role === 'title' && body && !candidatesSaved ? pendingPublicationTitleRepair(storage, {
+        projectId: project.id, runId, bodyVersionId: body.versionId, toolName: 'propose_publication_choices',
+      }) : null;
       const discussionState = previousTitles ? { ...state, publicationCandidates: {
         ...previousTitles, candidates: previousTitles.candidates.map(({ rationale: _rationale, ...candidate }) => candidate),
         contentAvailableVia: 'read_artifact_version',
@@ -529,7 +532,8 @@ export function startAuthorConversation(options: {
         selectionIndex,
       } : savedResearch ? { ...authorContext(state, 'discussion', role),
         pendingResearch: { versionId: savedResearch.id, ledger: savedResearch.content, nextStep: '待作者确认后才进入提纲' } }
-        : authorContext(discussionState, mayPropose ? 'revision' : 'discussion', role);
+        : { ...authorContext(discussionState, mayPropose ? 'revision' : 'discussion', role),
+          ...(titleRepair?.length ? { titleRepair } : {}) };
       return { scopeId: `author:${runId}:${assignment?.id ?? 'director'}`,
         actor: role,
         ...(!mandatoryTool ? { textOutputTool: { name: 'respond_author', arguments: {}, contentArgument: 'reply' },

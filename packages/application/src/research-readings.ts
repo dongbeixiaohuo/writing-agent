@@ -8,6 +8,7 @@ const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
 // Also identifies the same timeout receipts in existing ledgers.
 export const UNSELECTED_RESEARCH_BOUNDARY = '尚未经资料员选材，只作线索。';
+export const SELECTED_RESEARCH_EXCERPT_LIMIT = 900;
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;

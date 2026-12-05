@@ -14,6 +14,15 @@ const passedAssessment = (claims: readonly Record<string, unknown>[], noFactualC
 });
 
 describe('fact-check completion summary', () => {
+  it('distinguishes confirmed facts, partial matches, unchecked model opinions and contradictions', () => {
+    const summary = factCheckCompletionSummary(passedAssessment([
+      { status: 'SUPPORTED', supportScope: 'full', verificationMethod: 'material_comparison', matchedEvidenceId: 'E042' },
+      { status: 'UNSUPPORTED', supportScope: 'partial', verificationMethod: 'material_comparison', matchedEvidenceId: 'E043' },
+      { status: 'SUPPORTED', supportScope: 'full', verificationMethod: 'model_review' },
+      { status: 'CONTRADICTED', supportScope: 'none', risk: 'yellow' },
+    ]));
+    assert.match(summary, /已核实 1 条，部分核实 1 条，未核实 1 条，与证据有出入 1 条/u);
+  });
   it('does not turn medium/low unverified notes into author tasks', () => {
     const summary = factCheckCompletionSummary(passedAssessment([
       { claimId: 'C001', claimText: '整理稿反复出现两次', risk: 'yellow', status: 'NEEDS_USER_SOURCE', supportScope: 'none' },

@@ -170,22 +170,35 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
   return { id: saved.versionId, bodyVersionId, candidates };
 }
 
-/** Repair only the titles identified in a prior rejected batch for this run and body. */
-export function submitPublicationCandidates(storage: StoragePort & Pick<SessionStore, 'listRunEvents'>,
-  input: { projectId: string; operationId: string; runId: string; bodyVersionId: string; toolName: string },
-  submission: PublicationCandidateSubmission): PublicationCandidates {
-  const { projectId, operationId, runId, bodyVersionId, toolName } = input;
+type TitleSubmissionScope = { projectId: string; runId: string; bodyVersionId: string; toolName: string };
+
+function rejectedCandidateBatch(storage: Pick<SessionStore, 'listRunEvents'>, { projectId, runId, bodyVersionId, toolName }: TitleSubmissionScope) {
   const events = storage.listRunEvents(runId).filter(event => event.projectId === projectId && event.runId === runId);
   const lastSaved = events.findLastIndex(event => event.type === 'tool.completed' &&
     (event.payload.result as { toolName?: string } | undefined)?.toolName === toolName);
   const requests = new Map(events.slice(lastSaved + 1).filter(event => event.type === 'tool.requested' &&
     event.payload.toolName === toolName).map(event => [event.operationId, event.payload.arguments as PublicationCandidateSubmission]));
   const failedBatch = events.slice(lastSaved + 1).findLast(event => {
-    if (event.type !== 'tool.failed' || !requests.get(event.operationId)?.candidates) return false;
+    const initial = requests.get(event.operationId);
+    if (event.type !== 'tool.failed' || !initial?.candidates || initial.replacements) return false;
     const error = (event.payload.result as { error?: ToolExecutionFault } | undefined)?.error;
     return error?.code === 'PUBLICATION_TITLE_HEADING_COLLISION' && error.details?.bodyVersionId === bodyVersionId;
   });
-  const pending = failedBatch ? requests.get(failedBatch.operationId)?.candidates : undefined;
+  return failedBatch ? requests.get(failedBatch.operationId)?.candidates : undefined;
+}
+
+export function pendingPublicationTitleRepair(storage: StoragePort & Pick<SessionStore, 'listRunEvents'>, scope: TitleSubmissionScope) {
+  const pending = rejectedCandidateBatch(storage, scope);
+  if (!pending || storage.inspectProject(scope.projectId)?.latestBodyVersionId !== scope.bodyVersionId) return null;
+  const body = storage.getArtifactVersion(scope.bodyVersionId);
+  return body?.kind === 'body' ? collidingTitles(body.content, pending) : null;
+}
+
+/** Repair only the titles identified in a prior rejected batch for this run and body. */
+export function submitPublicationCandidates(storage: StoragePort & Pick<SessionStore, 'listRunEvents'>,
+  input: TitleSubmissionScope & { operationId: string }, submission: PublicationCandidateSubmission): PublicationCandidates {
+  const { projectId, operationId, runId, bodyVersionId } = input;
+  const pending = rejectedCandidateBatch(storage, input);
   if (!pending) {
     if (!submission.candidates || submission.replacements) throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '本轮没有等待替换的标题，请先提交候选列表。');
     return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, submission.candidates, runId);
@@ -195,7 +208,7 @@ export function submitPublicationCandidates(storage: StoragePort & Pick<SessionS
     throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', '正文已经改变，请为当前稿件重新拟题。');
   const collisions = collidingTitles(body.content, pending);
   const edits = new Map(submission.replacements?.map(({ index, title }) => [index, title]));
-  if (submission.candidates || edits.size !== collisions.length || edits.size !== submission.replacements?.length ||
+  if (edits.size !== collisions.length || edits.size !== submission.replacements?.length ||
       collisions.some(item => !edits.has(item.index))) {
     throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '只替换与正文小标题重复的候选编号，其他候选会保留。', true,
       { collisions, correction: '提交 replacements，再按列出的 index 填写新 title。' });
