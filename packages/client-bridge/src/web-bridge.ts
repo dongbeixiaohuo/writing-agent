@@ -10,6 +10,8 @@ import {
   type CreateProjectInput,
   type DeliveryExportView,
   type ExportPublicationOptions,
+  type ResearchTranslationRequest,
+  type ResearchTranslationResult,
   type RunTraceDetail,
   type RunTraceDetailInput,
   type UiSettings,
@@ -266,6 +268,12 @@ export class WebClientBridge implements ClientBridge {
     await this.#ensureHandshake();
     const response = await this.#sessionRequest('/api/v6/trace/detail', { ...input, generation: this.#snapshot.generation });
     return response.result as RunTraceDetail;
+  }
+
+  async translateResearchLedger(input: ResearchTranslationRequest): Promise<ResearchTranslationResult> {
+    await this.#ensureHandshake();
+    const response = await this.#sessionRequest('/api/v6/command/translate-research-ledger', { ...input, generation: this.#snapshot.generation });
+    return response.result as ResearchTranslationResult;
   }
 
   async readerLibrary(command: ReaderLibraryCommand): Promise<ReaderLibraryResult> {

@@ -1,4 +1,5 @@
 import type { RunRecordView } from '../../../client-bridge/src/protocol.ts'
+import { modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
 
 export function runStatusLabel(status: RunRecordView['status']): string {
   const labels: Readonly<Record<RunRecordView['status'], string>> = {
@@ -16,6 +17,8 @@ export function runStatusLabel(status: RunRecordView['status']): string {
 }
 
 export function runStopReasonLabel(reason: string): string {
+  const service = modelServiceFailure(reason);
+  if (service) return `${service.title}。已保存的内容还在。${service.remediation}`;
   const labels: Readonly<Record<string, string>> = {
     CO_CREATION_CHECKPOINT: '等待你确认当前共创阶段',
     WRITING_INPUT_REQUIRED: '写作已暂停，等待你补充必要信息',
@@ -27,8 +30,6 @@ export function runStopReasonLabel(reason: string): string {
     MODEL_BUDGET_EXHAUSTED: '这次运行已用完可以请求模型的次数',
     TOOL_BUDGET_EXHAUSTED: '这次运行已用完可以调用工具的次数',
     REVISION_BUDGET_EXHAUSTED: '这次运行已用完可以大幅修订的次数',
-    MODEL_UNSUPPORTED: '当前模型暂时不能用。可以到模型设置里测试连接或换个模型',
-    MODEL_RESPONSE_INVALID: '模型回了话，但回复格式没对上。可以回到对话重试，原来的输入还在',
     STAGE_OUTPUT_NOT_SAVED: '这一步尝试了几次还是没能保存，已暂停。可以重试，上一版稿件还在',
     TOOL_FAILURE_LOOP: '这一步重试了几次仍遇到同样的问题，已经暂停。可以查看最后一步的说明',
     TOOL_NO_PROGRESS: '助手一直读到相同的内容，这一步已暂停。可以使用已有材料重试',
@@ -45,6 +46,18 @@ export function runStopReasonLabel(reason: string): string {
 
 export function runProgressSummary(run: RunRecordView, { includeStageCounts = true } = {}): string {
   if (run.stopReason === 'current_body_fact_check_started' || run.stopReason === 'FACT_CHECK_BLOCKED') return runStopReasonLabel(run.stopReason);
+  if (run.status === 'budget_exhausted') return runStopReasonLabel(run.stopReason ?? 'BUDGET_EXHAUSTED');
+  if (run.stopReason && modelServiceFailure(run.stopReason)) return runStopReasonLabel(run.stopReason);
+  if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME') {
+    const lastSegment = run.diagnostics?.segments.at(-1)?.id;
+    const pending = run.diagnostics?.trace?.filter(step => step.status === 'outcome_unknown' && step.segmentId === lastSegment) ?? [];
+    const step = pending.find(operation => operation.kind === 'tool') ?? pending.at(-1);
+    if (step?.kind === 'model') {
+      const failure = modelServiceFailure(step.errorCode, step.transport?.phase);
+      if (failure) return `${failure.title}。已保存的内容还在`;
+    }
+    return runStopReasonLabel(run.stopReason);
+  }
   if (['STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED'].includes(run.stopReason ?? '')) return runStopReasonLabel(run.stopReason!);
   if (run.status === 'waiting_user' && run.waitingFor === 'publication_selection') return '等待你选择标题 · 确认后继续核查，正文不重写';
   if (run.purpose === 'writing-pack:author-conversation') return run.status === 'completed'

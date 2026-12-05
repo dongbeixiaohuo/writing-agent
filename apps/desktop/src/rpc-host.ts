@@ -163,6 +163,9 @@ export async function dispatchDesktopRpc(
       case 'readerLibrary':
         if (!bridge.readerLibrary) throw new Error('READER_LIBRARY_UNAVAILABLE');
         return { ok: true, result: await bridge.readerLibrary(...request.args as Parameters<NonNullable<ClientBridge['readerLibrary']>>) };
+      case 'translateResearchLedger':
+        if (!bridge.translateResearchLedger) throw new Error('RESEARCH_DISPLAY_TRANSLATION_UNAVAILABLE');
+        return { ok: true, result: await bridge.translateResearchLedger(...request.args as Parameters<NonNullable<ClientBridge['translateResearchLedger']>>) };
       case 'rolePrompts':
         return { ok: true, result: await dispatchRolePromptCommand(bridge.rolePrompts, request.args[0]) };
       case "recheckProject":

@@ -8,6 +8,17 @@ const row = (claim_text: string, source_quote = 'Recorded evidence.', ledgerId =
   ledgerId, claim_text, source_quote, use_boundary: '查阅原文时注意适用范围。', url: 'https://example.com/source'
 });
 
+test('matches a translated participant count to an explicit experiment sample in the saved source', () => {
+  const article = '研究对269名在职成人做了办公室任务实验。';
+  const focus = '核对实验中的269人。';
+  assert.deepEqual(verifyLedgerCandidates(article, focus, ['E042'], [
+    row('办公室任务实验。', 'A preregistered experiment (N = 269), followed by a survey.'),
+  ]), [{ ledgerId: 'E042', anchor: 'experiment (N = 269)' }]);
+  for (const text of ['A preregistered experiment (N = 270).', 'The run used configuration (n = 269).']) {
+    assert.deepEqual(verifyLedgerCandidates(article, focus, ['E042'], [row('办公工作。', text)]), []);
+  }
+});
+
 test('台账读取保留原编号和原料，兼容历史行和来源表，跳过冲突编号', () => {
   const old = { ...row('记录为7月11日。'), evidence_id: 'E042', source_url: 'https://example.com/old' };
   const content = {

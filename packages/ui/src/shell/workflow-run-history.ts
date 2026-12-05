@@ -1,9 +1,11 @@
-import type { BridgeSnapshot, RunRecordView, WorkflowStageView, WritingWorkflowStageId } from '../../../client-bridge/src/protocol.ts'
+import type { BridgeSnapshot, RunDiagnosticTraceStep, RunRecordView, WorkflowStageView, WritingWorkflowStageId } from '../../../client-bridge/src/protocol.ts'
 import { WORKFLOW_STAGE_LABELS } from '../../../client-bridge/src/protocol.ts'
 import { recordedActorStage } from '../../../client-bridge/src/stage-timing.ts'
 import { matchingLiveTraceStep, traceActorName } from './RunTrace.tsx'
+import { stageRoleCopy } from './interaction.ts'
 
 export type LiveRunActivity = NonNullable<BridgeSnapshot['liveActivity']>
+export type TaskWorkflowContext = Pick<BridgeSnapshot, 'brief' | 'conversationIntake' | 'deliveryWorkspace' | 'factCheckWorkspace'>
 
 const STAGE_IDS = Object.keys(WORKFLOW_STAGE_LABELS) as WritingWorkflowStageId[]
 
@@ -30,8 +32,20 @@ interface StageNote {
   orderTime: number
 }
 
-function hostStage(stage: WorkflowStageView['id']): WritingWorkflowStageId {
-  return stage === 'title' ? 'language_review' : stage
+interface TaskStageRow {
+  id: WorkflowStageView['id'] | 'intake' | 'brief_confirmation' | 'illustration' | 'delivery'
+  label: string
+  status: WorkflowStageView['status'] | 'waiting'
+  statusLabel?: string
+  action: string
+  detail?: string | undefined
+  rework?: WorkflowStageView['rework']
+  usage: ActivityUsage
+  roles: readonly string[]
+  current: LiveRunActivity | null
+  slices: readonly RunDetailsSlice[]
+  notes: readonly StageNote[]
+  attempts: readonly { runId: string; status: WorkflowStageView['status']; detail: string; rework?: WorkflowStageView['rework']; start: string }[]
 }
 
 function runSortTime(run: RunRecordView): number {
@@ -95,12 +109,12 @@ function describeRun(run: RunRecordView, live: LiveRunActivity | null) {
   const legacy = trace.length === 0 && ((run.diagnostics?.segments.length ?? 0) > 0 || (run.activity?.length ?? 0) > 0)
   const total = totalUsage(run)
   const workflow = isWorkflowRun(run)
-  const actionStage = run.stageAction ? hostStage(run.stageAction.stage) : null
+  const actionStage = run.stageAction?.stage ?? null
   const matchedStep = live && (matchingLiveTraceStep(trace, live) ?? trace.findLast(step => step.kind === 'model' && step.requestId === live.requestId))
   const liveOwner = live && (matchedStep
     ? run.stages.find(stage => stage.metrics?.traceStepIds.includes(matchedStep.id))?.id
     : recordedActorStage(live.actor))
-  const liveStage = live ? actionStage ?? (liveOwner && workflow && run.stages.some(stage => stage.id === liveOwner) ? hostStage(liveOwner) : null) : null
+  const liveStage = live ? actionStage ?? (liveOwner && workflow && run.stages.some(stage => stage.id === liveOwner) ? liveOwner : null) : null
   const assigned = new Set(run.stages.flatMap(stage => stage.metrics?.traceStepIds ?? []))
   // Keep the live model visible alongside the tool it started when both belong to the same request.
   const liveModel = live && trace.findLast(step => step.kind === 'model' && step.requestId === live.requestId && !assigned.has(step.id))
@@ -116,7 +130,8 @@ function titleReceiptTime(entry: ReturnType<typeof describeRun>, title: Workflow
   return receipt?.completedAt ?? receipt?.occurredAt ?? null
 }
 
-export function taskRunHistory(records: readonly RunRecordView[], activeRunId: string | null, live: LiveRunActivity | null) {
+export function taskRunHistory(records: readonly RunRecordView[], activeRunId: string | null, live: LiveRunActivity | null,
+  context?: Partial<TaskWorkflowContext>) {
   const newest = [...records].reverse().map(run => ({ run, time: runSortTime(run) }))
     .sort((left, right) => right.time - left.time)
     .map(({ run }) => describeRun(run, run.id === activeRunId && live?.runId === run.id ? live : null))
@@ -126,12 +141,13 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
   const current = workflows[0]?.run
   const baseline = workflows.find(entry => !isFactCheckRun(entry.run))?.run
   const total = mergeUsage(ordered.map(entry => entry.total))
-  const plannedStageIds = baseline?.stages.flatMap(({ id }) => id === 'title' ? [] : [id])
-  // Incomplete historical records still need all nine rows.
-  const stageIds = plannedStageIds?.length === STAGE_IDS.length ? plannedStageIds : STAGE_IDS
-  const stages = stageIds.map(id => {
+  const planned = baseline?.stages.map(stage => stage.id)
+  // Keep the recorded order for a started plan, including any early title work.
+  const stageIds: WorkflowStageView['id'][] = planned?.filter(id => id !== 'title').length === STAGE_IDS.length ? [...planned] : [...STAGE_IDS]
+  if (!stageIds.includes('title')) stageIds.splice(stageIds.indexOf('fact_check'), 0, 'title')
+  const writing = stageIds.map((id): TaskStageRow => {
     const stage = (id === 'fact_check' ? current : baseline)?.stages.find(stage => stage.id === id)
-    const parts = chronological.map(entry => ({ ...entry, stages: entry.run.stages.filter(value => hostStage(value.id) === id) }))
+    const parts = chronological.map(entry => ({ ...entry, stages: entry.run.stages.filter(value => value.id === id) }))
     const usage = mergeUsage(parts.flatMap(entry => entry.actionStage === id ? [entry.total] : entry.stages.map(stageUsage)))
     const currentActivity = ordered.find(entry => entry.liveStage === id)?.live ?? null
     const slices = parts.flatMap((entry): RunDetailsSlice[] => {
@@ -161,15 +177,60 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
       const status = stage.status !== 'completed' && entry.run.status === 'cancelled' ? 'failed' : stage.status
       return [{ runId: entry.run.id, status, detail: stage.detail, rework: stage.rework, start }]
     }).sort((left, right) => Date.parse(left.start) - Date.parse(right.start))
+    const choiceSaved = id === 'title' && parts.some(entry => entry.actionStage === 'title' && entry.run.status === 'completed')
+    const waitingForTitle = id === 'title' && current?.waitingFor === 'publication_selection'
     return {
-      id, label: stage?.label ?? WORKFLOW_STAGE_LABELS[id], status: currentActivity ? 'running' as const : stage?.status ?? 'pending' as const,
-      detail: stage?.detail, rework: stage?.rework, usage, roles: runRoles(usage, currentActivity), current: currentActivity, slices, notes, attempts,
+      id, label: stage?.label ?? (id === 'title' ? '标题策划' : WORKFLOW_STAGE_LABELS[id]),
+      status: currentActivity ? 'running' : waitingForTitle ? 'waiting' : choiceSaved ? 'completed' : stage?.status ?? 'pending',
+      ...(waitingForTitle && !currentActivity ? { statusLabel: '候选已保存 · 待选标题' } : {}),
+      action: stageRoleCopy(id).action, detail: stage?.detail, rework: stage?.rework, usage, roles: runRoles(usage, currentActivity), current: currentActivity, slices, notes, attempts,
     }
   })
+  const intakeRuns = chronological.filter(entry => entry.run.purpose === 'writing-pack:intake')
+  const isIllustration = (step: RunDiagnosticTraceStep) =>
+    step.technicalName === 'propose_illustration_plan' || step.technicalName === 'confirm_illustration_plan'
+  const illustrations = chronological.filter(entry => !entry.actionStage && entry.run.purpose === 'writing-pack:author-conversation' &&
+    (entry.live?.actor === 'illustrator' || entry.trace.some(isIllustration)))
+  const supplemental = (stage: Pick<TaskStageRow, 'id' | 'label' | 'action' | 'status'> &
+    Partial<Pick<TaskStageRow, 'statusLabel' | 'detail'>>, entries: typeof chronological = []): TaskStageRow => {
+    const usage = mergeUsage(entries.map(entry => entry.total))
+    const current = entries.find(entry => entry.live)?.live ?? null
+    return { ...stage, usage, roles: runRoles(usage, current), current, notes: [], attempts: [],
+      slices: entries.map(entry => entry.extra).filter(slice => slice.stepIds.length > 0 || slice.live || slice.legacy) }
+  }
+  const latestIntake = intakeRuns.at(-1)?.run
+  const intakeStatus = latestIntake === undefined ? 'pending'
+    : latestIntake.status === 'running' || latestIntake.status === 'queued' ? 'running'
+      : latestIntake.status === 'completed' ? 'completed' : 'failed'
+  const phase = context?.conversationIntake?.phase
+  const confirmation = context?.brief?.confirmationStatus
+  const awaitingBrief = phase === 'proposal' || confirmation === 'tentative'
+  const briefConfirmed = confirmation === 'confirmed' || phase === 'confirmed'
+  const delivery = context?.deliveryWorkspace
+  const factSnapshot = context?.factCheckWorkspace?.snapshot
+  const exported = delivery?.formalExportEnabled && factSnapshot && delivery.exports.some(entry =>
+    entry.mode === 'publication' && entry.state === 'completed' && entry.bodyVersionId === delivery.bodyVersionId && entry.factSnapshotId === factSnapshot.id)
+  const stages: TaskStageRow[] = [
+    supplemental({ id: 'intake', label: '需求交流', status: intakeStatus, action: '阅读你提供的材料，讨论选题和写法',
+      ...(!latestIntake && (context?.brief || baseline) ? { statusLabel: '无交流记录' } : {}) }, intakeRuns),
+    supplemental({ id: 'brief_confirmation', label: '方向确认', status: awaitingBrief ? 'waiting' : briefConfirmed ? 'completed' : 'pending',
+      statusLabel: awaitingBrief ? '待你确认' : briefConfirmed ? '已确认' : '待形成简报',
+      action: '确认简报后进入研究与证据' }),
+    ...writing,
+    supplemental({ id: 'illustration', label: '配图建议（可选）',
+      status: illustrations.some(entry => entry.live || entry.run.status === 'running') ? 'running'
+        : illustrations.some(entry => entry.trace.some(step => isIllustration(step) && step.status === 'completed')) ? 'completed'
+          : illustrations.length ? 'failed' : 'pending',
+      ...(!illustrations.length ? { statusLabel: '按需发起' } : {}),
+      action: '按你的需要整理配图位置和画面建议' }, illustrations),
+    supplemental({ id: 'delivery', label: '稿件导出', status: exported ? 'completed' : 'pending',
+      statusLabel: exported ? '已导出' : delivery?.formalExportEnabled ? '可正式导出' : '待核查通过',
+      action: '从「稿件与版本」导出当前稿件' }),
+  ]
   return {
-    stages, total, current,
-    title: baseline ?? current,
-    other: ordered.filter(entry => !entry.actionStage).flatMap(entry => {
+    stages, total, current, awaitingBrief, briefConfirmed, intakeStatus,
+    title: intakeRuns[0]?.run ?? baseline ?? current ?? chronological[0]?.run,
+    other: ordered.filter(entry => !entry.actionStage && entry.run.purpose !== 'writing-pack:intake' && !illustrations.includes(entry)).flatMap(entry => {
       const workload = entry.extra
       if (entry.workflow && !workload.stepIds.length && !workload.live && !workload.legacy && !entry.extraUsage) return []
       return [{ ...workload, independent: !entry.workflow, usage: entry.extraUsage ?? mergeUsage([]), roles: runRoles(entry.extraUsage ?? mergeUsage([]), workload.live) }]

@@ -149,9 +149,9 @@ test('main conversation links to the current manuscript while export settings li
       {source:'model',cause:'timeout',replyAccepted:true,actorLabel:'编辑审校',timeoutPhase:'stream_idle',timeoutMs:90000});
     assert.match(timeout, /已收到你的回复/u);
     assert.match(timeout, /src="\/agent-avatars\/editor\.png" width="36" height="36"/u);
-    assert.match(timeout, /编辑挑刺姐因模型输出停顿超时暂停/u);
+    assert.match(timeout, /模型回复到一半停了/u);
     assert.match(timeout, /已保存的稿件和确认仍在/u);
-    assert.match(timeout, /会发起新的模型请求，可能再次计费/u);
+    assert.match(timeout, /重试会重新请求模型，可能再次计费/u);
     assert.match(timeout, />重试这一步</u);
     assert.match(timeout, /data-conversation-recovery="true"/u);
     assert.doesNotMatch(timeout, /避免重复写入|aria-label="本阶段成果"|外部请求的结果未知/u);

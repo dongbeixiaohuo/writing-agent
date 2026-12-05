@@ -62,6 +62,21 @@ function createProvider(baseURL: string): OpenAICompatibleProvider {
   });
 }
 
+it('preserves an explicit quota error in a successful HTTP stream', async () => {
+  await withLocalServer((_request, response) => sendSse(response, [{ error: {
+    code: 'insufficient_quota', message: `余额不足 ${fakeApiKey}`,
+  } }]), async baseURL => {
+    const events = await collectModelEvents(createProvider(baseURL).stream({
+      requestId: 'quota-in-stream', model: 'mock-text-model', messages: [{ role: 'user', content: '写一段' }], parameters: {},
+    }));
+    const terminal = events.at(-1);
+    assert.ok(terminal?.type === 'error');
+    assert.equal(terminal.error.code, 'QUOTA_EXCEEDED');
+    assert.equal(terminal.error.retryable, false);
+    assert.doesNotMatch(JSON.stringify(events), new RegExp(fakeApiKey));
+  });
+});
+
 const readMaterialTool = {
   name: "read_material",
   description: "读取已导入材料",

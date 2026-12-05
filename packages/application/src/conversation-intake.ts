@@ -638,6 +638,10 @@ export function getConversationIntakeState(
 export function confirmedWritingDirection(storage: StoragePort, projectId: string, version: WritingBriefVersion | null) {
   if (version?.brief.confirmationStatus !== 'confirmed') return undefined;
   const { topic, materialIds } = version.brief;
+  // A confirmed inspiration brief already records the chosen topic. A copied
+  // workspace can lack the conversation receipt; the link and choice number
+  // identify the selection, but are not the approved question.
+  if (version.brief.sourceArticleUse === 'inspiration' && version.brief.authorAuthorization.directionDecision === 'user_confirmed') return topic;
   if (!['conversation-user', 'conversation-intake'].includes(version.actor.id)) return topic;
   const originals = storage.listMaterials(projectId)
     .filter(material => materialIds.includes(material.id) && material.id.startsWith('intake-user-') && !isDirectionAcknowledgment(material.content))

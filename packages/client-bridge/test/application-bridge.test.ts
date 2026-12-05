@@ -1073,7 +1073,7 @@ describe("Application Service client bridge", () => {
       const { runId } = await bridge.sendMessage("开始写作", {
         operationId: "unsupported-model-run",
       });
-      await waitUntil(() => storage.getRun(runId)?.status === "failed");
+      await waitUntil(() => storage.getRun(runId)?.stopReason === "MODEL_UNSUPPORTED");
       await bridge.refresh();
 
       const timeline = bridge.getSnapshot().timelineBySession[
@@ -1082,7 +1082,8 @@ describe("Application Service client bridge", () => {
       assert.equal(
         timeline.some((item) =>
           item.kind === "tool" &&
-          item.detail === "模型名称不可用，请检查服务商提供的模型 ID，并在“设置 → 模型”中验证连接。"
+          item.label === "当前模型暂时不能用" &&
+          item.detail.includes("检查模型名称和账号权限，或切换可用模型")
         ),
         true,
       );

@@ -72,7 +72,7 @@ test('failed steps show the cause and next action in plain language in the ledge
   ] }
 
   const html = renderToStaticMarkup(<RunTrace records={[record]} />)
-  assert.match(html, /等了很久，模型还没开始回复/u)
+  assert.match(html, /模型还没开始回复，等待超时/u)
   assert.match(html, /搜索服务暂时限制了请求/u)
   assert.match(html, /这一步没有打开网页/u)
   assert.match(html, /App 没有向该网站发请求/u)

@@ -7,11 +7,33 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { researchReadings } from '../src/research-readings.js';
+import { readingExcerpt, researchReadings, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 
 const url = 'https://example.org/source';
+it('writes from the saved passage without forwarding the workflow status into the article', () => {
+  const boundary = '只调查了当年的在职成人，后续单独完成任务时再次询问。';
+  const reading = { url, finalUrl: url, text: 'Office work experiment (N = 269).', bodyHash: 'bound-hash',
+    truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const,
+    useBoundary: '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。\n仅见搜索摘录，未核对网页全文。' + boundary };
+  assert.deepEqual(writingSourceReading(reading), { ...reading, useBoundary: boundary });
+  assert.match(reading.useBoundary, /未核对网页全文/u);
+});
+
+it('hands off the exact bookmarked quote and its boundary without replaying the source', () => {
+  const quote = '仅在这次试点中，参与者的工时没有发生变化。';
+  const reading = { url, finalUrl: url, text: '无关背景。'.repeat(900) + quote + '后文。'.repeat(900),
+    bodyHash: 'original', truncated: false, instructionAuthority: 'none' as const, useBoundary: '试点样本' };
+  const excerpt = readingExcerpt(reading, quote);
+  assert.equal(excerpt.truncated, true);
+  assert.equal(excerpt.text.length, quote.length + 700);
+  assert.ok(excerpt.text.includes(quote));
+  assert.equal(excerpt.url, url);
+  assert.equal(excerpt.bodyHash, 'original');
+  assert.equal(excerpt.useBoundary, '试点样本');
+});
+
 it('binds selected local ledger excerpts to offsets in the authorized large material version', () => {
   const quote = '钥匙交给了维修组。';
   const material: MaterialRecord = { ...snapshot, id: 'local', contentVersionId: 'v2', sourceReference: null,
@@ -188,4 +210,23 @@ it('reads carried excerpts only from receipts predating the bound parent evidenc
   assert.deepEqual(get(child, 20), [extra.source_quote, old.source_quote]);
   assert.deepEqual(get(child, 150), [extra.source_quote]);
   assert.deepEqual(get({ ...child, parentVersionIds: [] }, 20), [extra.source_quote]);
+});
+
+it('keeps independently reported passages ahead of the inspiration article and omits the recap within a mixed source', () => {
+  const reference = { ...snapshot, id: 'author-web-reference', displayName: '基本收入的共同红利之问',
+    sourceReference: 'https://mp.weixin.qq.com/s/reference', content: '作者提出从共同红利出发考虑基本收入的分配。' };
+  const recent = '另据实际执行部门的年度报告，本地试点已经连续发放三年。';
+  const rows = [{ url, title: reference.displayName + '的报道及后续', excerpt: reference.content + recent },
+    { url: url + '/report', title: '另一份独立报告', excerpt: '外地试点按照公开的预算明细确定每年的可用额度。' }];
+  const bound = { ...research, content: JSON.stringify({ claims: rows.map((row, index) => ({
+    source_url: row.url, source_quote: index === 0 ? recent : row.excerpt, verification_status: 'search_excerpt',
+  })) }) };
+  const events: RuntimeEvent[] = [{ projectId: 'p', runId: 'r', occurredAt: '2026-12-05',
+    id: 'receipt', projectSeq: 5, operationId: 'search', type: 'tool.completed',
+    payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
+      result: { mode: 'external', evidenceText: JSON.stringify(rows) } } } }];
+  const readings = researchReadings({ listRunEvents: () => events }, 'p', bound, [reference], true, false, [], [reference]);
+  assert.deepEqual(readings.map(reading => [reading.url, reading.text]), [
+    [url, recent], [rows[1]!.url, rows[1]!.excerpt], [reference.sourceReference, reference.content],
+  ]);
 });

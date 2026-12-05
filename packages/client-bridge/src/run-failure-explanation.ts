@@ -15,6 +15,30 @@ export interface RunFailureContext {
   httpStatus?: number | undefined
 }
 
+const modelServiceFailures = new Map<string, RunFailureExplanation>([
+  ['AUTH_FAILED', { title: '模型服务没有通过账号验证', detail: '当前模型的账号或 API Key 无法使用。', remediation: '在「设置 → 模型」检查密钥和权限，测试连接后重试这一步。' }],
+  ['QUOTA_EXCEEDED', { title: '模型服务的用量额度不足', detail: '网关或服务商拒绝了这次请求。', remediation: '检查服务商账户的余额或限额，或换用可用模型后重试这一步。' }],
+  ['RATE_LIMITED', { title: '模型服务正在限流', detail: '服务暂时接不了更多请求。', remediation: '稍后重试这一步。' }],
+  ['PROVIDER_UNAVAILABLE', { title: '模型服务暂时不可用', detail: '模型网关或服务商没有完成这次请求。', remediation: '稍后重试这一步，或在模型设置里测试连接。' }],
+  ['NETWORK_ERROR', { title: '与模型服务的连接中断', detail: 'App 没有收到完整回复，记录无法判断是本机网络还是网关断开。', remediation: '检查网络或到模型设置测试连接。' }],
+  ['TIMEOUT', { title: '等待模型回复超时', detail: 'App 在规定时间内没有收到可用的回复。', remediation: '稍后重试这一步。' }],
+  ['MODEL_UNSUPPORTED', { title: '当前模型暂时不能用', detail: '当前配置用不了这个模型。', remediation: '到模型设置里测试连接，检查模型名称和账号权限，或切换可用模型。' }],
+  ['INVALID_REQUEST', { title: '模型请求未被接受', detail: '这次请求未能通过接口检查。', remediation: '在「设置 → 模型」检查服务类型、API 地址和模型名称。' }],
+  ['MODEL_RESPONSE_INVALID', { title: '模型回了话，但回复格式没对上', detail: 'App 没能用这次回复保存新成果。', remediation: '回到对话重试这一步。反复出现时，可换用已验证的模型。' }],
+]);
+
+export function modelServiceFailure(code: string | null, phase?: RunFailureContext['transportPhase']): RunFailureExplanation | undefined {
+  if (phase === 'first_response') return {
+    title: '模型还没开始回复，等待超时', detail: '在规定时间内，App 没有收到可用的回复。',
+    remediation: '稍后重试。反复出现时，在模型设置里测试连接。',
+  };
+  if (phase === 'stream_idle') return {
+    title: '模型回复到一半停了', detail: '等待后续内容超时，这次回复没有写入稿件。',
+    remediation: '稍后重试这一步。',
+  };
+  return code === null ? undefined : modelServiceFailures.get(code);
+}
+
 /**
  * Explains only the boundary established by persisted trace fields. It must not
  * infer a provider outage, bad model output, or unreachable website from a
@@ -150,16 +174,8 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
       detail: '这位读者的结果被略过，其他读者可以继续。',
       remediation: '如果所有读者都没有返回，可以稍后再试读。',
     }
-    if (transportPhase === 'first_response') return {
-      title: '等了很久，模型还没开始回复',
-      detail: '这一步等到超时，已保存的内容还在。',
-      remediation: '可以稍后重试。多次出现时，到模型设置里测试连接。',
-    }
-    if (transportPhase === 'stream_idle') return {
-      title: '模型回复到一半停了',
-      detail: 'App 等不到后面的内容，这次回复没有完成。',
-      remediation: '可以稍后重试。这一步之前保存的内容还在。',
-    }
+    const serviceFailure = modelServiceFailure(code, transportPhase);
+    if (serviceFailure) return serviceFailure;
     if (context.status === 'outcome_unknown') return {
       title: '还不知道模型有没有回完',
       detail: 'App 已停止等待，这次没有收到能确认结果的回复。',
@@ -170,21 +186,8 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
       detail: '这次只收到一部分内容，还不能完成这一步。',
       remediation: '可以重试这一步。多次出现时，可把任务分小一点再试。',
     }
-    if (code === 'MODEL_RESPONSE_INVALID' || code === 'INVALID_REQUEST') return {
-      title: code === 'INVALID_REQUEST' ? '模型服务没有接受这次请求' : '模型回了话，但回复格式没对上',
-      detail: 'App 没能用这次回复保存新成果。',
-      remediation: '回到对话重试这一步，可以继续用已有材料。反复出现时，可在模型设置中换用已验证的模型。',
-    }
-    if (code === 'AUTH_FAILED' || code === 'QUOTA_EXCEEDED' || code === 'MODEL_UNSUPPORTED') return {
-      title: code === 'AUTH_FAILED' ? '模型服务没有通过账号验证' : code === 'QUOTA_EXCEEDED'
-        ? '模型服务的用量额度不足' : '模型服务不支持这次用的模型',
-      detail: '这一步没有拿到可用的回复。',
-      remediation: code === 'QUOTA_EXCEEDED' ? '检查模型服务的账户额度，或换用另一个已验证的模型。'
-        : '在模型设置里测试连接，检查密钥和模型选择后再重试。',
-    }
-    if (code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE' || code === 'NETWORK_ERROR' || code === 'TIMEOUT' || code === 'ABORTED') return {
-      title: code === 'RATE_LIMITED' ? '模型服务暂时限制了请求' : code === 'PROVIDER_UNAVAILABLE' ? '模型服务暂时不可用'
-        : code === 'NETWORK_ERROR' ? '这次没有连上模型服务' : code === 'TIMEOUT' ? '等模型回复时超时了' : '这次模型请求已停止',
+    if (code === 'ABORTED') return {
+      title: '这次模型请求已停止',
       detail: '这次没有完成新的回复，已保存的内容还在。',
       remediation: '可以稍后重试这一步。反复出现时，在模型设置里测试连接。',
     }

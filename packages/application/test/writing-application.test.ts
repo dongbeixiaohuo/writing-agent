@@ -1258,18 +1258,15 @@ describe("WritingApplicationService draft closure", () => {
         .filter((event) => event.type === "tool.failed")
         .at(-1);
       const unread = (failed?.payload.result as {
-        error?: { details?: { unreadArtifacts?: Array<{ artifactVersionId?: string }> } };
+        error?: { details?: { unreadArtifacts?: Array<{ source?: string }> } };
       } | undefined)?.error?.details?.unreadArtifacts ?? [];
       assert.equal(
         (failed?.payload.result as { error?: { code?: string } } | undefined)?.error?.code,
         "READINESS_CONTEXT_READ_REQUIRED",
       );
-      assert.equal(
-        unread.some((artifact) => artifact.artifactVersionId === seededBody.result.versionId),
-        true,
-      );
-
       const afterInputProject = storage.inspectProject("project-1")!;
+      assert.deepEqual(unread.map((artifact) => artifact.source), ["research", "outline"]);
+      assert.equal(afterInputProject.latestBodyVersionId, seededBody.result.versionId);
       const draftingService = new WritingApplicationService({
         storage,
         provider: new CheckpointWorkflowProvider("material-1", seeded.contentVersionId),
@@ -1504,8 +1501,8 @@ describe("WritingApplicationService draft closure", () => {
         },
       });
       assert.equal(result.ok, true, JSON.stringify(result));
-      assert.equal(result.modelRequestCount, 30, 'includes three reader requests and program-owned completion');
-      assert.equal(result.toolCallCount, 30, 'includes the local fact judgment receipt before submission');
+      assert.equal(result.modelRequestCount, 14, 'includes three reader requests and program-owned completion');
+      assert.equal(result.toolCallCount, 22, 'includes the local fact judgment receipt before submission');
       assert.equal(
         storage.listArtifactVersions("project-1", "review", `review_publish:${result.runId}`).length,
         1,
@@ -1516,7 +1513,7 @@ describe("WritingApplicationService draft closure", () => {
       assert.equal(context.baseBodyVersionId, bodyVersionId);
       assert.equal(context.body, storage.getArtifactVersion(bodyVersionId)!.content);
       assert.equal(context.artifacts, undefined, 'the manuscript is supplied once');
-      assert.match(review.messages[0]!.content, /冷读已润色的成稿/u);
+      assert.match(review.messages[0]!.content, /冷读已润色的成稿.*只抓前后明确矛盾.*事实由查有据核对/u);
     } finally {
       storage.close();
       rmSync(workspacePath, { recursive: true, force: true });
@@ -1621,7 +1618,7 @@ describe("WritingApplicationService draft closure", () => {
         return typeof execution === "object" && execution !== null && !Array.isArray(execution) &&
           (execution as Readonly<Record<string, unknown>>).toolName === "read_artifact_version";
       });
-      assert.equal(restoredContextReads.length, 15, 'continue with bound writing inputs without reading the trial reactions');
+      assert.equal(restoredContextReads.length, 6, 'continue with bound writing inputs without reading the trial reactions');
       const readerVersionId = storage.listArtifactVersions('project-1', 'review', `review_reader:${first.runId}`).at(-1)!.id;
       assert.ok(restoredContextReads.every(event => !JSON.stringify(event.payload).includes(readerVersionId)));
       const repeatedMaterialReads = storage.listRunEvents(first.runId).filter((event) => {
@@ -1675,10 +1672,10 @@ describe("WritingApplicationService draft closure", () => {
       if (!result.ok) return;
       assert.equal(result.validationKind, "mock_verified");
       assert.equal(result.publicationReady, true);
-      assert.equal(result.modelRequestCount, 30, 'publication review and three parallel readers share the parent budget and completion is local');
-      assert.equal(result.toolCallCount, 30, 'includes the local fact judgment receipt before submission');
+      assert.equal(result.modelRequestCount, 14, 'publication review and three parallel readers share the parent budget and completion is local');
+      assert.equal(result.toolCallCount, 22, 'includes the local fact judgment receipt before submission');
       assert.notEqual(result.artifactVersionId, null);
-      assert.equal(provider.requests.length, 30);
+      assert.equal(provider.requests.length, result.modelRequestCount);
       assert.equal(
         JSON.stringify(provider.requests[0]).includes("下班后我沿着河边"),
         true,
@@ -1740,21 +1737,13 @@ describe("WritingApplicationService draft closure", () => {
         [
           "assess_writing_readiness",
           "research",
-          "assess_writing_readiness",
           "outline",
-          "assess_writing_readiness",
           "draft",
-          "assess_writing_readiness",
           "review_editor",
-          "assess_writing_readiness",
           "review_reader",
-          "assess_writing_readiness",
           "central_revision",
-          "assess_writing_readiness",
           "language_review",
-          "assess_writing_readiness",
           "review_publish",
-          "assess_writing_readiness",
           "prepare_fact_check",
           "record_fact_judgment",
           "submit_fact_check",

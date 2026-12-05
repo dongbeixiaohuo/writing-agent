@@ -4,14 +4,20 @@ import { unified } from 'unified';
 import { isPlainArticleTitle } from './paragraph-revision.js';
 
 const markdown = unified().use(remarkParse);
-const sourceForm = /报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
+const sourceForm = /报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|(?:报道|报告|论文)的?摘录(?:称|说|指出|显示|提到|写道)|(?:这份|检索|搜索)摘录(?:中|里)?\s*(?:没有|没|未)(?:展开|说明|给出|交代)(?:这项|该项)?(?:研究设计|研究方法|样本|统计口径)|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
+const researchWording = /(?:研究|论文)的摘要(?:显示|称|指出|写道)/gu;
+const researchAccessForm = /(?:我|笔者|本文)(?:并?未|没(?:有)?)(?:独立|逐条)?(?:核对|核实|查阅|读过|看过)(?:过)?(?:原文|全文|完整报告)|(?:本次|本轮)(?:仅|只)(?:读到|看到|查到)(?:了)?(?:摘要|摘录|检索片段)|[（(]\s*(?:目前|本次|本轮)?(?:只|仅)?(?:公开的?是|公开了?|查到|能看到)\s*(?:的)?(?:摘要|摘录)\s*[）)]/gu;
+const searchPlatform = 'ScienceDirect|IEEE\\s+Xplore|PubMed|Google\\s+Scholar|知网';
+const searchPlatformAsVenue = new RegExp(
+  `(?:发表|刊发|刊载)\\s*(?:在|于)\\s*(?:${searchPlatform})(?![a-z])(?:上|平台)?|(?:${searchPlatform})\\s*上(?:的)?\\s*(?:\\d{4}年)?一[项篇](?:\\d{4}年)?(?:研究|论文)`, 'giu',
+);
 const explicitCaveat = /不是[^，,；;]{1,12}?(?:保证|承诺|自动的结论|普遍事实)|不是[^，,；;]{1,28}自动.{0,8}的保证|未必.{0,8}?自动|不能(?:先)?当[成作]普遍事实/gu;
 const marketCaveat = /取决于.{2,18}?竞争|(?:取决于|要看|得看).{0,20}?买方(?:愿不愿意|认不认|是否愿意)|取决于有没有买方愿意/gu;
 const caveatBudget = 2;
 const endingCharacters = 200;
 
 export type ProseFinding = {
-  rule: 'source_form' | 'caveat_budget' | 'repeated_caveat' | 'ending_causes';
+  rule: 'source_form' | 'research_wording' | 'caveat_budget' | 'repeated_caveat' | 'ending_causes';
   count: number;
   examples: string[];
 };
@@ -49,7 +55,7 @@ function articleText(body: string) {
 
 // Individual contrasts may be essential. Surface a cluster to the humanizer
 // without treating rhetorical density as a publication gate.
-const contrastForm = /不等于|不是[^，,；;]{1,56}[，,；;]\s*(?:而|就|只|才)?是|(?:是|在于)[^，,；;]{1,56}[，,；;]\s*(?:而|却|并)?不是|的是[^，,；;]{1,48}[，,；;]\s*[^，,；;]{1,24}的是/u;
+const contrastForm = /不等于|不是[^，,；;]{1,56}[，,；;]\s*(?:而|就|只|才)?是|(?:是|在于)[^，,；;]{1,56}[，,；;]\s*(?:而|却|并)?不是|的是[^，,；;]{1,48}[，,；;]\s*[^，,；;]{1,24}的是|(?:不是|不证明|不能(?:推出|推成|证明))[^，,；;]{1,48}[，,；;]\s*(?:却|但)/u;
 export function repeatedContrastExamples(body: string) {
   const { prose, voice } = articleText(body);
   const examples = [...voice.matchAll(/[^。！？!?\n]+[。！？!?]?/gu)].flatMap(match => contrastForm.test(match[0])
@@ -87,6 +93,7 @@ export function articleProseFindings(body: string): ProseFinding[] {
   const tail = Array.from(prose.slice(-2 * endingCharacters)).slice(-endingCharacters).join('');
   const tailStart = prose.length - tail.length;
   const sources: string[] = [];
+  const research: string[] = [];
   const caveats: string[] = [];
   const endings: string[] = [];
   let caveatHits = 0;
@@ -95,7 +102,10 @@ export function articleProseFindings(body: string): ProseFinding[] {
     const sentence = match[0];
     const start = match.index;
     const original = prose.slice(start, start + sentence.length).trim();
-    for (const form of sentence.matchAll(sourceForm)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
+    for (const pattern of [sourceForm, researchAccessForm, searchPlatformAsVenue]) {
+      for (const form of sentence.matchAll(pattern)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
+    }
+    if ([...sentence.matchAll(researchWording)].length) research.push(original);
     // A reported study's own market conditions belong with the finding.
     const reported = /(?:作者|论文|调查|报告|研究).{0,16}(?:结论|指出|发现|显示|估计|记录)/u.test(sentence);
     const hits = [...sentence.matchAll(explicitCaveat)].length + (reported ? 0 : [...sentence.matchAll(marketCaveat)].length);
@@ -111,8 +121,13 @@ export function articleProseFindings(body: string): ProseFinding[] {
     if (count) findings.push({ rule, count, examples: hits.slice(0, 8).map(hit => hit.slice(0, 220)) });
   }
   add('source_form', sources);
+  add('research_wording', research);
   if (caveatHits > caveatBudget) add('caveat_budget', caveats, caveatHits);
   else if (caveats.length === 2 && caveats[0] === caveats[1]) add('repeated_caveat', caveats);
   add('ending_causes', endings);
   return findings;
+}
+
+export function articleSourceFormFindings(body: string): ProseFinding[] {
+  return articleProseFindings(body).filter(finding => finding.rule === 'source_form');
 }

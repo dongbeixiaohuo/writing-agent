@@ -11,6 +11,7 @@ import { finalLockedTitle } from '../../writing-core/src/index.js';
 import { createFactSearchTools, type FactSearchConfiguration } from './fact-search.js';
 import { enabledSearchProviders } from '../../writing-core/src/search-providers.js';
 import { createOutlineSupplement } from './research-supplement.js';
+import { translateResearchDisplay, type ResearchDisplaySource } from './research-display-translation.js';
 import { createSavedOutlineReader } from './prewriting.js';
 import { createAuthorWebTool, authorizedAuthorWebUrls, AUTHOR_WEB_INSTRUCTIONS, type AuthorWebFetcher } from './author-web.js';
 import {
@@ -57,6 +58,7 @@ import {
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
 import { createWritingCollaboration, hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from "./collaboration.js";
+import { MODEL_SERVICE_PAUSE_CODES } from "../../runtime/llm/src/model-service-failures.js";
 import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-approval.js';
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
@@ -1199,6 +1201,13 @@ export class WritingApplicationService {
     return this.#storage.listProjects();
   }
 
+  translateResearchLedger(sources: readonly ResearchDisplaySource[], defaultModel: string) {
+    const route = this.#resolveModel?.('research');
+    const provider = route?.provider ?? this.#provider;
+    if (!provider) throw new ApplicationServiceError('PROVIDER_NOT_CONFIGURED', '请先配置用于资料翻译的模型。');
+    return translateResearchDisplay(provider, route?.model ?? defaultModel, sources);
+  }
+
   /** Read only one run's recorded trace, without rebuilding the project or contacting a provider. */
   getRunTraceSource(input: { projectId: string; sessionId: string; runId: string; stepId: string }) {
     const run = this.#storage.getRun(input.runId);
@@ -1496,6 +1505,7 @@ export class WritingApplicationService {
       mode: project.mode,
       requireEditorialPlan: true,
       researchConfirmationRequired: this.#researchConfirmationRequired,
+      independentResearchAvailable: runId => researchSearch.automatic() && researchSearch.budget(runId).canSearch && researchSearch.budget(runId).remaining > 0,
       ...(this.#researchConfirmationRequired ? {} : { supplementOutline: createOutlineSupplement(this.#storage, projectId, supplementSearch) }),
       interactionMode: briefVersion.brief.interactionMode,
       requiredMaterialIds: briefVersion.brief.materialIds,
@@ -1937,7 +1947,8 @@ export class WritingApplicationService {
       tools,
       sessions: this.#storage,
       onModelStream: this.#streamPreview.observe,
-      requestPolicy: runId => workflow.factSubmissionRecoveryPolicy(runId) ?? fixed.policy(runId),
+      requestPolicy: runId => workflow.factSubmissionRecoveryPolicy(runId) ??
+        { ...fixed.policy(runId), pauseOnModelFailure: MODEL_SERVICE_PAUSE_CODES },
       completeBeforeRequest: runId => {
         const saved = workflow.factSubmission(runId);
         return saved?.receipt ? { content: "事实核查结果已保存，请查看逐条结论与下一步操作。", artifactVersionId: saved.snapshot.bodyVersionId } : null;
@@ -2084,6 +2095,7 @@ export class WritingApplicationService {
     const preservePendingAssignment = !input.userInstruction?.trim() &&
       (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
         (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(recoveringEvents)) ||
+        retryableWritingOutputStage(run, recoveringEvents) !== null ||
         preservesWritingAssignmentOnRetry(run.stopReason));
     const prepared = this.#prepareDraft(
       { ...input, sessionId: run.sessionId },

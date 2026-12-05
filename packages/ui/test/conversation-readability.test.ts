@@ -73,6 +73,33 @@ test('saved conversation messages resolve legacy authors to the current avatars 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('research cards show Chinese reading text and keep foreign material under the original disclosure', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wa-research-cards-'));
+  const file = join(root, 'render.cjs');
+  try {
+    buildSync({
+      stdin: { contents: `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server';
+        import {ResearchLedger} from './packages/ui/src/shell/WritingAgentShell.tsx';
+        const source={title:'Relying on AI at work reduces self-efficacy',publisher:'www.nature.com',url:'https://www.nature.com/articles/example',
+          claims:[{id:'E042',point:'被动使用人工智能可能影响后续独立工作。',quote:'Passive use was linked to reduced self-efficacy.',boundary:'按实验范围理解。'}]};
+        const render=(row)=>renderToStaticMarkup(React.createElement(ResearchLedger,{ledger:{versionId:'ledger',notes:'',sources:[row]}}));
+        export const legacy=render(source);
+        export const current=render({...source,titleZh:'工作中过度依赖人工智能会降低自我效能感',
+          claims:[{...source.claims[0],quoteZh:'被动使用与自我效能感降低有关。'}]});`, resolveDir: resolve('.'), loader: 'tsx' },
+      bundle: true, platform: 'node', format: 'cjs', outfile: file, jsx: 'automatic', loader: { '.css': 'empty' }, logLevel: 'silent',
+    });
+    const { legacy, current } = createRequire(import.meta.url)(file);
+    assert.match(current, /<summary>工作中过度依赖人工智能会降低自我效能感/u);
+    assert.match(current, /<blockquote>被动使用与自我效能感降低有关。<\/blockquote>/u);
+    assert.match(legacy, /<summary>被动使用人工智能可能影响后续独立工作。/u);
+    for (const html of [legacy, current]) {
+      assert.match(html, /<details><summary>查看外文原文<\/summary><p>Relying on AI at work reduces self-efficacy<\/p><blockquote>Passive use was linked to reduced self-efficacy\.<\/blockquote>/u);
+      assert.doesNotMatch(html, /<summary>Relying on AI/u);
+      assert.match(html, /https:\/\/www\.nature\.com\/articles\/example/u);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('the writing status only shows who is working, elapsed time and the stop button', () => {
   const root=mkdtempSync(join(tmpdir(),'wa-material-preview-'));const file=join(root,'render.cjs');
   try {
@@ -100,7 +127,9 @@ test('waiting and interruption use the same persona for a workflow stage', () =>
     stopReason: 'UNKNOWN_EXTERNAL_OUTCOME', checkpointStage: null, nextStage: null,
     interruption: { source: 'model', cause: 'timeout', actorLabel: '语言终审', replyAccepted: false } }, undefined);
   assert.equal(paused.persona, running.persona);
-  assert.match(paused.title, /终审林顺句/);
+  assert.equal(paused.title, '等待模型回复超时');
+  assert.equal(paused.primaryAction, '重试这一步');
+  assert.match(paused.description, /已保存的稿件和确认仍在/);
   const reading = { ...activity, actor: 'research', activeTool: { name: 'read_fact_source', startedAt: 2000 } };
   assert.equal(conversationWorkingCopy(reading, 2500).persona, 'research');
   assert.equal(conversationWorkingCopy({ ...reading, actor: 'fact_check' }, 2500).persona, 'fact-check');

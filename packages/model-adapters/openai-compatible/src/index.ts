@@ -11,6 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
+import { isModelQuotaError } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -487,18 +488,18 @@ export async function mapHttpError(response: Response, notFoundIsModel = true, r
     ...responseFacts(response),
     ...(upstreamMessage === undefined ? {} : { providerDetail: upstreamMessage }),
   };
-  if (response.status === 401 || response.status === 403) {
+  if (isModelQuotaError(response.status, [detail, upstreamMessage].join(' '))) {
     return {
-      code: "AUTH_FAILED",
-      message: "模型服务拒绝了凭据或权限",
+      code: "QUOTA_EXCEEDED",
+      message: "模型账户额度不足",
       retryable: false,
       ...facts,
     };
   }
-  if (/insufficient[_ -]?quota|quota[_ -]?exceeded|billing|credit/.test(detail)) {
+  if (response.status === 401 || response.status === 403) {
     return {
-      code: "QUOTA_EXCEEDED",
-      message: "模型账户额度不足",
+      code: "AUTH_FAILED",
+      message: "模型服务拒绝了凭据或权限",
       retryable: false,
       ...facts,
     };
@@ -522,18 +523,18 @@ export async function mapHttpError(response: Response, notFoundIsModel = true, r
       ...facts,
     };
   }
-  if (response.status >= 500) {
+  if (response.status === 408 || response.status === 504) {
     return {
-      code: "PROVIDER_UNAVAILABLE",
-      message: "模型服务暂时不可用",
+      code: "TIMEOUT",
+      message: "模型服务响应超时",
       retryable: true,
       ...facts,
     };
   }
-  if (response.status === 408) {
+  if (response.status >= 500) {
     return {
-      code: "TIMEOUT",
-      message: "模型服务响应超时",
+      code: "PROVIDER_UNAVAILABLE",
+      message: "模型服务暂时不可用",
       retryable: true,
       ...facts,
     };
@@ -552,6 +553,17 @@ export async function mapHttpError(response: Response, notFoundIsModel = true, r
     retryable: false,
     ...facts,
   };
+}
+
+export function openAIStreamError(error: Record<string, unknown>, redact: readonly string[] = []): ModelError {
+  const providerDetail = sanitizeProviderErrorDetail(error.message, redact);
+  const fields = [error.code, error.type, providerDetail].filter(field => typeof field === 'string').join(' ');
+  const code = isModelQuotaError(undefined, fields) ? 'QUOTA_EXCEEDED'
+    : /\brate_limit_(?:exceeded|error)\b/u.test(fields) ? 'RATE_LIMITED'
+      : /\b(?:server_error|service_unavailable|overloaded_error)\b/u.test(fields) ? 'PROVIDER_UNAVAILABLE'
+        : /\b(?:invalid_api_key|authentication_error|permission_denied)\b/u.test(fields) ? 'AUTH_FAILED' : 'MODEL_RESPONSE_INVALID';
+  return { code, message: '模型服务在流中报告错误', retryable: code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE',
+    ...(providerDetail === undefined ? {} : { providerDetail }) };
 }
 
 function wireChoices(value: unknown): readonly Record<string, unknown>[] {
@@ -710,6 +722,9 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
         }
         if (!isRecord(chunk)) {
           throw invalidResponse("模型 chunk 结构无效", providerRequestId);
+        }
+        if (isRecord(chunk.error)) {
+          throw providerFailure(openAIStreamError(chunk.error, rawCredential === undefined ? [] : [rawCredential]));
         }
         if (chunk.id !== undefined && chunk.id !== null) {
           if (typeof chunk.id !== "string" || chunk.id.length === 0) {

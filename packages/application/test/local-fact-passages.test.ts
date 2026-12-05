@@ -78,3 +78,20 @@ it('keeps the originally reported NBER threshold when the draft or lookup sugges
   assert.equal(localFactPassage(point, [wrong, right])?.text, right.text);
   assert.equal(localFactPassage(point, [wrong]), undefined);
 });
+
+it('uses the bound original for translated fund and experiment claims instead of generic UBI coverage', () => {
+  const background = source('https://example.org/ubi', '全民基本收入为居民提供保障。一份报告讨论居民资格、年度收入、劳动供给、失业者和选择工作的意愿。');
+  const alaska = source('https://www.investopedia.com/fund', 'Alaska residents earn an annual dividend from the Alaska Permanent Fund. The fund generates income from the oil and mining sector. Fund revenues are invested in stocks, bonds and private equity.');
+  const spanish = source('https://www.degruyterbrill.com/experiment', 'We conducted an experiment in Spain with unemployed job seekers. They received an initial endowment as a participation fee or no initial endowment. In the FEE treatment, they yielded the highest earnings.');
+  const topics = [
+    [claim('据Investopedia报道，阿拉斯加基金用石油等收入投资股票与债券。', 'Alaska Permanent Fund oil mining stocks bonds'), alaska],
+    [claim('参与费组的当场收益最高。', 'Spain UBI participation fee experiment immediate earnings result'), spanish],
+  ] as const;
+  for (const [point, correct] of topics) {
+    const window = localFactPassage(point, [background, alaska, spanish], [correct.url]);
+    assert.equal(window?.url, correct.url);
+    assert.ok(window && matchesLocalPassage(window, [correct]));
+  }
+  const unsupported = claim('这项实验发现失业者申请了失业保险。', 'Spain UBI experiment unemployment insurance applications deadlines');
+  assert.equal(localFactPassage(unsupported, [background, spanish], [spanish.url]), undefined);
+});

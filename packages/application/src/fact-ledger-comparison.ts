@@ -148,6 +148,10 @@ function quantities(text: string): Signal[] {
     const scale = m[2] === 'k' ? 1000 : m[2] === 'm' ? 1_000_000 : 1;
     add(`USD:${numericValue(m[1]!) * scale}`, m);
   }
+  // A labelled study sample routes the claim to comparison. It does not prove who participated or what was found.
+  for (const m of source.matchAll(/(?:\b(?:experiment|survey|study|sample|trial)|实验|调查|样本)\s*\(\s*n\s*=\s*([0-9]+)\s*\)/gu)) {
+    add(`people:${Number(m[1])}`, m);
+  }
   for (const m of source.matchAll(quantifier)) add(`${units[m[2] as keyof typeof units]}:${numericValue(m[1]!)}`, m);
   // Keep an approximate duration distinct from a specific measurement.
   for (const m of source.matchAll(/(?:数|几)(?:个)?(分钟|小时|星期|周|天|月|年)/gu)) {

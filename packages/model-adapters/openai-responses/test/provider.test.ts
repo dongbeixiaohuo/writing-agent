@@ -22,7 +22,8 @@ test('Responses times out/cancels an idle stream, sanitizes HTTP errors and refu
     const address = server.address(); assert.ok(address && typeof address !== 'string');
     const options = { id: 'test', baseURL: `http://127.0.0.1:${address.port}/v1`, credentialRef: 'test', resolveCredential: async () => 'fake-responses-key',
       models: { 'test-model': { tools: 'supported' as const, usage: 'unknown' as const } }, allowInsecureHttp: true, timeoutMs: 150 };
-    for (const [status, expected] of [[401, 'AUTH_FAILED'], [404, 'INVALID_REQUEST'], [429, 'RATE_LIMITED'], [500, 'PROVIDER_UNAVAILABLE'], [200, 'TIMEOUT']] as const) {
+    for (const [status, expected] of [[401, 'AUTH_FAILED'], [402, 'QUOTA_EXCEEDED'], [404, 'INVALID_REQUEST'],
+      [429, 'RATE_LIMITED'], [500, 'PROVIDER_UNAVAILABLE'], [504, 'TIMEOUT'], [200, 'TIMEOUT']] as const) {
       code = status;
       const events = await collectModelEvents(new OpenAIResponsesProvider(options).stream(request));
       const terminal = events.at(-1); assert.ok(terminal?.type === 'error'); assert.equal(terminal.error.code, expected);
@@ -61,6 +62,20 @@ async function fixture(events: (res: ServerResponse, body: any, call: number) =>
     await run(recreate(), bodies, recreate);
   } finally { server.closeAllConnections(); server.close(); await once(server, 'close'); }
 }
+
+test('Responses preserves an explicit quota failure sent in the stream', async () => {
+  await fixture(res => {
+    event(res, { type: 'response.failed', response: { error: { code: 'insufficient_quota', message: '额度已用完 fake-responses-key' } } });
+    res.end();
+  }, async provider => {
+    const events = await collectModelEvents(provider.stream(request));
+    const terminal = events.at(-1);
+    assert.ok(terminal?.type === 'error');
+    assert.equal(terminal.error.code, 'QUOTA_EXCEEDED');
+    assert.equal(terminal.error.retryable, false);
+    assert.doesNotMatch(JSON.stringify(events), /fake-responses-key/u);
+  });
+});
 
 test('Responses merges vendor extraBody into the wire body without overriding protocol fields', async () => {
   await fixture(res => {

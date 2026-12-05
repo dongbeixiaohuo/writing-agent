@@ -55,6 +55,14 @@ export interface ChatMessage {
     body: string;
     createdAt: string;
 }
+export interface ResearchTranslationRequest {
+    versionId: string;
+    evidenceId?: string;
+}
+export type ResearchTranslationResult = Readonly<Record<string, {
+    titleZh?: string;
+    quoteZh?: string;
+}>>;
 export interface ResearchLedgerView {
     versionId: string;
     notes: string;
@@ -69,13 +77,16 @@ export interface ResearchLedgerView {
     }[];
     sources: readonly {
         title: string;
+        titleZh?: string;
         publisher: string;
         url: string | null;
         claims: readonly {
             id: string;
             point: string;
             quote: string;
+            quoteZh?: string;
             boundary: string;
+            isPublicSearchExcerpt?: true;
         }[];
     }[];
 }
@@ -424,6 +435,8 @@ export interface DeliveryExportView {
     mode: 'working_copy' | 'publication';
     format: DeliveryExportFormat;
     state: 'prepared' | 'completed';
+    bodyVersionId?: string;
+    factSnapshotId?: string | null;
     gateStatus: FactGateViewStatus;
     relativePath: string;
     manifestRelativePath: string | null;
@@ -479,7 +492,7 @@ export interface RecoverableRunSummary {
     retryNotBefore?: number;
     interruption?: {
         source: 'model' | 'tool';
-        cause: 'timeout' | 'unknown';
+        cause: 'timeout' | 'network' | 'unknown';
         replyAccepted: boolean;
         actorLabel?: string;
         timeoutPhase?: 'first_response' | 'stream_idle';
@@ -724,6 +737,7 @@ export interface ClientBridge {
         readonly savedId?: string;
         readonly defaultId?: string;
     }>;
+    translateResearchLedger?(input: ResearchTranslationRequest): Promise<ResearchTranslationResult>;
     handshake(): Promise<BridgeHandshake>;
     getSnapshot(): BridgeSnapshot;
     getRunTraceDetail(input: RunTraceDetailInput): Promise<RunTraceDetail>;

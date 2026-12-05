@@ -32,11 +32,12 @@ test('incomplete stage output and saved draft reconciliation expose the retry ac
   for (const [stopReason, nextStage] of [
     ['MODEL_OUTPUT_TRUNCATED', 'outline'], ['MODEL_OUTPUT_TRUNCATED', 'draft'],
     ['MODEL_REQUIRED_TOOL_MISSING', 'research'], ['DRAFT_SUBMISSION_RECOVERY_REQUIRED', 'draft'],
+    ['MODEL_RESPONSE_INVALID', 'draft'],
   ] as const) {
     const recovery: RecoverableRunSummary = { runId: 'r', sessionId: 's', status: 'waiting_user', stopReason, checkpointStage: null, nextStage };
     const copy = checkpointCopy(recovery, undefined);
     assert.equal(copy.primaryAction, '重试这一步');
-    assert.match(copy.description, /保留|保存/u);
+    assert.match(copy.description, /保留|保存|沿用/u);
     assert.deepEqual(recoveryContinueAction(recovery), { kind: 'resume', decision: 'resume' });
   }
 });
@@ -96,7 +97,7 @@ test('repeated stage-save rejection offers one explicit retry without claiming a
   const copy = checkpointCopy({ runId:'r', sessionId:'s', status:'waiting_user', stopReason:'STAGE_OUTPUT_NOT_SAVED', checkpointStage:null, nextStage:'language_review' }, undefined)
   assert.equal(copy.primaryAction, '重试这一步')
   assert.match(copy.title, /上一版稿件仍在/)
-  assert.match(copy.description, /没有保存成功/)
+  assert.match(copy.description, /App 未能保存这次生成的成果/)
   assert.doesNotMatch(copy.title, /超时|连接|额度/)
 })
 

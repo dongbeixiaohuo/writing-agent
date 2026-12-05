@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './fact-search.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
-import { sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
+import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
 const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
 // Also identifies the same timeout receipts in existing ledgers.
 export const UNSELECTED_RESEARCH_BOUNDARY = '尚未经资料员选材，只作线索。';
+export const SELECTED_RESEARCH_EXCERPT_LIMIT = 900;
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -31,6 +32,27 @@ export interface ResearchReading {
   supplementEvidence?: { kind: 'documented_rule' | 'calculation_example' | 'reported_context'; useBoundary: string };
 }
 
+const readingStatusPrefixes = [
+  '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。',
+  '本轮留存的搜索摘录，未独立打开原文。只使用摘录明确记载的公开入口、材料和适用范围，不补写界面路径或受理承诺。',
+  '仅见搜索摘录，未核对网页全文。',
+  '只反映所引材料的记载。',
+];
+
+export function writingSourceBoundary(value: string): string {
+  let boundary = value.trim();
+  for (const prefix of readingStatusPrefixes) {
+    if (boundary.startsWith(prefix)) boundary = boundary.slice(prefix.length).trimStart();
+  }
+  return boundary;
+}
+
+export function writingSourceReading(reading: ResearchReading): ResearchReading {
+  const { useBoundary, ...source } = reading;
+  const boundary = writingSourceBoundary(useBoundary ?? '');
+  return boundary ? { ...source, useBoundary: boundary } : source;
+}
+
 /** Pack important passages first without increasing the source or text budget. */
 export function fitResearchReadings(readings: readonly ResearchReading[]): ResearchReading[] {
   const selected: ResearchReading[] = [];
@@ -52,11 +74,21 @@ export function hasBonusCalculationDetails(text: string) {
     new RegExp(`(?:${payoff})${link}(?:${factor})|(?:${factor})${link}(?:${payoff})`, 'u').test(text);
 }
 
+/** Keep the selected quote verbatim with nearby source context. */
+export function readingExcerpt(reading: ResearchReading, quote?: string, around = 350): ResearchReading {
+  const index = quote ? reading.text.indexOf(quote) : 0;
+  if (index < 0) return reading;
+  const start = Math.max(0, index - around);
+  const end = Math.min(reading.text.length, index + (quote?.length ?? around) + around);
+  const text = reading.text.slice(start, end);
+  return { ...reading, text, truncated: reading.truncated || text.length !== reading.text.length };
+}
+
 /** Keep the passages the researcher actually read. A claim table is an index,
  * not a replacement for the people, sequence and detail in the source. */
 export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & Partial<Pick<StoragePort, 'getArtifactVersion'>>, projectId: string, research: ArtifactVersion | null,
   materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false,
-  responseArticles: readonly SourceArticleMaterial[] = []) {
+  responseArticles: readonly SourceArticleMaterial[] = [], inspirationArticles: readonly SourceArticleMaterial[] = []) {
   const responseReadings = fitResearchReadings(responseArticles.filter(material => material.projectId === projectId).flatMap(material => {
     const source = sourceArticleReferences([material])[0]!;
     return material.content ? [{ url: source.url, finalUrl: source.url, text: material.content,
@@ -154,6 +186,8 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
   passages.reverse();
   // For a confirmed direction, authorized snapshots remain usable even if
   // research left them out of the ledger. Other scopes use matched sources.
+  const inspirationIds = new Set(inspirationArticles.map(material => material.id));
+  const inspirationSnapshots: ResearchReading[] = [];
   for (const material of materials) {
     const url = material.sourceReference;
     if (material.projectId !== projectId || !url || (!includeAuthorizedSnapshots && !urls.has(sourceKey(url))) || seen.has(sourceKey(url)) ||
@@ -161,8 +195,13 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
         !remaining || passages.length === MAX_READING_SOURCES) continue;
     const text = material.content.slice(0, remaining);
     if (!text) continue;
-    passages.push({ url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
-      truncated: text.length !== material.content.length, instructionAuthority: 'none' });
+    const reading: ResearchReading = { url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
+      truncated: text.length !== material.content.length, instructionAuthority: 'none' };
+    if (inspirationIds.has(material.id)) {
+      inspirationSnapshots.push(reading);
+      continue;
+    }
+    passages.push(reading);
     seen.add(sourceKey(url)); remaining -= text.length;
   }
   const savedExcerpt = ({ url, quote, action, searchExcerpt, boundary }: typeof quotes[number], limit: number): ResearchReading | undefined => {
@@ -176,7 +215,10 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
       return request !== undefined && source.searchSeq < request.projectSeq && request.projectSeq < event.projectSeq &&
         typeof url === 'string' && sameArticle(url, source.url);
     })) return;
-    const text = source.excerpt.slice(0, Math.min(4000, limit));
+    // A recap can be retained for one independently sourced passage. Keep its other text out of the handoff.
+    const retained = inspirationArticles.some(reference => coversInspirationReference(source.title, source.excerpt, reference))
+      ? quote : source.excerpt;
+    const text = retained.slice(0, Math.min(4000, limit));
     if (!text.includes(quote)) return;
     return { url: source.url, finalUrl: source.url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
       truncated: true, instructionAuthority: 'none', sourceType: 'search_excerpt',
@@ -207,7 +249,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     passages.push(excerpt);
     remaining -= excerpt.text.length;
   }
-  if (!responseReadings.length) return passages;
+  if (!responseReadings.length) return inspirationSnapshots.length ? fitResearchReadings([...passages, ...inspirationSnapshots]) : passages;
   const responseUrls = new Set(responseReadings.map(reading => sourceKey(reading.url)));
   return fitResearchReadings([...responseReadings, ...passages.filter(reading => !responseUrls.has(sourceKey(reading.url)))]);
 }

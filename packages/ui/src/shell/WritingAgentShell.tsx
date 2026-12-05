@@ -102,6 +102,7 @@ import { ReaderPicker, useReaderLibrary } from './ReaderLibrary.tsx'
 import { initialRoleGroup, readerRoleGroup, RolePromptsDialog } from './RolePromptsDialog.tsx'
 import type { StyleProfile } from '../../../writing-core/src/style-profile.js'
 import type { StyleSelectionInput } from '../../../writing-core/src/style-package.js'
+import { needsResearchTranslation, RESEARCH_DISPLAY_SOURCE_MAX, type ResearchDisplayTranslation } from '../../../writing-core/src/research-display-language.js'
 import {
   commandErrorMessage,
   dataActionErrorMessage,
@@ -236,20 +237,80 @@ function ResearchSourceAddress({ url }: { url: string }) {
   </div>
 }
 
-export function ResearchLedger({ ledger }: { ledger: ResearchLedgerView }) {
+export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
+  ledger: ResearchLedgerView; translate?: ClientBridge['translateResearchLedger']; autoTranslate?: boolean
+}) {
+  const [translations, setTranslations] = useState<Record<string, ResearchDisplayTranslation | 'pending' | 'failed'>>({})
+
+  const [batch, setBatch] = useState<'idle' | 'pending' | 'done' | 'failed'>('idle')
+  const needsPublicTranslation = ledger.sources.some(source => source.claims.some(claim => claim.isPublicSearchExcerpt &&
+    ((!source.titleZh && needsResearchTranslation(source.title)) || (!claim.quoteZh && needsResearchTranslation(claim.quote)))))
+  const translatePublicSources = useCallback(async () => {
+    if (!translate) return
+    setBatch('pending')
+    try {
+      const result = await translate({ versionId: ledger.versionId })
+      setTranslations(previous => ({ ...previous, ...result }))
+      setBatch('done')
+    } catch {
+      setBatch('failed')
+    }
+  }, [ledger.versionId, translate])
+
+  useEffect(() => {
+    if (autoTranslate && needsPublicTranslation) void translatePublicSources()
+  }, [autoTranslate, needsPublicTranslation, translatePublicSources])
+
+  function translateExcerpt(id: string) {
+    if (!translate) return
+    setTranslations(previous => ({ ...previous, [id]: 'pending' }))
+    void translate({ versionId: ledger.versionId, evidenceId: id }).then(value => {
+      setTranslations(previous => ({ ...previous, [id]: value[id] ?? 'failed' }))
+    }).catch(() => setTranslations(previous => ({ ...previous, [id]: 'failed' })))
+  }
+
   return <div className={css.researchLedger}>
-    {ledger.sources.length > 0 && <ul aria-label="本次调研来源">{ledger.sources.map(source =>
-      <li key={source.url ?? JSON.stringify([source.title, source.publisher])}>
+    {ledger.sources.length > 0 && <ul aria-label="本次调研来源">{ledger.sources.map(source => {
+      const englishTitle = needsResearchTranslation(source.title)
+      const titleZh = source.titleZh ?? source.claims.map(claim => translations[claim.id])
+        .find((value): value is ResearchDisplayTranslation => Boolean(value && typeof value === 'object' && value.titleZh))?.titleZh
+      const missingTitleId = !titleZh && englishTitle ? source.claims[0]?.id : undefined
+      const preview = source.claims.map(claim => claim.point).find(point => point && !needsResearchTranslation(point))
+      const shortPreview = preview && (preview.length > 42 ? preview.slice(0, 42) + '…' : preview)
+      return <li key={source.url ?? JSON.stringify([source.title, source.publisher])}>
         <details>
-          <summary>{source.title}{source.publisher && <span> · {source.publisher}</span>}</summary>
-          {source.claims.map(claim => <div className={css.researchClaim} key={claim.id}>
-            {claim.point && <p>{claim.point}</p>}
-            {claim.quote && claim.quote !== claim.point && <blockquote>{claim.quote}</blockquote>}
-            {claim.boundary && <p className={css.researchBoundary}>使用范围 · {claim.boundary}</p>}
-          </div>)}
+          <summary>{titleZh || (englishTitle ? shortPreview || '外文资料' : source.title)}{source.publisher && <span> · {source.publisher}</span>}</summary>
+          {source.claims.map((claim, index) => {
+            const translation = translations[claim.id]
+            const englishQuote = needsResearchTranslation(claim.quote)
+            const quoteZh = claim.quoteZh ?? (typeof translation === 'object' ? translation.quoteZh : undefined)
+            const needsTranslation = missingTitleId === claim.id || englishQuote && !quoteZh
+            const englishPoint = needsResearchTranslation(claim.point)
+            const englishBoundary = needsResearchTranslation(claim.boundary)
+            const originalTitle = englishTitle && index === 0
+            return <div className={css.researchClaim} key={claim.id}>
+              {claim.point && !englishPoint && <p>{claim.point}</p>}
+              {quoteZh ? <><p className={css.researchBoundary}>{!claim.quoteZh && claim.quote.length > RESEARCH_DISPLAY_SOURCE_MAX ? '部分摘录译文' : '摘录译文'}</p><blockquote>{quoteZh}</blockquote></>
+                : claim.quote && !englishQuote && claim.quote !== claim.point && <blockquote>{claim.quote}</blockquote>}
+              {claim.boundary && !englishBoundary && <p className={css.researchBoundary}>使用范围 · {claim.boundary}</p>}
+              {needsTranslation && !(batch === 'pending' && claim.isPublicSearchExcerpt) && (translate ? <button type="button" className={css.textActionNeutral} disabled={translation === 'pending'}
+                onClick={() => translateExcerpt(claim.id)}>{translation === 'pending' ? '正在翻译…' : translation === 'failed' ? '翻译失败，重试' : '补译这条资料'}</button>
+                : <p className={css.researchBoundary}>这条资料暂无译文</p>)}
+              {(originalTitle || englishQuote || englishPoint || englishBoundary) && <details>
+                <summary>查看外文原文</summary>
+                {originalTitle && <p>{source.title}</p>}
+                {englishQuote && <blockquote>{claim.quote}</blockquote>}
+                {englishPoint && claim.point && !claim.quote.startsWith(claim.point) && <p>{claim.point}</p>}
+                {englishBoundary && <p className={css.researchBoundary}>使用范围 · {claim.boundary}</p>}
+              </details>}
+            </div>
+          })}
           {source.url && <ResearchSourceAddress url={source.url} />}
         </details>
-      </li>)}</ul>}
+      </li>
+    })}</ul>}
+    {batch === 'pending' && <p className={css.researchBoundary} role="status">正在翻译资料…</p>}
+    {batch === 'failed' && <button type="button" className={css.textActionNeutral} onClick={() => void translatePublicSources()}>资料翻译失败，重试</button>}
     {ledger.notes && <div className={css.researchNotes}><strong>资料缺口与使用限制</strong><p>{ledger.notes}</p></div>}
     {ledger.searches && ledger.searches.length > 0 && <details className={css.researchResults}>
       <summary>查看搜索结果 · {ledger.searches.length} 个搜索词 · {ledger.searches.reduce((n, s) => n + s.results.length, 0)} 条候选</summary>
@@ -263,8 +324,9 @@ export function ResearchLedger({ ledger }: { ledger: ResearchLedgerView }) {
   </div>
 }
 
-function Timeline({ items, brand, titleDecision, footer, diagnostic = false }: { items: readonly TimelineItem[]; brand: WritingAgentBrand;
-  titleDecision?: { versionId: string; controls: ReactNode } | undefined; footer?: ReactNode; diagnostic?: boolean }) {
+function Timeline({ items, brand, titleDecision, footer, translateResearch, diagnostic = false }: { items: readonly TimelineItem[]; brand: WritingAgentBrand;
+  titleDecision?: { versionId: string; controls: ReactNode } | undefined; footer?: ReactNode; translateResearch?: ClientBridge['translateResearchLedger']; diagnostic?: boolean }) {
+  const latestResearch = items.findLast(item => item.kind === 'message' && item.researchLedger !== undefined)
   if (items.length === 0 && footer === undefined) return <p className={css.emptyTimeline}>此会话还没有内容。</p>
   return (
     <div className={css.timeline} aria-live="polite" data-conversation-timeline>
@@ -305,7 +367,7 @@ function Timeline({ items, brand, titleDecision, footer, diagnostic = false }: {
             {batch && (batch.candidates.every(candidate => item.body.includes(candidate.title))
               ? <details><summary>查看已保存的标题与说明</summary><PublicationChoices candidates={batch.candidates} /></details>
               : <PublicationChoices candidates={batch.candidates} />)}
-            {item.researchLedger && <ResearchLedger ledger={item.researchLedger} />}
+            {item.researchLedger && <ResearchLedger key={item.researchLedger.versionId} ledger={item.researchLedger} translate={translateResearch} autoTranslate={item === latestResearch} />}
             {item.checkpointQuestion && <p className={css.messageBody}><strong>{item.checkpointQuestion}</strong></p>}
             <div className={css.messageMeta}>{item.streaming ? `${item.streaming === 'saving' ? '正在保存' : '正在生成'} · 尚未保存` : `${author} · ${item.createdAt}`}
               {!item.streaming && item.role === 'assistant' && item.activeDurationMs != null && ` · 处理用时 ${Math.round(item.activeDurationMs / 1000)} 秒`}
@@ -1138,6 +1200,8 @@ export function WritingAgentShell({
   layout = WRITING_AGENT_LAYOUT,
   hostConfiguration,
 }: WritingAgentShellProps) {
+  const translateResearch = useCallback((input: Parameters<NonNullable<ClientBridge['translateResearchLedger']>>[0]) =>
+    bridge.translateResearchLedger!(input), [bridge])
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot)
   const update = useDesktopUpdates(hostConfiguration?.updates)
   const frameRef = useRef<HTMLDivElement>(null)
@@ -1604,7 +1668,7 @@ export function WritingAgentShell({
           <div ref={conversationScrollRef} className={css.scrollBody} data-conversation-feed="true" onScroll={handleConversationScroll}>
             {snapshot.lastError?.code === 'CONVERSATION_HANDOFF_FAILED' && <p className={css.navigationError} role="alert">{snapshot.lastError.message}</p>}
             {latestRun !== undefined && latestRun.stages.length > 0 && <WorkflowProgress run={latestRun} />}
-            <Timeline items={timeline} brand={brand} titleDecision={anchoredTitle && titleWait && !viewingHistory && snapshot.connection !== 'running'
+            <Timeline items={timeline} brand={brand} translateResearch={bridge.translateResearchLedger ? translateResearch : undefined} titleDecision={anchoredTitle && titleWait && !viewingHistory && snapshot.connection !== 'running'
               ? { versionId: batchId, controls: renderDecision(titleWait, true) } : undefined} footer={viewingHistory ? <>
               {historyDraft?.error && <p className={css.navigationError} role="alert">{historyDraft.error}</p>}
               {typeof historyDraft?.value === 'string' && historyDraft.value.length > 0 && <details className={css.manuscriptLink}>
@@ -1657,7 +1721,7 @@ export function WritingAgentShell({
             styleLibraryOpen={styleLibraryOpen}
             hostConfiguration={hostConfiguration}
           /></div>}
-        </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity}
+        </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity} workflowContext={snapshot}
           loadDetail={loadTraceDetail} analyzeFailure={analyzeFailure} openFailureSettings={() => openSettings('data')} /></div>}
       </section>
 

@@ -182,9 +182,9 @@ test('task history shows one canonical stage table and actual usage, with other 
   const html = renderToStaticMarkup(<RunRecords records={[record]} />)
   assert.equal(html.match(/<table /gu)?.length, 1)
   assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]), [
-    'research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review', 'fact_check',
+    'intake', 'brief_confirmation', 'research', 'outline', 'draft', 'review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish', 'title', 'fact_check', 'illustration', 'delivery',
   ])
-  assert.match(html, /2\/9 阶段已保存/u)
+  assert.match(html, /aria-label="写作全流程"/u)
   assert.equal(html.match(/读者三人组/gu)?.length, 1)
   assert.match(html, /标题策划何起名/u)
   assert.match(html, /核查员查有据/u)
@@ -209,9 +209,10 @@ test('the stage table follows the writing run plan while a late publication revi
     })),
   }
   const html = renderToStaticMarkup(<RunRecords records={[run]} activeRunId={run.id} />)
-  assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]), order)
+  assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]).slice(2, -2),
+    [...order.slice(0, -1), 'title', 'fact_check'])
   assert.match(html, /data-stage-id="review_publish" data-stage-status="pending"/u)
-  assert.match(html, /5\/9 阶段已保存/u)
+  assert.match(html, /正在处理“集中修订”/u)
 
   const afterReturn: RunRecordView = {
     ...run,
@@ -232,17 +233,76 @@ test('stage inspector only includes its recorded steps and retains the reader pe
   assert.doesNotMatch(html, /标题独有输入|核查独有输入|未归属独有输入/u)
 })
 
-test('a discussion before writing uses the same nine-stage table and keeps its live activity in usage details', () => {
+test('a separate discussion stays available in other usage details', () => {
   const independent: RunRecordView = { ...stagedRun(), id: 'discussion', status: 'running', purpose: 'writing-pack:author-conversation', displayInstruction: '讨论标题',
     stages: [], completedStages: 0, totalStages: 0, diagnostics: { segments: [], trace: [] }, unassignedActivity: stageMetrics(['author'], []), publicationReady: false }
   const live = { runId: 'discussion', requestId: 'r-live', actor: 'author', phase: 'waiting' as const, startedAt: Date.parse(stageTimestamp), lastActivityAt: null }
   const html = renderToStaticMarkup(<RunRecords records={[independent]} activeRunId="discussion" liveActivity={live} />)
-  assert.equal((html.match(/data-stage-id="/g) ?? []).length, 9)
+  assert.equal((html.match(/<table /g) ?? []).length, 1)
   assert.match(html, /用量明细.*改稿与讨论.*等待模型响应/u)
   assert.doesNotMatch(html, /data-run-id="discussion"/u)
   assert.doesNotMatch(html, /已保存阶段|未归入阶段的操作|步骤账本/u)
   const steps = renderToStaticMarkup(<RunTrace records={[independent]} activeRunId="discussion" liveActivity={live} scope={{ stepIds: [], includeLive: true }} now={live.startedAt + 4000} />)
   assert.match(steps, /写作助手汤大姆.*等待模型响应.*当前活动.*已等待 4 秒/u)
+})
+
+test('intake usage is assigned before the pending brief and stays assigned after research starts', () => {
+  const intake = (id: string, modelRequests: number, toolCalls: number, reportedTokens: number): RunRecordView => ({
+    ...stagedRun(), id, purpose: 'writing-pack:intake', stages: [], publicationReady: false,
+    activityTotals: stageMetrics(['intake'], [id], { modelRequests, toolCalls, reportedTokens }),
+    diagnostics: { segments: [], trace: [{ ...stagedRun().diagnostics!.trace![0]!, id }] },
+  })
+  const records = [intake('read-link', 3, 2, 29892), intake('choose-direction', 3, 3, 16697)]
+  const conversationIntake = { phase: 'proposal' as const, summary: '第三个方向', proposalVersionId: 'brief-1' }
+  const html = renderToStaticMarkup(<RunRecords records={records} taskName="AI时代内容机会" workflowContext={{ conversationIntake }} />)
+  assert.match(html, /写作简报待确认.*随后开始研究与证据/u)
+  assert.match(html, /data-stage-id="intake"[^>]+data-stage-status="completed"[^>]*>.*?<td>6<\/td><td>5<\/td><td>46,589<\/td>/u)
+  assert.match(html, /data-stage-id="brief_confirmation" data-stage-status="waiting"/u)
+  assert.match(html, /data-stage-id="research" data-stage-status="pending"/u)
+  assert.match(html, /会话累计用量.*46,589/u)
+  assert.doesNotMatch(html, /其他用量明细/u)
+  const research: RunRecordView = { ...stagedRun(), id: 'research', purpose: 'writing-pack:draft', status: 'running', stopReason: null,
+    startedAt: '2026-11-30T08:00:00.000Z', completedAt: null, stages: [
+      { id: 'research', label: '研究与证据', status: 'running', detail: '正在处理',
+        metrics: stageMetrics(['research'], ['research-request'], { modelRequests: 1, toolCalls: 0, reportedTokens: 10 }) },
+    ], unassignedActivity: undefined, diagnostics: { segments: [], trace: [] } }
+  const started = taskRunHistory([...records, research], research.id, null, { conversationIntake: { ...conversationIntake, phase: 'confirmed' } })
+  assert.deepEqual(started.stages.slice(0, 3).map(x => [x.id, x.status, x.usage.reportedTokens]),
+    [['intake', 'completed', 46589], ['brief_confirmation', 'completed', null], ['research', 'running', 10]])
+  assert.deepEqual(started.stages[0]!.slices.flatMap(x => x.stepIds), ['read-link', 'choose-direction'])
+  assert.equal(started.total.reportedTokens, 46599)
+})
+
+test('title confirmation, optional illustration and current manuscript delivery have distinct states', () => {
+  const original = stagedRun()
+  const waiting: RunRecordView = { ...original, status: 'waiting_user', waitingFor: 'publication_selection', publicationReady: false }
+  const pending = taskRunHistory([waiting], null, null)
+  assert.equal(pending.stages.find(row => row.id === 'title')?.statusLabel, '候选已保存 · 待选标题')
+  assert.equal(pending.stages.find(row => row.id === 'illustration')?.statusLabel, '按需发起')
+  const illustration: RunRecordView = {
+    ...original, id: 'illustration', purpose: 'writing-pack:author-conversation', stages: [], publicationReady: false,
+    activityTotals: stageMetrics(['illustrator'], ['illustration-tool'], { reportedTokens: 25 }),
+    diagnostics: { segments: [], trace: [{ ...original.diagnostics!.trace![2]!, id: 'illustration-tool',
+      status: 'completed', technicalName: 'propose_illustration_plan' }] },
+  }
+  const publication = { id: 'export', operationId: 'publication', mode: 'publication' as const, format: 'html' as const,
+    state: 'completed' as const, gateStatus: 'passed' as const, relativePath: '稿件.html', manifestRelativePath: null,
+    contentHash: 'hash', createdAt: stageTimestamp, completedAt: stageTimestamp, bodyVersionId: 'body-2', factSnapshotId: 'check-1' }
+  const context = {
+    deliveryWorkspace: { bodyVersionId: 'body-2', projectRevision: 4, gateStatus: 'passed' as const,
+      formalExportEnabled: true, exports: [publication], notice: '' },
+    factCheckWorkspace: { status: 'passed' as const, assessment: null, invalidations: [], provenance: [], notice: '',
+      snapshot: { id: 'check-2', bodyVersionId: 'body-2', bodyHash: 'hash', policyVersion: 'policy',
+        titleVersionId: 'title-2', titleHash: 'hash', evidenceVersionId: 'evidence', evidenceHash: 'hash', distributionCopyHash: null } },
+  }
+  const ready = taskRunHistory([original, illustration], null, null, context)
+  assert.equal(ready.stages.find(row => row.id === 'delivery')?.statusLabel, '可正式导出')
+  assert.deepEqual(ready.stages.find(row => row.id === 'illustration')?.slices[0]?.stepIds, ['illustration-tool'])
+  assert.equal(ready.other.some(row => row.run.id === illustration.id), false)
+  const exported = taskRunHistory([original, illustration], null, null, {
+    ...context, deliveryWorkspace: { ...context.deliveryWorkspace, exports: [{ ...publication, factSnapshotId: 'check-2' }] },
+  })
+  assert.equal(exported.stages.find(row => row.id === 'delivery')?.statusLabel, '已导出')
 })
 
 test('usage details prioritize the active run, then the latest completion or recorded activity', () => {
@@ -282,15 +342,16 @@ test('retries, title selection and author confirmation stay with their stages; a
   assert.equal(history.current?.id, retry.id)
   assert.deepEqual([fact.usage.activeDurationMs, fact.usage.modelRequests, fact.usage.reportedTokens], [18000, 2, 450])
   assert.deepEqual(fact.slices.map(slice => [slice.run.id, slice.stepIds]), [[original.id, ['fact']], [retry.id, ['fact-retry-step']]])
-  const language = history.stages.find(stage => stage.id === 'language_review')!
-  assert.deepEqual(language.notes.map(note => note.label), ['标题策划 · 已保存', '作者选定标题「实测标题」'])
-  assert.deepEqual(language.notes.map(note => note.occurredAt), [stageTimestamp, '2026-11-30T03:04:00.000Z'])
-  assert.deepEqual(new Set(language.slices.flatMap(slice => slice.stepIds)), new Set(['title', 'author-title']))
-  assert.equal(language.usage.reportedTokens, 220)
+  const titleStage = history.stages.find(stage => stage.id === 'title')!
+  assert.deepEqual(titleStage.notes.map(note => note.label), ['标题策划 · 已保存', '作者选定标题「实测标题」'])
+  assert.deepEqual(titleStage.notes.map(note => note.occurredAt), [stageTimestamp, '2026-11-30T03:04:00.000Z'])
+  assert.deepEqual(new Set(titleStage.slices.flatMap(slice => slice.stepIds)), new Set(['title', 'author-title']))
+  assert.equal(titleStage.usage.reportedTokens, 220)
+  assert.equal(history.stages.find(stage => stage.id === 'language_review')?.usage.reportedTokens, null)
   assert.equal(history.stages.find(stage => stage.id === 'outline')?.notes[0]?.label, '作者已确认提纲')
   assert.ok(history.other.every(record => record.run.id !== confirmation.id && record.run.id !== title.id))
   const html = renderToStaticMarkup(<RunRecords records={records} />)
-  assert.equal(html.match(/data-stage-id=/gu)?.length, 9)
+  assert.equal(html.match(/<table /gu)?.length, 1)
   assert.match(html, /data-stage-id="fact_check" data-stage-status="failed"/u)
   assert.doesNotMatch(html, /可正式导出/u)
 })
@@ -329,7 +390,7 @@ test('the current writing attempt owns stage states while earlier attempts keep 
   assert.equal(history.stages.find(stage => stage.id === 'fact_check')?.status, 'pending')
   const html = renderToStaticMarkup(<RunRecords records={[first, second]} taskName="企业项目记录" />)
   assert.match(html, /<h3>企业项目记录<\/h3>/u)
-  assert.match(html, /1\/9 阶段已保存 · 1 项未执行/u)
+  assert.match(html, /写作全流程/u)
   assert.match(html, /data-stage-id="review_reader" data-stage-status="skipped"/u)
   assert.doesNotMatch(html, /<h3>继续|全部 [0-9]+ 个阶段已保存/u)
 })

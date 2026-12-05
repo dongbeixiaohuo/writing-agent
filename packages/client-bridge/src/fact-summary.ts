@@ -1,3 +1,5 @@
+import { countFactFindings, factFindingClass } from '../../writing-core/src/fact-findings.js';
+
 type UnknownRecord = Readonly<Record<string, unknown>>;
 
 const MODEL_ONLY_SOURCE = 'model-knowledge:unverified';
@@ -41,6 +43,8 @@ function statusLabel(claim: UnknownRecord): string {
   const supportScope = text(claim.supportScope);
   const modelOnly = verificationKind(claim) === 'model_review';
   if (status === 'SUPPORTED' && modelOnly) return '仅模型复核，未联网验证';
+  if (factFindingClass(claim) === 'partial') return '部分核实';
+  if (status === 'SUPPORTED' && factFindingClass(claim) === 'unverified') return '已做复核，缺少可核实依据';
   if (status === 'SUPPORTED' && supportScope === 'full') return hasExternalRecord(claim) ? '外部来源核对，模型判断一致' : '材料对照一致，未记录外部查证';
   if (status === 'SUPPORTED') return '部分内容有依据';
   if (status === 'UNSUPPORTED') return '缺少支持';
@@ -93,8 +97,8 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   const coverage = record(payload.coverage);
   const problems = claims.filter(isProblem);
   const blocked = assessmentRecord.status === 'blocked' || problems.length > 0;
-  const unverified = claims.filter(claim => !isProblem(claim) &&
-    (['UNSUPPORTED', 'BROKEN_LINK', 'NEEDS_USER_SOURCE'].includes(String(claim.status)) || claim.supportScope === 'partial'));
+  const counts = countFactFindings(claims);
+  const unverified = counts.unverified + counts.partial;
   const coverageLabels = [
     coverage?.body === true ? '文章正文' : null,
     coverage?.title === true ? '标题' : null,
@@ -124,7 +128,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
     return lines.join('\n\n');
   }
 
-  lines.push(`核查结果：列出 ${claims.length} 条待核信息。${problems.length === 0 ? '未发现有明确反证的重大问题' : `有 ${problems.length} 条需要处理`}${unverified.length ? `，另有 ${unverified.length} 条尚未完全核实` : ''}。`);
+  lines.push(`核查结果：列出 ${claims.length} 条待核信息，已核实 ${counts.verified} 条，部分核实 ${counts.partial} 条，未核实 ${counts.unverified} 条，与证据有出入 ${counts.contradicted} 条。${unverified > 0 ? `共有 ${unverified} 条尚未完全核实。` : ''}${problems.length > 0 ? `其中 ${problems.length} 条阻断导出。` : ''}`);
   const followUps = claims.flatMap(claim => {
     const prior = record(claim.priorBlocker);
     if (!prior) return [];

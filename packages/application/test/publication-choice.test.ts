@@ -142,7 +142,8 @@ it('repairs only the ordinal that collides with a body subheading, without chang
     assert.throws(() => submit('rewrite', { candidates }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
     assert.throws(() => submit('wrong', { replacements: [{ index: 1, title: '不许改的第一条' }] }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
     assert.throws(() => submit('collision', { replacements: [{ index: 2, title: '围绕读者的困境' }] }), { code: 'PUBLICATION_TITLE_HEADING_COLLISION' });
-    const corrected = submit('patch', { replacements: [{ index: 2, title: '谁能把困境说清楚' }] });
+    const corrected = submit('patch', { candidates: [{ ...candidates[0]!, title: '模型顺手重拟的第一条' }],
+      replacements: [{ index: 2, title: '谁能把困境说清楚' }] });
     assert.deepEqual(corrected.candidates, [candidates[0], { ...candidates[1], title: '谁能把困境说清楚' }]);
     assert.equal(storage.getArtifactVersion(bodyVersionId)?.content, content);
     assert.equal(storage.inspectProject('p')?.currentTitleVersionId, null);

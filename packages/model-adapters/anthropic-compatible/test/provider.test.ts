@@ -70,6 +70,21 @@ function createProvider(baseURL: string): AnthropicCompatibleProvider {
   });
 }
 
+it('keeps a streamed billing error distinct from malformed output and rate limits', async () => {
+  await withLocalServer((_request, response) => sendEvents(response, [{ event: 'error', data: {
+    type: 'error', error: { type: 'rate_limit_error', code: 'insufficient_quota', message: `余额不足 ${fakeApiKey}` },
+  } }]), async baseURL => {
+    const events = await collectModelEvents(createProvider(baseURL).stream({
+      requestId: 'quota-in-stream', model: 'fixture-tool-model', messages: [{ role: 'user', content: '写一段' }], parameters: {},
+    }));
+    const terminal = events.at(-1);
+    assert.ok(terminal?.type === 'error');
+    assert.equal(terminal.error.code, 'QUOTA_EXCEEDED');
+    assert.equal(terminal.error.retryable, false);
+    assert.doesNotMatch(JSON.stringify(events), new RegExp(fakeApiKey));
+  });
+});
+
 const readMaterialTool = {
   name: "read_material",
   description: "读取已导入材料",
@@ -647,6 +662,11 @@ describe("Anthropic-compatible provider", () => {
             type: "billing_error",
             message: "credit balance exhausted",
           },
+          "no-balance": {
+            status: 403,
+            type: "permission_error",
+            message: "账户余额不足",
+          },
           "rate-limited": {
             status: 429,
             type: "rate_limit_error",
@@ -693,6 +713,7 @@ describe("Anthropic-compatible provider", () => {
       const cases = [
         ["wrong-key", "AUTH_FAILED", false],
         ["no-quota", "QUOTA_EXCEEDED", false],
+        ["no-balance", "QUOTA_EXCEEDED", false],
         ["rate-limited", "RATE_LIMITED", true],
         ["unavailable", "PROVIDER_UNAVAILABLE", true],
         ["missing-route", "INVALID_REQUEST", false],

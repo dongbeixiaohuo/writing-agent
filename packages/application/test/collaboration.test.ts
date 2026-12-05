@@ -242,8 +242,12 @@ for (const parallelEnabled of [false, true]) it(`full workflow keeps research an
 
 it('optional front research batches configured Tavily queries before selecting material without forcing a final search', { timeout: 10000 }, async () => {
   const queries = ['主题关键公开背景一', '主题关键公开背景二'];
+  const englishTitle = 'AI is changing the nature of economic goods';
+  const englishQuote = 'Rival goods are consumed by one person and cannot simultaneously be used by another.';
+  const titleZh = '人工智能正在改变经济物品的性质';
+  const quoteZh = '竞争性物品由一个人消费时，其他人无法同时使用。';
   const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries })
-    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是公开背景。', boundary: '只按摘录记载。' }], gaps: [] }));
+    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是竞争性物品。', boundary: '只按摘录记载。', titleZh, quoteZh }], gaps: [] }));
   const f = setup(provider);
   const researchOverrides = new Map([['research.plan', '只规划能检验争议的检索。'], ['research.selection', '保留能对比差异的摘录。']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
@@ -264,7 +268,8 @@ it('optional front research batches configured Tavily queries before selecting m
     await bothStarted;
     active--;
     const number = queries.indexOf(query) + 1;
-    return Response.json({ results: [{ title: '公开背景', url: 'https://example.com/fact/' + number, content: '公开背景摘录 ' + number }] });
+    return Response.json({ results: [{ title: number === 2 ? englishTitle : '公开背景', url: 'https://example.com/fact/' + number,
+      content: number === 2 ? englishQuote : '公开背景摘录 ' + number }] });
   };
   try {
     const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
@@ -276,7 +281,16 @@ it('optional front research batches configured Tavily queries before selecting m
     assert.match(provider.researchRequests[0]!.messages[0]!.content, /只规划能检验争议的检索。.*"queries"/su);
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /保留能对比差异的摘录。.*"selections"/su);
     assert.doesNotMatch(provider.researchRequests[0]!.messages[0]!.content, /按本题的材料缺口/u);
-    assert.equal(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1')?.text, '公开背景摘录 2');
+    assert.deepEqual(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1'), {
+      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, translateTitle: true, translateQuote: true,
+    });
+    assert.match(provider.researchRequests[1]!.messages[0]!.content, /titleZh.*quoteZh/u);
+    const ledger = f.storage.listArtifactVersions('p', 'evidence', 'main').at(-1)!;
+    const [claim] = JSON.parse(ledger.content).claims;
+    assert.equal(claim.source_title, englishTitle);
+    assert.equal(claim.source_quote, englishQuote);
+    assert.equal(claim.titleZh, titleZh);
+    assert.equal(claim.quoteZh, quoteZh);
     const events = f.storage.listRunEvents(result.runId);
     const batch = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'run_research_searches');
     assert.ok(batch);
@@ -2521,10 +2535,11 @@ it('delivers anti-filler guidance through real stage requests while retaining ex
       assert.match(request.messages.find(m => m.role === 'user')!.content, /不写操作步骤.*不虚构亲历/u, actor);
     }
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_editor')!.messages[0]!.content,
-      /不代主笔规定句式、段数或编造情节/u);
+      /不代主笔规定句式、段数或编造情节.*换掉了哪个人群或处境/su);
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_publish')!.messages[0]!.content,
-      /不同做法可以比较.*不靠免责声明保留错误/su);
+      /明确矛盾、读不通的句子和有实质影响的归属混淆.*不要求主笔在正文补免责/su);
     const outline = provider.requests.find(r => collaborationState(r)?.actor === 'outline')!;
+    assert.match(outline.messages[0]!.content, /主问题也写到这个冲突.*核对首尾谈的是谁/u);
     const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
     const draftState = JSON.parse(draft.messages.find(m => m.role === 'user')!.content.split('\nCOLLABORATION_STATE=')[1]!);
     assert.equal(draftState.writingPlan.readerValue.development, undefined, 'the writer receives the direction without prewritten prose');
@@ -3386,6 +3401,72 @@ it('desktop bridge retry preserves the timed-out outline task and saved research
   } finally { bridge.dispose(); f.close(); }
 });
 
+for (const [failure, stopReason, visible, expectedAttempts] of [
+  [{ code: 'MODEL_RESPONSE_INVALID', message: 'message_start 缺少稳定的 message id 或出现重复', retryable: false },
+    'MODEL_RESPONSE_INVALID', '回复格式没对上', 1],
+  [{ code: 'QUOTA_EXCEEDED', message: 'insufficient_quota', retryable: false }, 'QUOTA_EXCEEDED', '用量额度不足', 1],
+  [{ code: 'RATE_LIMITED', message: 'too many requests', retryable: true }, 'RATE_LIMITED', '正在限流', 3],
+  [{ code: 'PROVIDER_UNAVAILABLE', message: 'temporary outage', retryable: true }, 'PROVIDER_UNAVAILABLE', '暂时不可用', 3],
+  [{ code: 'TIMEOUT', message: 'first response timeout', retryable: false,
+    transport: { phase: 'first_response', timeoutMs: 1000, elapsedMs: 1000, firstResponseMs: null, lastActivityMs: null } },
+    'UNKNOWN_EXTERNAL_OUTCOME', '模型还没开始回复', 1],
+  [{ code: 'TIMEOUT', message: 'stream timeout', retryable: false,
+    transport: { phase: 'stream_idle', timeoutMs: 1000, elapsedMs: 2000, firstResponseMs: 500, lastActivityMs: 900 } },
+    'UNKNOWN_EXTERNAL_OUTCOME', '模型回复到一半停了', 1],
+  [{ code: 'NETWORK_ERROR', message: 'connection lost', retryable: false }, 'UNKNOWN_EXTERNAL_OUTCOME', '模型服务的连接中断', 1],
+] as const) it(`shows the model failure and retries the assigned writer (${failure.message})`, async () => {
+  class InterruptedDraftProvider extends CollaborationProvider {
+    unavailable = true;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (collaborationState(request)?.actor === 'draft' && this.unavailable) {
+        if (failure.code === 'MODEL_RESPONSE_INVALID') yield { type: 'response_activity', phase: 'reasoning' };
+        yield { type: 'error', error: failure };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new InterruptedDraftProvider();
+  const f = setup(provider);
+  const budget = { ...f.input.budget, maxRetriesPerRequest: 2 };
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'draft-stream-retry',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget } });
+  try {
+    const first = await f.app.runDraft({ ...f.input, budget });
+    assert.equal(first.ok, false);
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, stopReason);
+    const before = f.storage.listRunEvents(first.runId);
+    assert.equal(before.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor === 'draft').length, expectedAttempts);
+    const saved = (kind: 'evidence' | 'outline') => f.storage.listArtifactVersions('p', kind, 'main').map(v => v.id);
+    const evidence = saved('evidence'), outlines = saved('outline');
+    assert.equal(evidence.length, 1);
+    assert.equal(outlines.length, 1);
+    await bridge.selectSession('p', first.sessionId);
+    const snapshot = bridge.getSnapshot();
+    assert.ok(snapshot.recoverableRuns.some(run => run.runId === first.runId));
+    assert.ok(snapshot.timelineBySession[first.sessionId]?.some(item => item.kind === 'tool' &&
+      item.audience === 'conversation' && item.label.includes(visible)));
+    if (stopReason !== 'UNKNOWN_EXTERNAL_OUTCOME') {
+      assert.equal(snapshot.recoverableRuns.find(run => run.runId === first.runId)?.nextStage, 'draft');
+    }
+    provider.unavailable = false;
+    await bridge.resumeRun(first.runId, stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' ? 'retry_unknown' : 'resume', { operationId: 'retry-draft-stream' });
+    const deadline = Date.now() + 10000;
+    while (f.storage.getRun(first.runId)?.status === 'running') {
+      if (Date.now() > deadline) throw new Error('draft retry did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const next = f.storage.listRunEvents(first.runId).slice(before.length);
+    assert.equal(next.find(e => e.type === 'run.resumed')?.payload.preservePendingAssignment, true);
+    assert.equal(next.find(e => e.type === 'request.dispatch_attempted' && e.payload.actor !== 'director')?.payload.actor, 'draft');
+    assert.ok(!next.some(e => e.type === 'tool.requested' && e.payload.toolName === 'director_decide' &&
+      (e.payload.arguments as { stage?: string }).stage === 'draft'));
+    assert.deepEqual(saved('evidence'), evidence);
+    assert.deepEqual(saved('outline'), outlines);
+    assert.ok(f.storage.inspectProject('p')?.latestBodyVersionId);
+  } finally { bridge.dispose(); f.close(); }
+});
+
 for (const cancel of [false, true]) it(`desktop recovers a protected expert without redispatching saved work (cancel=${cancel})`, async () => {
   class LimitedProvider extends CollaborationProvider {
     looping = true;
@@ -3457,7 +3538,7 @@ it('stops invalid language JSON after bounded recovery and retries only that exp
     await bridge.selectSession('p',first.sessionId);
     assert.equal(bridge.getSnapshot().recoverableRuns[0]?.stopReason,'STAGE_OUTPUT_NOT_SAVED');
     const rows = bridge.getSnapshot().timelineBySession[first.sessionId] ?? [];
-    assert.ok(rows.some(row=>row.kind==='tool' && row.detail.includes('没有保存')));
+    assert.ok(rows.some(row=>row.kind==='tool' && row.detail.includes('App 未能保存')));
     assert.ok(!rows.some(row=>row.kind==='tool' && row.detail.includes('存在结果未知的外部请求')));
     const resumedAt = provider.actors.length; provider.reject = false;
     await bridge.resumeRun(first.runId,'resume',{operationId:'retry-text-save'});
@@ -3632,8 +3713,11 @@ it('uses an isolated title expert when the final body has no explicit title inst
         const collision = request.messages.find(message => message.role === 'tool' && message.content.includes('PUBLICATION_TITLE_HEADING_COLLISION'));
         if (collision) {
           assert.deepEqual(JSON.parse(collision.content).error.details.collisions.map((item: { index: number }) => item.index), [1]);
+          assert.match(request.messages[1]!.content, /只为这些撞到正文小标题的候选重拟标题/u);
           yield { type: 'tool_call_delta', index: 0, id: 'title-repair', name: 'submit_publication_candidates',
-            argumentsDelta: JSON.stringify({ replacements: [{ index: 1, title: '把安静留在窗边' }] }) };
+            argumentsDelta: JSON.stringify({ candidates: [
+              { title: '把安静留在窗边', opening: null, distributionCopy: null, rationale: '模型多带的候选' },
+            ], replacements: [{ index: 1, title: '把安静留在窗边' }] }) };
           yield { type: 'completed', finishReason: 'tool_calls' };
           return;
         }
@@ -3671,7 +3755,9 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.deepEqual(candidates.candidates.map(candidate => candidate.title), ['把安静留在窗边', '安静不是空白']);
     assert.equal(candidates.candidates.some(candidate => candidate.title === body.split(/\r?\n/u)[0]), false);
     const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
-    assert.ok(titleRequest?.messages[0]!.content.includes(buildExpertInstructions('title')));
+    assert.ok(titleRequest);
+    assert.ok(titleRequest.messages[0]!.content.includes(buildExpertInstructions('title')));
+    assert.match(titleRequest.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });
@@ -3719,10 +3805,10 @@ it("uses real director decisions and independent same-draft reviews before compl
       const role = collaborationState(request)?.actor;
       if (role === 'review_reader') assert.match(request.messages[0]!.content, /你叫.*岁，.*\n.*想划走就停.*没感觉也可以直说/u);
       else if (role === 'review_editor') assert.match(request.messages[0]!.content, /第一次读到本文.*原句/su);
-      else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布前独立审读/u);
-      else if (role === 'language_review') assert.match(request.messages[0]!.content, /独立语言终审.*原始引文/u);
-      else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /提取至多8条重要可查事实/u);
-      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /逐条比对成稿与所绑定的证据[\s\S]*每条只读本条 evidence\.ref/u);
+      else if (role === 'review_publish') assert.match(request.messages[0]!.content, /发布编辑陆把关.*查证、补搜索和报告交给事实核查/u);
+      else if (role === 'language_review') assert.match(request.messages[0]!.content, /旧稿的修订回执.*对照上轮指出的原句/u);
+      else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /最多选8条会影响读者理解的可查事实/u);
+      else if (role === 'fact_check') assert.match(request.messages[0]!.content, /每条只读本条 evidence\.ref/u);
       else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);
@@ -3750,15 +3836,14 @@ it("uses real director decisions and independent same-draft reviews before compl
     assert.match(draftRequest.messages[0]!.content, /已确认主题作工作标题/u);
     assert.doesNotMatch(draftRequest.messages[0]!.content, /带真实标题/u);
     assert.match(languageRequest.messages[0]!.content, /完整.*正文/u);
-    assert.match(languageRequest.messages[0]!.content, /工作说明应清除/u);
-    assert.match(languageRequest.messages[0]!.content, /真实归属与有依据的修辞可以保留/u);
+    assert.match(languageRequest.messages[0]!.content, /工作说明放在回执，正文自然的归属和有作用的修辞照留/u);
     assert.match(languageRequest.messages[0]!.content, /内部说明只写在audit\/comparison/u);
     const languageState = collaborationState(languageRequest) as any;
     assert.equal(languageState.bodyOutputContract.output, 'complete_article_only');
     assert.equal(languageState.bodyOutputContract.versions.length, 2);
     assert.doesNotMatch(languageRequest.messages[1]!.content, /taskInstruction|expectedArtifact|editorialPlan/u);
     const directorRequest = provider.requests.find(request => collaborationState(request)?.actor === 'director')!;
-    assert.match(directorRequest.messages[0]!.content, /不要.*整理稿/u);
+    assert.match(directorRequest.messages[0]!.content, /不要重复粘贴它们、逐条重述证据、写一份提纲再让提纲专家重写/u);
     const decisions = f.storage.listRunEvents(result.runId).filter((event) => event.type === "tool.completed" && (event.payload.result as any)?.toolName === "director_decide");
     assert.ok(decisions.length >= 9);
     const savedRequests = f.storage.listRequestSnapshots(result.runId);

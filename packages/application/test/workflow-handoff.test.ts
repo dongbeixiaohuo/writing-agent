@@ -7,6 +7,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
 import { ModelProviderBase, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
+import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
+import { createWritingWorkflowTools } from '../src/workflow-tools.js';
 import {
   isWorkflowHandoffSourceCommitted,
   pendingWorkflowHandoffs,
@@ -33,6 +35,39 @@ class NoRequestProvider extends ModelProviderBase {
     throw new Error('A changed context must be explained before any model request');
   }
 }
+
+it('reuses only a complete receipt for the exact bound version after a checkpoint', () => {
+  const f = setup();
+  try {
+    const projectId = 'p';
+    const runId = 'checkpoint-read';
+    const actor = { kind: 'user', id: 'test' } as const;
+    const first = f.storage.commitArtifactVersion({ projectId, operationId: 'body-first',
+      expectedProjectRevision: f.storage.inspectProject(projectId)!.revision, kind: 'body', logicalKey: 'main',
+      baseVersionId: null, content: '第一段。第二段。', reason: 'test', actor });
+    assert.ok(first.ok);
+    const initial = f.storage.getArtifactVersion(first.result.versionId)!;
+    f.storage.startRun({ projectId, runId, sessionId: 's', operationId: 'start-draft', planVersion: FINAL_PUBLICATION_PLAN });
+    const receipt = (part: string, offset: number, nextOffset: number) => f.storage.recordRunEvent({ projectId, runId,
+      operationId: `read-${offset}`, type: 'tool.completed', payload: { result: { ok: true, toolName: 'read_artifact_version',
+        result: { versionId: initial.id, contentHash: initial.contentHash, content: part, offset, nextOffset,
+          totalChars: initial.content.length, truncated: nextOffset < initial.content.length } } } });
+    const workflowFor = (id: string) => createWritingWorkflowTools({ storage: f.storage, projectId, mode: 'quick',
+      enforceContinuationReads: true, requiredInitialArtifactIds: [id] });
+    receipt(initial.content.slice(0, 4), 0, 4);
+    f.storage.pauseRun({ projectId, runId, operationId: 'wait', reason: 'CO_CREATION_CHECKPOINT' });
+    f.storage.resumeRun({ projectId, runId, operationId: 'continue', decision: 'resume' });
+    const workflow = workflowFor(initial.id);
+    assert.deepEqual(workflow.unreadReadinessArtifactIds(runId), [initial.id]);
+    receipt(initial.content.slice(4), 4, initial.content.length);
+    assert.deepEqual(workflow.unreadReadinessArtifactIds(runId), []);
+    const next = f.storage.commitArtifactVersion({ projectId, operationId: 'body-next',
+      expectedProjectRevision: f.storage.inspectProject(projectId)!.revision, kind: 'body', logicalKey: 'main',
+      baseVersionId: initial.id, content: '新的正文。', reason: 'test', actor });
+    assert.ok(next.ok);
+    assert.deepEqual(workflowFor(next.result.versionId).unreadReadinessArtifactIds(runId), [next.result.versionId]);
+  } finally { f.close(); }
+});
 
 it('rechecks a pending handoff when tools become verified without a new model or project event', async () => {
   const f = setup();

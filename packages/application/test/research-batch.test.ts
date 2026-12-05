@@ -67,14 +67,51 @@ it('research rework searches only the bound gap and keeps both the old and suppl
     const receipts = await executeResearchBatch({ storage: f.storage, search, ...batch }, context());
     assert.deepEqual(sent, [gap]);
     assert.equal(receipts.searches[0]?.quotaCharged, true);
-    const old = { evidence_id: 'E042', source_url: 'https://example.org/old', source_quote: '老师傅检查工具轨迹。', claim_text: '旧案例。' };
+    const old = { evidence_id: 'E042', source_url: 'https://example.org/old', source_quote: 'The instructor checks the tool path.', claim_text: '旧案例。' };
     const base = { id: 'previous', content: JSON.stringify({ claims: [old], notes: '限原案例。' }) };
     const next = { ...old, source_url: source, source_quote: quote, claim_text: '本次所补工时材料。' };
-    const supplement = JSON.stringify({ claims: [next, { ...old, evidence_id: 'E001' }], notes: '仅限该记录。' });
+    const supplement = JSON.stringify({ claims: [next, { ...old, evidence_id: 'E001', quoteZh: '带教员检查工具的运行轨迹。' }], notes: '仅限该记录。' });
     const merged = JSON.parse(mergeResearchSupplement(base, supplement));
     assert.deepEqual(merged.claims, [old, { ...next, evidence_id: 'E002' }]);
     assert.equal(merged.supplementNotes, '仅限该记录。');
     assert.equal(mergeResearchSupplement(base, supplement), JSON.stringify(merged));
+  } finally { f.close(); }
+});
+
+it('keeps independent results and only the new anchored passage from mixed coverage of the reference', async () => {
+  const f = fixture();
+  try {
+    const referenceUrl = 'https://mp.weixin.qq.com/s/fixture';
+    const copied = '每个继承文明成果的普通人都持有一份原始股，新增财富可以按人平均分配。';
+    const newQuote = '试点团队记录到四百位受访者中，有一百三十人曾拒绝额外工时。';
+    const title = '全民分红为什么值得继续讨论';
+    const author = '许某甲';
+    assert.ok(f.storage.importMaterial({ projectId: 'p', operationId: 'main-reference', expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+      actor: { kind: 'user', id: 'test' }, materialId: 'author-web-fixture', displayName: title, sourceKind: 'web_snapshot', sourceReference: referenceUrl,
+      role: 'source_verified', trustLabel: 'external_untrusted', permissionScope: 'project_only', sourceAuthor: author, content: copied }).ok);
+    const record = (toolName: string, result: unknown) => f.storage.recordRunEvent({ ...run, operationId: toolName, type: 'tool.completed',
+      payload: { result: { ok: true, toolName, result } } as any });
+    const query = '公共分红试点 劳动参与 实际数据';
+    const search = makeSearch(f.storage, async () => Response.json({ results: [
+      { url: 'https://example.org/repost', title, content: copied },
+      { url: 'https://example.org/report', title: author + '发文倡议全民分红，另有地方试点报告', content: `${copied}\n${newQuote}` },
+      { url: source, title: '公共收入试点评估', content: quote },
+    ] }));
+    const assignment = f.storage.listRunEvents(run.runId)[0]!;
+    record('plan_research_queries', { queries: [query, '其他两地试点', '财政资金来源', '超出预留额度'] });
+    const policy = () => lightResearchPolicy({ storage: f.storage, events: f.storage.listRunEvents(run.runId), assignment, expectedBodyVersionId: null,
+      ready: true, unreadArtifacts: [], topic: '全民基本收入如何影响议价？', task: '', directionFixed: true,
+      materials: f.storage.listMaterials('p'), search, sourceArticleUse: 'inspiration', reserveIndependentSearch: true });
+    assert.deepEqual(policy().localTool?.arguments.queries, [query, '其他两地试点', '财政资金来源']);
+    record('run_research_searches', await executeResearchBatch({ storage: f.storage, search, queries: [query] }, context()));
+    const selectionPrompt = JSON.parse(policy().userMessage.split('COLLABORATION_STATE=')[1]!);
+    assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R1').coversReference, true);
+    assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R2').coversReference, true);
+    const selection = (id: string, independentQuote?: string) => ({ id, point: '材料的要点', boundary: '限原摘录。',
+      ...(independentQuote ? { independentQuote } : {}) });
+    record('select_research_materials', { selections: [selection('Q1R1', copied), selection('Q1R2', newQuote), selection('Q1R3')], gaps: [] });
+    const ledger = policy().localTool?.arguments.content as { claims: { source_url: string; source_quote: string }[] };
+    assert.deepEqual(ledger.claims.map(row => [row.source_url, row.source_quote]), [['https://example.org/report', newQuote], [source, quote]]);
   } finally { f.close(); }
 });
 

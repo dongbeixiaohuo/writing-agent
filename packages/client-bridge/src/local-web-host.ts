@@ -596,6 +596,13 @@ export async function startLocalWebHost(
       json(response, 200, { result });
       return;
     }
+    if (route === '/api/v6/command/translate-research-ledger') {
+      if (!bridge.translateResearchLedger) throw new LocalWebRequestError(501, 'RESEARCH_DISPLAY_TRANSLATION_UNAVAILABLE', 'Research translation is unavailable');
+      const result = await bridge.translateResearchLedger({ versionId: requiredString(body, 'versionId', 512),
+        ...(body.evidenceId !== undefined ? { evidenceId: requiredString(body, 'evidenceId', 512) } : {}) });
+      json(response, 200, { result });
+      return;
+    }
     if (route === "/api/v6/command/update-settings") {
       const theme = requiredString(body, "theme", 16);
       if (theme !== "light" && theme !== "dark" && theme !== "system") {

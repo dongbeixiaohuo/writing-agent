@@ -350,7 +350,8 @@ for (const partial of [false, true]) test(`one supplemental word adds evidence b
     if (attempt === 1) {
       assert.equal(claim!.evidence.length, partial ? 4 : 0);
       const cited=partial ? [claim!.evidence[3]!.id] : [];
-      return [{ ...verdict(claim!, 'UNSUPPORTED', cited), partial, supplementQuery: supplementalQuery }];
+      return [{ ...verdict(claim!, 'UNSUPPORTED', cited), supplementQuery: supplementalQuery,
+        ...(partial ? { partial: true, gapQuote: '在2025年发布', uncoveredPoint: '项目的实际发布年份' } : {}) }];
     }
     const matching = claim!.evidence.find(item => item.url === sourceURL);
     assert.ok(matching);

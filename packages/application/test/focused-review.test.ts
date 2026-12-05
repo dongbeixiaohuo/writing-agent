@@ -73,6 +73,14 @@ test('source form is checked in rendered prose while quotations, document titles
     '——目前是发布在 Zenodo 上的工作论文，尚未见正式发表——']) {
     assert.deepEqual(articleProseFindings(natural + '\n\n' + phrase + '有这项发现。').map(f => [f.rule, f.count]), [['source_form', 1]]);
   }
+  assert.equal(articleProseFindings(natural + '\n\n英国《金融时报》一篇报道的摘录称，工资税所得接近四分之一。' +
+    '\n\n这份摘录没有展开研究设计，因此这里只把它当案例。')[0]?.count, 2);
+  assert.deepEqual(articleProseFindings(natural + '\n\n公开发布的摘录里，这段只提到当年的就业变化。'), []);
+  for (const phrase of ['发表在ScienceDirect上', 'IEEE Xplore上一项2026年研究', '我没读过全文', '（目前公开的是摘要）']) {
+    assert.deepEqual(articleProseFindings(natural + '\n\n' + phrase + '，研究涉及120名在校生。').map(f => f.rule), ['source_form']);
+  }
+  assert.deepEqual(articleProseFindings(natural + '\n\n研究的摘要显示，120名在校生参加了访谈。').map(f => f.rule), ['research_wording']);
+  assert.deepEqual(articleProseFindings(natural + '\n\n这项研究发表在《Scientific Reports》。她在IEEE Xplore上查到了论文。'), []);
 });
 
 test('shared inference goes to the writer once while publication attribution and both reviews survive', async () => {
@@ -96,7 +104,8 @@ test('shared inference goes to the writer once while publication attribution and
   const replay = await replayReadingHandoff({ ...fixture, researchLedger: JSON.stringify(ledger) }, 'not_authorized', {
     body: article,
     publicationAnswer(request) {
-      assert.match(request.messages[0]!.content, /专查会误导读者的证据用法与具体发布风险/u);
+      assert.match(request.messages[0]!.content, /明确矛盾.*有实质影响的归属混淆/u);
+      assert.match(request.messages[0]!.content, /查证、补搜索和报告交给事实核查/u);
       return { content: '两处需要核对来源范围。', findings: publicationFindings };
     },
     answer(request, stage) {
@@ -163,9 +172,10 @@ test('an already finished article keeps its exact text through review, revision 
 for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as const) {
   test(`final publication cold-reads the polished body before fact checking (${situation})`, async () => {
     const sentence = situation === 'core' ? '公告没有说奖金怎么算，只要看公告就能算出奖金。'
+      : situation === 'clean' ? '一个班的平均分不能证明每个孩子都有进步。'
       : situation === 'wording' || situation === 'archived-spacing' ? '拿到公告以后之后，我先查了工资的区间。' : '拿到公告以后，我先查了工资的区间。';
     const revised = situation === 'core' ? '公告列了工资区间，奖金怎么定还得等另一份通知。'
-      : '拿到公告以后，我先查了工资的区间。';
+      : situation === 'clean' ? sentence : '拿到公告以后，我先查了工资的区间。';
     const aside = '归根结底，值得一提的是，等奖金单到了，这笔账才能算。';
     const closing = '等奖金单到了，这笔账才能算。';
     const spacing = situation === 'archived-spacing' ? '\n\n\n\n\n' : '\n\n';
@@ -176,11 +186,17 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
       body: draft, finalPublication: true,
       publicationAnswer(request) {
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
-        assert.match(request.messages[0]!.content, /前后明确矛盾.*明显错误/u);
+        assert.match(request.messages[0]!.content, /前后明确矛盾.*使句子难以理解的语病/u);
         assert.equal(request.parameters.lightReasoning, true);
         assert.equal(JSON.stringify(state).split(closing).length, 2, 'the cold reviewer receives the manuscript only once');
         assert.deepEqual(request.tools ?? [], []);
-        assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
+        if (!publicationCalls) {
+          assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
+        } else {
+          assert.equal(state.body, undefined);
+          assert.ok(state.changedContext.some((paragraph: { text: string }) => paragraph.text.includes(revised)));
+          assert.ok(state.recheckIssues[0].includes(sentence));
+        }
         publicationCalls++;
         if (situation === 'core' && publicationCalls === 1) {
           return { content: '前后两句对公告的作用判断相反。', findings: [{ quote: sentence, kind: 'inference', severity: 'required',
@@ -197,16 +213,16 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         if (stage === 'review_editor') {
           assert.match(request.messages[0]!.content, /角度有没有自己的发现.*热文的潜力/u);
-          assert.match(request.messages[0]!.content, /逐字引用后节真正重复的原句.*本节独有的发现/u);
+          assert.match(request.messages[0]!.content, /把后文原句作为修改锚点.*前文的位置.*本节尚可展开的发现/u);
           return { content: '可以保留等奖金单再算账的落点。', findings: [] };
         }
         if (stage === 'central_revision') {
           const findings = state.revisionFeedback.findings;
           assert.equal(state.revisionOutputSchema, undefined);
+          assert.deepEqual(state.sources, []);
           assert.match(request.messages[0]!.content, /只输出 JSON.*reviewEdits/u);
           revisionCalls++;
-          assert.equal(findings.length, revisionCalls === 1 ? 0 : 1);
-          if (revisionCalls === 1) return { reviewEdits: patch([], state.baseBodyVersionId) };
+          assert.equal(findings.length, 1);
           assert.equal(findings[0].quote, sentence);
           return { reviewEdits: patch([{ findingId: findings[0].id, kind: 'sentence', replacement: revised }], state.baseBodyVersionId) };
         }
@@ -221,11 +237,59 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         event.type === 'tool.failed' ? event.payload.result : event.payload.error ?? event.payload.stopReason])));
     assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised).split(spacing).join('\n\n'));
     assert.equal(publicationCalls, situation === 'core' ? 2 : 1);
-    assert.equal(revisionCalls, situation === 'core' ? 2 : 1);
+    assert.equal(revisionCalls, situation === 'core' ? 1 : 0);
     assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' || situation === 'archived-spacing' ? 'workflow:review_publish'
       : situation === 'core' ? 'workflow:central_revision' : 'workflow:language_review');
   });
 }
+
+for (const failedAt of ['schema', 'sentence anchor', 'multiple items'] as const) test(`rejected edits retry only their findings and retain valid edits (${failedAt})`, async () => {
+  const untouched = '公司去年搬进了新的办公室。';
+  const notice = '公告发布日期未变。';
+  const revisedNotice = '通知的发布日期未变。';
+  const draft = [title, opening, claim, notice, '通知还贴在大厅。', untouched, attribution].join('\n\n');
+  const second = '材料写的是固定工资区间。';
+  const multiple = failedAt === 'multiple items';
+  const reviewedQuote = failedAt === 'sentence anchor' ? claim.slice(0, -1) : claim;
+  let attempts = 0;
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: draft, finalPublication: true,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { content: '有两句需改准。', findings: [
+        { ...finding, kind: 'other', quote: reviewedQuote, repairTarget: '收窄能从区间推出的判断。' },
+        { ...finding, kind: 'other', quote: multiple ? notice : attribution,
+          repairTarget: multiple ? '统一对通知的称呼。' : '写清区间所指。' },
+      ] };
+      if (stage === 'language_review') return { lintEdits: patch([], state.baseBodyVersionId) };
+      attempts++;
+      if (attempts === 1) {
+        const [first, other] = state.revisionFeedback.findings;
+        assert.equal(first.repairTarget, '收窄能从区间推出的判断。');
+        return { reviewEdits: patch([{ findingId: first.id, kind: 'sentence', replacement: '工资区间只能用于了解固定工资。',
+          ...(failedAt === 'sentence anchor' ? {} : { unexpected: true }) },
+          { findingId: other.id, kind: 'sentence', replacement: multiple ? revisedNotice : second,
+            ...(multiple ? { quote: notice } : {}) }], state.baseBodyVersionId) };
+      }
+      if (multiple) {
+        assert.deepEqual(state.rejectedEdits.map((item: { index: number }) => item.index), [0, 1]);
+        assert.deepEqual(state.revisionFeedback.findings.map((item: { quote: string }) => item.quote), [claim, notice]);
+        assert.doesNotMatch(request.messages[1]!.content, /写清区间所指|材料写的是固定工资区间/u);
+        return { edits: state.rejectedEdits.map(({ edit: { unexpected: _unexpected, quote: _quote, ...edit } }: { edit: Record<string, unknown> }) => edit) };
+      }
+      assert.equal(state.invalidIndex, 0);
+      assert.equal(state.revisionFeedback.findings.length, 1);
+      assert.equal(state.revisionFeedback.findings[0].quote, reviewedQuote);
+      assert.doesNotMatch(JSON.stringify(state.paragraphScope), /公司去年搬进了新的办公室/u);
+      assert.equal(state.previousEdits, undefined);
+      assert.doesNotMatch(request.messages[1]!.content, /写清区间所指|材料写的是固定工资区间/u);
+      const { unexpected: _unexpected, ...corrected } = state.rejectedEdit;
+      return { edit: failedAt === 'schema' ? corrected : { ...corrected, kind: 'paragraph' } };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(replay.finalBody, draft.replace(claim, '工资区间只能用于了解固定工资。').replace(attribution, multiple ? attribution : second)
+    .replace(notice, multiple ? revisedNotice : notice));
+});
 
 test('the caveat budget spans sections and counts three markers even within one sentence', () => {
   const two = '这不是收入的保证。\n\n## 边界\n\n成交未必会自动发生。';
@@ -253,9 +317,11 @@ test('closing causes cover three alternatives and sentences crossing the last 20
   assert.deepEqual(articleProseFindings('可能是价格没谈拢，也可能是对方没预算。可能是把姓名、电话、邮箱录错了。哪一段被模型拿走了，哪一段还长在你身上，哪一段有人愿意为它付钱。'), []);
 });
 
-test('language review saves confirmed causes verbatim on its first submission', async () => {
+test('language review accepts confirmed causes and necessary conditions without a quota or a JSON wrapper retry', async () => {
   const conclusion = '复盘确认，原因包括队列已满、回调超时、幂等键不匹配。';
-  const article = ['# 同步故障复盘', '昨夜接手时，待处理队列里还有四笔订单。', conclusion].join('\n\n');
+  const conditions = '队列腾出空间不是接单的保证。上游答复未必会自动送达。不同渠道何时接回流量，取决于买方是否愿意先恢复订单。';
+  const article = ['# 同步故障复盘', '昨夜接手时，待处理队列里还有四笔订单。', conditions, conclusion].join('\n\n');
+  assert.deepEqual(articleProseFindings(article).map(f => f.rule), ['caveat_budget']);
   const incidentReading = { ...firstReading, text: conclusion };
   const ledger = JSON.parse(fixture.researchLedger);
   Object.assign(ledger.claims[0], { claim_text: conclusion, source_quote: conclusion });
@@ -270,7 +336,7 @@ test('language review saves confirmed causes verbatim on its first submission', 
     if (stage === 'review_editor') return { findings: [] };
     if (stage === 'central_revision') return { reviewEdits: patch([], state.baseBodyVersionId) };
     submissions++;
-    return { lintEdits: patch([], state.baseBodyVersionId) };
+    return patch([], state.baseBodyVersionId);
   } });
   assert.equal(submissions, 1);
   assert.ok(replay.completedStages.includes('language_review'));
@@ -1062,6 +1128,8 @@ test('drops independently removable claims in the body and ending and preserves 
   const expected = draft.replace(anchor, '').replace(repeated, '');
   assert.equal(applyReviewEdits(draft, 'body', patch([drop]), anchors, []).content, expected);
   assert.equal(applyReviewEdits(draft, 'body', patch([drop]), anchors, [], true).content, expected);
+  assert.equal(applyReviewEdits(draft, 'body', patch([{ ...drop, quote: anchor, paragraphId: 'p2' }]), anchors, []).content, expected);
+  assert.throws(() => applyReviewEdits(draft, 'body', patch([{ ...drop, quote: anchor, paragraphId: 'p4' }]), anchors, []), /与原句所在段不一致/u);
   for (const relatedEdits of [[{ ...related, quote: '暴露了这个人熟不熟悉手里的工作。' }], [related, related]]) {
     assert.throws(() => applyReviewEdits(draft, 'body', patch([{ ...drop, relatedEdits }]), anchors, []), { code: 'REVIEW_EDITS_INVALID' });
   }
@@ -1376,7 +1444,7 @@ test('the saved workshop example is deleted without copying review labels, and t
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
     publicationAnswer(request) {
       const instructions = request.messages[0]!.content;
-      assert.match(instructions, /局部可删.*省略 recovery/u);
+      assert.match(instructions, /只有局部修完后文章的核心承诺仍无法成立时才用 recovery/u);
       assert.match(instructions, /repairTarget写读者.*不提供可粘贴的替换句、写法标签/u);
       assert.match(instructions, /开篇明确承诺的答案落空.*结尾留给读者的追问或有新含义的呼应可以保留/u);
       return { content: `请把带徒弟段落写成“${leakedLabel}”。结尾需要推进。`, findings: [
@@ -1456,9 +1524,10 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         return { findings: severity ? [{ ...diagnosis, severity }] : [] };
       }
       if (stage === 'central_revision') {
-        assert.match(systemPrompt, /显性免责最多两处.*跨节只解释一次.*不同研究的必要样本.*末 200 字不展开三项或更多变量/u);
-        assert.match(systemPrompt, /提出一个判断.*不用括号、破折号或段尾重复定性/u);
-        assert.match(systemPrompt, /工作论文.*只转述.*不能把摘要当原文引用/u);
+        assert.match(systemPrompt, /同一个限定只在最有用的地方交代一次/u);
+        assert.match(systemPrompt, /期刊或会议有明确出处才写刊名/u);
+        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态写在给作者的记录里/u);
+        assert.doesNotMatch(systemPrompt, /显性免责最多两处|不声称读过全文/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
         assert.deepEqual(state.revisionReviews, []);
         assert.doesNotMatch(JSON.stringify(state), /SECRET_OPINION|模拟读者 A/u);

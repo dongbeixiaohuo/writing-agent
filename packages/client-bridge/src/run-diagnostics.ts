@@ -365,8 +365,9 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
     } else if (event.type === 'request.outcome_unknown' || event.type === 'tool.outcome_unknown') {
       const transport = event.type === 'request.outcome_unknown' ? transportTiming(event.payload.transport) : undefined
       const actorLabel = event.type === 'request.outcome_unknown' ? requestActors.get(event.operationId) : undefined
+      const code = errorCode(event.payload)
       unknown.set(event.operationId, { source: event.type.startsWith('request.') ? 'model' : 'tool',
-        cause: errorCode(event.payload) === 'TIMEOUT' ? 'timeout' : 'unknown', replyAccepted,
+        cause: code === 'TIMEOUT' ? 'timeout' : event.type === 'request.outcome_unknown' && code === 'NETWORK_ERROR' ? 'network' : 'unknown', replyAccepted,
         ...(actorLabel ? { actorLabel } : {}),
         ...(transport ? { timeoutPhase: transport.phase, timeoutMs: transport.timeoutMs } : {}) })
     } else if (toolStatus(event) === 'completed' || toolStatus(event) === 'failed') {
