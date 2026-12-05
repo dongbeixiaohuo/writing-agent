@@ -254,6 +254,8 @@ for (const failedAt of ['schema', 'sentence anchor'] as const) test(`a rejected 
       attempts++;
       if (attempts === 1) {
         const [first, other] = state.revisionFeedback.findings;
+        assert.equal(first.repairTarget, '收窄能从区间推出的判断。');
+        assert.equal(other.repairTarget, '写清区间所指。');
         return { reviewEdits: patch([{ findingId: first.id, kind: 'sentence', replacement: '工资区间只能用于了解固定工资。',
           ...(failedAt === 'schema' ? { unexpected: true } : {}) },
           { findingId: other.id, kind: 'sentence', replacement: second }], state.baseBodyVersionId) };

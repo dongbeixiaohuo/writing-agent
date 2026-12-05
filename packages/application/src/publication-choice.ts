@@ -12,7 +12,7 @@ const titleField = { type: 'string', minLength: 1, maxLength: 200 };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
-    candidates: { type: 'array', minItems: 1, maxItems: 6, items: {
+    candidates: { type: 'array', description: '按推荐顺序提交，第一条是最贴合正文主线的首推。', minItems: 1, maxItems: 6, items: {
       type: 'object', properties: { title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
         distributionCopy: { type: ['string', 'null'], maxLength: 2000 }, rationale: { type: 'string', minLength: 1, maxLength: 2000 } },
       required: ['title', 'opening', 'distributionCopy', 'rationale'], additionalProperties: false,

@@ -2521,10 +2521,11 @@ it('delivers anti-filler guidance through real stage requests while retaining ex
       assert.match(request.messages.find(m => m.role === 'user')!.content, /不写操作步骤.*不虚构亲历/u, actor);
     }
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_editor')!.messages[0]!.content,
-      /不代主笔规定句式、段数或编造情节/u);
+      /不代主笔规定句式、段数或编造情节.*换掉了哪个人群或处境/su);
     assert.match(provider.requests.find(r => collaborationState(r)?.actor === 'review_publish')!.messages[0]!.content,
       /不同做法可以比较.*不靠免责声明保留错误/su);
     const outline = provider.requests.find(r => collaborationState(r)?.actor === 'outline')!;
+    assert.match(outline.messages[0]!.content, /主问题也写到这个冲突.*核对首尾谈的是谁/u);
     const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
     const draftState = JSON.parse(draft.messages.find(m => m.role === 'user')!.content.split('\nCOLLABORATION_STATE=')[1]!);
     assert.equal(draftState.writingPlan.readerValue.development, undefined, 'the writer receives the direction without prewritten prose');
@@ -3674,7 +3675,9 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.deepEqual(candidates.candidates.map(candidate => candidate.title), ['把安静留在窗边', '安静不是空白']);
     assert.equal(candidates.candidates.some(candidate => candidate.title === body.split(/\r?\n/u)[0]), false);
     const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
-    assert.ok(titleRequest?.messages[0]!.content.includes(buildExpertInstructions('title')));
+    assert.ok(titleRequest);
+    assert.ok(titleRequest.messages[0]!.content.includes(buildExpertInstructions('title')));
+    assert.match(titleRequest.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });

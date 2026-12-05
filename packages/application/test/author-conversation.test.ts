@@ -777,6 +777,7 @@ it('delegates a scoped expert without inheriting the director tool transcript', 
     const expert = provider.requests[1]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
+    assert.match(expert.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
     assert.match(expert.messages[1]!.content, /给三个不同标题/u);
     assert.match(expert.messages[1]!.content, /旧的候选.*上一轮导语/u);
     assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析/u);
