@@ -52,7 +52,7 @@ import { usesPublicSources, withResearchSupplement, type OutlineSupplement } fro
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
 import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
-  REVIEW_EXCERPT_SCHEMA, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
+  REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
 import { articleProseFindings } from './article-prose-lint.js';
@@ -125,13 +125,14 @@ export interface WritingWorkflowTools {
   assertReviewsBoundToDraft(runId: string): void;
   recoverLanguageReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   recoverPublicationReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
+  publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'content'>): { unchanged: boolean; issues: string[]; paragraphs?: { id: string; text: string }[] } | null;
   recoverCentralRevision(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   draftSubmissionRecoveryPolicy(runId: string): AgentRequestPolicy | null;
   reviewClosure(runId: string): ReviewClosure | null;
   revisionWork(runId: string, bodyVersionId: string | null): { closure: ReviewClosure; returnReportId: string | null } | null;
   reviewExcerpt(base: ArtifactVersion, findings: readonly BoundReviewFinding[]): ReturnType<typeof bindReviewExcerpt<BoundReviewFinding>> | null;
   reviewFindingsRequired(runId: string): boolean;
-  lintSources(runId: string): LintSource[];
+  lintSources(runId: string, requested?: { evidenceIds: readonly string[]; text: string }): LintSource[];
   protectedHypotheses(runId: string): string[];
   finalReviewGroups(runId: string, body: ArtifactVersion): ReturnType<typeof linkedRevisionParagraphs>;
   pendingRevisionReturn(runId: string): ArtifactVersion | null;
@@ -411,6 +412,11 @@ interface ReviewClosure {
   readonly reviewVersionIds: string[];
   readonly reportVersionIds: string[];
   readonly evidenceIds: string[];
+}
+
+export function revisionEvidenceScope(findings: readonly Pick<ReviewFinding, 'evidenceIds' | 'quote' | 'issue' | 'repairTarget'>[]) {
+  return { evidenceIds: findings.flatMap(finding => finding.evidenceIds),
+    text: findings.map(finding => [finding.quote, finding.issue, finding.repairTarget].join('\n')).join('\n') };
 }
 
 function markerPayload(marker: ArtifactVersion | null): WorkflowStageMarkerPayload | null {
@@ -1434,9 +1440,17 @@ export function createWritingWorkflowTools(options: {
   };
   const reviewFindingsRequired = (runId: string) => Boolean(options.requireEditorialPlan &&
     (prewritingRequired(runId) || JSON.parse(stageArtifact(storage, projectId, runId, 'research')?.content ?? '{}').editorialPlan));
-  const lintSources = (runId: string): LintSource[] => {
+  const lintSources = (runId: string, requested?: { evidenceIds: readonly string[]; text: string }): LintSource[] => {
     const research = stageArtifact(storage, projectId, runId, 'research');
     if (!research) return [];
+    if (requested) {
+      const ids = new Set([...requested.evidenceIds, ...(requested.text.match(/\bE\d{3,}\b/gu) ?? [])]);
+      return ledgerEntries(research.content).flatMap(entry => entry.url && entry.source_quote &&
+        (ids.has(entry.ledgerId) || requested.text.includes(entry.url) ||
+          (entry.claim_text.length >= 12 && requested.text.includes(entry.claim_text)))
+        ? [{ id: entry.url, text: entry.source_quote, useBoundary: entry.use_boundary, instructionAuthority: 'none' as const }]
+        : []);
+    }
     const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
     const brief = briefId ? storage.getWritingBriefVersion(briefId) : null;
     const materials = storage.listMaterials(projectId).filter(material => brief?.brief.materialIds.includes(material.id));
@@ -1579,7 +1593,9 @@ export function createWritingWorkflowTools(options: {
       }
       const excerpt = reviewExcerpt(base, work.closure.findings);
       if (excerpt) return excerpt.apply(args.reviewEdits);
-      return applyReviewEdits(base.content, base.id, args.reviewEdits, work.closure.findings, lintSources(runId), receiptMode === 'legacy-paragraphs');
+      const scopedSources = usesFinalPublicationReview(storage, runId) && receiptMode === 'current'
+        ? revisionEvidenceScope(work.closure.findings) : undefined;
+      return applyReviewEdits(base.content, base.id, args.reviewEdits, work.closure.findings, lintSources(runId, scopedSources), receiptMode === 'legacy-paragraphs');
     }
     return { ...applyParagraphEdits(base.content, base.id, args.paragraphEdits, work.closure.findings), protectedHypotheses: [] };
   }
@@ -2128,9 +2144,14 @@ export function createWritingWorkflowTools(options: {
       throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '发布审校需要一条简短回执。', true);
     }
     const findings = validatePublicationFindings(args.findings, base.content, new Set());
+    const scoped = recovering ? undefined : publicationRecheck(context.runId, base)?.paragraphs;
+    const allowedParagraphIds = scoped && new Set(scoped.map(paragraph => paragraph.id));
     const required = findings.filter(finding => finding.severity === 'required');
     if (findings.length > 3 || findings.some(finding => finding.recovery || !['inference', 'other'].includes(finding.kind))) {
       throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '只提交正文已明确定位的逻辑硬伤，最多三条。', true);
+    }
+    if (scoped && findings.some(finding => !scoped.some(paragraph => paragraph.text.includes(finding.quote)))) {
+      throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '局部复核的意见须引用本轮提供的正文原句。', true);
     }
     const patch = args.lintEdits as { edits?: { kind?: string; quote?: unknown; replacement?: unknown }[] } | undefined;
     if (!Array.isArray(patch?.edits) || patch.edits.some(edit => edit?.kind !== 'wording')) {
@@ -2144,7 +2165,8 @@ export function createWritingWorkflowTools(options: {
         message: '陆把关发现会影响文章结论的硬伤，已交回主笔。当前成稿已保留。' };
     }
     const edits = patch.edits.flatMap((edit, index) => isParagraphSpacingEdit(edit) ? [] : [{ edit, index: index + 1 }]);
-    let lint = applyLintEdits(base.content, base.id, { ...patch, edits: edits.map(item => item.edit) }, []);
+    let lint = applyLintEdits(base.content, base.id, { ...patch, edits: edits.map(item => item.edit) }, [], [],
+      allowedParagraphIds ? { allowedParagraphIds } : {});
     lint = { ...lint, content: normalizeArticleBlockSpacing(lint.content),
       appliedIndexes: lint.appliedIndexes.map(index => edits[index - 1]!.index),
       rejected: lint.rejected.map(rejection => ({ ...rejection, index: edits[rejection.index - 1]?.index ?? rejection.index })) };
@@ -2155,6 +2177,12 @@ export function createWritingWorkflowTools(options: {
     }
     if (lint.rejected.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请重新提交可定位且保留文章原意的局部改动。', true,
       { lintRejectedEdits: lint.rejected });
+    if (!recovering && lint.content !== base.content) {
+      const previousFindings = new Map(articleProseFindings(base.content).map(finding => [finding.rule, finding.count]));
+      const additionalFindings = articleProseFindings(lint.content).filter(finding => finding.count > (previousFindings.get(finding.rule) ?? 0));
+      if (additionalFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '发布审校的局部改动引入了新的正文问题，请移除对应改动。', true,
+        { proseFindings: additionalFindings });
+    }
     if (previous && previous.content !== lint.content) throw new ToolExecutionFault('IDEMPOTENCY_CONFLICT', '已保存的成稿纠正与这次提交不一致。');
     let bodyVersionId = previous?.id ?? base.id;
     if (!previous && lint.content !== base.content) {
@@ -2185,6 +2213,37 @@ export function createWritingWorkflowTools(options: {
     if (args?.stage !== 'review_publish') return null;
     submitFinalPublication(args, { projectId, runId, operationId: request.operationId, expectedBodyVersionId: base.id }, true);
     return stageMarker(storage, projectId, runId, 'review_publish');
+  }
+
+  function publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'content'>) {
+    if (!usesFinalPublicationReview(storage, runId)) return null;
+    const invalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
+    const reportId = invalidation?.reason === 'workflow-rework:central_revision' ? JSON.parse(invalidation.content).revisionReturnId : undefined;
+    const report = typeof reportId === 'string' ? storage.getArtifactVersion(reportId) : null;
+    if (report?.actor.kind !== 'agent' || report.actor.runId !== runId || report.actor.id !== 'writing-pack/review_publish') return null;
+    const saved = JSON.parse(report.content) as { bodyVersionId: string; audit: { newFindings: ReviewFinding[] } };
+    const before = storage.getArtifactVersion(saved.bodyVersionId);
+    if (!before || before.projectId !== projectId || before.kind !== 'body') return null;
+    const issues = saved.audit.newFindings.map(finding => `${finding.quote}\n${finding.issue}`);
+    if (normalizeArticleBlockSpacing(before.content) === normalizeArticleBlockSpacing(body.content)) return { unchanged: true, issues };
+    const old = articleParagraphs(before.content);
+    const next = articleParagraphs(body.content);
+    const selected = new Set<number>();
+    let prefix = 0;
+    while (prefix < old.length && prefix < next.length && old[prefix]!.text === next[prefix]!.text) prefix++;
+    let suffix = 0;
+    while (suffix < old.length - prefix && suffix < next.length - prefix &&
+           old[old.length - 1 - suffix]!.text === next[next.length - 1 - suffix]!.text) suffix++;
+    const changed = next.length - prefix - suffix;
+    if (Math.max(changed, old.length - prefix - suffix) * 2 > next.length) return { unchanged: false, issues };
+    for (let i = Math.max(0, prefix - 1); i < Math.min(next.length, prefix + changed + 1); i++) selected.add(i);
+    for (const finding of saved.audit.newFindings) {
+      for (const paragraph of reviewTargetParagraphs(body.content, finding.quote, next)) {
+        const index = next.indexOf(paragraph);
+        for (let i = Math.max(0, index - 1); i < Math.min(next.length, index + 2); i++) selected.add(i);
+      }
+    }
+    return { unchanged: false, issues, paragraphs: next.flatMap(({id, text}, index) => selected.has(index) ? [{id, text}] : []) };
   }
 
   const submitWritingStage: ToolDefinition<SubmitWritingStageArgs, JsonValue> = {
@@ -2239,7 +2298,9 @@ export function createWritingWorkflowTools(options: {
         if (args.audit !== undefined || args.comparison !== undefined) {
           throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿检查只提交局部修改。', true);
         }
-        lint = checkLintSubmission(context.runId, base, args.lintEdits);
+        const scoped = !articleProseFindings(base.content).length && publicationRecheck(context.runId, base)?.paragraphs;
+        lint = checkLintSubmission(context.runId, base, args.lintEdits,
+          scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {});
       } else if (args.lintEdits !== undefined) {
         throw new ToolExecutionFault('FINAL_LINT_INVALID', '只有终稿检查可以提交这组局部修改。', true);
       }
@@ -2258,7 +2319,8 @@ export function createWritingWorkflowTools(options: {
         if (bodyArticleBaseline(content) !== content.trim()) assertCleanBodyStageContent(args.stage as BodyStage, content);
         // Keep caveat correction independent from layout-only repair. Its model
         // can still edit the flagged prose before the program binds its anchors.
-        if (args.stage === 'draft') assertCleanBodyStageContent('draft', content, undefined, isReadingFirstRun(storage, projectId, context.runId));
+        if (args.stage === 'draft') assertCleanBodyStageContent('draft', content, undefined,
+          finalPublication ? 'reader_review' : isReadingFirstRun(storage, projectId, context.runId));
         content = applyBodySectionLayout(context.runId, context.expectedBodyVersionId, args, content, layout);
       } else if (args.sectionLayoutSourceOperationId !== undefined || args.sectionAnchorParagraphIds !== undefined) {
         throw new ToolExecutionFault('BODY_SECTION_ANCHORS_INVALID', '只有正文阶段可以提交分节定位。');
@@ -2433,7 +2495,8 @@ export function createWritingWorkflowTools(options: {
         const selected = candidates && comparison ? (comparison.selectedVersionId === candidates.original.id ? candidates.original : candidates.revised) : null;
         const structureBaseline = selected?.content ??
           (languageSource === null ? undefined : storage.getArtifactVersion(languageSource.artifactVersionId)?.content);
-        assertCleanBodyStageContent(args.stage, content, structureBaseline, isReadingFirstRun(storage, projectId, context.runId), layout);
+        assertCleanBodyStageContent(args.stage, content, structureBaseline,
+          finalPublication ? 'reader_review' : isReadingFirstRun(storage, projectId, context.runId), layout);
       }
       if (args.stage === 'language_review') {
         // Check the final, assembled article once. Individual anchored edits can
@@ -2877,6 +2940,7 @@ export function createWritingWorkflowTools(options: {
     restoreApprovedCentralRevision,
     recoverLanguageReview,
     recoverPublicationReview,
+    publicationRecheck,
     pendingCheckpoint(runId) {
       seedCarryOnce(runId);
       if (factCheckOnly) return null;

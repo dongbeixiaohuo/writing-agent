@@ -43,34 +43,38 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
 
 export const FOCUSED_REVISION_CONTRACT = [
   '只输出 JSON {"reviewEdits":{"baseBodyVersionId":"本次正文版本号","edits":[]}}。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
-  'sentence、section_heading 填 replacement。paragraph 填 replacement（删整段用空串），跨段引文须填 paragraphId；一段同时解决其他意见时加 alsoResolves。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 可填 quote，逐字定位要删的一句。',
+  'sentence、section_heading 填 replacement。paragraph 填 replacement（删整段用空串），跨段引文须填 paragraphId；一段同时解决其他意见时加 alsoResolves。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
   '同一意见确需连带修改时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]；drop_claim 的 relatedEdits 不带 replacement。选择对应改法的字段，确实没有修改时 edits 留空。',
 ].join('\n');
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
-  humanizer = HUMANIZER_INSTRUCTIONS, audience?: string) {
-  const proseFindings = articleProseFindings(body);
-  const repeatedContrasts = repeatedContrastExamples(body);
+  humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[]) {
+  const reviewBody = scope ? scope.map(paragraph => paragraph.text).join('\n\n') : body;
+  const proseFindings = articleProseFindings(reviewBody);
+  const repeatedContrasts = repeatedContrastExamples(reviewBody);
   const packedParagraphs = articleParagraphs(body).flatMap((p, index) =>
-    p.packedInto && isArticleBodyBlock(p, index) ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
+    p.packedInto && isArticleBodyBlock(p, index) && (!scope || scope.some(paragraph => paragraph.id === p.id))
+      ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
+    ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),
     ...(repeatedContrasts ? ['repeatedContrasts 是全文里相似对照句的例子。对照 body 找出重复的节奏，保留确有作用的区别和条件，把机械复述改成直接叙述。例子只用于定位，不是必须删改的清单。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
-    ...(revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
+    ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     'quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
-  return { systemPrompt, userMessage: `请通读这篇稿件。\nCOLLABORATION_STATE=${JSON.stringify({
-    actor: 'language_review', stage: 'language_review', baseBodyVersionId, body,
+  return { systemPrompt, userMessage: `${scope ? '请润色本次返工涉及的句段。' : '请通读这篇稿件。'}\nCOLLABORATION_STATE=${JSON.stringify({
+    actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
+    ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
     ...(packedParagraphs.length ? { packedParagraphs } : {}),
-    ...(revisionGroups.length ? { revisionGroups } : {}),
+    ...(!scope && revisionGroups.length ? { revisionGroups } : {}),
   })}` };
 }
 
@@ -220,6 +224,7 @@ const sentenceEdit = paragraphEdit.omit({ paragraphId: true, alsoResolves: true 
   replacement: span.describe('只填收窄后的正文原句。替换 originQuote，省略 originQuote 时替换完整原句 quote。同段其余内容由程序保留。') });
 const dropClaim = z.strictObject({ findingId, kind: z.literal('drop_claim'),
   quote: span.describe('只删审稿引文中一条完整原句时，逐字填这句。省略时删除整条审稿引文。').optional(),
+  paragraphId: shortText(40).optional().describe('可省略。提交时必须与程序从原句定位出的段落一致。'),
   relatedEdits: z.array(relatedAnchor).max(100).describe('同时删除其它段中重复使用错误推断的一句或几句完整原文。').optional() });
 const sourceEdit = z.strictObject({ findingId, kind: z.literal('source'),
   source: sourceReference.describe('绑定已提供的来源编号和逐字原文。'), replacement: revisedParagraph.describe('写出把核实的信息接入正文后的整段。') });
@@ -492,6 +497,9 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       return fail(`${field}.kind（${finding.id}）的 quote 不是完整原句。请用 paragraph 修改原句所在段。`);
     }
     if (change.kind === 'drop_claim') {
+      if (change.paragraphId !== undefined && change.paragraphId !== paragraph.id) {
+        return fail(`${field}.paragraphId（${finding.id}）与原句所在段不一致，请省略或使用 ${paragraph.id}。`);
+      }
       return [dropSentence(paragraph, dropQuote ?? quote),
         ...(change.relatedEdits ?? []).map(edit => dropSentence(relatedTarget(edit).target, edit.quote))];
     }
@@ -688,6 +696,7 @@ function changedFigure(before: string, after: string): string | undefined {
 
 type LintOptions = { checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
   preserveBoundaries?: boolean; legacyContextEdits?: boolean; preserveFigures?: boolean;
+  allowedParagraphIds?: ReadonlySet<string>;
   validateBody?: (content: string, headingBaseline: string) => void };
 
 /** Apply bounded edits against exact anchors in the current article. */
@@ -724,6 +733,9 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     const end = start + change.quote.length;
     const index = paragraphs.findIndex(paragraph => paragraph.start <= start && paragraph.end >= end);
     const paragraph = paragraphs[index];
+    if (options.allowedParagraphIds && (!paragraph || !options.allowedParagraphIds.has(paragraph.id))) {
+      return fail('这条修改超出了本次返工涉及的段落。');
+    }
     if (bound && change.quote !== bound.text) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段。`);
     if (change.kind === 'section_heading') {
       const heading = sectionHeadingLine.exec(change.quote);

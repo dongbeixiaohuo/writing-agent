@@ -11,7 +11,7 @@ import type { RuntimeEvent, SessionStore } from "../../runtime/session/src/index
 import { artifactReadNeedsPaging, ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
 import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
-import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
+import { canonicalJson, FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
 import { LANGUAGE_REVIEW_SEMANTIC_CONTRACT } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, READING_SELECTION_INSTRUCTIONS,
@@ -26,7 +26,8 @@ import { finalLintMessages, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCT
   REVIEW_EXCERPT_SCHEMA, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
-import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
+import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
+import { articleProseFindings } from './article-prose-lint.js';
 import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
@@ -87,7 +88,7 @@ const PUBLICATION_REVIEW_PROMPT = defineRolePrompt('workflow.publication_review'
 const EDITORIAL_QUALITY_PROMPT = defineRolePrompt('workflow.editorial_quality', '编辑审校 · 文章特色', agentPersonas.editor,
   '你是挑刺姐，审的是一篇公众号文章。看角度有没有自己的发现，开头让人为什么愿意读，后半篇有没有带来新东西，读完记得住哪一句，作者的声音是否鲜明。后节用另一个场景重讲已经讲透的判断时，逐字引用后节真正重复的原句，说明它从哪里开始重复、本节独有的发现在哪里；短回扣能带出新意思时保留。判断有没有成为热文的潜力时，指出具体的阅读动力和可能想分享给谁。先说值得保住的一处，再只挑最有收益的一两处讲清楚。稿子已经成立时，可以直接通过。');
 const FINAL_PUBLICATION_PROMPT = defineRolePrompt('workflow.final_publication_review', '发布审校 · 成稿冷读', agentPersonas.publisher,
-  '你是陆把关。冷读已润色的成稿，只抓前后明确矛盾、关键推理断裂、主语或指代明显错误，以及可以定位的语病。小错直接给局部改法。涉及中心判断的硬伤逐字引用并交主笔处理。保留作者语气、结构、结论与证据强度。没有硬伤时直接通过。事实由查有据核对。');
+  '你是陆把关。冷读已润色的成稿，只抓前后明确矛盾、关键推理断裂、主语或指代明显错误，以及改变或妨碍读者理解的语病。只有这类局部错误才给改法。普通用词、节奏、逗号和口吻交给语言终审。涉及中心判断的硬伤逐字引用并交主笔处理。保留作者语气、结构、结论与证据强度。没有硬伤或实质语病时直接通过。事实由查有据核对。');
 const FOCUSED_REVISION_PROMPT = defineRolePrompt('workflow.focused_revision', '集中修订 · 逐条处理意见', agentPersonas.writer, FOCUSED_REVISION_INSTRUCTIONS);
 const READING_REVISION_PROMPT = defineRolePrompt('workflow.reading_revision', '集中修订 · 阅读体验', agentPersonas.writer,
   READING_REVISION_INSTRUCTIONS.slice(0, READING_REVISION_INSTRUCTIONS.lastIndexOf('按revisionOutputSchema')));
@@ -683,7 +684,7 @@ export function createWritingCollaboration(options: {
         systemPrompt: workPrompt(READING_DRAFT_PROMPT) + (sceneContrast ? `\n${DRAFT_SCENE_CONTRAST_GUIDANCE}` : '') +
           `\n${READING_DRAFT_CONTRACT}` + DRAFT_OPENING_CONTRACT + (selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : '') +
           sourceArticleUseInstructions(sourceArticleUse, 'draft') + sectionLayoutPrompt(draftLayout!),
-        userMessage: `请按作者要求写作。\n${styleContext(selectedStyle, 'draft')}\nCOLLABORATION_STATE=${JSON.stringify({
+        userMessage: `请按作者要求写作。\n${styleContext(selectedStyle, 'draft').replace(`${STYLE_APPLICATION_POLICY}\n`, '')}\nCOLLABORATION_STATE=${JSON.stringify({
           actor: 'draft', stage: 'draft', ready: true, nextStage: 'draft', finished: false,
           writingRequirements, confirmedFocus, authorReplies, authorClarifications, ...sourceArticleContext, ...openingContext,
           authorWords,
@@ -777,11 +778,16 @@ export function createWritingCollaboration(options: {
         if (!body || body.id !== assignment.expectedBodyVersionId || !inputs.includes(body.id)) {
           throw new ToolExecutionFault('BASE_VERSION_CONFLICT', '发布审校需要本轮已完成语言终审的正文。');
         }
+        const recheck = workflow.publicationRecheck(runId, body);
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
-          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。',
+          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
+            (recheck?.paragraphs ? '\n这是局部返工复核。查看 recheckIssues 描述的上轮硬伤，只依据 changedContext 中的当前原文判断其是否解决。引文必须来自当前原文。'
+              : recheck ? '\n本次返工改动较大。先对照当前成稿复核 recheckIssues 中的上轮硬伤，再检查改写后的论证是否自洽。' : ''),
           userMessage: `请冷读当前成稿。\nCOLLABORATION_STATE=${JSON.stringify({
-            actor: 'review_publish', stage: 'review_publish', body: body.content, baseBodyVersionId: body.id,
+            actor: 'review_publish', stage: 'review_publish', baseBodyVersionId: body.id,
+            ...(recheck?.paragraphs ? { changedContext: recheck.paragraphs } : { body: body.content }),
+            ...(recheck ? { recheckIssues: recheck.issues } : {}),
             reviewOutputSchema: { type: 'object', properties: { content: { type: 'string' },
               findings: { ...COLD_FINDINGS_JSON_SCHEMA, maxItems: 3 }, lintEdits: LINT_SUBMISSION_SCHEMA },
               required: ['content', 'findings', 'lintEdits'], additionalProperties: false },
@@ -845,8 +851,21 @@ export function createWritingCollaboration(options: {
       ? '结合 revisionReviews 处理有依据的发布风险，优先遵循作者明确的取舍。改稿依据现有事实和作者要求，报告文字、处理标签及示例留在审校记录。' : '';
     const repairBody = (revisionWork?.returnReportId || readingFirst) && current.expectedBodyVersionId ? storage.getArtifactVersion(current.expectedBodyVersionId) : null;
     if (assignment?.stage === 'central_revision' && revisionWork && repairBody && (readingFirst || revisionWork.closure.findings.length)) {
-      const selectedStyle = projectStyleSelection(storage, projectId);
       const findings = revisionWork.closure.findings;
+      const reworkedBody = current.events.some(event => event.type === 'tool.requested' && event.payload.toolName === 'director_decide' &&
+        (event.payload.arguments as { action?: string; stage?: string } | undefined)?.action === 'rework' &&
+        (event.payload.arguments as { stage?: string }).stage === 'central_revision');
+      if (finalPublication && focusedReview && current.ready && !findings.length && !revisionWork.returnReportId && !reworkedBody &&
+          (!resumed || explicitlyApprovedNextStage(storage, projectId, runId, 'central_revision', resumed)) &&
+          stageArtifact(storage, projectId, runId, 'draft')?.id === repairBody.id &&
+          storage.inspectProject(projectId)?.latestBodyVersionId === repairBody.id) {
+        const args = { stage: 'central_revision', content: repairBody.content, reviewEdits: { baseBodyVersionId: repairBody.id, edits: [] } };
+        return { scopeId: `retain-draft:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
+          systemPrompt: '', userMessage: '', modelTools: [], allowedTools: ['submit_writing_stage'], localTool: {
+            name: 'submit_writing_stage', arguments: args, failurePauseReason: 'STAGE_OUTPUT_NOT_SAVED',
+          }, authorizeTool: call => call.name === 'submit_writing_stage' && call.arguments.stage === 'central_revision' };
+      }
+      const selectedStyle = projectStyleSelection(storage, projectId);
       const excerpt = focusedReview ? workflow.reviewExcerpt(repairBody, findings) : null;
       if (excerpt) {
         const { id, quote, issue, severity } = excerpt.finding;
@@ -919,7 +938,8 @@ export function createWritingCollaboration(options: {
             .filter(id => authorized.some(material => material.id === id && material.role === 'user_firsthand')) ?? [] } : {}),
           baseBodyVersionId: repairBody.id, paragraphScope,
           ...(precedingBody.length ? { precedingBody } : {}),
-          ...(focusedReview ? { sources: workflow.lintSources(runId) } : { sourceReadings: researchReadings(storage, projectId, research, authorized) }),
+          ...(focusedReview ? { sources: workflow.lintSources(runId, finalPublication ? revisionEvidenceScope(findings) : undefined) } :
+            { sourceReadings: researchReadings(storage, projectId, research, authorized) }),
           revisionFeedback: { findings: focusedReview ? findings.map(({ id, quote, issue, severity, kind, evidenceIds, bodyVersionId }) => ({
             id, quote, issue, severity, kind, evidenceIds,
             ...(bodyVersionId !== repairBody.id && !repairBody.content.includes(quote)
@@ -943,12 +963,13 @@ export function createWritingCollaboration(options: {
       if (!body || body.id !== current.expectedBodyVersionId || !inputs.includes(body.id)) {
         throw new ToolExecutionFault('BASE_VERSION_CONFLICT', '终稿检查需要使用这次任务绑定的修订稿。');
       }
+      const scope = !articleProseFindings(body.content).length ? workflow.publicationRecheck(runId, body)?.paragraphs : undefined;
       return {
         scopeId: `language-lint:${assignment.decisionId}:${body.id}`, actor: 'language_review', expectedBodyVersionId: body.id,
         lightReasoning: true,
         disableConfiguredThinking: true,
         ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
-          expertInstructions(storage, 'language_review', projectId), writingBrief?.audience),
+          expertInstructions(storage, 'language_review', projectId), writingBrief?.audience, scope),
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object' },
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'lintEdits'], required: ['lintEdits'], stringFields: ['content'] } },
@@ -1307,6 +1328,55 @@ export function createWritingCollaboration(options: {
     function withRetryFeedback(policy: AgentRequestPolicy): AgentRequestPolicy {
       if (policy.actor !== 'draft' && policy.actor !== 'central_revision') return policy;
       const assignment = current.current;
+      if (policy.actor === 'central_revision' && assignment?.stage === 'central_revision' && current.latest &&
+          usesFinalPublicationReview(storage, runId) && policy.textOutputTool?.format === 'json_object') {
+        const lastFailure = current.events.findLast(event => event.projectSeq > current.latest!.projectSeq && event.type === 'tool.failed');
+        const prior = lastFailure && current.events.find(event => event.type === 'tool.requested' &&
+          event.operationId === lastFailure.operationId && event.payload.actor === 'central_revision');
+        const error = (lastFailure?.payload.result as { error?: { code?: string; message?: string; details?: { issues?: { instancePath: string }[] } } } | undefined)?.error;
+        const patch = (prior?.payload.arguments as { reviewEdits?: { baseBodyVersionId: string; edits: Record<string, JsonValue>[] } } | undefined)?.reviewEdits;
+        const invalidIndexes = new Set((error?.details?.issues ?? []).flatMap(({ instancePath }) => {
+          const position = /^\/reviewEdits\/edits\/(\d+)(?:\/|$)/u.exec(instancePath);
+          return position ? [Number(position[1])] : [];
+        }));
+        const invalidField = error?.code === 'REVIEW_EDITS_INVALID' ? /^reviewEdits\.edits\[(\d+)\]/u.exec(error.message ?? '') : null;
+        if (invalidField) invalidIndexes.add(Number(invalidField[1]));
+        const invalidIndex = [...invalidIndexes][0];
+        const invalidEdit = invalidIndex !== undefined && Array.isArray(patch?.edits) ? patch.edits[invalidIndex] : undefined;
+        const rawState = policy.userMessage.split('\nCOLLABORATION_STATE=')[1];
+        if ((error?.code === 'TOOL_INPUT_INVALID' || invalidField) && invalidIndexes.size === 1 && invalidIndex !== undefined && invalidEdit &&
+            patch && patch.baseBodyVersionId === policy.expectedBodyVersionId && rawState) {
+          const supplied = JSON.parse(rawState);
+          const finding = supplied.revisionFeedback?.findings?.find((item: { id: string }) => item.id === invalidEdit.findingId);
+          const paragraphs = supplied.paragraphScope?.paragraphs as { id: string; text: string }[] | undefined;
+          if (finding && paragraphs && finding.targetParagraphIds?.length) {
+            const targets = new Set<string>(finding.targetParagraphIds);
+            for (const related of Array.isArray(invalidEdit.relatedEdits) ? invalidEdit.relatedEdits : []) {
+              if (related && typeof related === 'object' && !Array.isArray(related) && typeof related.paragraphId === 'string') {
+                targets.add(related.paragraphId);
+              }
+            }
+            const selected = paragraphs.filter((_, index) => paragraphs.slice(Math.max(0, index - 1), index + 2)
+              .some(paragraph => targets.has(paragraph.id)));
+            return { ...policy,
+              userMessage: '同一版本的一条修改未通过校验。只纠正出错的修改项，把其余项原样保留在原位置。\nCOLLABORATION_STATE=' + JSON.stringify({
+                actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: patch.baseBodyVersionId, invalidIndex,
+                validationFeedback: error?.message,
+                previousEdits: patch.edits, revisionFeedback: { findings: [finding] }, paragraphScope: { paragraphs: selected },
+                sources: supplied.sources,
+              }),
+              toolValidationError: call => {
+                const submitted = (call.arguments.reviewEdits as { edits?: JsonValue[] } | undefined)?.edits;
+                return Array.isArray(submitted) && submitted.length === patch.edits.length && submitted.every((edit, index) =>
+                  index === invalidIndex ? (edit as { findingId?: JsonValue } | null)?.findingId === invalidEdit.findingId
+                    : canonicalJson(edit) === canonicalJson(patch.edits[index]!)) ? null : {
+                  code: 'REVIEW_EDITS_INVALID', retryable: true, message: '只修正出错的第 ' + (invalidIndex + 1) + ' 条，保留所有其他修订。', details: {},
+                };
+              },
+            };
+          }
+        }
+      }
       const resume = current.events[current.resume];
       if (!assignment || !current.latest || assignment.stage !== policy.actor || resume?.payload.preservePendingAssignment !== true ||
           resume.projectSeq <= current.latest.projectSeq || assignment.expectedBodyVersionId !== policy.expectedBodyVersionId ||
@@ -1347,6 +1417,14 @@ export function createWritingCollaboration(options: {
   };
   const reviewPause = (runId: string) => {
     const nextStage = workflow.progress(runId).nextStage;
+    if (nextStage === 'language_review' || nextStage === 'review_publish') {
+      const body = stageArtifact(storage, projectId, runId, nextStage === 'language_review' ? 'central_revision' : 'language_review');
+      const recheck = body && workflow.publicationRecheck(runId, body);
+      if (recheck?.unchanged) return { reason: 'WRITING_INPUT_REQUIRED', payload: {
+        reason: '这次返工没有改变正文，上轮发布审校的硬伤仍待处理。已保存当前稿件。',
+        questions: ['这处判断需要删掉，还是有新材料可以支持它？'], nextStage, requiredArtifactVersionIds: [],
+      } };
+    }
     if (!nextStage?.startsWith('review_')) return null;
     if (nextStage === 'review_publish' && usesFinalPublicationReview(storage, runId)) {
       if (workflow.recoverPublicationReview(runId, storage.listRunEvents(runId))) return null;
