@@ -1,16 +1,18 @@
+import { SOURCE_PROSE_GUIDANCE } from '../../writing-pack/src/expert-instructions.js';
+
 export const ADVICE_ROLE_FIT = '先读清这段话的用意。作者在表达判断或留下追问时，允许问题留给读者，不把材料没回答的事变成读者要去做的事。只有正文给出或承诺给出做法时，才核对读者当时能取得的信息、权限和必要步骤。保留原文中有用的动作以及完成它确实需要联系的人。';
 export const ADVICE_ROLE_FIT_REVIEW = ADVICE_ROLE_FIT + '只有实际建议走不通时才提出这类意见，引用原来的操作句，说明卡在什么地方。';
 
 export const REVISION_SCOPE = '审校指出一句话推出了过强的结论，先试着删掉这句，再连读前后段。如果删后意思成立，就交付这个删法。尤其在评论结尾，保留作者问完之后的下一句，别把审稿人担心的后果写成给读者的新叮嘱。删后仍会误导，才在首次断言处改准。几条意见涉及同一个条件时，在最需要它的地方交代一次。不同事实各自成立所必需的条件照留。';
 
-export const COLUMN_PROSE_LIMITS = '通读全篇，围绕主论点专门排除误读的显性免责最多两处。同一个核心边界跨节只解释一次。不同研究的必要样本、任务、时间、自报口径和归属仍随各自发现写清。末 200 字不展开三项或更多变量的猜测来收尾，确有诊断价值的待查线索放到正文实际怎么做的段落。结论本身需要并列陈述已查实的原因时，完整保留。';
+export const COLUMN_PROSE_LIMITS = '同一个限定只在最有用的地方交代一次。各项研究真正影响理解的对象和条件随发现写清。结尾收在一个有分量的发现、场景或追问；确有价值的多变量分析放在展开这件事的段落。';
 
-export const RESEARCH_ATTRIBUTION_GUIDANCE = '在原句写清谁报道、谁援引、谁提出判断或预测，如“据某媒体报道”“某人提出一个判断”。归属清楚后，不用括号、破折号或段尾重复定性。待核记录和取材过程留在台账。只转述材料直接支持的内容，保留实际归属、真实引语和影响判断的口径。不补写未见的方法，不声称读过全文。';
+export const RESEARCH_ATTRIBUTION_GUIDANCE = SOURCE_PROSE_GUIDANCE;
 
 export const ARTICLE_NO_WORK_NOTES = '正文写读者需要的事实、判断、场景和做法。审校诊断、材料缺口、来源可靠性、核实难度和改稿过程留在记录里。正文讨论信息是否公开等问题时，保留有出处、关系到主论点的事实。';
 
 export const COLD_REVIEW_SUBMISSION = [
-  '按reviewOutputSchema提交一个完整JSON对象。content是给作者的审稿意见；findings记录连续原句quote、kind、severity、issue、repairTarget，evidenceIds留空。结构化字段和编号不写进content。你未看到研究材料，只能指出正文的阅读与推理问题，不能认定现有材料不存在或决定换题；不提交recovery，来源是否需要补查交给能看到材料的发布审校。',
+  '按reviewOutputSchema提交一个完整JSON对象。content是给作者的审稿意见；findings记录连续原句quote、kind、severity、issue、repairTarget，evidenceIds留空。结构化字段和编号不写进content。你未看到研究材料，只能指出正文的阅读与推理问题，不能认定现有材料不存在或决定换题；不提交recovery，需核对的事实交给事实核查。',
   '若schema要求reading，takeaway写实际得到的具体认识，quote与reason指出继续读或失去兴趣的位置及原因，repairTarget写修好后读者应得到什么。verdict仅用delivered或revise；queries/questions留空。负面阅读判断会进入必改清单。没有明显错误不等于有阅读收获。',
 ].join('\n');
 
@@ -47,18 +49,18 @@ export const REDEVELOPMENT_SUBMISSION = [
 // Older workflow plans bind a revision assessment to their existing review
 // records. These instructions are compatibility contracts for those runs.
 const LEGACY_FINAL_REVISION_AUDIT = [
-  '你是独立语言终审。先读当前文章和作者要求，再用sourceReadings及原始引文检验其解释；最后核对旧问题。你负责验收，不负责证明修订有效。来源适用范围与审校意见也可能误读材料，不能替代原文。工作说明应清除，真实归属与有依据的修辞可以保留。',
-  '检查正文是否混入审校的改法标签，或用“有些”、作者见闻等说法留下无依据的概括。看跨节与收尾的几段各自给读者什么，结论换词重述仍是重复；让开头的情景、问句或短语有了新含义的照应可以保留。',
+  '你负责旧稿的修订回执。通读当前文章和作者要求，对照上轮指出的原句，看问题是否确实解决。只在无法理解修订含义时参考随附材料，无需新增查证项目。工作说明放在回执，正文自然的归属和有作用的修辞照留。',
+  '看跨节与收尾各自给读者什么。结论换词重述仍是重复；能让前文的情景、问句或短语获得新含义的照应可以保留。',
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
 ].join('\n');
 const FINAL_REVISION_AUDIT_CONTRACT = [
-  '先做audit.consistency：针对文中的关键比较或因果，找本文中最不利于它的具体经过。claim与against各引一处原句，判断两者能否同时成立；同一主体、时间与条件不同应说明，不因措辞不同就判冲突。再写reading，判断读者得到什么、是否有推进；新分类与换措辞不算展开。没有必须修改的问题才是delivered，有材料可修为revise，缺关键材料为research，需改作者方向为discuss。',
+  'audit.consistency 按既有协议记录正文中与上轮问题相关的关键论证。claim与against各引一处原句，看是否真的矛盾，不为凑项另造问题。reading 简述实际的阅读收益。没有必须修改的问题为delivered，有材料可修为revise，缺关键材料为research，需改作者方向为discuss。',
   'audit.newFindings记录当前文章仍有的实质问题；audit.checks逐条回答reviewClosure的问题是否仍在，用当前正文连续引句和原因支持resolved/unresolved/not_applicable。检查整篇，不以被点名的一句换掉了认定问题消失；审校错误可以有依据地驳回。必改才用required，可选偏好不阻断。',
 ];
 
 export const PARAGRAPH_REVISION_SUBMISSION = [
-  '你是本文主笔。依据完整来源处理revisionFeedback，在paragraphScope给出的可修改段落内完成修订。其他段落、标题与顺序由程序原样保留。replacement是交给读者的正文，可将问题段落展开成几段，也可留空删除；段落之间要衔接，编辑说明不进正文。',
+  '你是本文主笔。依据绑定材料处理revisionFeedback，在paragraphScope给出的可修改段落内完成修订。其他段落、标题与顺序由程序原样保留。replacement是交给读者的正文，可将问题段落展开成几段，也可留空删除；段落之间要衔接，编辑说明不进正文。',
   ADVICE_ROLE_FIT,
   REVISION_SCOPE,
   COLUMN_PROSE_LIMITS,

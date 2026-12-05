@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
+import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
 import { articleProseFindings, repeatedContrastExamples } from './article-prose-lint.js';
@@ -20,7 +21,7 @@ export const PERSUASION_REVIEW_INSTRUCTIONS = [
   '分清引出主题的场景、问句和作者实际作出的推断。引出问题的反差可以保留。若后文把一种反应直接当成能力或动机的证据，定位到作出该推断的原句，说明哪一步越界。举例只需解释漏洞，无需列全例外。',
   '一句就能收窄的过强归因，在 originQuote 逐字引用首次作出该断言的单句，可与 quote 相同。quote 仍可引用后文受影响的句子。找不到准确原句就省略 originQuote。',
   '保留作者确认的选题、立场和有效表达。不审语气、节奏、用词或指代，不另写结尾、不提换题或补查。',
-  '假定已经注明出处的材料如正文所述，判断现有前提是否推得出结论。来源归属、转引、样本和适用范围由发布审校对照材料。',
+  '只读文章。先看作者的发现能不能让人读下去，各节有没有新的进展。只有推理断裂让这个发现站不住时才指出。查来源、样本和转引交给事实核查。',
   '有 confirmedFocus 时，论点和反例必须与其中的主问题相关，不能让举例涉及的次要议题变成文章主题。',
   '只按 reviewOutputSchema 回复 JSON。论点问题的 kind 为 inference，evidenceIds 省略即可，issue 用读者能看懂的中文。提交前核对 quote 是否与稿件逐字相同。没有意见时 findings 留空。',
 ].join('\n');
@@ -331,6 +332,15 @@ const lintSubmission = z.strictObject({ baseBodyVersionId: shortText(200), edits
 // Leave item validation to the save handler so one malformed edit cannot block the others.
 const { $schema: _submissionSchema, ...lintSubmissionSchema } = z.toJSONSchema(lintSubmission, { target: 'draft-07' });
 export const LINT_SUBMISSION_SCHEMA = lintSubmissionSchema;
+
+export function normalizeFinalLintResponse(submitted: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
+  // Some models omit only the outer field. Keep the original version and edit data;
+  // the save handler still checks the version, item format, and exact anchors.
+  if (Object.keys(submitted).length === 2 && typeof submitted.baseBodyVersionId === 'string' && Array.isArray(submitted.edits)) {
+    return { lintEdits: submitted };
+  }
+  return submitted;
+}
 
 export interface LintSource {
   id: string;

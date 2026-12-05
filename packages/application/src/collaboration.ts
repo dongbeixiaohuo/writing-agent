@@ -18,17 +18,17 @@ import { EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INST
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide } from './prewriting.js';
-import { fitResearchReadings, readingExcerpt, researchReadings } from './research-readings.js';
+import { fitResearchReadings, readingExcerpt, researchReadings, writingSourceReading } from './research-readings.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
-import { finalLintMessages, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
+import { finalLintMessages, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
 import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
-import { articleProseFindings } from './article-prose-lint.js';
+import { articleSourceFormFindings } from './article-prose-lint.js';
 import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
@@ -59,7 +59,7 @@ const DIRECTOR_RESUME_PROMPT = defineRolePrompt('workflow.director_resume', '恢
 const DIRECTOR_WORK_PROMPT = defineRolePrompt('workflow.director', '写作导演', agentPersonas.director,
   "你是写作导演，只能调度独立专家、提问、返工或结束，不得直接写正文。");
 const DIRECTOR_WORK_PROMPT_CONTRACT = "director_decide.reason是传给专家的任务说明：明确本次解决什么、范围和预期输出。交接集中修订时，只补充作者的明确取舍、评审分歧和处理优先级，已保存的审校原句和意见由程序交接。nextStage仅约束普通dispatch，不覆盖用户当前修改要求；已完成正文需删改时先 rework central_revision，再按本轮顺序完成集中修订及后续阶段。不要直接dispatch已完成的language_review；它只能最小润色，不承担内容删改。事实blocked后若用户已授权删改，必须先实际修改当前被核查正文，再独立核查新版本，不能反复核查旧稿或再次索要同一授权；若只补充来源而无正文改动，可重新核查。提纲改向先rework outline再重新确认。全部阶段保存且当前事实门禁passed才finish，之后用一句话结束。";
-const DIRECTOR_REVISION_HANDOFF = '交接修订时写清需要保住的含义、出处和实质限定，正文怎么说由主笔决定。观点写清是谁在哪篇作品中提出的即可，避免要求另加“个人观点”等标签、括注或免责尾句。作者明确指定的措辞和篇幅照交接。';
+const DIRECTOR_REVISION_HANDOFF = '交接修订时说清作者要保留的判断和真正要解决的问题。查阅过程留在工作记录，正文怎么说由主笔决定。';
 const WORKFLOW_TITLE_PROMPT_CONTRACT = '调用 submit_publication_candidates 保存。标题写入 title，说明写入 rationale，分发导语写入 distributionCopy，仅拟标题和导语时 opening 填 null。遇到撞车时，只按反馈的编号提交 replacements。不得改写正文，不得自行选择或声称用户已确认。';
 const DRAFT_OPENING_GUIDANCE = '按作者要求自然展开开头。先复现一个有出处的场景、再设想另一种情况时，可在各自开始处自然交代叙述依据，没有指定开头时自行选择入口。';
 const DIRECT_DRAFT_PROMPT = defineRolePrompt('workflow.draft', '初稿主笔 · 完整初稿', agentPersonas.writer,
@@ -72,7 +72,7 @@ const READING_SELECTION_PROMPT = defineRolePrompt('workflow.reading_selection', 
   READING_SELECTION_INSTRUCTIONS.replace('\n' + READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
 const CONFIRMED_READING_SELECTION_PROMPT = defineRolePrompt('workflow.confirmed_reading_selection', '提纲 · 已确认方向选材', agentPersonas.outline,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS.replace('\n' + CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
-const READING_DRAFT_CONTRACT = '工作说明不进正文，不补造亲历或事实。只输出Markdown文章，保留指定标题。';
+const READING_DRAFT_CONTRACT = '只交付完整 Markdown 文章，保留指定标题。材料查阅和待核情况留给作者看。';
 const READING_DRAFT_PROMPT = defineRolePrompt('workflow.reading_draft', '初稿主笔 · 按阅读路线起草', agentPersonas.writer,
   [READING_DRAFT_INSTRUCTIONS, DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE, ARTICLE_NO_WORK_NOTES].join('\n'));
 const READING_EDITOR_PROMPT = defineRolePrompt('workflow.reading_editor', '编辑审校 · 阅读体验', agentPersonas.editor,
@@ -110,7 +110,7 @@ const STANDARD_OUTLINE_CONTRACT = "提纲是写给作者看的确认稿：禁止
 const WORKFLOW_LANGUAGE_CONTRACT = "submit_writing_stage.content必须是可直接交付的完整文章正文。只处理实际影响阅读的工作腔、复述和语句卡顿，保留论点、证据强度和必要口径。原稿已顺时逐字提交原文。禁止在正文附评审意见或过程说明。保留真实标题（Markdown或纯文本均可）及全部正文。";
 const WORKFLOW_REVISION_PROMPT = defineRolePrompt('workflow.revision', '集中修订 · 综合意见', agentPersonas.writer,
   ['你是主笔。按taskInstruction综合各独立评审的分歧与必要修改，完成一次集中修订。', ADVICE_ROLE_FIT, REVISION_SCOPE, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE].join('\n'));
-const WORKFLOW_REVISION_CONTRACT = "保留原稿工作标题或用户指定标题，提交完整文章正文，不要提交修改说明。未获材料支持的内容不得保留或补写。";
+const WORKFLOW_REVISION_CONTRACT = "保留原稿工作标题或用户指定标题，提交完整文章正文，不要提交修改说明。有误的可查事实直接改准，无法支持的具体断言尽量收窄或删去。作者意见和推演可以自然表达。";
 const MATERIAL_RESEARCH_PROMPT = defineRolePrompt('workflow.material_research', '研究与证据 · 授权材料整理', agentPersonas.research,
   '当前为材料整理模式，没有外部搜索工具：从本次授权材料提取正文所需证据；多来源矛盾只对照实际提供的内容，不臆造检索或核验结果。');
 
@@ -661,7 +661,7 @@ export function createWritingCollaboration(options: {
           authorReplies,
           authorClarifications,
           artifacts: readerValueRequired ? [] : [{ id: research.id, kind: 'evidence', content: publicationReviewEvidence(research.content) }],
-          sourceReadings,
+          sourceReadings: sourceReadings.map(writingSourceReading),
           ...researchWritingContext(research.content),
           recoveryFeedback: inputs.filter(id => id !== research.id).map(id => storage.getArtifactVersion(id)).filter(v => v?.kind === 'review' || v?.reason === 'revision-required').map(v => ({ id: v!.id, content: JSON.parse(v!.content) })),
           materials: authorContext, materialCatalog: factMaterialContext(readableMaterials).materialCatalog,
@@ -721,6 +721,7 @@ export function createWritingCollaboration(options: {
         [...plan.premises, ...plan.sections, ...(plan.readerValue ? [plan.readerValue] : [])].flatMap(item => item.evidenceIds));
       const paged = localMaterials.catalog.length > 0;
       const writingPlan = projectedDraftPlan(plan);
+      const { supplementNotes: _researchNotes, ...writingResearchContext } = researchWritingContext(research.content);
       const sceneContrast = 'narrativePlan' in writingPlan && writingPlan.narrativePlan?.sceneContrast;
       return {
         scopeId: `reading-draft:${assignment.decisionId}`, actor: 'draft', expectedBodyVersionId: current.expectedBodyVersionId,
@@ -731,8 +732,8 @@ export function createWritingCollaboration(options: {
           actor: 'draft', stage: 'draft', ready: true, nextStage: 'draft', finished: false,
           writingRequirements, confirmedFocus, authorReplies, authorClarifications, ...sourceArticleContext, ...openingContext,
           authorWords,
-          sourceReadings,
-          ...researchWritingContext(research.content),
+          sourceReadings: sourceReadings.map(writingSourceReading),
+          ...writingResearchContext,
           ...(sourceReadings.length ? { materialGuidance: READING_MATERIAL_GUIDANCE +
             (plan.guideSteps?.length ? `\n${GUIDE_MATERIAL_GUIDANCE}` : '') } : {}),
           ...(localMaterials.inline.length ? { materials: localMaterials.inline } : {}),
@@ -984,7 +985,7 @@ export function createWritingCollaboration(options: {
           ...(precedingBody.length ? { precedingBody } : {}),
           ...(focusedReview ? { sources: workflow.lintSources(runId, finalPublication ? revisionEvidenceScope(findings.filter(finding =>
             finding.kind !== 'other' || finding.evidenceIds.length > 0)) : undefined) } :
-            { sourceReadings: researchReadings(storage, projectId, research, authorized) }),
+            { sourceReadings: researchReadings(storage, projectId, research, authorized).map(writingSourceReading) }),
           revisionFeedback: { findings: focusedReview ? findings.map(({ id, quote, issue, repairTarget, severity, kind, evidenceIds, bodyVersionId, reviewVersionId }) => ({
             id, quote, issue, severity, kind, evidenceIds,
             ...(kind === 'other' && reviewVersionId === editorialReviewId ? { repairTarget } : {}),
@@ -1009,7 +1010,7 @@ export function createWritingCollaboration(options: {
       if (!body || body.id !== current.expectedBodyVersionId || !inputs.includes(body.id)) {
         throw new ToolExecutionFault('BASE_VERSION_CONFLICT', '终稿检查需要使用这次任务绑定的修订稿。');
       }
-      const scope = !articleProseFindings(body.content).length ? workflow.publicationRecheck(runId, body)?.paragraphs : undefined;
+      const scope = !articleSourceFormFindings(body.content).length ? workflow.publicationRecheck(runId, body)?.paragraphs : undefined;
       return {
         scopeId: `language-lint:${assignment.decisionId}:${body.id}`, actor: 'language_review', expectedBodyVersionId: body.id,
         lightReasoning: true,
@@ -1017,7 +1018,8 @@ export function createWritingCollaboration(options: {
         ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
           expertInstructions(storage, 'language_review', projectId), writingBrief?.audience, scope),
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
-        textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object' },
+        textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object',
+          completeArguments: normalizeFinalLintResponse },
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'lintEdits'], required: ['lintEdits'], stringFields: ['content'] } },
         authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'language_review',
       };
@@ -1162,7 +1164,7 @@ export function createWritingCollaboration(options: {
       ...(actor === 'draft' ? { counterclaimGuidance: researchWritingContext(artifacts.find(item => item.kind === 'evidence')?.content).counterclaimGuidance } : {}),
       ...(['draft', 'central_revision', 'language_review'].includes(actor) || actor === 'outline' && responseArticles.length ? {
         sourceReadings: researchReadings(storage, projectId, stageArtifact(storage, projectId, runId, 'research'), authorizedMaterials, false, false,
-          actor === 'outline' || actor === 'draft' ? responseArticles : []),
+          actor === 'outline' || actor === 'draft' ? responseArticles : []).map(writingSourceReading),
       } : {}),
       outputGuidance,
       ...(assignment?.stage === 'research' && workflow.requireEditorialPlan ? { editorialPlanRequired: true } : {}),
@@ -1246,7 +1248,6 @@ export function createWritingCollaboration(options: {
       : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
     if (assignment?.stage === 'central_revision') rolePrompt += '\n绑定的authorReviewDiscussion是作者与审校专家公开交流的数据。作者最新明确保留、拒绝或调整的意见优先于旧审校报告；专家提议不等于作者同意，不能把作者已拒绝的可选修改重新应用。真正事实问题仍须处理或继续沟通，作者认可不能替代事实依据。';
-    if (actor === 'director') rolePrompt += '\n给主笔和润色专家的任务要区分两件事：保留真实人物/来源的具体归属、事实限定与必要的不确定性；清除程序自己加进正文的重复材料说明。不要把“整理稿”“未经独立核实”这类通用工作声明锁成不可改的事实，不要命令主笔加总免责声明或在完整正文后附修改报告。内部核查状态由独立记录和界面告知作者。';
     if (actor === 'director' && current.revisionReturn && !current.editorialRecovery) rolePrompt += '\n终审已返回必须修正的问题，revisionReturn绑定当前稿件。现在调用现有的rework central_revision，再交主笔逐项处理。不要重复终审或把Agent的可修正问题交给作者；沿用已有返工预算。';
     if (actor === 'director' && current.editorialRecovery) rolePrompt += '\neditorialRecovery指出文章核心收获失效，不能让主笔仅降语气。route=research且搜索可用时rework research，把原问题、缺口和queries交回研究；route=outline表示作者已回应，rework outline重新判断，回复不等于补足证据；其余情况ask其中的具体问题，不替作者换题。沿用现有返工预算，保留已存稿。';
     if (actor === 'director' && current.prewritingReturn) rolePrompt += '\n提纲编辑发现选题承诺缺少关键支持。prewritingReturn不是提纲通过：有明确查询且搜索可用时，rework research并把缺口与queries交给原研究专家补查；沿用现有返工预算。否则ask，用其中questions和reason向作者说明原题哪里撑不住、建议改成什么具体切口。不能让作者为助手提出的无据论点背书，不能把“认可继续”当作补证。';

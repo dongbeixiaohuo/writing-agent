@@ -76,6 +76,11 @@ test('source form is checked in rendered prose while quotations, document titles
   assert.equal(articleProseFindings(natural + '\n\n英国《金融时报》一篇报道的摘录称，工资税所得接近四分之一。' +
     '\n\n这份摘录没有展开研究设计，因此这里只把它当案例。')[0]?.count, 2);
   assert.deepEqual(articleProseFindings(natural + '\n\n公开发布的摘录里，这段只提到当年的就业变化。'), []);
+  for (const phrase of ['发表在ScienceDirect上', 'IEEE Xplore上一项2026年研究', '我没读过全文', '（目前公开的是摘要）']) {
+    assert.deepEqual(articleProseFindings(natural + '\n\n' + phrase + '，研究涉及120名在校生。').map(f => f.rule), ['source_form']);
+  }
+  assert.deepEqual(articleProseFindings(natural + '\n\n研究的摘要显示，120名在校生参加了访谈。').map(f => f.rule), ['research_wording']);
+  assert.deepEqual(articleProseFindings(natural + '\n\n这项研究发表在《Scientific Reports》。她在IEEE Xplore上查到了论文。'), []);
 });
 
 test('shared inference goes to the writer once while publication attribution and both reviews survive', async () => {
@@ -99,7 +104,8 @@ test('shared inference goes to the writer once while publication attribution and
   const replay = await replayReadingHandoff({ ...fixture, researchLedger: JSON.stringify(ledger) }, 'not_authorized', {
     body: article,
     publicationAnswer(request) {
-      assert.match(request.messages[0]!.content, /专查会误导读者的证据用法与具体发布风险/u);
+      assert.match(request.messages[0]!.content, /明确矛盾.*有实质影响的归属混淆/u);
+      assert.match(request.messages[0]!.content, /查证、补搜索和报告交给事实核查/u);
       return { content: '两处需要核对来源范围。', findings: publicationFindings };
     },
     answer(request, stage) {
@@ -207,7 +213,7 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         if (stage === 'review_editor') {
           assert.match(request.messages[0]!.content, /角度有没有自己的发现.*热文的潜力/u);
-          assert.match(request.messages[0]!.content, /逐字引用后节真正重复的原句.*本节独有的发现/u);
+          assert.match(request.messages[0]!.content, /把后文原句作为修改锚点.*前文的位置.*本节尚可展开的发现/u);
           return { content: '可以保留等奖金单再算账的落点。', findings: [] };
         }
         if (stage === 'central_revision') {
@@ -311,9 +317,11 @@ test('closing causes cover three alternatives and sentences crossing the last 20
   assert.deepEqual(articleProseFindings('可能是价格没谈拢，也可能是对方没预算。可能是把姓名、电话、邮箱录错了。哪一段被模型拿走了，哪一段还长在你身上，哪一段有人愿意为它付钱。'), []);
 });
 
-test('language review saves confirmed causes verbatim on its first submission', async () => {
+test('language review accepts confirmed causes and necessary conditions without a quota or a JSON wrapper retry', async () => {
   const conclusion = '复盘确认，原因包括队列已满、回调超时、幂等键不匹配。';
-  const article = ['# 同步故障复盘', '昨夜接手时，待处理队列里还有四笔订单。', conclusion].join('\n\n');
+  const conditions = '队列腾出空间不是接单的保证。上游答复未必会自动送达。不同渠道何时接回流量，取决于买方是否愿意先恢复订单。';
+  const article = ['# 同步故障复盘', '昨夜接手时，待处理队列里还有四笔订单。', conditions, conclusion].join('\n\n');
+  assert.deepEqual(articleProseFindings(article).map(f => f.rule), ['caveat_budget']);
   const incidentReading = { ...firstReading, text: conclusion };
   const ledger = JSON.parse(fixture.researchLedger);
   Object.assign(ledger.claims[0], { claim_text: conclusion, source_quote: conclusion });
@@ -328,7 +336,7 @@ test('language review saves confirmed causes verbatim on its first submission', 
     if (stage === 'review_editor') return { findings: [] };
     if (stage === 'central_revision') return { reviewEdits: patch([], state.baseBodyVersionId) };
     submissions++;
-    return { lintEdits: patch([], state.baseBodyVersionId) };
+    return patch([], state.baseBodyVersionId);
   } });
   assert.equal(submissions, 1);
   assert.ok(replay.completedStages.includes('language_review'));
@@ -1436,7 +1444,7 @@ test('the saved workshop example is deleted without copying review labels, and t
   const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: article,
     publicationAnswer(request) {
       const instructions = request.messages[0]!.content;
-      assert.match(instructions, /局部可删.*省略 recovery/u);
+      assert.match(instructions, /只有局部修完后文章的核心承诺仍无法成立时才用 recovery/u);
       assert.match(instructions, /repairTarget写读者.*不提供可粘贴的替换句、写法标签/u);
       assert.match(instructions, /开篇明确承诺的答案落空.*结尾留给读者的追问或有新含义的呼应可以保留/u);
       return { content: `请把带徒弟段落写成“${leakedLabel}”。结尾需要推进。`, findings: [
@@ -1516,9 +1524,10 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
         return { findings: severity ? [{ ...diagnosis, severity }] : [] };
       }
       if (stage === 'central_revision') {
-        assert.match(systemPrompt, /显性免责最多两处.*跨节只解释一次.*不同研究的必要样本.*末 200 字不展开三项或更多变量/u);
-        assert.match(systemPrompt, /提出一个判断.*不用括号、破折号或段尾重复定性/u);
-        assert.match(systemPrompt, /只转述材料直接支持的内容.*不声称读过全文/u);
+        assert.match(systemPrompt, /同一个限定只在最有用的地方交代一次/u);
+        assert.match(systemPrompt, /期刊或会议有明确出处才写刊名/u);
+        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态写在给作者的记录里/u);
+        assert.doesNotMatch(systemPrompt, /显性免责最多两处|不声称读过全文/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
         assert.deepEqual(state.revisionReviews, []);
         assert.doesNotMatch(JSON.stringify(state), /SECRET_OPINION|模拟读者 A/u);

@@ -47,7 +47,7 @@ import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedWritingDirection } from './conversation-intake.js';
-import { researchReadings } from './research-readings.js';
+import { researchReadings, writingSourceBoundary, writingSourceReading } from './research-readings.js';
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
@@ -56,7 +56,7 @@ import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, 
   REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
-import { articleProseFindings } from './article-prose-lint.js';
+import { articleSourceFormFindings } from './article-prose-lint.js';
 import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
@@ -319,7 +319,7 @@ export function assertCleanBodyStageContent(stage: BodyStage, content: string, b
           stage,
           quote: quotes[0]!,
           quotes,
-          correction: '删除来源可靠性、核实难度、材料缺口、推断边界和人物内心不可知的说明，不换同义句保留。必要限定只用事实归属、时间和行动表达，再以新的动作、回应或后果推进。' + (stage === 'draft'
+          correction: '删掉向读者汇报取材和核查过程的句子。会改变结论的范围、归属与条件写进原句，再以新的动作、回应或后果推进。' + (stage === 'draft'
             ? '先看问题段和前后正文。研究样本或自报口径放进首次介绍，后段只留新解释，别重播前段已交代的数字、设定和发现。只改问题段及需要承接的邻段，标题与其余段落按原稿输出。' : ''),
           ...(repairNeighborhoods.length ? { repairNeighborhoods } : {}),
         },
@@ -1466,7 +1466,7 @@ export function createWritingWorkflowTools(options: {
       return ledgerEntries(research.content).flatMap(entry => entry.url && entry.source_quote &&
         (ids.has(entry.ledgerId) || requested.text.includes(entry.url) ||
           (entry.claim_text.length >= 12 && requested.text.includes(entry.claim_text)))
-        ? [{ id: entry.url, text: entry.source_quote, useBoundary: entry.use_boundary, instructionAuthority: 'none' as const }]
+        ? [{ id: entry.url, text: entry.source_quote, useBoundary: writingSourceBoundary(entry.use_boundary), instructionAuthority: 'none' as const }]
         : []);
     }
     const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
@@ -1479,7 +1479,7 @@ export function createWritingWorkflowTools(options: {
       prewritingApproval(runId) ?? undefined);
     const local = inlineMaterialContext(materials.filter(material => !material.id.startsWith('intake-user-') &&
       !readings.some(reading => reading.url === material.sourceReference)));
-    return [...readings.map(reading => ({ id: reading.url, text: reading.text, instructionAuthority: 'none' as const,
+    return [...readings.map(writingSourceReading).map(reading => ({ id: reading.url, text: reading.text, instructionAuthority: 'none' as const,
       ...(practicalGuide && reading.sourceType ? { sourceType: reading.sourceType, useBoundary: reading.useBoundary } : {}) })),
       ...local.flatMap(item => item && typeof item === 'object' && !Array.isArray(item) && typeof item.materialId === 'string' &&
         typeof item.content === 'string' ? [{ id: item.materialId, text: item.content, instructionAuthority: 'none' as const }] : [])];
@@ -2216,8 +2216,8 @@ export function createWritingWorkflowTools(options: {
     if (lint.rejected.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请重新提交可定位且保留文章原意的局部改动。', true,
       { lintRejectedEdits: lint.rejected });
     if (!recovering && lint.content !== base.content) {
-      const previousFindings = new Map(articleProseFindings(base.content).map(finding => [finding.rule, finding.count]));
-      const additionalFindings = articleProseFindings(lint.content).filter(finding => finding.count > (previousFindings.get(finding.rule) ?? 0));
+      const previousFindings = new Map(articleSourceFormFindings(base.content).map(finding => [finding.rule, finding.count]));
+      const additionalFindings = articleSourceFormFindings(lint.content).filter(finding => finding.count > (previousFindings.get(finding.rule) ?? 0));
       if (additionalFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '发布审校的局部改动引入了新的正文问题，请移除对应改动。', true,
         { proseFindings: additionalFindings });
     }
@@ -2340,7 +2340,7 @@ export function createWritingWorkflowTools(options: {
         if (args.audit !== undefined || args.comparison !== undefined) {
           throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿检查只提交局部修改。', true);
         }
-        const scoped = !articleProseFindings(base.content).length && publicationRecheck(context.runId, base)?.paragraphs;
+        const scoped = !articleSourceFormFindings(base.content).length && publicationRecheck(context.runId, base)?.paragraphs;
         lint = checkLintSubmission(context.runId, base, args.lintEdits,
           scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {});
       } else if (args.lintEdits !== undefined) {
@@ -2559,12 +2559,12 @@ export function createWritingWorkflowTools(options: {
       if (args.stage === 'language_review') {
         // Check the final, assembled article once. Individual anchored edits can
         // repair different hits in the same batch. Recovery replays already-saved receipts separately.
-        const proseFindings = articleProseFindings(content);
-        if (proseFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿仍有需要精简或改写的原句。', true, {
+        const proseFindings = articleSourceFormFindings(content);
+        if (proseFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿仍有工作说明或来源写法错误。', true, {
           proseFindings, ...(lint?.rejected.length ? { lintRejectedEdits: lint.rejected } : {}), correction: (focusedLint
             ? '对照绑定原稿重新提交完整的 lintEdits，保留上一批仍需应用的修改。'
             : readOnlyAudit ? '将遗留问题作为 audit.newFindings 交回主笔，引用当前稿中的问题原句。' : '改好问题处并重新提交完整终稿。') +
-            '素材形态改为可核实的自然归属。同一主张的限定只讲一次，全篇显性免责最多两处，不删必要研究条件。收束段精简并列猜测的三项及以上可能原因，保留已查实的原因。',
+            '把查阅过程留给作者。正文用已知的研究者、机构或报道自然归属，期刊名有明确出处才写。保留必要的研究条件。',
         });
       }
       const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);

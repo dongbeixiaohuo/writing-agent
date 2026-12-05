@@ -8,11 +8,10 @@ import {
 
 describe("expert instruction migration", () => {
   it('reviews process commentary semantically while preserving factual limits and real quotations', () => {
-    for (const role of ['outline', 'draft', 'central_revision'] as const) {
+    for (const role of ['draft', 'central_revision'] as const) {
       const instruction = buildExpertInstructions(role);
-      assert.match(instruction, /面向读者的解释与向作者汇报写作过程/);
-      assert.match(instruction, /必要的研究范围、条件和不确定性.*不能.*删除/);
-      assert.match(instruction, /引用他人原话.*作者明确要求的注释仍可保留/);
+      assert.match(instruction, /保留会改变理解的对象、时间、比较口径或结论强弱/u);
+      assert.match(instruction, /原话按原句引用.*查阅范围和待核状态写在给作者的记录里/u);
     }
     const editor = buildExpertInstructions('review_editor');
     assert.match(editor, /末节与结尾是否接着回答这件事/);
@@ -54,14 +53,13 @@ describe("expert instruction migration", () => {
   });
 
   it('separates publishable prose from internal material audit notes without erasing factual uncertainty', () => {
-    for (const role of ['director', 'draft', 'central_revision', 'fact_check'] as const) {
-      const instruction = buildExpertInstructions(role);
-      assert.match(instruction, /正文面向最终读者.*材料审计报告/u);
-      assert.match(instruction, /不自动变成文章开篇免责声明/u);
-      assert.match(instruction, /不得捏造具体出处/u);
-      assert.match(instruction, /争议、不确定性、数字口径和适用条件仍应就事说明/u);
-      assert.match(instruction, /不能靠通用免责声明让它通过/u);
-    }
+    const director = buildExpertInstructions('director');
+    assert.match(director, /不要求主笔在正文附说明/u);
+    assert.match(director, /查有据核对重要事实/u);
+    const findings = buildExpertInstructions('fact_check');
+    assert.match(findings, /关键事实暂缺依据时写入核查报告/u);
+    assert.match(findings, /不为正文加.*未经核查/u);
+    assert.match(findings, /期刊或会议是否写对/u);
   });
   it("exposes the core workflow experts with distinct professional instructions", () => {
     const roles = [
@@ -84,8 +82,8 @@ describe("expert instruction migration", () => {
     const instructions = roles.map((role) => buildExpertInstructions(role));
     assert.equal(new Set(instructions).size, roles.length);
     const research = buildExpertInstructions("research");
-    assert.match(research, /读关键原文/u);
-    assert.match(research, /需要比较或检验争议时再比对来源/u);
+    assert.match(research, /现有片段足以支持.*就收手/u);
+    assert.match(research, /重要原话或决定论点的细节缺失时再定向回读/u);
     assert.match(research, /不编造人物经历、对话或心理/u);
     assert.match(buildExpertInstructions("central_revision"), /采纳.*不采纳.*理由/u);
   });
@@ -139,7 +137,7 @@ describe("expert instruction migration", () => {
       assert.match(instruction, /只补充.*专业判断/u);
       assert.match(instruction, /输出 schema.*提交格式.*工具协议/u);
       assert.match(instruction, /scoped context/u);
-      assert.match(instruction, /不声称已经联网.*生成图片.*外部操作/u);
+      assert.match(instruction, /不虚报联网、阅览、生成和其他操作/u);
     }
   });
 
@@ -147,7 +145,7 @@ describe("expert instruction migration", () => {
     const editor = buildExpertInstructions("review_editor");
     const publish = buildExpertInstructions("review_publish");
     const reader = buildExpertInstructions("review_reader");
-    assert.match(buildExpertInstructions('fact_check'), /易错.*存疑[\s\S]*第一人称亲历叙事[\s\S]*不生成 C 编号/u);
+    assert.match(buildExpertInstructions('fact_check'), /作者确认的亲历以作者为来源/u);
     assert.match(editor, /角度有没有自己的发现.*作者的声音/u);
     assert.doesNotMatch(editor, /CTR|完读率/u);
     assert.match(publish, /前后明确矛盾.*关键推理断裂/u);
@@ -157,30 +155,27 @@ describe("expert instruction migration", () => {
     assert.match(buildExpertInstructions("position"), /推翻.*最强反例.*适用边界/u);
     assert.match(buildExpertInstructions("draft"), /作者声音.*禁止第一人称亲历/u);
     assert.match(buildExpertInstructions("language_review"), /已经自然的地方原样留下[\s\S]*只做局部语言修改/u);
-    assert.match(buildExpertInstructions("fact_check"), /完整正文.*最终标题.*分发文案/u);
+    assert.match(buildExpertInstructions("fact_check"), /当前正文.*锁定标题.*实际选用的配文/u);
     assert.match(buildExpertInstructions("style_modeler"), /不凑条数/u);
     assert.match(buildExpertInstructions("style_modeler"), /连续原文示范/u);
     assert.match(buildExpertInstructions("style_modeler"), /具体动作.*适用情形.*学歪/u);
     assert.doesNotMatch(buildExpertInstructions("style_modeler"), /5—8 条|至少有两篇样文的引文/u);
     assert.match(buildExpertInstructions("style_modeler"), /风格库.*完整风格卡.*当前用户.*明确授权/u);
     assert.match(buildExpertInstructions("style_modeler"), /不要求固定 15 个维度、盲测循环或 verified 状态/u);
-    assert.match(buildExpertInstructions("memory"), /只有.*user_edit.*用户偏好/u);
+    assert.match(buildExpertInstructions("memory"), /只有.*user_edit.*已确认偏好/u);
     assert.match(buildExpertInstructions("retrospective"), /相关性不能写成因果/u);
     assert.match(buildExpertInstructions("illustrator"), /生成失败.*不写假路径.*不声称图片成功/u);
   });
 
   it('fact checks prioritize real errors and key facts, not ordinary-background paraphrase audits', () => {
     const instructions = buildExpertInstructions('fact_check');
-    assert.match(instructions, /易错.*存疑.*时间.*人物身份.*事件.*数字/u);
-    assert.match(instructions, /Brett.*20.*不.*单独/u);
-    assert.match(instructions, /与材料一致.*不.*真实/u);
-    assert.match(instructions, /不是写论文/u);
-    assert.match(instructions, /没有引用不等于事实错误/u);
-    assert.match(instructions, /不要求每条都联网或有论文/u);
-    assert.match(instructions, /作者自述.*不要求公开证明/u);
-    assert.match(instructions, /不可仅凭URL或主题相关就标SUPPORTED/u);
+    assert.match(instructions, /核对关键数字、时间、出处、原话和明确归属/u);
+    assert.match(instructions, /作者的意见、感受、比喻和清楚的假设照留/u);
+    assert.match(instructions, /官方摘要和已保存片段够用.*关键细节仍存疑时才定向补找/u);
+    assert.match(instructions, /关键事实暂缺依据时写入核查报告/u);
+    assert.match(instructions, /不强求论文和全文/u);
     assert.doesNotMatch(instructions, /关键事实.*必须.*外部证明/u);
-    assert.match(instructions, /不.*逐字.*审计/u);
+    assert.match(instructions, /普通背景和同义表达无需展开/u);
   });
 
   it("defers unsolicited title candidates in outline and draft without discarding an existing author title", () => {

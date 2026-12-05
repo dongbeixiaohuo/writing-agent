@@ -32,6 +32,27 @@ export interface ResearchReading {
   supplementEvidence?: { kind: 'documented_rule' | 'calculation_example' | 'reported_context'; useBoundary: string };
 }
 
+const readingStatusPrefixes = [
+  '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。',
+  '本轮留存的搜索摘录，未独立打开原文。只使用摘录明确记载的公开入口、材料和适用范围，不补写界面路径或受理承诺。',
+  '仅见搜索摘录，未核对网页全文。',
+  '只反映所引材料的记载。',
+];
+
+export function writingSourceBoundary(value: string): string {
+  let boundary = value.trim();
+  for (const prefix of readingStatusPrefixes) {
+    if (boundary.startsWith(prefix)) boundary = boundary.slice(prefix.length).trimStart();
+  }
+  return boundary;
+}
+
+export function writingSourceReading(reading: ResearchReading): ResearchReading {
+  const { useBoundary, ...source } = reading;
+  const boundary = writingSourceBoundary(useBoundary ?? '');
+  return boundary ? { ...source, useBoundary: boundary } : source;
+}
+
 /** Pack important passages first without increasing the source or text budget. */
 export function fitResearchReadings(readings: readonly ResearchReading[]): ResearchReading[] {
   const selected: ResearchReading[] = [];

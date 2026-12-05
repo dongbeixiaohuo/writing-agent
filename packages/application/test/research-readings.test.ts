@@ -7,11 +7,20 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { readingExcerpt, researchReadings } from '../src/research-readings.js';
+import { readingExcerpt, researchReadings, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 
 const url = 'https://example.org/source';
+it('writes from the saved passage without forwarding the workflow status into the article', () => {
+  const boundary = '只调查了当年的在职成人，后续单独完成任务时再次询问。';
+  const reading = { url, finalUrl: url, text: 'Office work experiment (N = 269).', bodyHash: 'bound-hash',
+    truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const,
+    useBoundary: '仅为本轮搜索保存的报道摘录，未独立打开原文。按摘录写明报道/调查及受访样本，不推成总体统计；关键数字在终稿按需核实。\n仅见搜索摘录，未核对网页全文。' + boundary };
+  assert.deepEqual(writingSourceReading(reading), { ...reading, useBoundary: boundary });
+  assert.match(reading.useBoundary, /未核对网页全文/u);
+});
+
 it('hands off the exact bookmarked quote and its boundary without replaying the source', () => {
   const quote = '仅在这次试点中，参与者的工时没有发生变化。';
   const reading = { url, finalUrl: url, text: '无关背景。'.repeat(900) + quote + '后文。'.repeat(900),
