@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './fact-search.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
-import { sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
+import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
 const MAX_READING_SOURCES = 4;
 const MAX_READING_CHARACTERS = 20_000;
@@ -56,7 +56,7 @@ export function hasBonusCalculationDetails(text: string) {
  * not a replacement for the people, sequence and detail in the source. */
 export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & Partial<Pick<StoragePort, 'getArtifactVersion'>>, projectId: string, research: ArtifactVersion | null,
   materials: readonly MaterialRecord[] = [], includeAuthorizedSnapshots = false, preferActionExcerpts = false,
-  responseArticles: readonly SourceArticleMaterial[] = []) {
+  responseArticles: readonly SourceArticleMaterial[] = [], inspirationArticles: readonly SourceArticleMaterial[] = []) {
   const responseReadings = fitResearchReadings(responseArticles.filter(material => material.projectId === projectId).flatMap(material => {
     const source = sourceArticleReferences([material])[0]!;
     return material.content ? [{ url: source.url, finalUrl: source.url, text: material.content,
@@ -154,6 +154,8 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
   passages.reverse();
   // For a confirmed direction, authorized snapshots remain usable even if
   // research left them out of the ledger. Other scopes use matched sources.
+  const inspirationIds = new Set(inspirationArticles.map(material => material.id));
+  const inspirationSnapshots: ResearchReading[] = [];
   for (const material of materials) {
     const url = material.sourceReference;
     if (material.projectId !== projectId || !url || (!includeAuthorizedSnapshots && !urls.has(sourceKey(url))) || seen.has(sourceKey(url)) ||
@@ -161,8 +163,13 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
         !remaining || passages.length === MAX_READING_SOURCES) continue;
     const text = material.content.slice(0, remaining);
     if (!text) continue;
-    passages.push({ url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
-      truncated: text.length !== material.content.length, instructionAuthority: 'none' });
+    const reading: ResearchReading = { url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
+      truncated: text.length !== material.content.length, instructionAuthority: 'none' };
+    if (inspirationIds.has(material.id)) {
+      inspirationSnapshots.push(reading);
+      continue;
+    }
+    passages.push(reading);
     seen.add(sourceKey(url)); remaining -= text.length;
   }
   const savedExcerpt = ({ url, quote, action, searchExcerpt, boundary }: typeof quotes[number], limit: number): ResearchReading | undefined => {
@@ -176,7 +183,10 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
       return request !== undefined && source.searchSeq < request.projectSeq && request.projectSeq < event.projectSeq &&
         typeof url === 'string' && sameArticle(url, source.url);
     })) return;
-    const text = source.excerpt.slice(0, Math.min(4000, limit));
+    // A recap can be retained for one independently sourced passage. Keep its other text out of the handoff.
+    const retained = inspirationArticles.some(reference => coversInspirationReference(source.title, source.excerpt, reference))
+      ? quote : source.excerpt;
+    const text = retained.slice(0, Math.min(4000, limit));
     if (!text.includes(quote)) return;
     return { url: source.url, finalUrl: source.url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
       truncated: true, instructionAuthority: 'none', sourceType: 'search_excerpt',
@@ -207,7 +217,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     passages.push(excerpt);
     remaining -= excerpt.text.length;
   }
-  if (!responseReadings.length) return passages;
+  if (!responseReadings.length) return inspirationSnapshots.length ? fitResearchReadings([...passages, ...inspirationSnapshots]) : passages;
   const responseUrls = new Set(responseReadings.map(reading => sourceKey(reading.url)));
   return fitResearchReadings([...responseReadings, ...passages.filter(reading => !responseUrls.has(sourceKey(reading.url)))]);
 }

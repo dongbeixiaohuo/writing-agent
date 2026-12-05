@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
-import { createWritingWorkflowTools, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
+import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
+import { confirmedWritingDirection } from '../src/conversation-intake.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { stageArtifactContext } from '../src/agent-context.js';
@@ -38,6 +39,64 @@ it('keeps an independent opening that cites the original as an example and rejec
   assert.throws(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], true), /原文书签列表/u);
   assert.doesNotThrow(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], false));
   validateReadingRoute(independent, [{ url: source.url, text: '这是没有用在独立文章里的原文。' }], true);
+});
+
+it('hands off the chosen topic and persists at most one independent evidence supplement', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'inspiration-supplement-'));
+  let storage = openWorkspaceStorage({ workspacePath: directory });
+  const topic = '全民基本收入如何筹钱，怎样影响劳动者议价？';
+  const url = 'https://mp.weixin.qq.com/s/reference';
+  const actor = { kind: 'user', id: 'conversation-intake' } as const;
+  try {
+    assert.ok(storage.createProject({ projectId: 'p', operationId: 'project', name: '独立选材', mode: 'deep', actor }).ok);
+    const revision = () => storage.inspectProject('p')!.revision;
+    for (const [id, content] of [['intake-user-link', url], ['intake-user-number', '3'], ['author-web-reference', '作者提出把公共红利按人分配。']] as const) {
+      const reference = id.startsWith('author-web-');
+      assert.ok(storage.importMaterial({ projectId: 'p', operationId: id, expectedProjectRevision: revision(), actor, materialId: id,
+        displayName: reference ? '全民分红的由来' : '需求对话', sourceKind: reference ? 'web_snapshot' : 'pasted_text',
+        sourceReference: reference ? url : null, role: reference ? 'source_verified' : 'illustrative', trustLabel: 'external_untrusted',
+        permissionScope: 'project_only', content }).ok);
+    }
+    assert.ok(storage.saveWritingBrief({ projectId: 'p', operationId: 'brief', expectedProjectRevision: revision(), baseVersionId: null, actor, brief: {
+      schemaVersion: 1, topic, genre: 'argument_commentary', audience: '公众', platform: null, publicationGoal: 'not_applicable',
+      lengthTarget: { targetCharacters: 2200 }, constraints: [], materialIds: ['intake-user-link', 'intake-user-number', 'author-web-reference'],
+      interactionMode: 'autonomous', confirmationStatus: 'confirmed', sourceArticleUse: 'inspiration',
+      authorAuthorization: { voice: null, styleReference: null, styleDecision: 'unspecified', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+    } }).ok);
+    assert.equal(confirmedWritingDirection(storage, 'p', storage.getWritingBriefVersion(storage.inspectProject('p')!.currentBriefVersionId!)!), topic);
+    storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    storage.startRun({ projectId: 'p', sessionId: 's', runId: 'r', purpose: 'test', planVersion: 'test' });
+    const create = () => createWritingWorkflowTools({ storage, projectId: 'p', mode: 'deep', requireEditorialPlan: true,
+      independentResearchAvailable: () => true });
+    let workflow = create();
+    const submit = (stage: string, content: unknown, prewriting?: unknown) => {
+      const context: any = { projectId: 'p', sessionId: 's', runId: 'r', operationId: `${stage}:${revision()}`, expectedBodyVersionId: null };
+      workflow.approveReadiness(context, '确认当前输入。');
+      const tool: any = workflow.definitions.find(t => t.name === 'submit_writing_stage');
+      return tool.execute({ stage, content, ...(prewriting ? { prewriting } : {}) }, context);
+    };
+    const original = { ...ledger.claims[0], evidence_id: 'E042', source_url: url, source_quote: '作者提出把公共红利按人分配。', verification_status: 'supplied_material' };
+    submit('research', JSON.stringify({ claims: [original] }));
+    const plan = { decision: 'ready', promise: topic, readerPayoff: '理解拨款和劳动选择的关系。', reason: '围绕问题写。',
+      queries: [], questions: [], readingRoute: { question: topic, moments: [] },
+      narrativePlan: { questionToAnswer: topic, openingSituation: '从设计一笔稳定公共收入时的现实难题切入。', ending: { focus: '回到劳动者的选择。' } },
+      researchGaps: [{ angle: 'event', query: '全民基本收入试点 劳动参与 评估报告', effectOfMoment: 1 },
+        { angle: 'rule', query: '地方公共分红 基金收入来源' }] };
+    const returned = submit('outline', '已有提纲安排。', plan);
+    assert.equal(returned.handoff.kind, 'prewriting_required');
+    assert.ok(workflow.pendingPrewritingReturn('r'));
+    assert.equal(stageMarker(storage, 'p', 'r', 'outline'), null);
+    workflow.invalidate({ projectId: 'p', runId: 'r', operationId: 'directed-gap' } as any, 'research');
+    storage.close(); storage = openWorkspaceStorage({ workspacePath: directory }); workflow = create();
+    assert.equal(workflow.canSupplementInspiration('r'), false);
+    assert.equal(researchRework(storage, 'p', 'r')?.independentEvidence, true);
+    assert.deepEqual(researchRework(storage, 'p', 'r')?.queries, [plan.researchGaps[0]!.query]);
+    submit('research', JSON.stringify({ claims: [], notes: '这次补查未取得合用材料。' }));
+    const ready = submit('outline', '按现有证据安排。', plan);
+    assert.equal(ready.handoff, undefined, 'a second requested gap cannot restart research');
+    assert.equal(workflow.prewritingApproval('r')?.readingRoute?.question, topic);
+    assert.equal(JSON.parse(stageArtifact(storage, 'p', 'r', 'research')!.content).claims[0].evidence_id, 'E042');
+  } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 it('selects source bookmarks without requiring an essay, chapter obligations or a conclusion', () => {

@@ -1496,6 +1496,7 @@ export class WritingApplicationService {
       mode: project.mode,
       requireEditorialPlan: true,
       researchConfirmationRequired: this.#researchConfirmationRequired,
+      independentResearchAvailable: runId => researchSearch.automatic() && researchSearch.budget(runId).canSearch && researchSearch.budget(runId).remaining > 0,
       ...(this.#researchConfirmationRequired ? {} : { supplementOutline: createOutlineSupplement(this.#storage, projectId, supplementSearch) }),
       interactionMode: briefVersion.brief.interactionMode,
       requiredMaterialIds: briefVersion.brief.materialIds,

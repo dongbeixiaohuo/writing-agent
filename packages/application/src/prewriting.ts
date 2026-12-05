@@ -267,10 +267,12 @@ type ConfirmedSelection = {
   authorWords?: readonly string[];
   practicalGuide?: boolean;
   responseSourceUrls?: readonly string[];
+  independentAnalysis?: boolean;
 };
 
 /** The confirmed question owns the handoff even when reopening a saved outline. */
-export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide, responseSourceUrls }: ConfirmedSelection): PrewritingAssessment {
+export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide, responseSourceUrls,
+  independentAnalysis }: ConfirmedSelection): PrewritingAssessment {
   const originalMoments = result.readingRoute?.moments ?? [];
   const acceptsAuthorQuestion = result.readingRoute?.question === direction;
   const moments = originalMoments.filter(moment => {
@@ -303,7 +305,9 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
   const bindGap = (gap: ResearchGap | undefined) => {
     if (!gap || gap.effectOfMoment === undefined) return gap;
     const index = boundMoment(gap.effectOfMoment);
-    return gap.angle === 'counterexample' && index ? { ...gap, effectOfMoment: index } : undefined;
+    if (gap.angle === 'counterexample' && index) return { ...gap, effectOfMoment: index };
+    // For a standalone public search, an extraneous bookmark number carries no authority.
+    return independentAnalysis && gap.angle !== 'counterexample' ? { query: gap.query, angle: gap.angle } : undefined;
   };
   const researchGap = acceptsAuthorQuestion ? bindGap(result.researchGap) : undefined;
   const researchGaps = acceptsAuthorQuestion ? result.researchGaps?.flatMap(gap => {

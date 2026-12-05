@@ -45,7 +45,7 @@ import { draftLocalMaterialContext, inlineMaterialContext } from './material-con
 import { deduplicateReviewDiscussion, factStatusContext, projectInlineRead, stageArtifactContext } from './agent-context.js';
 import { factMaterialContext, createFactContextTools, type FactBinding } from './fact-context.js';
 import { createFixedFactCheck } from './fixed-fact-check.js';
-import { sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
+import { expectsIndependentEvidence, sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
 
 const COLD_EDITOR_PROMPT = defineRolePrompt('workflow.cold_editor', '编辑审校 · 冷读', agentPersonas.editor,
   '你是第一次读到本文的编辑，判断这篇文章是否值得目标读者花时间。只读文章和作者原话，不继承写作计划。先说读完最值得带走的一点、哪个具体内容使你改变或加深了理解；再沿阅读过程找出最早失去兴趣的位置。重复开头的结论、用不同例子反复证明同一句常识，与越读越有新发现是两回事。最多指出三项影响阅读的根本问题，也说明哪些内容值得保留。reading专门记录阅读收获与继续阅读的动力，逻辑错误另放findings；不能把“限定更准确”当作阅读收获。提出希望文章解决的问题，不代主笔规定句式、段数或编造情节。这轮不查来源，不重写正文。\n' + ADVICE_ROLE_FIT_REVIEW);
@@ -288,6 +288,10 @@ export function createWritingCollaboration(options: {
     return current.inputs;
   };
   const localDirectorDecision = (runId: string, current: ReturnType<typeof state>, localContinuation: boolean): Decision | undefined => {
+    if (current.prewritingReturn && JSON.parse(current.prewritingReturn.content).inspirationSupplement === true &&
+        workflow.canSupplementInspiration(runId)) {
+      return { action: 'rework', stage: 'research', reason: '提纲缺少一处关键证据，按已保存的检索词补查。', questions: [] };
+    }
     if (current.approvedCentralRevision && (current.ready ||
         (!workflow.unreadReadinessArtifactIds(runId).length && !workflow.unreadReadinessMaterialIds(runId).length))) {
       return { action: 'dispatch', stage: 'language_review', reason: '作者已认可这版集中修订。请复核问题是否解决，再做语言终审。',
@@ -487,7 +491,9 @@ export function createWritingCollaboration(options: {
       current.events.some(event => event.type === 'tool.requested' && event.operationId === current.latest?.operationId &&
         event.payload.origin === 'harness_workflow' && event.payload.toolName === 'director_decide') &&
       !!workflow.revisionWork(runId, current.expectedBodyVersionId)?.returnReportId;
-    const localContinuation = approvedNextStage || returnedRevision;
+    const returnedInspiration = current.nextStage === 'research' && assignmentFor(current.latest)?.status === 'rework' &&
+      researchRework(storage, projectId, runId)?.independentEvidence === true;
+    const localContinuation = approvedNextStage || returnedRevision || returnedInspiration;
     const localDecision = revalidatingAssignment ? undefined : localDirectorDecision(runId, current, localContinuation);
     const inputs = pendingResearch && !current.ready ? current.inputs : assignment?.inputVersionIds ?? current.inputs;
     // Read oversized bound ledgers locally. The director receives its catalog and the
@@ -521,6 +527,7 @@ export function createWritingCollaboration(options: {
     const sourceArticleMaterials = sourceArticleUse ? wechatArticleMaterials(authorizedMaterials) : [];
     const sourceArticles = sourceArticleReferences(sourceArticleMaterials);
     const responseArticles = sourceArticleUse === 'response' ? sourceArticleMaterials : [];
+    const independentAnalysis = sourceArticleMaterials.length > 0 && expectsIndependentEvidence(writingBrief);
     const sourceArticleContext = sourceArticleUse ? { sourceArticles } : {};
     const confirmedDirection = confirmedWritingDirection(storage, projectId, draftBriefVersion);
     const practicalGuide = Boolean(confirmedDirection) && isPracticalGuide(writingBrief);
@@ -586,9 +593,11 @@ export function createWritingCollaboration(options: {
         current.events.some(e => e.projectSeq > researchDispatch.projectSeq &&
           (e.type === 'search.attempt_started' || e.payload.toolName === 'plan_research_queries' || e.payload.researchInterruption)))) {
       return lightResearchPolicy({ storage, events: current.events, assignment: researchDispatch, ...(sourceArticleUse ? {sourceArticleUse} : {}),
+        reserveIndependentSearch: independentAnalysis && researchSearch.automatic(),
         expectedBodyVersionId: current.expectedBodyVersionId, ready: current.ready, unreadArtifacts: workflow.unreadReadinessArtifactIds(runId),
         topic: writingRequirements?.topic || assignment.reason,
-        task: [supplement?.authorRequest, ...(writingRequirements?.constraints ?? []), ...authorClarifications.map(c => c.authorAnswer), assignment.reason]
+        task: [supplement?.authorRequest, ...(writingRequirements?.constraints ?? []), ...authorClarifications.map(c => c.authorAnswer),
+          independentAnalysis ? (supplement?.reason || '沿已确认的完整选题，找能够检验中心判断的独立来源。') : assignment.reason]
           .filter(Boolean).join('\n').slice(0, 1400),
         directionFixed: Boolean(confirmedDirection), materials: authorizedMaterials, search: researchSearch,
         ...(supplement ? { supplement } : {}), ...(interruption ? {interruption} : {}) });
@@ -604,19 +613,24 @@ export function createWritingCollaboration(options: {
       const readTools = ['read_artifact_version', ...(materials.length ? ['read_material'] : [])];
       const authorContext = inlineMaterialContext(authorInputs);
       const sourceReadings = withResearchSupplement(storage, runId, research,
-        researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection && readerValueRequired), practicalGuide, responseArticles));
+        researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection && readerValueRequired), practicalGuide,
+          responseArticles, independentAnalysis ? sourceArticleMaterials : []));
       const sourceReadTools = materials.some(material => !authorContext.some(item => {
         const slice = item as { materialId: string; truncated: boolean; content: string };
         return slice.materialId === material.id && !slice.truncated && slice.content === material.content;
       }) &&
         !sourceReadings.some(reading => reading.url === material.sourceReference && !reading.truncated && reading.text === material.content)) ? ['read_material'] : [];
       const target = brief?.lengthTarget.targetCharacters ?? 1800;
+      const canSupplementInspiration = independentAnalysis && workflow.canSupplementInspiration(runId);
       return { scopeId: `outline-fit:${assignment.decisionId}:${research.id}`, actor: 'outline', expectedBodyVersionId: current.expectedBodyVersionId,
         systemPrompt: (readerValueRequired ? (confirmedDirection ? workPrompt(CONFIRMED_READING_SELECTION_PROMPT) + `\n${CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT}`
             : workPrompt(READING_SELECTION_PROMPT) + `\n${READING_SELECTION_OUTPUT_CONTRACT}`)
           : workPrompt(STANDARD_PREWRITING_PROMPT) + `\n${PREWRITING_OUTPUT_CONTRACT}`) + `\n${OUTLINE_LANGUAGE}\n书签的 quote 和 sourceUrl 用于定位原文，外文书签同时填写 quoteZh 给作者阅读。` + (practicalGuide && readerValueRequired ? `\n${GUIDE_OUTLINE_INSTRUCTIONS}` : '') +
           '\n提纲若安排读者行动，先核对目标读者在日常岗位上能否执行。只有特定角色有权限时，写清适用对象或改用读者手头能做的事。' +
-          (selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : '') + sourceArticleUseInstructions(sourceArticleUse, 'outline'),
+          (selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : '') + sourceArticleUseInstructions(sourceArticleUse, 'outline') +
+          (independentAnalysis ? '\n从本文要回答的具体问题、现实案例或矛盾开场。书签优先复制独立来源中能定位的一小句原话，参考文章只在需要归属时作辅助。content 填一句简短的提纲说明。书签只填 Schema 所列字段，使用边界留在来源上下文。' + (canSupplementInspiration
+            ? '\n缺关键案例、数据或反例时，在 researchGap 中填 angle 与一条新的公开 query，避开参考文章标题和原作者。普通案例和数据检索无需 effectOfMoment。已有独立材料能回答问题时直接选用。'
+            : '\n用现有独立材料推进自己的问题。仍缺证据的地方收窄观点，或清楚交代推演前提。不要再提交补查请求，也别用复述参考文章填补缺口。') : ''),
         userMessage: `围绕作者的问题选择值得展开的内容。\n${styleContext(selectedStyle, 'outline')}\nCOLLABORATION_STATE=${JSON.stringify({
           actor: 'outline', stage: 'outline', nextStage: current.nextStage, ready: true, finished: false,
           prewritingRequired: true, readerValueRequired, inputVersionIds: inputs, unreadArtifactVersionIds: [], completedStages: current.nextStage === 'outline' ? ['research'] : [],
@@ -635,7 +649,7 @@ export function createWritingCollaboration(options: {
           recoveryFeedback: inputs.filter(id => id !== research.id).map(id => storage.getArtifactVersion(id)).filter(v => v?.kind === 'review' || v?.reason === 'revision-required').map(v => ({ id: v!.id, content: JSON.parse(v!.content) })),
           materials: authorContext, materialCatalog: factMaterialContext(materials).materialCatalog,
           ...(!options.researchConfirmationRequired ? { supplementSearchBudget: supplementSearch.progress(runId), externalSearchEnabled: supplementSearch.enabled() } : {}),
-          canSupplementResearch: Boolean(!options.researchConfirmationRequired && confirmedDirection && usesPublicSources(brief) &&
+          canSupplementResearch: canSupplementInspiration || Boolean(!options.researchConfirmationRequired && confirmedDirection && usesPublicSources(brief) &&
             supplementSearch.automatic() && supplementSearch.budget(runId).canSearch),
         })}`,
         allowedTools: ['submit_writing_stage', ...readTools], modelTools: sourceReadTools, toolChoice: sourceReadTools.length ? 'auto' : 'none',
@@ -660,7 +674,8 @@ export function createWritingCollaboration(options: {
       const selectedStyle = projectStyleSelection(storage, projectId);
       const savedPlan = workflow.prewritingApproval(runId)!;
       const research = stageArtifact(storage, projectId, runId, 'research')!;
-      const originalReadings = researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide, responseArticles);
+      const originalReadings = researchReadings(storage, projectId, research, materials, Boolean(confirmedDirection), practicalGuide,
+        responseArticles, independentAnalysis ? sourceArticleMaterials : []);
       const availableReadings = withResearchSupplement(storage, runId, research, originalReadings);
       const plannedMoments = savedPlan.readingRoute?.moments ?? [];
       const guideSources = new Set(savedPlan.guideSteps?.flatMap(step => step.moments.map(index => plannedMoments[index - 1]?.sourceUrl)));

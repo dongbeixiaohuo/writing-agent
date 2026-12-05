@@ -16,6 +16,7 @@ import { MAX_RESEARCH_BATCH_QUERIES } from '../../writing-core/src/search-limits
 import { queryHasPrivateDetails } from './research-supplement.js';
 import { executeResearchBatch } from './research-batch.js';
 import { UNSELECTED_RESEARCH_BOUNDARY } from './research-readings.js';
+import { coversInspirationReference, independentInspirationQuote, wechatArticleMaterials } from './source-article-writing.js';
 
 const PLAN = 'plan_research_queries';
 const SEARCH = 'run_research_searches';
@@ -35,8 +36,9 @@ type Passage = {
   text: string;
   date: string;
   kind: 'search_excerpt' | 'supplied_material' | 'opened_page';
+  coversReference?: true;
 };
-type Choice = { id: string; point: string; boundary: string; claim_type?: 'other' | 'action_step' | 'case_report' };
+type Choice = { id: string; point: string; boundary: string; independentQuote?: string; claim_type?: 'other' | 'action_step' | 'case_report' };
 type Selection = { selections: Choice[]; gaps: string[] };
 type SearchReceipt = { searches: { query: string; status: string; reason?: string }[] };
 
@@ -111,6 +113,7 @@ export function lightResearchTools(storage: SessionStore, search: SearchService)
                 point: { type: 'string' },
                 boundary: { type: 'string' },
                 claim_type: { type: 'string', enum: ['other', 'action_step', 'case_report'] },
+                independentQuote: { type: 'string', maxLength: 900, description: '报道也转述参考文章时，逐字提取实际新增的独立事实、案例或有归属的观点。' },
               },
               required: ['id', 'point', 'boundary'],
               additionalProperties: false,
@@ -124,9 +127,10 @@ export function lightResearchTools(storage: SessionStore, search: SearchService)
       execute: (s: Selection) => ({
         selections: s.selections
           .slice(0, 6)
-          .map(({ id, point, boundary, claim_type }) => ({
+          .map(({ id, point, boundary, claim_type, independentQuote }) => ({
             id, point: point.trim().slice(0, 180), boundary: boundary.trim().slice(0, 180),
             ...(claim_type ? { claim_type } : {}),
+            ...(independentQuote?.trim() ? { independentQuote: independentQuote.trim() } : {}),
           })),
         gaps: s.gaps.slice(0, 4).map((g) => g.slice(0, 180)),
       }),
@@ -205,18 +209,26 @@ function buildLedger(
   selection: Selection | undefined,
   gaps: string[],
   directionFixed: boolean,
+  references: ReturnType<typeof wechatArticleMaterials>,
 ) {
   const rows = new Map<string, { passage: Passage; choice?: Choice }>();
   if (selection) {
     for (const choice of selection.selections) {
       const passage = passages.find((p) => p.id === choice.id);
-      if (passage && !rows.has(choice.id)) rows.set(choice.id, { passage, choice });
+      if (passage?.coversReference) {
+        const quote = choice.independentQuote;
+        if (!quote || !independentInspirationQuote(quote, passage.text, references)) {
+          gaps.push('已略过只复述参考文章、未提供可定位新材料的检索结果。');
+          continue;
+        }
+        if (!rows.has(choice.id)) rows.set(choice.id, { passage: { ...passage, text: quote }, choice });
+      } else if (passage && !rows.has(choice.id)) rows.set(choice.id, { passage, choice });
       else if (!passage) gaps.push('选材编号 ' + choice.id.slice(0, 40) + ' 未匹配保存的摘录，已略过。');
     }
     gaps.push(...selection.gaps.filter(Boolean));
   } else {
     for (const passage of passages) {
-      rows.set(passage.id, { passage });
+      if (!passage.coversReference) rows.set(passage.id, { passage });
     }
   }
   if (!rows.size) gaps.push('没有选出可支持本题的摘录，缺少出处的事实暂不写入正文。');
@@ -292,6 +304,7 @@ export function lightResearchPolicy(input: {
   topic: string;
   task: string;
   sourceArticleUse?: string;
+  reserveIndependentSearch?: boolean;
   directionFixed: boolean;
   materials: MaterialRecord[];
   search: SearchService;
@@ -327,8 +340,12 @@ export function lightResearchPolicy(input: {
       : local('assess_writing_readiness', { status: 'ready', reason: '已核对原任务绑定的当前材料和产物。', questions: [] });
   }
   const savedPlan = completed<{ queries: string[]; omitted?: number }>(segment, PLAN);
+  const references = input.sourceArticleUse === 'inspiration' ? wechatArticleMaterials(input.materials) : [];
   const scoped = input.supplement?.queries.length ? queryList(input.supplement.queries) : undefined;
-  const plan = scoped ? { queries: scoped } : savedPlan;
+  const limit = search.budget(assignment.runId!).limit;
+  const initialLimit = input.reserveIndependentSearch && limit > 1 ? limit - 1 : limit;
+  const plan = scoped ? { queries: scoped } : savedPlan && input.reserveIndependentSearch
+    ? { ...savedPlan, queries: savedPlan.queries.slice(0, initialLimit) } : savedPlan;
   const receipt = completed<SearchReceipt>(segment, SEARCH);
   // A restored pre-fix batch may belong to the old, broader plan. Its Q1R1
   // selection must never be rebound to Q1R1 of a different search.
@@ -369,6 +386,8 @@ export function lightResearchPolicy(input: {
       ),
     );
   }
+  for (const passage of passages) if (passage.kind !== 'supplied_material' &&
+      references.some(reference => coversInspirationReference(passage.title, passage.text, reference))) passage.coversReference = true;
   const candidateCounts = new Map<string, number>();
   const candidates = passages
     .filter((p) => {
@@ -441,12 +460,12 @@ export function lightResearchPolicy(input: {
   if (expired || errorCode || failed || selection || toolBudgetLow || !batchMatches && searchExhausted)
     return local('submit_writing_stage', {
       stage: 'research',
-      content: buildLedger(input.topic, selection ? candidates : passages, selection, gaps, input.directionFixed),
+      content: buildLedger(input.topic, selection ? candidates : passages, selection, gaps, input.directionFixed, references),
     });
   if (!plan && !recoveredQueries.length && search.enabled() && !searchExhausted)
     return model(
       PLAN,
-      RESEARCH_PLAN, RESEARCH_PLAN_CONTRACT,
+      RESEARCH_PLAN, RESEARCH_PLAN_CONTRACT + (references.length ? `本题只从参考文章获取灵感。沿完整选题检索能检验本文论点的独立研究、制度实例或反例；不要搜文章标题、作者姓名或原文金句。最多给 ${Math.min(initialLimit, MAX_RESEARCH_BATCH_QUERIES)} 个检索词。` : ''),
       { task: input.task, materials: localSources.map((m) => ({ title: m.title, preview: m.text.slice(0, 240) })) },
     );
   if (plan?.queries.length && !batch && search.enabled() && !searchExhausted) {
@@ -457,14 +476,16 @@ export function lightResearchPolicy(input: {
   if (!passages.length)
     return local('submit_writing_stage', {
       stage: 'research',
-      content: buildLedger(input.topic, [], undefined, gaps, input.directionFixed),
+      content: buildLedger(input.topic, [], undefined, gaps, input.directionFixed, references),
     });
   return model(
     SELECT,
-    RESEARCH_SELECTION, RESEARCH_SELECTION_CONTRACT,
+    RESEARCH_SELECTION, RESEARCH_SELECTION_CONTRACT + (references.length
+      ? '参考文章已经保存。仅复述这篇文章的转载、报道和相同引语均不选。coversReference 的结果只有包含独立数据、案例或另有归属的反方意见时才选，并用 independentQuote 逐字提交该新增内容，point 只写这段实际支持的要点。原文可以用来交代起点，优先选能检验文章判断的新材料。' : ''),
     {
       task: input.task,
-      passages: candidates.map(({ id, kind, title, text }) => ({ id, kind, title, text: text.slice(0, 900) })),
+      passages: candidates.map(({ id, kind, title, text, coversReference }) => ({ id, kind, title, text, ...(coversReference ? { coversReference } : {}),
+      })),
     },
   );
 }
