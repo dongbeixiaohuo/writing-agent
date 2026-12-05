@@ -424,6 +424,8 @@ export interface DeliveryExportView {
     mode: 'working_copy' | 'publication';
     format: DeliveryExportFormat;
     state: 'prepared' | 'completed';
+    bodyVersionId?: string;
+    factSnapshotId?: string | null;
     gateStatus: FactGateViewStatus;
     relativePath: string;
     manifestRelativePath: string | null;

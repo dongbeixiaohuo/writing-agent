@@ -1657,7 +1657,7 @@ export function WritingAgentShell({
             styleLibraryOpen={styleLibraryOpen}
             hostConfiguration={hostConfiguration}
           /></div>}
-        </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity}
+        </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity} workflowContext={snapshot}
           loadDetail={loadTraceDetail} analyzeFailure={analyzeFailure} openFailureSettings={() => openSettings('data')} /></div>}
       </section>
 

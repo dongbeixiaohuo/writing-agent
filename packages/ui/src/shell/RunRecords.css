@@ -124,7 +124,7 @@
   font-weight: 400;
 }
 
-.run-stage[data-stage-status='running'] .run-stage-state,
+.run-stage:is([data-stage-status='running'], [data-stage-status='waiting']) .run-stage-state,
 .run-stage-toggle[aria-expanded='true'] {
   color: var(--dsw-alias-state-business-primary);
 }

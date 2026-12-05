@@ -1,18 +1,17 @@
 import React, { useId, useState } from 'react'
-import type { RunRecordView, WorkflowStageView } from '../../../client-bridge/src/protocol.ts'
-import { stageRoleCopy } from './interaction.ts'
+import type { RunRecordView } from '../../../client-bridge/src/protocol.ts'
 import { RunDiagnostics } from './RunDiagnostics.tsx'
 import { liveTraceLabel, RunTrace, traceActorName, traceDuration, type RunTraceProps } from './RunTrace.tsx'
 import { runDisplayStatus, runProgressSummary, runStopReasonLabel } from './run-records.ts'
-import { taskRunHistory, type ActivityUsage, type RunDetailsSlice } from './workflow-run-history.ts'
+import { taskRunHistory, type ActivityUsage, type RunDetailsSlice, type TaskWorkflowContext } from './workflow-run-history.ts'
 
 type RunRecordProps = Pick<RunTraceProps, 'activeRunId' | 'liveActivity' | 'loadDetail' | 'analyzeFailure' | 'openFailureSettings'>
 type TaskHistory = ReturnType<typeof taskRunHistory>
 type StageRow = TaskHistory['stages'][number]
 type OtherRun = TaskHistory['other'][number]
 
-const STAGE_STATUS: Readonly<Record<WorkflowStageView['status'], string>> = {
-  pending: '未开始', running: '进行中', completed: '已保存', failed: '已停止',
+const STAGE_STATUS: Readonly<Record<StageRow['status'], string>> = {
+  pending: '未开始', running: '进行中', completed: '已保存', failed: '已停止', waiting: '待你确认',
 }
 
 function stageStatus(id: StageRow['id'], { status, rework }: Pick<StageRow, 'status' | 'rework'>): string {
@@ -84,7 +83,7 @@ function RecordedSteps({ slices, traceProps }: { slices: readonly RunDetailsSlic
 function WritingStageRow({ row, expanded, toggle, traceProps }: { row: StageRow; expanded: boolean; toggle: () => void; traceProps: RunRecordProps }) {
   const panelId = useId()
   const skipped = row.detail === '未执行' && !row.current
-  const status = skipped ? '未执行' : stageStatus(row.id, row)
+  const status = skipped ? '未执行' : row.statusLabel ?? stageStatus(row.id, row)
   const duration = row.usage.activeDurationMs === null ? '—' : traceDuration(row.usage.activeDurationMs)
   return <>
     <tr className="run-stage" data-stage-id={row.id} data-stage-status={skipped ? 'skipped' : row.status}>
@@ -103,7 +102,7 @@ function WritingStageRow({ row, expanded, toggle, traceProps }: { row: StageRow;
     </tr>
     <tr id={panelId} hidden={!expanded} className="run-stage-detail-row"><td colSpan={6}>
       {expanded && <div className="run-stage-content">
-        <p className="run-stage-note">{stageRoleCopy(row.id).action}。{row.detail && row.detail !== status ? ` ${row.detail}` : ''}</p>
+        <p className="run-stage-note">{row.action}。{row.detail && row.detail !== status ? ` ${row.detail}` : ''}</p>
         {row.attempts.length > 1 && <ol className="run-stage-notes" aria-label="阶段执行记录">{row.attempts.map(attempt => {
           const label = stageStatus(row.id, attempt)
           return <li key={attempt.runId}><time dateTime={attempt.start}>{displayTime(attempt.start)}</time>
@@ -143,11 +142,11 @@ function AggregateUsage({ history, traceProps }: { history: TaskHistory; tracePr
   const [expanded, setExpanded] = useState(false)
   const panelId = useId()
   const currentOther = history.other.find(record => record.live)
-  return <section className="run-usage" aria-label="累计用量">
+  return <section className="run-usage" aria-label="会话累计用量">
     <div className="run-usage-heading">
-      <strong>累计用量</strong><UsageSummary usage={history.total} />
+      <strong>会话累计用量</strong><UsageSummary usage={history.total} />
       {history.other.length > 0 && <button type="button" className="run-stage-toggle" aria-controls={panelId} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-        <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>用量明细
+        <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>其他用量明细
       </button>}
     </div>
     {currentOther?.live && <p className="run-stage-live">{runKind(currentOther.run)} · {liveTraceLabel(currentOther.live)}</p>}
@@ -157,27 +156,32 @@ function AggregateUsage({ history, traceProps }: { history: TaskHistory; tracePr
   </section>
 }
 
-export function RunRecords({ records, taskName, ...traceProps }: RunRecordProps & Pick<RunTraceProps, 'records'> & { taskName?: string | undefined }) {
+export function RunRecords({ records, taskName, workflowContext, ...traceProps }: RunRecordProps & Pick<RunTraceProps, 'records'> & {
+  taskName?: string | undefined
+  workflowContext?: Partial<TaskWorkflowContext>
+}) {
   const [expandedStage, setExpandedStage] = useState<string | null>(null)
-  if (records.length === 0) return <div className="run-records-empty"><strong>还没有运行记录</strong><span>提交写作指令后，这里会显示每个阶段的进度、用量和结果。</span></div>
-  const history = taskRunHistory(records, traceProps.activeRunId ?? null, traceProps.liveActivity ?? null)
+  if (records.length === 0 && !workflowContext?.brief) return <div className="run-records-empty"><strong>还没有运行记录</strong><span>提交写作指令后，这里会显示各环节的进度、用量和结果。</span></div>
+  const history = taskRunHistory(records, traceProps.activeRunId ?? null, traceProps.liveActivity ?? null, workflowContext)
   const { current, title, stages } = history
-  const progress = current ? runProgressSummary(current, { includeStageCounts: false }) : null
+  const preparationStatus = history.awaitingBrief ? '写作简报待确认' : history.briefConfirmed ? '写作简报已确认'
+    : history.intakeStatus === 'running' ? '正在整理需求' : '需求交流'
+  const progress = current ? runProgressSummary(current, { includeStageCounts: false })
+    : history.awaitingBrief ? '回到「对话」确认方向，随后开始研究与证据'
+      : history.briefConfirmed ? '等待启动研究与证据' : null
   const explainedWait = current?.status === 'waiting_user' && (current.waitingFor === 'publication_selection' || current.stopReason === 'CO_CREATION_CHECKPOINT' || current.stopReason === 'WRITING_INPUT_REQUIRED')
   const stop = current?.stopReason && current.status !== 'completed' && !explainedWait ? runStopReasonLabel(current.stopReason) : null
-  const saved = stages.filter(stage => stage.status === 'completed' && stage.detail !== '未执行').length
-  const skipped = stages.filter(stage => stage.detail === '未执行' && !stage.current).length
   return <div className="run-records"><h2>运行记录</h2>
     <section className="run-record">
-      {current && title && <header className="run-record-heading">
+      {title && <header className="run-record-heading">
         <h3>{taskName?.trim() || runKind(title)}</h3><time dateTime={title.startedAt} title="开始时间">{displayTime(title.startedAt)}</time>
       </header>}
-      {current && <div className="run-record-progress">
-        <div><span className="run-record-status" data-run-status={current.status}>{runDisplayStatus(current)}</span>{progress && <strong>{progress}</strong>}</div>
-        <span>{saved}/{stages.length} 阶段已保存{skipped > 0 && ` · ${skipped} 项未执行`}</span>
-      </div>}
+      <div className="run-record-progress">
+        <div><span className="run-record-status" data-run-status={current?.status}>{current ? runDisplayStatus(current) : preparationStatus}</span>{progress && <strong>{progress}</strong>}</div>
+        <span>写作全流程</span>
+      </div>
       {stop && stop !== progress && <p className="run-record-stop">{stop}</p>}
-      <table className="run-stage-table" aria-label="写作阶段">
+      <table className="run-stage-table" aria-label="写作全流程">
         <colgroup><col className="run-stage-column" /><col className="run-role-column" /><col className="run-time-column" /><col className="run-count-column" /><col className="run-count-column" /><col className="run-token-column" /></colgroup>
         <thead><tr><th scope="col">阶段</th><th scope="col">角色</th><th scope="col">用时</th><th scope="col">模型</th><th scope="col">工具</th><th scope="col">已报告 Token</th></tr></thead>
         <tbody>{stages.map(row => <WritingStageRow key={row.id} row={row} traceProps={traceProps} expanded={expandedStage === row.id}

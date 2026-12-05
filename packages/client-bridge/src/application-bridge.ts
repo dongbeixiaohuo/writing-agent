@@ -1269,6 +1269,8 @@ function deliveryExportView(
     mode: record.mode,
     format: record.format,
     state: record.state,
+    bodyVersionId: record.bodyVersionId,
+    factSnapshotId: record.factSnapshotId,
     gateStatus: record.gateStatus,
     relativePath: record.relativePath,
     manifestRelativePath: record.manifestRelativePath,
