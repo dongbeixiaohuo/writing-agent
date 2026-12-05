@@ -13,6 +13,8 @@ import {
   type DeliveryExportView,
   type ExportPublicationOptions,
   type PublicationLayoutPreset,
+  type ResearchTranslationRequest,
+  type ResearchTranslationResult,
   type ResumeRunOptions,
   type RunTraceDetail,
   type RunTraceDetailInput,
@@ -23,6 +25,7 @@ export type DesktopRpcMethod =
   | 'rolePrompts'
   | 'styleLibrary'
   | 'readerLibrary'
+  | 'translateResearchLedger'
   | 'searchStatus'
   | 'configureSearch'
   | 'testSearchConnection'
@@ -76,6 +79,7 @@ export const DESKTOP_RPC_METHODS = Object.freeze([
   'rolePrompts',
   'styleLibrary',
   'readerLibrary',
+  'translateResearchLedger',
   'searchStatus',
   'configureSearch',
   'testSearchConnection',
@@ -442,6 +446,10 @@ export class DesktopClientBridge implements ClientBridge {
 
   async getRunTraceDetail(input: RunTraceDetailInput): Promise<RunTraceDetail> {
     return await this.#invoke('getRunTraceDetail', input) as RunTraceDetail;
+  }
+
+  async translateResearchLedger(input: ResearchTranslationRequest): Promise<ResearchTranslationResult> {
+    return await this.#invoke('translateResearchLedger', input) as ResearchTranslationResult;
   }
 
   async readerLibrary(command: ReaderLibraryCommand): Promise<ReaderLibraryResult> {

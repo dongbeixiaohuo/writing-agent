@@ -67,10 +67,10 @@ it('research rework searches only the bound gap and keeps both the old and suppl
     const receipts = await executeResearchBatch({ storage: f.storage, search, ...batch }, context());
     assert.deepEqual(sent, [gap]);
     assert.equal(receipts.searches[0]?.quotaCharged, true);
-    const old = { evidence_id: 'E042', source_url: 'https://example.org/old', source_quote: '老师傅检查工具轨迹。', claim_text: '旧案例。' };
+    const old = { evidence_id: 'E042', source_url: 'https://example.org/old', source_quote: 'The instructor checks the tool path.', claim_text: '旧案例。' };
     const base = { id: 'previous', content: JSON.stringify({ claims: [old], notes: '限原案例。' }) };
     const next = { ...old, source_url: source, source_quote: quote, claim_text: '本次所补工时材料。' };
-    const supplement = JSON.stringify({ claims: [next, { ...old, evidence_id: 'E001' }], notes: '仅限该记录。' });
+    const supplement = JSON.stringify({ claims: [next, { ...old, evidence_id: 'E001', quoteZh: '带教员检查工具的运行轨迹。' }], notes: '仅限该记录。' });
     const merged = JSON.parse(mergeResearchSupplement(base, supplement));
     assert.deepEqual(merged.claims, [old, { ...next, evidence_id: 'E002' }]);
     assert.equal(merged.supplementNotes, '仅限该记录。');

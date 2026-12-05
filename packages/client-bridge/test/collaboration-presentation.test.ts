@@ -10,6 +10,7 @@ import { WritingApplicationService } from '../../application/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createApplicationBridge } from '../src/application-bridge.js';
 import { savePublicationCandidates } from '../../application/src/publication-choice.js';
+import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 
 test('loop and provider-backoff pauses project a clear cause and a safe retry timestamp', async () => {
   for (const stopReason of ['TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED']) {
@@ -106,10 +107,10 @@ test('every declared writing tool has display documentation, while caller names 
   assert.equal(recordedActorLabel('constructor'), null);
 });
 
-async function fixture(purpose = 'writing-pack:draft') {
+async function fixture(purpose = 'writing-pack:draft', provider?: ModelProviderBase) {
   const path = mkdtempSync(join(tmpdir(), 'wa-collaboration-view-'));
   const storage = openWorkspaceStorage({ workspacePath: path });
-  const service = new WritingApplicationService({ storage });
+  const service = new WritingApplicationService({ storage, ...(provider ? { provider } : {}) });
   service.createProject({ operationId: 'create', projectId: 'project', name: '交互验收', mode: 'quick', actor: { kind: 'user', id: 'test' } });
   storage.createSession({ projectId: 'project', sessionId: 'session', purpose: 'writing-pack:draft' });
   storage.startRun({ projectId: 'project', sessionId: 'session', runId: 'run', purpose, planVersion: 'test', displayInstruction: '开始' });
@@ -395,6 +396,54 @@ test('research cards turn saved HTML tables into readable text while retaining t
     }]);
     assert.deepEqual(card.researchLedger?.searches?.[0]?.results, [{ title: '企业 AI', url, excerpt: plainQuote }]);
     assert.equal(f.storage.getArtifactVersion(saved.result.versionId)?.content, content);
+  } finally { f.close(); }
+});
+
+test('English research cards keep a separate Chinese translation and can translate a saved legacy excerpt', async () => {
+  const title = 'AI is changing the nature of economic goods';
+  const quote = 'Rival goods are consumed by one person and cannot simultaneously be used by another.';
+  const titleZh = '人工智能正在改变经济物品的性质';
+  const quoteZh = '竞争性物品由一个人消费时，其他人无法同时使用。';
+  const requests: ModelRequest[] = [];
+  const provider = new class extends ModelProviderBase {
+    constructor() { super('research-translation-test', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      requests.push(request);
+      yield { type: 'text_delta', delta: JSON.stringify({ translations: [{ id: 'E047', titleZh, quoteZh }] }) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  const f = await fixture('writing-pack:draft', provider);
+  try {
+    const claim = { source_title: title, source_quote: quote, source_publisher: 'LSE Business Review', claim_text: '研究以竞争性物品举例。' };
+    const content = JSON.stringify({ claims: [
+      { evidence_id: 'E042', source_url: 'https://example.com/latest', ...claim, titleZh, quoteZh },
+      { evidence_id: 'E047', source_url: 'https://example.com/archived', verification_status: 'search_excerpt', ...claim },
+      { evidence_id: 'E049', ...claim },
+    ] });
+    const saved = f.storage.commitArtifactVersion({ projectId: 'project', operationId: 'ledger', expectedProjectRevision: f.storage.inspectProject('project')!.revision,
+      kind: 'evidence', logicalKey: 'main', baseVersionId: null, content,
+      reason: 'workflow:research', actor: { kind: 'agent', id: 'research', runId: 'run' } });
+    assert.ok(saved.ok);
+    const versionId = saved.result.versionId;
+    f.storage.pauseRun({ projectId: 'project', runId: 'run', operationId: 'pause', reason: 'CO_CREATION_CHECKPOINT',
+      payload: { stage: 'research', nextStage: 'outline', artifactVersionId: versionId } });
+    const card = (await f.snapshot()).timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'research');
+    assert.ok(card?.kind === 'message');
+    const [current, legacy] = card.researchLedger!.sources;
+    assert.deepEqual([current!.title, current!.titleZh, current!.claims[0]!.quote, current!.claims[0]!.quoteZh], [title, titleZh, quote, quoteZh]);
+    assert.equal(legacy!.claims[0]!.quoteZh, undefined);
+
+    assert.deepEqual(await f.bridge.translateResearchLedger!({ versionId, evidenceId: 'E042' }), {});
+    await assert.rejects(f.bridge.translateResearchLedger!({ versionId, evidenceId: 'E048' }), /RESEARCH_DISPLAY_TRANSLATION_INVALID/u);
+    assert.equal(requests.length, 0);
+    const input = { versionId };
+    const translated = await Promise.all([f.bridge.translateResearchLedger!(input), f.bridge.translateResearchLedger!(input)]);
+    assert.deepEqual(translated, [{ E047: { titleZh, quoteZh } }, { E047: { titleZh, quoteZh } }]);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(JSON.parse(requests[0]!.messages[1]!.content), [{ id: 'E047', title, quote }]);
+    assert.equal(requests[0]!.tools?.length ?? 0, 0);
+    assert.equal(f.storage.getArtifactVersion(versionId)?.content, content);
   } finally { f.close(); }
 });
 

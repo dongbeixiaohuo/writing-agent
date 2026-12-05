@@ -121,12 +121,12 @@ export function researchWritingContext(content: string | undefined) {
 
 /** The two submissions have separate ID namespaces. Original IDs, quotes and use boundaries stay bound. */
 export function mergeResearchSupplement(base: Pick<ArtifactVersion, 'id' | 'content'>, prepared: string) {
-  type Row = { evidence_id: string; source_url?: string | null; source_quote: string; claim_text: string; use_boundary: string };
+  type Row = { evidence_id: string; source_url?: string | null; source_quote: string; claim_text: string; use_boundary: string; titleZh?: string; quoteZh?: string };
   type Ledger = { claims: Row[]; notes?: string; editorialPlan?: EditorialPlan; counterclaims?: unknown[] };
   const original: Ledger = JSON.parse(base.content);
   const delta: Ledger = JSON.parse(prepared);
   const claims = [...original.claims];
-  const identity = ({ evidence_id, ...row }: Row) => canonicalJson(row);
+  const identity = ({ evidence_id, titleZh: _titleZh, quoteZh: _quoteZh, ...row }: Row) => canonicalJson(row);
   const byContent = new Map(claims.map(row => [identity(row), row.evidence_id]));
   const occupied = new Set(claims.map(row => row.evidence_id));
   const reserved = new Set(delta.claims.map(row => row.evidence_id));

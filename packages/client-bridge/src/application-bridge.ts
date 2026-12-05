@@ -10,6 +10,7 @@ import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.
 import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
+import { needsResearchTranslation, readResearchDisplayTranslation, RESEARCH_DISPLAY_SOURCE_MAX } from '../../writing-core/src/research-display-language.js';
 import { rolePromptLibrary } from './role-prompts.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
@@ -41,6 +42,8 @@ import {
   type ExportPublicationOptions,
   type ResumeRunOptions,
   type ResearchLedgerView,
+  type ResearchTranslationRequest,
+  type ResearchTranslationResult,
   type RunRecordView,
   type RunTraceDetailInput,
   type RunTraceDetail,
@@ -1163,6 +1166,10 @@ function savedResearchLedger(artifact: WritingProjectProjection['workflowArtifac
       const rawPublisher = textPayload(value, 'source_publisher') ?? '';
       const point = researchSourceDisplayText(textPayload(value, 'claim_text') ?? textPayload(value, 'claimText') ?? '');
       const quote = researchSourceDisplayText(textPayload(value, 'source_quote') ?? '');
+      const { titleZh, quoteZh } = readResearchDisplayTranslation({
+        titleZh: researchSourceDisplayText(textPayload(value, 'titleZh') ?? ''),
+        quoteZh: researchSourceDisplayText(textPayload(value, 'quoteZh') ?? ''),
+      });
       if (!point && !quote) continue;
       const rawUrl = textPayload(value, 'source_url') ?? textPayload(value, 'sourceReference') ?? textPayload(value, 'url');
       const url = sourceWebAddress(rawUrl);
@@ -1170,8 +1177,10 @@ function savedResearchLedger(artifact: WritingProjectProjection['workflowArtifac
       const publisher = researchSourceDisplayText(rawPublisher);
       const key = url ?? JSON.stringify([rawTitle, rawPublisher]);
       const source = sources.get(key) ?? { title, publisher, url, claims: [] };
+      if (titleZh && !source.titleZh) source.titleZh = titleZh;
       source.claims.push({ id: textPayload(value, 'evidence_id') ?? String(source.claims.length + 1),
-        point, quote, boundary: researchSourceDisplayText(textPayload(value, 'use_boundary') ?? '') });
+        point, quote, ...(quoteZh ? { quoteZh } : {}), boundary: researchSourceDisplayText(textPayload(value, 'use_boundary') ?? ''),
+        ...(url && textPayload(value, 'verification_status') === 'search_excerpt' ? { isPublicSearchExcerpt: true as const } : {}) });
       sources.set(key, source);
     }
     const searches = researchSearchesForLedger(events, artifact);
@@ -1376,6 +1385,39 @@ export class ApplicationClientBridge implements ClientBridge {
   }
 
   getSnapshot = (): BridgeSnapshot => this.#snapshot;
+
+  readonly #researchTranslations = new Map<string, Promise<ResearchTranslationResult>>();
+
+  async translateResearchLedger(input: ResearchTranslationRequest): Promise<ResearchTranslationResult> {
+    const { selectedSessionId, timelineBySession } = this.#snapshot;
+    if (this.#disposed || !selectedSessionId || typeof input?.versionId !== 'string' || !input.versionId || input.versionId.length > 512 ||
+        (input.evidenceId !== undefined && (typeof input.evidenceId !== 'string' || !input.evidenceId || input.evidenceId.length > 512))) {
+      throw new Error('RESEARCH_DISPLAY_TRANSLATION_INVALID');
+    }
+    const { versionId, evidenceId } = input;
+    const ledger = timelineBySession[selectedSessionId]?.flatMap(item => item.kind === 'message' && item.researchLedger ? [item.researchLedger] : [])
+      .find(item => item.versionId === versionId);
+    if (!ledger || (evidenceId && !ledger.sources.some(source => source.claims.some(claim => claim.id === evidenceId)))) {
+      throw new Error('RESEARCH_DISPLAY_TRANSLATION_INVALID');
+    }
+    const originals = ledger.sources.flatMap(source => {
+      const eligible = source.claims.filter(claim => evidenceId ? claim.id === evidenceId : claim.isPublicSearchExcerpt);
+      return eligible.map((claim, index) => ({
+        id: claim.id,
+        ...(!index && !source.titleZh && needsResearchTranslation(source.title) ? { title: source.title.slice(0, 320) } : {}),
+        ...(!claim.quoteZh && needsResearchTranslation(claim.quote) ? { quote: claim.quote.slice(0, RESEARCH_DISPLAY_SOURCE_MAX) } : {}),
+      })).filter(row => row.title || row.quote);
+    }).slice(0, 12);
+    if (!originals.length) return {};
+    const key = JSON.stringify([versionId, evidenceId ?? null]);
+    const existing = this.#researchTranslations.get(key);
+    if (existing) return existing;
+    if (this.#researchTranslations.size >= 80) this.#researchTranslations.delete(this.#researchTranslations.keys().next().value!);
+    const result = this.#service.translateResearchLedger(originals, this.#model.model)
+      .catch(error => { if (this.#researchTranslations.get(key) === result) this.#researchTranslations.delete(key); throw error; });
+    this.#researchTranslations.set(key, result);
+    return result;
+  }
 
   async getRunTraceDetail(input: RunTraceDetailInput): Promise<RunTraceDetail> {
     if (this.#disposed) throw new Error('BRIDGE_DISPOSED');

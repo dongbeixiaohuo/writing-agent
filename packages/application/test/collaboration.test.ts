@@ -242,8 +242,12 @@ for (const parallelEnabled of [false, true]) it(`full workflow keeps research an
 
 it('optional front research batches configured Tavily queries before selecting material without forcing a final search', { timeout: 10000 }, async () => {
   const queries = ['主题关键公开背景一', '主题关键公开背景二'];
+  const englishTitle = 'AI is changing the nature of economic goods';
+  const englishQuote = 'Rival goods are consumed by one person and cannot simultaneously be used by another.';
+  const titleZh = '人工智能正在改变经济物品的性质';
+  const quoteZh = '竞争性物品由一个人消费时，其他人无法同时使用。';
   const provider = new LightResearchProvider(state => state.researchPhase === 'plan' ? researchJson({ queries })
-    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是公开背景。', boundary: '只按摘录记载。' }], gaps: [] }));
+    : researchJson({ selections: [{ id: 'Q2R1', point: '第二条摘录讲的是竞争性物品。', boundary: '只按摘录记载。', titleZh, quoteZh }], gaps: [] }));
   const f = setup(provider);
   const researchOverrides = new Map([['research.plan', '只规划能检验争议的检索。'], ['research.selection', '保留能对比差异的摘录。']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
@@ -264,7 +268,8 @@ it('optional front research batches configured Tavily queries before selecting m
     await bothStarted;
     active--;
     const number = queries.indexOf(query) + 1;
-    return Response.json({ results: [{ title: '公开背景', url: 'https://example.com/fact/' + number, content: '公开背景摘录 ' + number }] });
+    return Response.json({ results: [{ title: number === 2 ? englishTitle : '公开背景', url: 'https://example.com/fact/' + number,
+      content: number === 2 ? englishQuote : '公开背景摘录 ' + number }] });
   };
   try {
     const app = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => tavilyResearch() });
@@ -276,7 +281,16 @@ it('optional front research batches configured Tavily queries before selecting m
     assert.match(provider.researchRequests[0]!.messages[0]!.content, /只规划能检验争议的检索。.*"queries"/su);
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /保留能对比差异的摘录。.*"selections"/su);
     assert.doesNotMatch(provider.researchRequests[0]!.messages[0]!.content, /按本题的材料缺口/u);
-    assert.equal(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1')?.text, '公开背景摘录 2');
+    assert.deepEqual(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1'), {
+      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, translateTitle: true, translateQuote: true,
+    });
+    assert.match(provider.researchRequests[1]!.messages[0]!.content, /titleZh.*quoteZh/u);
+    const ledger = f.storage.listArtifactVersions('p', 'evidence', 'main').at(-1)!;
+    const [claim] = JSON.parse(ledger.content).claims;
+    assert.equal(claim.source_title, englishTitle);
+    assert.equal(claim.source_quote, englishQuote);
+    assert.equal(claim.titleZh, titleZh);
+    assert.equal(claim.quoteZh, quoteZh);
     const events = f.storage.listRunEvents(result.runId);
     const batch = events.find(event => event.type === 'tool.requested' && event.payload.toolName === 'run_research_searches');
     assert.ok(batch);

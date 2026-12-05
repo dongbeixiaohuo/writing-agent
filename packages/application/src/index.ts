@@ -11,6 +11,7 @@ import { finalLockedTitle } from '../../writing-core/src/index.js';
 import { createFactSearchTools, type FactSearchConfiguration } from './fact-search.js';
 import { enabledSearchProviders } from '../../writing-core/src/search-providers.js';
 import { createOutlineSupplement } from './research-supplement.js';
+import { translateResearchDisplay, type ResearchDisplaySource } from './research-display-translation.js';
 import { createSavedOutlineReader } from './prewriting.js';
 import { createAuthorWebTool, authorizedAuthorWebUrls, AUTHOR_WEB_INSTRUCTIONS, type AuthorWebFetcher } from './author-web.js';
 import {
@@ -1197,6 +1198,13 @@ export class WritingApplicationService {
 
   listProjects(): readonly ProjectInspection[] {
     return this.#storage.listProjects();
+  }
+
+  translateResearchLedger(sources: readonly ResearchDisplaySource[], defaultModel: string) {
+    const route = this.#resolveModel?.('research');
+    const provider = route?.provider ?? this.#provider;
+    if (!provider) throw new ApplicationServiceError('PROVIDER_NOT_CONFIGURED', '请先配置用于资料翻译的模型。');
+    return translateResearchDisplay(provider, route?.model ?? defaultModel, sources);
   }
 
   /** Read only one run's recorded trace, without rebuilding the project or contacting a provider. */
