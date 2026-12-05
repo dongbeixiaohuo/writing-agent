@@ -185,7 +185,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
         output = { claims: [{ claimText, articleQuote: claimText, location: 'body', matchedEvidenceIds: ['E042'], suggestedQuery: '调查 68% 休假 样本人数' }], noFactualClaimsReason: '' };
       } else {
         assert.equal(state.factPhase, 'verify');
-        assert.match(request.messages[0]!.content, /官方摘要或可核对的摘录明确支持当前转述时，可以用作证据.*不能把摘要当成报告原文/u);
+        assert.match(request.messages[0]!.content, /官方摘要或已存片段明确支持转述时即可使用，逐字引语仍须有原句/u);
         assert.equal(state.claims.length, 1);
         const [claim] = state.claims;
         assert.equal(claim.articleQuote, claimText);
@@ -232,7 +232,7 @@ test('standalone fact check sends the exact bound ledger quote with external sea
     const result = await app.runFactCheck({ projectId, expectedProjectRevision: evidence.projectRevision, model: 'mock', parameters: {},
       budget: { maxModelRequests: 4, maxToolCalls: 4, maxRetriesPerRequest: 0, maxMajorRevisions: 0 } });
     assert.equal(result.ok, true, JSON.stringify({ result, errors: storage.listRunEvents(result.runId)
-      .filter(e => ['tool.failed', 'request.failed', 'run.failed', 'run.waiting_user'].includes(e.type)).map(e => e.payload) }));
+      .filter(e => ['tool.failed', 'request.failed', 'request.outcome_unknown', 'run.failed', 'run.waiting_user'].includes(e.type)).map(e => e.payload) }));
     assert.equal(result.publicationReady, true);
     assert.equal(requests, 2);
     assert.deepEqual(storage.listRunEvents(result.runId).filter(event => event.type === 'tool.requested').map(event => event.payload.toolName),
