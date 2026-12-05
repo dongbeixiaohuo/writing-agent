@@ -58,6 +58,7 @@ import {
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
 import { createWritingCollaboration, hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from "./collaboration.js";
+import { MODEL_SERVICE_PAUSE_CODES } from "../../runtime/llm/src/model-service-failures.js";
 import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-approval.js';
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
@@ -1946,7 +1947,8 @@ export class WritingApplicationService {
       tools,
       sessions: this.#storage,
       onModelStream: this.#streamPreview.observe,
-      requestPolicy: runId => workflow.factSubmissionRecoveryPolicy(runId) ?? fixed.policy(runId),
+      requestPolicy: runId => workflow.factSubmissionRecoveryPolicy(runId) ??
+        { ...fixed.policy(runId), pauseOnModelFailure: MODEL_SERVICE_PAUSE_CODES },
       completeBeforeRequest: runId => {
         const saved = workflow.factSubmission(runId);
         return saved?.receipt ? { content: "事实核查结果已保存，请查看逐条结论与下一步操作。", artifactVersionId: saved.snapshot.bodyVersionId } : null;
@@ -2093,6 +2095,7 @@ export class WritingApplicationService {
     const preservePendingAssignment = !input.userInstruction?.trim() &&
       (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
         (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(recoveringEvents)) ||
+        retryableWritingOutputStage(run, recoveringEvents) !== null ||
         preservesWritingAssignmentOnRetry(run.stopReason));
     const prepared = this.#prepareDraft(
       { ...input, sessionId: run.sessionId },

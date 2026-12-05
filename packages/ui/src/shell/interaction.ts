@@ -4,6 +4,7 @@ import type {
   RunRecordView,
   WorkflowStageView,
 } from '../../../client-bridge/src/protocol.ts'
+import { modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
 
 import { agentPersonas, personaForActor, type AgentPersona } from './agent-personas.ts'
 
@@ -139,14 +140,20 @@ export function checkpointCopy(
       : recovery.nextStage ? `认可当前阶段，交给${stageRoleCopy(recovery.nextStage).role}` : '认可当前阶段，继续',
   }
   if (recovery.stopReason === 'STAGE_OUTPUT_NOT_SAVED') return {
-    persona, eyebrow: '已暂停 · 上一版内容保留', title: '这一步未能保存，上一版稿件仍在',
-    description: '这次生成的内容没有保存成功。可以重试这一步，无需重新提供材料；具体原因可在运行记录中查看。',
+    persona, eyebrow: '本地保存 · 上一版内容保留', title: '这一步未能保存，上一版稿件仍在',
+    description: 'App 未能保存这次生成的成果。可以重试这一步，无需重新提供材料；具体原因可在运行记录中查看。',
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
   if (recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' || recovery.stopReason === 'MODEL_REQUIRED_TOOL_MISSING') return {
     persona, eyebrow: '已暂停 · 已保存内容保留',
     title: recovery.stopReason === 'MODEL_OUTPUT_TRUNCATED' ? '这次回复没有完整生成' : '资料员还没有提交成果',
     description: '已保存的材料和成果仍在。点「重试这一步」可以继续当前任务。',
+    feedbackPlaceholder: '', primaryAction: '重试这一步',
+  }
+  const serviceFailure = modelServiceFailure(recovery.stopReason)
+  if (serviceFailure) return {
+    persona, eyebrow: '模型请求 · 已保存内容保留', title: serviceFailure.title,
+    description: `${serviceFailure.detail}${serviceFailure.remediation}已保存的成果和确认仍会沿用。`,
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
   if (recovery.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') return {
@@ -189,13 +196,12 @@ export function checkpointCopy(
   if (recovery.stopReason !== 'CO_CREATION_CHECKPOINT') {
     const interruption = recovery.interruption
     if (recovery.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && interruption?.source === 'model') {
-      const reason = interruption.timeoutPhase === 'stream_idle' ? '模型输出停顿超时' :
-        interruption.timeoutPhase === 'first_response' ? '等待模型响应超时' :
-          interruption.cause === 'timeout' ? '模型请求超时' : '模型请求中断'
+      const cause = interruption.cause === 'timeout' ? 'TIMEOUT' : interruption.cause === 'network' ? 'NETWORK_ERROR' : null
+      const failure = modelServiceFailure(cause, interruption.timeoutPhase)
       return {
         persona, eyebrow: interruption.replyAccepted ? '已收到你的回复 · 当前阶段已暂停' : '当前阶段已暂停',
-        title: `${agentPersonas[persona]}因${reason}暂停`,
-        description: '已保存的稿件和确认仍在。上次请求的上游结果未知，点击“重试这一步”会发起新的模型请求，可能再次计费。',
+        title: failure?.title ?? '模型请求中断',
+        description: `${failure?.detail ?? 'App 没收到能确认结果的模型回复。'}已保存的稿件和确认仍在。重试会重新请求模型，可能再次计费。`,
         feedbackPlaceholder: '', primaryAction: '重试这一步',
       }
     }

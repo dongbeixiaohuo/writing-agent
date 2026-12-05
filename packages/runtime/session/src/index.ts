@@ -4,6 +4,7 @@ import type {
   ProviderRequestSnapshot,
   TokenUsage,
 } from "../../llm/src/index.js";
+import { INVALID_MESSAGE_START, isModelServicePause } from "../../llm/src/model-service-failures.js";
 import type {
   ToolEffect,
   ToolSchemaSnapshot,
@@ -135,12 +136,25 @@ export interface RuntimeEvent {
   readonly occurredAt: string;
 }
 
-/** Compatibility for writing runs saved before output failures became resumable pauses. */
+/** Recognize saved writing failures that can resume the current assignment. */
 export function retryableWritingOutputStage(run: RunRecord, events: readonly Pick<RuntimeEvent, 'type' | 'payload'>[]): 'research' | 'outline' | 'draft' | null {
-  if (run.status !== 'failed' || (run.stopReason !== 'MODEL_OUTPUT_TRUNCATED' && run.stopReason !== 'MODEL_REQUIRED_TOOL_MISSING') ||
+  if (run.status !== 'failed' ||
       !events.some(event => event.type === 'run.started' && event.payload.purpose === 'writing-pack:draft')) return null;
-  const actor = events.findLast(event => event.type === 'request.dispatch_attempted')?.payload.actor;
-  if (run.stopReason === 'MODEL_OUTPUT_TRUNCATED' && (actor === 'outline' || actor === 'draft')) return actor;
+  const dispatch = events.findLast(event => event.type === 'request.dispatch_attempted')?.payload;
+  if (!dispatch) return null;
+  const actor = dispatch.actor;
+  if (isModelServicePause(run.stopReason) && (actor === 'research' || actor === 'outline' || actor === 'draft')) return actor;
+  if (actor === 'outline' || actor === 'draft') {
+    if (run.stopReason === 'MODEL_OUTPUT_TRUNCATED') return actor;
+    if (run.stopReason === 'MODEL_RESPONSE_INVALID' && typeof dispatch.requestId === 'string') {
+      const failed = events.findLast(event => event.type === 'request.failed' &&
+        event.payload.requestId === dispatch.requestId && event.payload.attemptIndex === dispatch.attemptIndex)?.payload;
+      const error = failed?.error as { code?: unknown; message?: unknown } | undefined;
+      const stream = failed?.stream as { contentEvents?: unknown } | undefined;
+      if (error?.code === 'MODEL_RESPONSE_INVALID' && stream?.contentEvents === 0 &&
+        error.message === INVALID_MESSAGE_START) return actor;
+    }
+  }
   return run.stopReason === 'MODEL_REQUIRED_TOOL_MISSING' && actor === 'research' ? actor : null;
 }
 

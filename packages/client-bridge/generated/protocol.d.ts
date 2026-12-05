@@ -492,7 +492,7 @@ export interface RecoverableRunSummary {
     retryNotBefore?: number;
     interruption?: {
         source: 'model' | 'tool';
-        cause: 'timeout' | 'unknown';
+        cause: 'timeout' | 'network' | 'unknown';
         replyAccepted: boolean;
         actorLabel?: string;
         timeoutPhase?: 'first_response' | 'stream_idle';

@@ -424,7 +424,20 @@ export function lightResearchPolicy(input: {
     gaps.push('资料阶段到达 90 秒截止时间，现有摘录已保留。');
     if (!plan && !recoveredQueries.length) gaps.push('未取得检索词，仅能依据已提供的材料。');
     if (!selection && passages.length) gaps.push('尚未完成选材，摘录与本题的相关性和适用范围待确认。');
-  } else if (errorCode || failed) gaps.push('资料员未完成本轮输出，保留已有材料。原因：' + (errorCode ?? '工具回执失败') + '。');
+  } else if (errorCode || failed) {
+    const modelIssue: Readonly<Record<string, string>> = {
+      QUOTA_EXCEEDED: '模型服务的用量额度不足',
+      RATE_LIMITED: '模型服务正在限流',
+      PROVIDER_RETRY_DEFERRED: '模型服务要求稍后再试',
+      PROVIDER_UNAVAILABLE: '模型服务暂时不可用',
+      AUTH_FAILED: '模型服务无法验证账号或 API Key',
+      TIMEOUT: '等待模型回复超时',
+      NETWORK_ERROR: '与模型服务的连接中断',
+      MODEL_RESPONSE_INVALID: '模型回复格式不符合要求',
+    };
+    const issue = errorCode ? modelIssue[errorCode] ?? '本轮处理未返回可用结果' : '资料工具未返回可用结果';
+    gaps.push(`${issue}，资料员已保留本轮可用材料。`);
+  }
   for (const q of queries) {
     const key = independentQueryKey(q);
     if (passages.some((p) => p.group === key)) continue;

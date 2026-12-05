@@ -1,6 +1,7 @@
 import { agentPersonas } from '../../writing-core/src/agent-personas.js';
 import { defineRolePrompt, rolePrompt } from './role-prompt.js';
 import { expertInstructions } from './expert-role-prompts.js';
+import { MODEL_SERVICE_PAUSE_CODES, isModelServicePause } from '../../runtime/llm/src/model-service-failures.js';
 import { OUTLINE_LANGUAGE } from './outline-language.js';
 import type { AgentRequestPolicy } from "../../runtime/agent/src/index.js";
 import { createReaderTextTasks } from './reader-simulation.js';
@@ -151,8 +152,8 @@ export function hasPendingEarlyWritingAssignment(events: readonly AssignmentEven
 }
 
 export function preservesWritingAssignmentOnRetry(reason: string | null): boolean {
-  return ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED',
-    'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_REQUIRED_TOOL_MISSING',
+  return isModelServicePause(reason) || ['BUDGET_EXHAUSTED', 'STAGE_OUTPUT_NOT_SAVED', 'TOOL_FAILURE_LOOP', 'TOOL_NO_PROGRESS', 'PROVIDER_RETRY_DEFERRED',
+    'PARALLEL_TEXT_ALL_FAILED', 'FACT_SEARCH_DECISION_REQUIRED', 'MODEL_OUTPUT_TRUNCATED', 'MODEL_REQUIRED_TOOL_MISSING', 'MODEL_RESPONSE_INVALID',
     'DRAFT_SUBMISSION_RECOVERY_REQUIRED'].includes(reason ?? '');
 }
 
@@ -1370,11 +1371,12 @@ export function createWritingCollaboration(options: {
     const recovery = workflow.draftSubmissionRecoveryPolicy(runId) ?? workflow.factSubmissionRecoveryPolicy(runId);
     if (recovery) return recovery;
     const current = state(runId);
-    const policy = buildRequestPolicy(runId, current, interruption);
-    if (policy.actor === 'outline') return { ...policy, lightReasoning: true, pauseOnModelFailure: ['MODEL_OUTPUT_TRUNCATED'] };
-    if (policy.actor === 'draft') return withRetryFeedback({ ...policy, pauseOnModelFailure: ['MODEL_OUTPUT_TRUNCATED'],
+    const scoped = buildRequestPolicy(runId, current, interruption);
+    const policy = { ...scoped, pauseOnModelFailure: [...MODEL_SERVICE_PAUSE_CODES, ...(scoped.pauseOnModelFailure ?? [])] };
+    if (policy.actor === 'outline') return { ...policy, lightReasoning: true, pauseOnModelFailure: [...policy.pauseOnModelFailure, 'MODEL_OUTPUT_TRUNCATED'] };
+    if (policy.actor === 'draft') return withRetryFeedback({ ...policy, pauseOnModelFailure: [...policy.pauseOnModelFailure, 'MODEL_OUTPUT_TRUNCATED'],
       recoverAfterToolFailure: operationId => workflow.draftSubmissionRecoveryPolicy(runId)?.localTool?.recoveryOfOperationId === operationId });
-    if (policy.actor === 'research') return { ...policy, pauseOnModelFailure: ['MODEL_REQUIRED_TOOL_MISSING'] };
+    if (policy.actor === 'research') return { ...policy, pauseOnModelFailure: [...policy.pauseOnModelFailure, 'MODEL_REQUIRED_TOOL_MISSING'] };
     return withRetryFeedback(policy);
 
     function withRetryFeedback(policy: AgentRequestPolicy): AgentRequestPolicy {

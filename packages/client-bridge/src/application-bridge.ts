@@ -15,6 +15,7 @@ import { rolePromptLibrary } from './role-prompts.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
+import { modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
@@ -394,11 +395,10 @@ function nestedProviderDetail(payload: Readonly<Record<string, unknown>>): strin
 }
 
 function modelFailureDetail(code: string | null, providerDetail: string | null = null): string {
+  const service = modelServiceFailure(code);
+  if (service) return `${service.detail}${service.remediation}${providerDetail === null ? '' : `（上游返回：${providerDetail}）`}`;
   const messages: Readonly<Record<string, string>> = {
     ABORTED: "写作已停止，已保存的内容仍在。",
-    AUTH_FAILED: "API Key 无效或没有访问权限，请在“设置 → 模型”中更新 Key 并验证连接。",
-    INVALID_REQUEST: "模型服务拒绝了请求，请检查服务类型、API 地址和模型 ID。",
-    MODEL_RESPONSE_INVALID: "写作助手 Agent 没能完成这次回复。你的输入仍保留，可以重试；若再次遇到问题，可查看运行记录了解原因。",
     PARALLEL_TEXT_ALL_FAILED: '三个模拟读者都没有返回可用感受，本阶段未保存。可以稍后重试读者阶段；已保存的文章和前面审校结果仍在。具体模型错误可查看运行记录。',
     MODEL_REQUIRED_TOOL_MISSING: "这一步还没有完成，暂时无法继续。你的输入与已保存内容仍保留，可以重试这一步。",
     STAGE_OUTPUT_NOT_SAVED: "这次生成的内容没有保存成功，上一版稿件仍在。可以重试这一步；具体原因可在运行记录中查看。",
@@ -406,17 +406,10 @@ function modelFailureDetail(code: string | null, providerDetail: string | null =
     TOOL_NO_PROGRESS: "写作助手 Agent 暂时没能完成这一步。已保存的内容仍在，可以重试，无需重新提供材料。",
     PROVIDER_RETRY_DEFERRED: "模型服务要求稍后重试，程序已保存进度并暂停等待；请在建议时间后重试，或检查模型服务配置。",
     MODEL_OUTPUT_TRUNCATED: "这次回复没有完整生成，未完成的内容没有写入稿件。已保存的成果仍在，可以重试这一步；具体原因可在运行记录中查看。",
-    MODEL_UNSUPPORTED: "模型名称不可用，请检查服务商提供的模型 ID，并在“设置 → 模型”中验证连接。",
-    NETWORK_ERROR: "无法连接模型服务，请检查 API 地址和网络后验证连接。",
-    PROVIDER_UNAVAILABLE: "模型服务暂不可用，请稍后验证连接或重试。",
-    QUOTA_EXCEEDED: "模型账户额度不足，请在服务商后台检查余额或套餐。",
-    RATE_LIMITED: "模型请求过于频繁，请稍后重试。",
-    TIMEOUT: "等待回复的时间较长，这一步已暂停。已保存内容仍在，请稍后重试。",
     UNKNOWN_PROVIDER_ERROR: "模型请求未完成，具体原因尚未确认；已保存内容仍在。请查看这一步的运行记录，稍后重试。",
   };
-  const base = code === null
-    ? "模型请求未完成，具体原因尚未确认；已保存内容仍在。请查看这一步的运行记录，稍后重试。"
-    : messages[code] ?? "模型请求未完成，具体原因尚未确认；已保存内容仍在。请查看这一步的运行记录，稍后重试。";
+  const base = (code === null ? undefined : messages[code]) ??
+    "这一步未完成，具体原因尚未确认。已保存的内容仍在，可在运行记录查看最后一步。";
   return providerDetail === null ? base : `${base}（上游返回：${providerDetail}）`;
 }
 
@@ -712,6 +705,12 @@ function timelineForSession(
       event.type === "request.outcome_unknown" ||
       event.type === "tool.outcome_unknown"
     ) {
+      if (event.type === 'request.outcome_unknown') {
+        const phase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
+        const cause = modelServiceFailure(nestedErrorCode(event.payload), phase === 'first_response' || phase === 'stream_idle' ? phase : undefined);
+        if (cause) items.push({ id: event.id, kind: 'tool', audience: 'conversation', label: cause.title, state: 'failure',
+          detail: `${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
+      }
       const row = operationRows.get(event.operationId);
       if (row !== undefined) {
         const current = items[row];
@@ -797,6 +796,12 @@ function timelineForSession(
       }
       const reason = textPayload(event.payload, "stopReason");
       const stage = textPayload(event.payload, "stage");
+      const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason);
+      if (service) {
+        items.push({ id: event.id, kind: 'tool', audience: 'conversation', state: 'failure', label: service.title,
+          detail: `${service.detail}已保存的内容仍在。${reason === 'PROVIDER_RETRY_DEFERRED' ? '请按下方提示的时间重试。' : service.remediation}` });
+        continue;
+      }
       if (reason === 'TOOL_NO_PROGRESS' || reason === 'PROVIDER_RETRY_DEFERRED') {
         items.push({ id:event.id, kind:'tool', audience:'conversation',
           label:reason === 'TOOL_NO_PROGRESS' ? '这一步暂时停在了这里' : '这一步需要稍后再试',
@@ -813,7 +818,7 @@ function timelineForSession(
       }
       if (reason === 'STAGE_OUTPUT_NOT_SAVED') {
         items.push({ id:event.id, kind:'tool', audience:'conversation', label:'这一步未能保存',
-          detail:'这次生成的内容没有保存成功，上一版稿件仍在。可以重试这一步；具体原因可在运行记录中查看。', state:'failure' });
+          detail:'App 未能保存这次生成的成果，上一版稿件仍在。可以重试这一步；具体原因可在运行记录中查看。', state:'failure' });
         continue;
       }
       if (reason === 'MODEL_OUTPUT_TRUNCATED' || reason === 'MODEL_REQUIRED_TOOL_MISSING' || reason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') {
@@ -872,18 +877,18 @@ function timelineForSession(
     const terminalState = terminal[event.type];
     if (terminalState !== undefined) {
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
+      const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
+      const failureCode = code === 'MODEL_RESPONSE_INVALID' && latestModelFailureCodes.get(event.runId) === 'MODEL_OUTPUT_TRUNCATED'
+        ? 'MODEL_OUTPUT_TRUNCATED' : code;
+      const service = event.type === 'run.failed' ? modelServiceFailure(failureCode) : undefined;
       items.push({
         id: event.id,
         kind: "tool",
         ...(event.type === 'run.completed' ? {} : { audience: 'conversation' as const }),
-        label: transferred ? '已转交核查' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label,
+        label: service?.title ?? (transferred ? '已转交核查' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label),
         detail:
           event.type === "run.failed"
-            ? modelFailureDetail(
-                (textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason')) === 'MODEL_RESPONSE_INVALID'
-                  && latestModelFailureCodes.get(event.runId) === 'MODEL_OUTPUT_TRUNCATED'
-                  ? 'MODEL_OUTPUT_TRUNCATED' : textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason'),
-              )
+            ? modelFailureDetail(failureCode)
             : event.type === "run.budget_exhausted"
               ? intake
                 ? savedIntakeReplyRunIds.has(event.runId)
@@ -2248,6 +2253,7 @@ export class ApplicationClientBridge implements ClientBridge {
           // instruction would invalidate the still-pending expert assignment.
           ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(runEvents) ||
             (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(runEvents)) ||
+            retryableWritingOutputStage(run, runEvents) !== null ||
             preservesWritingAssignmentOnRetry(run.stopReason)) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback

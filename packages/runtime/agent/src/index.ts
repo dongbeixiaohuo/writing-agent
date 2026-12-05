@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { loopBudgetUsage } from '../../session/src/index.js';
+import { INVALID_MESSAGE_START } from '../../llm/src/model-service-failures.js';
 
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
 import type {
@@ -765,6 +766,7 @@ export class AgentRuntime {
     message: string,
     retryable: boolean,
     outputPolicy?: AgentRequestPolicy,
+    pauseMalformedStart = false,
   ): AgentRunResult {
     const current = this.#sessions.getRun(active.runId);
     if (current?.status === "cancelled") return this.#cancelledResult(active);
@@ -772,7 +774,7 @@ export class AgentRuntime {
     if (current?.status === "waiting_user") {
       return this.#unknownOutcomeResult(active);
     }
-    if (outputPolicy?.pauseOnModelFailure?.includes(code)) {
+    if (outputPolicy && (pauseMalformedStart || outputPolicy.pauseOnModelFailure?.includes(code))) {
       this.#sessions.pauseRun({ projectId: active.projectId, runId: active.runId, operationId: this.#idFactory(),
         reason: code, payload: { code, actor: outputPolicy.actor, nextStage: outputPolicy.actor } });
       return { ok: false, ...this.#facts(active), error: { code, message, retryable: true } };
@@ -1177,6 +1179,7 @@ export class AgentRuntime {
         }
         return this.#deferProviderRetry(active, { provider: binding.provider.id, model: binding.model,
           retryNotBefore: previousDelay.payload.retryNotBefore,
+          ...(typeof previousDelay.payload.providerCode === 'string' ? { providerCode: previousDelay.payload.providerCode } : {}),
           ...(typeof previousDelay.payload.retryAfterMs === 'number' ? { retryAfterMs: previousDelay.payload.retryAfterMs } : {}) });
       }
       if (policy !== undefined && policy.scopeId !== scopeId) {
@@ -1476,6 +1479,10 @@ export class AgentRuntime {
                   ...(Number.isSafeInteger(Math.ceil(retryDelay)) && retryDelay >= 0 ? { retryAfterMs: retryDelay } : {}),
                   ...(validDate ? { retryNotBefore } : { invalidRetryAfter: true }) });
               }
+              if (policy?.pauseOnModelFailure?.includes(failure.code) &&
+                  (attemptIndex + outputRecoveryAttempt >= run.budget.maxRetriesPerRequest || remainingModelRequests <= 0)) {
+                return this.#failRun(active, failure.code, failure.message, failure.retryable, policy);
+              }
               await this.#waitBeforeRetry(
                 research ? Math.min(retryDelay, Math.max(0, research.deadlineAt - Date.now())) : retryDelay,
                 active.controller.signal,
@@ -1490,7 +1497,9 @@ export class AgentRuntime {
               attemptIndex += 1;
               continue;
             }
-            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy);
+            const malformedStart = failure.code === 'MODEL_RESPONSE_INVALID' && failure.message === INVALID_MESSAGE_START &&
+              attempt.stream.contentEvents === 0 && (policy?.actor === 'outline' || policy?.actor === 'draft');
+            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy, malformedStart);
           }
           if (attempt.finishReason === null) {
             this.#sessions.settleRuntimeOperation({

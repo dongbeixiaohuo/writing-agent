@@ -179,7 +179,8 @@ test('model failure gives an action in conversation and keeps upstream details i
     const snapshot = await f.snapshot();
     const row = snapshot.timelineBySession.session.find(item => item.kind === 'tool' && item.audience === 'conversation');
     assert.ok(row?.kind === 'tool');
-    assert.match(row.detail, /模型服务拒绝了请求/u);
+    assert.equal(row.label, '模型请求未被接受');
+    assert.match(row.detail, /检查服务类型、API 地址和模型名称/u);
     assert.doesNotMatch(row.detail, /上游返回|unknown parameter|include/u);
     const requestRow = snapshot.timelineBySession.session.find(item => item.kind === 'tool' && item.label === '写作模型');
     assert.ok(requestRow?.kind === 'tool');
@@ -698,7 +699,7 @@ for (const legacy of [false, true]) test(`model error classification uses the re
     f.storage.finishRun({ projectId: 'project', runId: 'run', operationId: 'fail', status: 'failed', stopReason: code, payload: { code } });
     const snapshot = await f.snapshot();
     const text = JSON.stringify(snapshot.timelineBySession.session);
-    assert.match(text, legacy ? /没能完成这次回复/u : /没有完整生成.*没有写入稿件/u);
+    assert.match(text, legacy ? /回复格式没对上/u : /没有完整生成.*没有写入稿件/u);
     assert.doesNotMatch(text, /账户额度不足/u);
     assert.equal(snapshot.runRecords[0]?.stopReason, code);
   } finally { f.close(); }

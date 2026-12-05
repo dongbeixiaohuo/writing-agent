@@ -3401,6 +3401,72 @@ it('desktop bridge retry preserves the timed-out outline task and saved research
   } finally { bridge.dispose(); f.close(); }
 });
 
+for (const [failure, stopReason, visible, expectedAttempts] of [
+  [{ code: 'MODEL_RESPONSE_INVALID', message: 'message_start 缺少稳定的 message id 或出现重复', retryable: false },
+    'MODEL_RESPONSE_INVALID', '回复格式没对上', 1],
+  [{ code: 'QUOTA_EXCEEDED', message: 'insufficient_quota', retryable: false }, 'QUOTA_EXCEEDED', '用量额度不足', 1],
+  [{ code: 'RATE_LIMITED', message: 'too many requests', retryable: true }, 'RATE_LIMITED', '正在限流', 3],
+  [{ code: 'PROVIDER_UNAVAILABLE', message: 'temporary outage', retryable: true }, 'PROVIDER_UNAVAILABLE', '暂时不可用', 3],
+  [{ code: 'TIMEOUT', message: 'first response timeout', retryable: false,
+    transport: { phase: 'first_response', timeoutMs: 1000, elapsedMs: 1000, firstResponseMs: null, lastActivityMs: null } },
+    'UNKNOWN_EXTERNAL_OUTCOME', '模型还没开始回复', 1],
+  [{ code: 'TIMEOUT', message: 'stream timeout', retryable: false,
+    transport: { phase: 'stream_idle', timeoutMs: 1000, elapsedMs: 2000, firstResponseMs: 500, lastActivityMs: 900 } },
+    'UNKNOWN_EXTERNAL_OUTCOME', '模型回复到一半停了', 1],
+  [{ code: 'NETWORK_ERROR', message: 'connection lost', retryable: false }, 'UNKNOWN_EXTERNAL_OUTCOME', '模型服务的连接中断', 1],
+] as const) it(`shows the model failure and retries the assigned writer (${failure.message})`, async () => {
+  class InterruptedDraftProvider extends CollaborationProvider {
+    unavailable = true;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (collaborationState(request)?.actor === 'draft' && this.unavailable) {
+        if (failure.code === 'MODEL_RESPONSE_INVALID') yield { type: 'response_activity', phase: 'reasoning' };
+        yield { type: 'error', error: failure };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new InterruptedDraftProvider();
+  const f = setup(provider);
+  const budget = { ...f.input.budget, maxRetriesPerRequest: 2 };
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'draft-stream-retry',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget } });
+  try {
+    const first = await f.app.runDraft({ ...f.input, budget });
+    assert.equal(first.ok, false);
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, stopReason);
+    const before = f.storage.listRunEvents(first.runId);
+    assert.equal(before.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor === 'draft').length, expectedAttempts);
+    const saved = (kind: 'evidence' | 'outline') => f.storage.listArtifactVersions('p', kind, 'main').map(v => v.id);
+    const evidence = saved('evidence'), outlines = saved('outline');
+    assert.equal(evidence.length, 1);
+    assert.equal(outlines.length, 1);
+    await bridge.selectSession('p', first.sessionId);
+    const snapshot = bridge.getSnapshot();
+    assert.ok(snapshot.recoverableRuns.some(run => run.runId === first.runId));
+    assert.ok(snapshot.timelineBySession[first.sessionId]?.some(item => item.kind === 'tool' &&
+      item.audience === 'conversation' && item.label.includes(visible)));
+    if (stopReason !== 'UNKNOWN_EXTERNAL_OUTCOME') {
+      assert.equal(snapshot.recoverableRuns.find(run => run.runId === first.runId)?.nextStage, 'draft');
+    }
+    provider.unavailable = false;
+    await bridge.resumeRun(first.runId, stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' ? 'retry_unknown' : 'resume', { operationId: 'retry-draft-stream' });
+    const deadline = Date.now() + 10000;
+    while (f.storage.getRun(first.runId)?.status === 'running') {
+      if (Date.now() > deadline) throw new Error('draft retry did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const next = f.storage.listRunEvents(first.runId).slice(before.length);
+    assert.equal(next.find(e => e.type === 'run.resumed')?.payload.preservePendingAssignment, true);
+    assert.equal(next.find(e => e.type === 'request.dispatch_attempted' && e.payload.actor !== 'director')?.payload.actor, 'draft');
+    assert.ok(!next.some(e => e.type === 'tool.requested' && e.payload.toolName === 'director_decide' &&
+      (e.payload.arguments as { stage?: string }).stage === 'draft'));
+    assert.deepEqual(saved('evidence'), evidence);
+    assert.deepEqual(saved('outline'), outlines);
+    assert.ok(f.storage.inspectProject('p')?.latestBodyVersionId);
+  } finally { bridge.dispose(); f.close(); }
+});
+
 for (const cancel of [false, true]) it(`desktop recovers a protected expert without redispatching saved work (cancel=${cancel})`, async () => {
   class LimitedProvider extends CollaborationProvider {
     looping = true;

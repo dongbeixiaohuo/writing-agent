@@ -5,7 +5,7 @@ import {
 import { TransportDeadline } from '../../../runtime/llm/src/transport-deadline.js';
 import {
   validateBaseURL, validateCredential, serializeMessages, invalidRequest, invalidResponse,
-  interruptedStream, mapHttpError, parseSse, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS, type OpenAICompatibleProviderOptions,
+  interruptedStream, mapHttpError, openAIStreamError, parseSse, DEFAULT_MAX_OUTPUT_TOKENS, type OpenAICompatibleProviderOptions,
 } from '../../openai-compatible/src/index.js';
 
 const VERSION = 'openai-responses-v1';
@@ -163,13 +163,8 @@ export class OpenAIResponsesProvider extends ModelProviderBase {
             ...(reasoning.size ? { toolContinuation: { scope: this.scope(request.model), items: [...reasoning.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item) } } : {}),
             ...(providerRequestId ? { providerRequestId } : {}) }; return;
         } else if (type === 'response.failed' || type === 'error') {
-          const detail = record(e.response) && record(e.response.error) ? e.response.error : e;
-          const code = detail.code;
-          const providerDetail = sanitizeProviderErrorDetail(detail.message, key === undefined ? [] : [key]);
-          // Map only stable codes; never expose raw provider error bodies.
-          throw new ModelProviderFailure({ code: code === 'rate_limit_exceeded' ? 'RATE_LIMITED' : code === 'server_error' ? 'PROVIDER_UNAVAILABLE' : 'MODEL_RESPONSE_INVALID',
-            message: '模型服务未完成本次 Responses 请求', retryable: code === 'rate_limit_exceeded' || code === 'server_error',
-            ...(providerDetail === undefined ? {} : { providerDetail }) });
+          const detail = record(e.response) && record(e.response.error) ? e.response.error : record(e.error) ? e.error : e;
+          throw new ModelProviderFailure(openAIStreamError(detail, key === undefined ? [] : [key]));
         } else if (type.startsWith('response.reasoning') && typeof e.delta === 'string' && e.delta.length > 0) {
           // Activity only. Internal reasoning is not article text or a user-visible answer.
           deadline.content(); yield { type: 'response_activity', phase: 'reasoning' };

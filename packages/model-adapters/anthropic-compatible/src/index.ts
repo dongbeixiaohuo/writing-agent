@@ -12,6 +12,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
+import { INVALID_MESSAGE_START, isModelQuotaError } from "../../../runtime/llm/src/model-service-failures.js";
 import { interruptedStream, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS } from "../../openai-compatible/src/index.js";
 
 export interface AnthropicCompatibleModelCapabilities {
@@ -509,18 +510,18 @@ async function mapHttpError(response: Response, redact: readonly string[] = []):
     ...responseFacts(response),
     ...(upstreamMessage === undefined ? {} : { providerDetail: upstreamMessage }),
   };
-  if (response.status === 401 || response.status === 403) {
+  if (isModelQuotaError(response.status, detail)) {
     return {
-      code: "AUTH_FAILED",
-      message: "模型服务拒绝了凭据或权限",
+      code: "QUOTA_EXCEEDED",
+      message: "模型账户额度不足",
       retryable: false,
       ...facts,
     };
   }
-  if (/billing|credit|quota|spend[_ -]?limit/u.test(detail)) {
+  if (response.status === 401 || response.status === 403) {
     return {
-      code: "QUOTA_EXCEEDED",
-      message: "模型账户额度不足",
+      code: "AUTH_FAILED",
+      message: "模型服务拒绝了凭据或权限",
       retryable: false,
       ...facts,
     };
@@ -553,7 +554,7 @@ async function mapHttpError(response: Response, redact: readonly string[] = []):
       ...facts,
     };
   }
-  if (response.status === 408) {
+  if (response.status === 408 || response.status === 504) {
     return {
       code: "TIMEOUT",
       message: "模型服务响应超时",
@@ -588,8 +589,15 @@ async function mapHttpError(response: Response, redact: readonly string[] = []):
 function embeddedStreamError(value: Record<string, unknown>, redact: readonly string[] = []): ModelError {
   const error = isRecord(value.error) ? value.error : {};
   const type = typeof error.type === "string" ? error.type : "";
+  const code = typeof error.code === "string" ? error.code : "";
   const providerDetail = sanitizeProviderErrorDetail(error.message, redact);
   const detailField = providerDetail === undefined ? {} : { providerDetail };
+  if (isModelQuotaError(undefined, [type, code, providerDetail].join(' '))) {
+    return { code: 'QUOTA_EXCEEDED', message: '模型账户额度不足', retryable: false, ...detailField };
+  }
+  if (type === 'authentication_error' || type === 'permission_error') {
+    return { code: 'AUTH_FAILED', message: '模型服务拒绝了凭据或权限', retryable: false, ...detailField };
+  }
   if (type === "overloaded_error" || type === "api_error") {
     return {
       code: "PROVIDER_UNAVAILABLE",
@@ -835,7 +843,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
               throw invalidResponse("message_start 结构无效", providerRequestId);
             }
             if (sawMessageStart || typeof chunk.message.id !== "string" || chunk.message.id.length === 0) {
-              throw invalidResponse("message_start 缺少稳定的 message id 或出现重复", providerRequestId);
+              throw invalidResponse(INVALID_MESSAGE_START, providerRequestId);
             }
             sawMessageStart = true;
             if (chunk.message.usage !== undefined) {
