@@ -49,7 +49,7 @@ import { factMaterialContext, createFactContextTools, type FactBinding } from '.
 import { createFixedFactCheck } from './fixed-fact-check.js';
 import { expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
 
-const OUTLINE_FOCUS = '从确认的主题和确实撑得起正文的材料，定一个具体的主问题。若开头和主体已经把宽题落到某群人遇到的具体冲突，主问题也写到这个冲突，末节不要退回宽泛的主题词。核对首尾谈的是谁、他们卡在哪一步。结尾给出正文已铺垫的判断、后果或自然生长出的追问；落点需要当事人并没有的权限或机会时，回到他们实际能做的事，或写清由谁改变这个处境。随笔可以收在同一个感受或动作上。';
+const OUTLINE_FOCUS = '从确认的主题和确实撑得起正文的材料，定一个具体的主问题。若开头和主体已经把宽题落到某群人遇到的具体冲突，主问题也写到这个冲突，末节不要退回宽泛的主题词。分析稿用已有 readerGain 点明每节新增的事实、处境或机制；如果删掉本节读者也不会少懂一件事，就合并到前节。核对首尾谈的是谁、他们卡在哪一步。结尾只落在正文已有依据的判断、实际发生的后果或留下的追问。有人提出一种说法，只能说明他做了这个动作；要落到他人接受、行为改变或造成结果，须有对应经过。落点需要当事人并没有的权限或机会时，回到他们实际能做的事，或写清由谁改变这个处境。随笔可以收在同一个感受或动作上。';
 const COLD_EDITOR_PROMPT = defineRolePrompt('workflow.cold_editor', '编辑审校 · 冷读', agentPersonas.editor,
   '你是第一次读到本文的编辑，判断这篇文章是否值得目标读者花时间。只读文章和作者原话，不继承写作计划。先说读完最值得带走的一点、哪个具体内容使你改变或加深了理解；再沿阅读过程找出最早失去兴趣的位置。重复开头的结论、用不同例子反复证明同一句常识，与越读越有新发现是两回事。最多指出三项影响阅读的根本问题，也说明哪些内容值得保留。reading专门记录阅读收获与继续阅读的动力，逻辑错误另放findings；不能把“限定更准确”当作阅读收获。提出希望文章解决的问题，不代主笔规定句式、段数或编造情节。这轮不查来源，不重写正文。\n' + ADVICE_ROLE_FIT_REVIEW + '\n' + EDITORIAL_FOCUS);
 const EXCERPT_REVISION_PROMPT = defineRolePrompt('workflow.excerpt_revision', '集中修订 · 原句修订', agentPersonas.writer,

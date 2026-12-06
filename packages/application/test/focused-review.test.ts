@@ -193,6 +193,7 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         if (!publicationCalls) {
           assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
           assert.match(request.messages[0]!.content, /选择空间.*用末句作修改锚点/u);
+          assert.match(request.messages[0]!.content, /全文每一节.*即使没明写公众接受.*没有具体回应或结果承接.*原句列入 findings/u);
         } else {
           assert.equal(state.body, undefined);
           assert.ok(state.changedContext.some((paragraph: { text: string }) => paragraph.text.includes(revised)));
@@ -215,7 +216,8 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         if (stage === 'review_editor') {
           assert.match(request.messages[0]!.content, /角度有没有自己的发现.*热文的潜力/u);
-          assert.match(request.messages[0]!.content, /把后文原句作为修改锚点.*前文的位置.*本节尚可展开的发现/u);
+          assert.match(request.messages[0]!.content, /后文真正重复的原句作为修改锚点.*前文的位置.*删掉或合并哪段.*已有细节继续讲/u);
+          assert.match(request.messages[0]!.content, /直接删掉同段夹带的旧推理，保留新分析/u);
           return { content: '可以保留等奖金单再算账的落点。', findings: [] };
         }
         if (stage === 'central_revision') {
