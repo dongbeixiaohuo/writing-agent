@@ -1236,6 +1236,7 @@ const FACT_CHECK_SCHEMA = {
         properties: {
           claimId: { type: "string", pattern: "^C[0-9]{3,}$" },
           claimText: { type: "string", minLength: 1 },
+          bodyQuote: { type: 'string', minLength: 1, maxLength: 1200 },
           claimType: {
             type: "string",
             minLength: 1,
@@ -2664,7 +2665,8 @@ export function createWritingWorkflowTools(options: {
       const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
       const claims = preparation?.flowVersion === 1
         ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding).map(claim => ({
-          ...claim, risk: claim.risk === 'red' && claim.priorBlocker?.status !== 'unresolved' && !(claim.status === 'CONTRADICTED' &&
+          ...claim, risk: claim.risk === 'red' && claim.priorBlocker?.status !== 'unresolved' &&
+            !preparation.claims.some(item => item.claimId === claim.claimId && item.requireTitleSupport) && !(claim.status === 'CONTRADICTED' &&
             (claim.matchedEvidenceId || claim.verificationRecordIds?.length)) ? 'yellow' as const : claim.risk,
         }))
         : normalizeFactVerification(runEvents, preparation, typedClaims);

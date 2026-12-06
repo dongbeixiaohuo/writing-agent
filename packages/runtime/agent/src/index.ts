@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { loopBudgetUsage } from '../../session/src/index.js';
-import { INVALID_MESSAGE_START } from '../../llm/src/model-service-failures.js';
+import { INVALID_MESSAGE_START, MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
 
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
 import type {
@@ -864,6 +864,9 @@ export class AgentRuntime {
               break;
             case "completed":
               finishReason = event.finishReason;
+              if (event.finishReason === 'content_filter') {
+                error = { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false };
+              }
               break;
             case "error":
               error = event.error;

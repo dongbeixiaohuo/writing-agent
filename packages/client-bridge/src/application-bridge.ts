@@ -13,7 +13,8 @@ import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-co
 import { needsResearchTranslation, readResearchDisplayTranslation, RESEARCH_DISPLAY_SOURCE_MAX } from '../../writing-core/src/research-display-language.js';
 import { rolePromptLibrary } from './role-prompts.js';
 import type { RunRecord } from "../../runtime/session/src/index.js";
-import { loopBudgetUsage, retryableWritingOutputStage } from "../../runtime/session/src/index.js";
+import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/src/index.js";
+import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
@@ -395,7 +396,7 @@ function nestedProviderDetail(payload: Readonly<Record<string, unknown>>): strin
 }
 
 function modelFailureDetail(code: string | null, providerDetail: string | null = null): string {
-  const service = modelServiceFailure(code);
+  const service = modelServiceFailure(recordedModelFailureCode(code, providerDetail));
   if (service) return `${service.detail}${service.remediation}${providerDetail === null ? '' : `（上游返回：${providerDetail}）`}`;
   const messages: Readonly<Record<string, string>> = {
     ABORTED: "写作已停止，已保存的内容仍在。",
@@ -587,8 +588,9 @@ function timelineForSession(
     const createdAt = timeLabel(event.occurredAt);
     const intake = intakeRunIds.has(event.runId);
     if (event.type === 'tool.requested' && typeof event.payload.previewId === 'string') outputPreviewIds.set(event.operationId, event.payload.previewId);
+    if (event.type === 'run.resumed' || event.type === 'request.dispatch_attempted') latestModelFailureCodes.delete(event.runId);
     if (event.type === 'request.failed') {
-      const code = nestedErrorCode(event.payload);
+      const code = recordedModelFailureCode(nestedErrorCode(event.payload), nestedProviderDetail(event.payload));
       if (code !== null) latestModelFailureCodes.set(event.runId, code);
     }
     if (intake && event.type === 'run.completed') continue;
@@ -878,8 +880,9 @@ function timelineForSession(
     if (terminalState !== undefined) {
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
-      const failureCode = code === 'MODEL_RESPONSE_INVALID' && latestModelFailureCodes.get(event.runId) === 'MODEL_OUTPUT_TRUNCATED'
-        ? 'MODEL_OUTPUT_TRUNCATED' : code;
+      const modelCode = latestModelFailureCodes.get(event.runId);
+      const failureCode = code === 'MODEL_RESPONSE_INVALID' && (modelCode === 'MODEL_OUTPUT_TRUNCATED' || modelCode === 'MODEL_CONTENT_FILTERED')
+        ? modelCode : code;
       const service = event.type === 'run.failed' ? modelServiceFailure(failureCode) : undefined;
       items.push({
         id: event.id,
@@ -2253,7 +2256,7 @@ export class ApplicationClientBridge implements ClientBridge {
           // instruction would invalidate the still-pending expert assignment.
           ...((decision === 'retry_unknown' || hasPendingFixedFactAssignment(runEvents) ||
             (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(runEvents)) ||
-            retryableWritingOutputStage(run, runEvents) !== null ||
+            retryableWritingFailure(run, runEvents) !== null ||
             preservesWritingAssignmentOnRetry(run.stopReason)) && feedback.length === 0 ? {} : {
             userInstruction: feedback.length > 0
               ? feedback
@@ -2921,12 +2924,12 @@ export class ApplicationClientBridge implements ClientBridge {
             },
       recoverableRuns: selectedRuns
         .flatMap((run) => {
-          const historicalStage = retryableWritingOutputStage(run, run.status === 'failed'
+          const historicalFailure = retryableWritingFailure(run, run.status === 'failed'
             ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
-          if (!(historicalStage || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
+          if (!(historicalFailure || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
             !(run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
               selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id))) return [];
-          const checkpoint = historicalStage ? { checkpointStage: null, nextStage: historicalStage } : selectedProjection === undefined || run.status === 'budget_exhausted'
+          const checkpoint = historicalFailure ? { checkpointStage: null, nextStage: historicalFailure.stage } : selectedProjection === undefined || run.status === 'budget_exhausted'
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
@@ -2934,8 +2937,8 @@ export class ApplicationClientBridge implements ClientBridge {
           return [{
             runId: run.id,
             sessionId: run.sessionId,
-            status: historicalStage ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
-            stopReason: run.stopReason,
+            status: historicalFailure ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
+            stopReason: historicalFailure?.stopReason ?? run.stopReason,
             ...(interruption === undefined ? {} : { interruption }),
             ...checkpoint,
             ...(approval ? { checkpointApproval: approval } : {}),

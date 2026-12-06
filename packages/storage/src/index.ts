@@ -129,7 +129,7 @@ import {
   type StartRunInput,
 } from "../../runtime/session/src/index.js";
 import type { ModelRequest } from "../../runtime/llm/src/index.js";
-import { retryableWritingOutputStage } from "../../runtime/session/src/index.js";
+import { retryableWritingFailure } from "../../runtime/session/src/index.js";
 import { FACT_CHECK_TRANSFER_REASON, factCheckHandoffPointers, isPausedLegacyFactCheck,
   type FactCheckHandoffBinding, type FactCheckHandoffInput, type FactCheckHandoffResult } from './fact-check-handoff.js';
 import {
@@ -2430,7 +2430,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         run === null ||
         run.projectId !== projectId ||
         (run.status !== "interrupted" && run.status !== "waiting_user" && !(run.status === "budget_exhausted" && input.refreshLoopAllowance === true) &&
-          !(run.status === 'failed' && input.refreshLoopAllowance === true && retryableWritingOutputStage(run, this.listRunEvents(runId))))
+          !(run.status === 'failed' && input.refreshLoopAllowance === true && retryableWritingFailure(run, this.listRunEvents(runId))))
       ) {
         throw new SessionStoreError(
           "RUN_NOT_RESUMABLE",
@@ -2508,7 +2508,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
       if (run.status === "cancelled") return run;
       if (
         run.status === "completed" ||
-        (run.status === "failed" && !retryableWritingOutputStage(run, this.listRunEvents(runId)))
+        (run.status === "failed" && !retryableWritingFailure(run, this.listRunEvents(runId)))
       ) {
         throw new SessionStoreError(
           "RUN_NOT_CANCELLABLE",

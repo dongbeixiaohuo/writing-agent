@@ -3361,6 +3361,60 @@ it('retains an unfinished expert assignment after transport-only retry instead o
   } finally { f.close(); }
 });
 
+for (const historical of [true, false]) it(`retries only the assigned editor after the service filters its response (historical=${historical})`, async () => {
+  class FilteredEditorProvider extends CollaborationProvider {
+    filtered = true;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (this.filtered && collaborationState(request)?.actor === 'review_editor') {
+        if (historical) yield { type: 'error', error: { code: 'MODEL_RESPONSE_INVALID', message: '模型服务在流中报告错误',
+          providerDetail: 'Output data may contain inappropriate content.', retryable: false } };
+        else yield { type: 'completed', finishReason: 'content_filter' };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new FilteredEditorProvider();
+  const f = setup(provider, 'co_creation');
+  const budget = { ...f.input.budget, maxRetriesPerRequest: 2 };
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'editor-filter-retry',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget } });
+  try {
+    const first = await f.app.runDraft({ ...f.input, budget });
+    const waiting = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user');
+    for (const stage of ['outline', 'draft']) {
+      assert.equal(waiting()?.payload.stage, stage);
+      await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, budget, runId: first.runId,
+        operationId: `approve-${stage}`, decision: 'resume', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
+    }
+    const before = f.storage.listRunEvents(first.runId);
+    const body = f.storage.inspectProject('p')?.latestBodyVersionId;
+    const reviews = () => f.storage.listArtifactVersions('p', 'review', `review_editor:${first.runId}`);
+    assert.ok(body);
+    assert.equal(reviews().length, 0);
+    assert.equal(before.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor === 'review_editor').length, 1);
+    await bridge.selectSession('p', first.sessionId);
+    const snapshot = bridge.getSnapshot();
+    const recovery = snapshot.recoverableRuns.find(run => run.runId === first.runId);
+    assert.equal(recovery?.stopReason, 'MODEL_CONTENT_FILTERED');
+    assert.equal(recovery?.nextStage, 'review_editor');
+    assert.ok(snapshot.timelineBySession[first.sessionId]?.some(row => row.kind === 'tool' && row.label.includes('内容审核')));
+    provider.filtered = false;
+    await bridge.resumeRun(first.runId, 'resume', { operationId: 'retry-filtered-editor' });
+    const deadline = Date.now() + 10000;
+    while (f.storage.getRun(first.runId)?.status === 'running') {
+      if (Date.now() > deadline) throw new Error('editor retry did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const added = f.storage.listRunEvents(first.runId).slice(before.length);
+    assert.equal(added.find(e => e.type === 'run.resumed')?.payload.preservePendingAssignment, true);
+    assert.deepEqual(added.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor !== 'director').map(e => e.payload.actor), ['review_editor']);
+    assert.equal(reviews().length, 1);
+    assert.equal(f.storage.inspectProject('p')?.latestBodyVersionId, body);
+    assert.equal(waiting()?.payload.stage, 'review_editor');
+  } finally { bridge.dispose(); f.close(); }
+});
+
 it('desktop bridge retry preserves the timed-out outline task and saved research instead of adding a synthetic instruction', async () => {
   class OutlineTimeoutProvider extends CollaborationProvider {
     failed = false;
@@ -3757,7 +3811,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
     const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
     assert.ok(titleRequest);
     assert.ok(titleRequest.messages[0]!.content.includes(buildExpertInstructions('title')));
-    assert.match(titleRequest.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
+    assert.match(titleRequest.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });

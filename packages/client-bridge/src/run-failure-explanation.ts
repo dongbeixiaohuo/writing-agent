@@ -24,6 +24,7 @@ const modelServiceFailures = new Map<string, RunFailureExplanation>([
   ['TIMEOUT', { title: '等待模型回复超时', detail: 'App 在规定时间内没有收到可用的回复。', remediation: '稍后重试这一步。' }],
   ['MODEL_UNSUPPORTED', { title: '当前模型暂时不能用', detail: '当前配置用不了这个模型。', remediation: '到模型设置里测试连接，检查模型名称和账号权限，或切换可用模型。' }],
   ['INVALID_REQUEST', { title: '模型请求未被接受', detail: '这次请求未能通过接口检查。', remediation: '在「设置 → 模型」检查服务类型、API 地址和模型名称。' }],
+  ['MODEL_CONTENT_FILTERED', { title: '模型服务因内容审核停止了这次回复', detail: '网关或服务商没有交回这一步的完整结果。', remediation: '可核对服务商的内容审核记录，再回到对话重试这一步。' }],
   ['MODEL_RESPONSE_INVALID', { title: '模型回了话，但回复格式没对上', detail: 'App 没能用这次回复保存新成果。', remediation: '回到对话重试这一步。反复出现时，可换用已验证的模型。' }],
 ]);
 

@@ -35,7 +35,7 @@ import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SC
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
-import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle,
+import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle, publicationFactGapContext,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
 import { usesPublicSources, withResearchSupplement } from './research-supplement.js';
@@ -824,12 +824,14 @@ export function createWritingCollaboration(options: {
           throw new ToolExecutionFault('BASE_VERSION_CONFLICT', '发布审校需要本轮已完成语言终审的正文。');
         }
         const recheck = workflow.publicationRecheck(runId, body);
+        const partialReceipt = recheck?.paragraphs
+          ? `本轮复核上轮退回的 ${recheck.issues.length} 项，仅覆盖相关段落。` : null;
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
           systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
-            (recheck?.paragraphs ? '\n这是局部返工复核。查看 recheckIssues 描述的上轮硬伤，只依据 changedContext 中的当前原文判断其是否解决。引文必须来自当前原文。'
+            (partialReceipt ? '\n这是局部返工复核。只依据 changedContext 中的当前原文，逐项说明上轮问题是否解决，给出原文依据。引文须来自当前原文，回执限于这些问题，全文结论留给全文审读。'
               : recheck ? '\n本次返工改动较大。先对照当前成稿复核 recheckIssues 中的上轮硬伤，再检查改写后的论证是否自洽。' : ''),
-          userMessage: `请冷读当前成稿。\nCOLLABORATION_STATE=${JSON.stringify({
+          userMessage: `${partialReceipt ? '请复核上轮退回的问题。' : '请冷读当前成稿。'}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_publish', stage: 'review_publish', baseBodyVersionId: body.id,
             ...(recheck?.paragraphs ? { changedContext: recheck.paragraphs } : { body: body.content }),
             ...(recheck ? { recheckIssues: recheck.issues } : {}),
@@ -838,7 +840,10 @@ export function createWritingCollaboration(options: {
               required: ['content', 'findings', 'lintEdits'], additionalProperties: false },
           })}`,
           allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none', lightReasoning: true, disableConfiguredThinking: true,
-          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object' },
+          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object',
+            ...(partialReceipt ? { completeArguments: (submitted: Readonly<Record<string, ModelJsonValue>>) => typeof submitted.content === 'string' && submitted.content.trim()
+              ? { ...submitted, content: `${partialReceipt}\n\n${submitted.content.trim()}` } : submitted } : {}),
+          },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'findings', 'lintEdits'], required: ['content', 'findings', 'lintEdits'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'review_publish',
         };
@@ -1244,9 +1249,10 @@ export function createWritingCollaboration(options: {
     const titleRepair = actor === 'title' && assignment?.expectedBodyVersionId ? pendingPublicationTitleRepair(storage, {
       projectId, runId, bodyVersionId: assignment.expectedBodyVersionId, toolName: 'submit_publication_candidates',
     }) : null;
-    const titleTask = actor === 'title' ? titleRepair?.length
+    const titleTask = actor === 'title' ? (titleRepair?.length
       ? `只为这些撞到正文小标题的候选重拟标题。按原编号提交 replacements，每项只写 index 和 title。\n${JSON.stringify(titleRepair)}`
-      : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
+      : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n')) +
+        publicationFactGapContext(storage, projectId, assignment!.expectedBodyVersionId!) : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
     if (assignment?.stage === 'central_revision') rolePrompt += '\n绑定的authorReviewDiscussion是作者与审校专家公开交流的数据。作者最新明确保留、拒绝或调整的意见优先于旧审校报告；专家提议不等于作者同意，不能把作者已拒绝的可选修改重新应用。真正事实问题仍须处理或继续沟通，作者认可不能替代事实依据。';
     if (actor === 'director' && current.revisionReturn && !current.editorialRecovery) rolePrompt += '\n终审已返回必须修正的问题，revisionReturn绑定当前稿件。现在调用现有的rework central_revision，再交主笔逐项处理。不要重复终审或把Agent的可修正问题交给作者；沿用已有返工预算。';

@@ -77,6 +77,25 @@ it('preserves an explicit quota error in a successful HTTP stream', async () => 
   });
 });
 
+for (const [message, expected] of [
+  ['Output data may contain inappropriate content.', 'MODEL_CONTENT_FILTERED'],
+  ['Unknown streaming error.', 'MODEL_RESPONSE_INVALID'],
+] as const) it(`classifies the recorded gateway stream error (${expected})`, async () => {
+  await withLocalServer((_request, response) => sendSse(response, [
+    { id: 'review-stream', choices: [{ index: 0, delta: { reasoning_content: 'partial reasoning' }, finish_reason: null }] },
+    { error: { message } },
+  ]), async baseURL => {
+    const events = await collectModelEvents(createProvider(baseURL).stream({
+      requestId: 'review-stream-error', model: 'mock-text-model', messages: [{ role: 'user', content: '审阅文章' }], parameters: {},
+    }));
+    const terminal = events.at(-1);
+    assert.ok(terminal?.type === 'error');
+    assert.equal(terminal.error.code, expected);
+    assert.equal(terminal.error.providerDetail, message);
+    assert.equal(terminal.error.retryable, false);
+  });
+});
+
 const readMaterialTool = {
   name: "read_material",
   description: "读取已导入材料",

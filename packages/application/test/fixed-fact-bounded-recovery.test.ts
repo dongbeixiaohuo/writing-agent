@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'title' | 'title-proof' | 'title-bad-proof' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -44,7 +44,20 @@ class FactProvider extends ModelProviderBase {
     const system = request.messages[0]!.content;
     this.requests.push({ input, system, size: request.messages.reduce((size, item) => size + item.content.length, 0) });
     let output: unknown;
+    const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof';
     if (input.factPhase === 'extract') {
+      if (this.scenario === 'title' || titleProof) {
+        assert.match(system, /标题和正文有同一事实，只提交一条/u);
+        output = { claims: [
+          { paragraphId: 'T', bodyParagraphId: 'P2', claimText: headQuotes[0], ...(titleProof ? { matchedEvidenceIds: ['E042'] } : {}) },
+          { paragraphId: 'P2', claimText: '第一个示例项目的发布年份是2025年' },
+          { paragraphId: 'P2', claimText: '示例项目由地方档案馆维护', separateBodyFact: true },
+          { paragraphId: 'P3', claimText: headQuotes[1] },
+        ] };
+        yield { type: 'text_delta', delta: JSON.stringify(output) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
       if (this.scenario === 'oversized-paragraph') {
         assert.ok(input.paragraphs!.P1!.length > 1200);
         yield { type: 'text_delta', delta: JSON.stringify({ claims: [{
@@ -97,7 +110,9 @@ class FactProvider extends ModelProviderBase {
       const attempt = this.requests.filter(request => request.input.factPhase === 'verify').length;
       const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
       output = { judgments: input.claims.map((claim, index) => ({
-        claimId: claim.claimId, status, important: true, summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
+        claimId: claim.claimId, status, important: this.scenario !== 'title', summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
+        ...(titleProof && index === 0 ? { status: 'SUPPORTED', evidenceIds: ['E042'],
+          titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-proof' ? headQuotes[0] : headQuotes[1] } } : {}),
         ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
       })) };
     }
@@ -164,13 +179,13 @@ it('asks for an actual sentence range when a bare paragraph exceeds the quote li
   assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), [original]);
 });
 
-function fixture(body: string) {
+function fixture(body: string, evidence = '{"claims":[],"notes":"无外部资料。"}') {
   const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bounded-fact-'));
   let storage = openWorkspaceStorage({ workspacePath });
   const projectId = 'p';
   const initial = new WritingApplicationService({ storage });
   initial.createProject({ operationId: 'project', projectId, name: '固定核查', mode: 'quick', actor });
-  for (const [kind, content] of [['body', body], ['evidence', '{"claims":[],"notes":"无外部资料。"}']] as const) {
+  for (const [kind, content] of [['body', body], ['evidence', evidence]] as const) {
     const saved = storage.commitArtifactVersion({ projectId, actor, kind, content, logicalKey: 'main', baseVersionId: null,
       expectedProjectRevision: storage.inspectProject(projectId)!.revision, operationId: `seed-${kind}`, reason: 'manual' });
     assert.ok(saved.ok);
@@ -221,6 +236,43 @@ it('completes the report without rejudging other claims when a partial gap quote
   assert.equal(claims[0]?.externalGap, undefined);
   assert.match(claims[0]?.evidenceSummary ?? '', /未能对应到所选成稿原句/u);
   assert.equal(claims[1]?.evidenceSummary, '材料不足。');
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+it('judges a shared title and body fact only once and blocks the unsupported title, leaving a body-only gap nonblocking', async t => {
+  const provider = new FactProvider('title');
+  const sharedSentence = headQuotes[0]!.slice(0, -1) + '，由地方档案馆维护。';
+  const f = fixture(['# ' + headQuotes[0], sharedSentence, headQuotes[1]].join('\n\n'));
+  t.after(() => f.close());
+  const run = f.start(provider);
+  const result = await run.result;
+  const status = f.storage.getFactCheckStatus(f.projectId);
+  assert.equal(status.status, 'blocked', JSON.stringify({ result, events: f.storage.listRunEvents(run.runId).slice(-4)
+    .map(e => [e.type, e.payload.stopReason, (e.payload.result as any)?.error ?? e.payload.error]) }));
+  const claims = status.assessment!.payload.claims;
+  assert.deepEqual(claims.map(claim => [claim.location, claim.risk]), [['title','red'], ['body','yellow'], ['body','yellow']]);
+  assert.equal(claims[1]!.claimText, '示例项目由地方档案馆维护');
+  assert.equal(claims[0]!.bodyQuote, sharedSentence);
+  assert.deepEqual(status.assessment!.blockers, [claims[0]!.claimId]);
+  assert.match(status.assessment!.reportContent, /位置：标题、正文.*正文对应原文：示例项目/su);
+  assert.match(status.assessment!.reportContent, /换一个不依赖这条说法的标题/u);
+  assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'verify']);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+for (const supported of [true, false]) it(`checks quoted title evidence against the actual source (${supported ? 'supported' : 'changed quote'})`, async t => {
+  const first = headQuotes[0]!;
+  const f = fixture(['# ' + first, first, headQuotes[1]].join('\n\n'),
+    JSON.stringify({ claims: [{ evidence_id: 'E042', claim_type: 'date', claim_text: first, source_quote: first,
+      source_title: '项目登记', source_publisher: '项目档案馆', source_url: 'https://example.test/register',
+      accessed_at: '2026-01-01', reliability: 'high', use_boundary: '仅说明该项目的发布年份。', verification_status: 'source_verified' }] }));
+  t.after(() => f.close());
+  const run = f.start(new FactProvider(supported ? 'title-proof' : 'title-bad-proof'));
+  const result = await run.result;
+  const state = f.storage.getFactCheckStatus(f.projectId);
+  assert.equal(state.status, supported ? 'passed' : 'blocked', JSON.stringify({ result, events: f.storage.listRunEvents(run.runId).slice(-4)
+    .map(e => [e.type, e.payload.stopReason, (e.payload.result as any)?.error ?? e.payload.error]) }));
+  assert.equal(state.assessment!.payload.claims[0]!.status, supported ? 'SUPPORTED' : 'UNSUPPORTED');
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
 });
 
