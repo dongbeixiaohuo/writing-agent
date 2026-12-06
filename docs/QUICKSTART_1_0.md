@@ -1,10 +1,10 @@
 # Writing Agent 桌面版快速开始
 
-当前 Windows x64 桌面版为 **1.0.0-rc.147**。[发布说明](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.147) · [发布验证与历史记录](testing/RELEASE_GATE.md)
+当前 Windows x64 桌面版为 **1.0.0-rc.150**。[发布说明](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.150) · [发布验证与历史记录](testing/RELEASE_GATE.md)
 
 ## 1. 下载、安装与升级
 
-下载 Windows x64 安装包 `Writing-Agent-Setup-1.0.0-rc.147-x64.exe`。安装后可在「设置 → 关于」查看版本。发布页提供 `SHA256SUMS.txt` 和本版验证说明。[下载安装包](https://github.com/dongbeixiaohuo/writing-agent/releases/download/desktop-v1.0.0-rc.147/Writing-Agent-Setup-1.0.0-rc.147-x64.exe) · [发布说明与校验文件](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.147)
+下载 Windows x64 安装包 `Writing-Agent-Setup-1.0.0-rc.150-x64.exe`。安装后可在「设置 → 关于」查看版本。发布页提供 `SHA256SUMS.txt` 和本版验证说明。[下载安装包](https://github.com/dongbeixiaohuo/writing-agent/releases/download/desktop-v1.0.0-rc.150/Writing-Agent-Setup-1.0.0-rc.150-x64.exe) · [发布说明与校验文件](https://github.com/dongbeixiaohuo/writing-agent/releases/tag/desktop-v1.0.0-rc.150)
 
 维护者本地安装包统一放 `output/desktop`；这不是互联网下载地址。本次 RC 未签名，Windows 可能显示未知发布者提示。核对仓库来源与 SHA-256，不要关闭安全软件来强行安装。建议使用默认本地安装目录，不安装到 OneDrive 等云同步目录。
 
@@ -15,7 +15,7 @@
 3. 运行新版安装包，检查版本与安装位置。安装器设计为先移除旧程序，再安装新版本，保留项目和设置。
 4. 升级后在关于页核对版本，打开旧项目，确认稿件和模型配置仍在。
 
-从 RC117 起，App 启动后会检查新版，打开期间约每 30 分钟再查。也可以到「设置 → 关于」点击「检查更新」。本次 RC135 提供手动安装包，发现新版时可前往 GitHub 下载。
+从 RC117 起，App 启动后会检查新版，打开期间约每 30 分钟再查。也可以到「设置 → 关于」点击「检查更新」。RC150 提供手动安装包，发现新版时可前往 GitHub 下载。
 
 安装与升级的实测范围见 Release 附件和发布记录。需要回到较早版本时，先确认备份与旧版兼容。
 
