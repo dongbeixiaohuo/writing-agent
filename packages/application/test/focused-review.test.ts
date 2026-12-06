@@ -169,17 +169,22 @@ test('an already finished article keeps its exact text through review, revision 
   assert.equal(replay.finalBody, article);
 });
 
-for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as const) {
+for (const situation of ['clean', 'wording', 'core', 'opening-outcome', 'archived-spacing'] as const) {
   test(`final publication cold-reads the polished body before fact checking (${situation})`, async () => {
-    const sentence = situation === 'core' ? '公告没有说奖金怎么算，只要看公告就能算出奖金。'
+    const openingOutcome = situation === 'opening-outcome';
+    const needsRevision = situation === 'core' || openingOutcome;
+    const sentence = openingOutcome ? '主管在群里说奖金还没有定，一句话就让大家都认定公告不可信。'
+      : situation === 'core' ? '公告没有说奖金怎么算，只要看公告就能算出奖金。'
       : situation === 'clean' ? '一个班的平均分不能证明每个孩子都有进步。'
       : situation === 'wording' || situation === 'archived-spacing' ? '拿到公告以后之后，我先查了工资的区间。' : '拿到公告以后，我先查了工资的区间。';
-    const revised = situation === 'core' ? '公告列了工资区间，奖金怎么定还得等另一份通知。'
+    const revised = openingOutcome ? '主管在群里说，奖金还没有定。'
+      : situation === 'core' ? '公告列了工资区间，奖金怎么定还得等另一份通知。'
       : situation === 'clean' ? sentence : '拿到公告以后，我先查了工资的区间。';
     const aside = '归根结底，值得一提的是，等奖金单到了，这笔账才能算。';
     const closing = '等奖金单到了，这笔账才能算。';
     const spacing = situation === 'archived-spacing' ? '\n\n\n\n\n' : '\n\n';
-    const draft = [title, opening, sentence, aside].join(spacing);
+    const middle = '## 三｜奖金单到了再算\n\n如果公告只列了区间，每个人的奖金还得等奖金单到了才能核对。';
+    const draft = (openingOutcome ? [title, sentence, opening, middle, aside] : [title, opening, sentence, aside]).join(spacing);
     let publicationCalls = 0;
     let revisionCalls = 0;
     const replay = await replayReadingHandoff(fixture, 'not_authorized', {
@@ -188,9 +193,9 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         assert.match(request.messages[0]!.content, /前后明确矛盾.*使句子难以理解的语病/u);
         assert.equal(request.parameters.lightReasoning, true);
-        assert.equal(JSON.stringify(state).split(closing).length, 2, 'the cold reviewer receives the manuscript only once');
         assert.deepEqual(request.tools ?? [], []);
         if (!publicationCalls) {
+          assert.equal(JSON.stringify(state).split(closing).length, 2, 'the cold reviewer receives the manuscript only once');
           assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
           assert.match(request.messages[0]!.content, /选择空间.*用末句作修改锚点/u);
           assert.match(request.messages[0]!.content, /全文每一节.*即使没明写公众接受.*没有具体回应或结果承接.*原句列入 findings/u);
@@ -201,9 +206,10 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
           assert.match(request.messages[0]!.content, /逐项说明上轮问题是否解决.*全文结论/u);
         }
         publicationCalls++;
-        if (situation === 'core' && publicationCalls === 1) {
-          return { content: '前后两句对公告的作用判断相反。', findings: [{ quote: sentence, kind: 'inference', severity: 'required',
-            issue: '前半句说公告没写算法，后半句却说看公告就能算。', repairTarget: '把公告写到的内容和奖金算法分开。', evidenceIds: [] }],
+        if (needsRevision && publicationCalls === 1) {
+          const issue = openingOutcome ? '开头只有主管发言，正文没有交代员工已经接受这个判断。' : '前半句说公告没写算法，后半句却说看公告就能算。';
+          const repairTarget = openingOutcome ? '只交代主管在群里实际说了什么。' : '把公告写到的内容和奖金算法分开。';
+          return { content: issue, findings: [{ quote: sentence, kind: 'inference', severity: 'required', issue, repairTarget, evidenceIds: [] }],
           lintEdits: patch([], state.baseBodyVersionId) };
         }
         const edits = situation === 'wording' || situation === 'archived-spacing'
@@ -240,12 +246,12 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
       JSON.stringify(replay.runEvents.slice(-8).map(event => [event.type,
         event.type === 'tool.failed' ? event.payload.result : event.payload.error ?? event.payload.stopReason])));
     assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised).split(spacing).join('\n\n'));
-    assert.equal(publicationCalls, situation === 'core' ? 2 : 1);
-    assert.equal(revisionCalls, situation === 'core' ? 1 : 0);
+    assert.equal(publicationCalls, needsRevision ? 2 : 1);
+    assert.equal(revisionCalls, needsRevision ? 1 : 0);
     const receipt = JSON.parse(replay.reviewArtifacts.find(artifact => artifact.kind === 'review' && artifact.logicalKey.startsWith('review_publish:'))!.content);
-    assert.equal(receipt.content, situation === 'core' ? '本轮复核上轮退回的 1 项，仅覆盖相关段落。\n\n发布审校已完成。' : '发布审校已完成。');
+    assert.equal(receipt.content, needsRevision ? '本轮复核上轮退回的 1 项，仅覆盖相关段落。\n\n发布审校已完成。' : '发布审校已完成。');
     assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' || situation === 'archived-spacing' ? 'workflow:review_publish'
-      : situation === 'core' ? 'workflow:central_revision' : 'workflow:language_review');
+      : needsRevision ? 'workflow:central_revision' : 'workflow:language_review');
   });
 }
 
