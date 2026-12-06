@@ -1,7 +1,6 @@
 name: Packaging checks
 
 on:
-  push:
   pull_request:
 
 env:
@@ -48,14 +47,12 @@ jobs:
       - run: npm run check
       - run: npm audit --omit=dev --audit-level=high
       - name: Verify isolated plugin installation
-        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         run: python -m unittest tests.test_plugin_isolated_install
         env:
           RUN_PLUGIN_INSTALL_TEST: "1"
           npm_config_offline: "true"
 
   desktop-pr:
-    if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -77,24 +74,46 @@ jobs:
           npx tsc --noEmit -p apps/desktop/tsconfig.json
           npm run test:desktop
       - name: Package unsigned NSIS candidate
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm run desktop:package
           node tests/check_desktop_distribution.mjs
           node --import tsx --test tests/ux/desktop-update.test.ts
+          node --test tests/desktop-pr-release.test.mjs
       - name: Install, launch and uninstall in the clean runner
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem output/desktop/Writing-Agent-Setup-*-x64.exe)
           if ($installers.Count -ne 1) { throw "Expected exactly one installer, found $($installers.Count)" }
           & apps/desktop/scripts/test_desktop_installer.ps1 -InstallerPath $installers[0].FullName -EvidencePath output/desktop/installer-test.json -VerifyInteractiveAutoLaunch
-      - name: Upload desktop validation evidence
+      - name: Upgrade the previous public installer with the same candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previous = node apps/desktop/scripts/desktop-pr-release.mjs baseline "$env:RUNNER_TEMP/desktop-upgrade-baseline"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $current = @(Get-ChildItem output/desktop/Writing-Agent-Setup-*-x64.exe)
+          if ($current.Count -ne 1) { throw 'Expected exactly one candidate installer' }
+          if ((Get-AuthenticodeSignature -LiteralPath $current[0].FullName).Status -ne 'NotSigned') { throw 'Expected an unsigned PR installer' }
+          & apps/desktop/scripts/test_desktop_installer.ps1 -PreviousInstallerPath $previous -InstallerPath $current[0].FullName -EvidencePath output/desktop/upgrade-test.json
+      - name: Bind the tested bytes to this PR build
+        run: node apps/desktop/scripts/desktop-pr-release.mjs seal output/desktop
+      - name: Archive the tested installer and evidence
         uses: actions/upload-artifact@v4
         with:
           name: writing-agent-pr-desktop-validation
           if-no-files-found: error
+          overwrite: true
+          compression-level: 0
           retention-days: 7
           path: |
+            output/desktop/Writing-Agent-Setup-*-x64.exe
+            output/desktop/Writing-Agent-Setup-*-x64.exe.blockmap
             output/desktop/SHA256SUMS.txt
             output/desktop/latest.yml
             output/desktop/build-manifest.json
             output/desktop/installer-test.json
+            output/desktop/upgrade-test.json
+            output/desktop/pr-build.json
