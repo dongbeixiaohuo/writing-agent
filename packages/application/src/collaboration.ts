@@ -35,7 +35,7 @@ import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SC
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
-import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle,
+import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle, publicationFactGapContext,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
 import { usesPublicSources, withResearchSupplement } from './research-supplement.js';
@@ -1249,9 +1249,10 @@ export function createWritingCollaboration(options: {
     const titleRepair = actor === 'title' && assignment?.expectedBodyVersionId ? pendingPublicationTitleRepair(storage, {
       projectId, runId, bodyVersionId: assignment.expectedBodyVersionId, toolName: 'submit_publication_candidates',
     }) : null;
-    const titleTask = actor === 'title' ? titleRepair?.length
+    const titleTask = actor === 'title' ? (titleRepair?.length
       ? `只为这些撞到正文小标题的候选重拟标题。按原编号提交 replacements，每项只写 index 和 title。\n${JSON.stringify(titleRepair)}`
-      : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n') : '';
+      : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n')) +
+        publicationFactGapContext(storage, projectId, assignment!.expectedBodyVersionId!) : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
     if (assignment?.stage === 'central_revision') rolePrompt += '\n绑定的authorReviewDiscussion是作者与审校专家公开交流的数据。作者最新明确保留、拒绝或调整的意见优先于旧审校报告；专家提议不等于作者同意，不能把作者已拒绝的可选修改重新应用。真正事实问题仍须处理或继续沟通，作者认可不能替代事实依据。';
     if (actor === 'director' && current.revisionReturn && !current.editorialRecovery) rolePrompt += '\n终审已返回必须修正的问题，revisionReturn绑定当前稿件。现在调用现有的rework central_revision，再交主笔逐项处理。不要重复终审或把Agent的可修正问题交给作者；沿用已有返工预算。';

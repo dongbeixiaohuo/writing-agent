@@ -192,6 +192,7 @@ export const FactClaimSchema = z.object({
   claimId: z.string().regex(/^C\d{3,}$/u),
   claimText: z.string().trim().min(1),
   articleQuote: z.string().min(1).optional(),
+  bodyQuote: z.string().min(1).optional(),
   priorBlocker: PriorFactBlockerSchema.optional(),
   claimType: FactClaimTypeSchema,
   location: z.string().trim().min(1),
@@ -1320,7 +1321,8 @@ export function evaluateFactCheck(
     reportLines.push(
       `## ${claim.claimId} · ${factFindingLabel[factFindingClass(claim)]}`,
       ...(claim.articleQuote ? [`- 原文：${claim.articleQuote}`, `- 待核断言：${claim.claimText}`] : [`- 待核断言：${claim.claimText}`]),
-      `- 位置：${claim.location}`,
+      `- 位置：${claim.location === 'title' && claim.bodyQuote ? '标题、正文' : claim.location}`,
+      ...(claim.location === 'title' && claim.bodyQuote ? [`- 正文对应原文：${claim.bodyQuote}`] : []),
       `- 依据：${claim.evidenceSummary}`,
       ...(claim.ledgerComparison?.evidenceIds.length ? [`- 台账条目：${claim.ledgerComparison.evidenceIds.join('、')}`] : []),
       ...(claim.sourceReference && claim.sourceReference !== 'model-knowledge:unverified' ? [`- 来源：${claim.sourceReference}`] : []),

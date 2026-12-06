@@ -88,6 +88,19 @@ export function getPublicationCandidates(storage: StoragePort, projectId: string
   return readPublicationCandidates(storage.listArtifactVersions(projectId, 'report', KEY).at(-1));
 }
 
+export function publicationFactGaps(storage: StoragePort, projectId: string, bodyVersionId: string) {
+  const { snapshot, assessment } = storage.getFactCheckStatus(projectId);
+  if (snapshot?.bodyVersionId !== bodyVersionId || !assessment) return [];
+  return assessment.payload.claims.filter(claim => claim.location !== 'distributionCopy' &&
+    (claim.status !== 'SUPPORTED' || claim.supportScope !== 'full') && claim.articleQuote)
+    .slice(0, 8).map(claim => ({ assertion: claim.claimText.slice(0, 280), reason: claim.evidenceSummary.slice(0, 180) }));
+}
+
+export function publicationFactGapContext(storage: StoragePort, projectId: string, bodyVersionId: string) {
+  const gaps = publicationFactGaps(storage, projectId, bodyVersionId);
+  return gaps.length ? `\n以下为当前正文核查已留存的证据缺口，不能作为任何标题候选的卖点。\n${JSON.stringify(gaps)}` : '';
+}
+
 export function publicationCandidateVersions(storage: StoragePort, projectId: string) {
   const versions = storage.listArtifactVersions(projectId, 'report', KEY);
   const current = readPublicationCandidates(versions.at(-1));
