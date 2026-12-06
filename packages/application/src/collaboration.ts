@@ -824,12 +824,14 @@ export function createWritingCollaboration(options: {
           throw new ToolExecutionFault('BASE_VERSION_CONFLICT', '发布审校需要本轮已完成语言终审的正文。');
         }
         const recheck = workflow.publicationRecheck(runId, body);
+        const partialReceipt = recheck?.paragraphs
+          ? `本轮复核上轮退回的 ${recheck.issues.length} 项，仅覆盖相关段落。` : null;
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
           systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
-            (recheck?.paragraphs ? '\n这是局部返工复核。查看 recheckIssues 描述的上轮硬伤，只依据 changedContext 中的当前原文判断其是否解决。引文必须来自当前原文。'
+            (partialReceipt ? '\n这是局部返工复核。只依据 changedContext 中的当前原文，逐项说明上轮问题是否解决，给出原文依据。引文须来自当前原文，回执限于这些问题，全文结论留给全文审读。'
               : recheck ? '\n本次返工改动较大。先对照当前成稿复核 recheckIssues 中的上轮硬伤，再检查改写后的论证是否自洽。' : ''),
-          userMessage: `请冷读当前成稿。\nCOLLABORATION_STATE=${JSON.stringify({
+          userMessage: `${partialReceipt ? '请复核上轮退回的问题。' : '请冷读当前成稿。'}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_publish', stage: 'review_publish', baseBodyVersionId: body.id,
             ...(recheck?.paragraphs ? { changedContext: recheck.paragraphs } : { body: body.content }),
             ...(recheck ? { recheckIssues: recheck.issues } : {}),
@@ -838,7 +840,10 @@ export function createWritingCollaboration(options: {
               required: ['content', 'findings', 'lintEdits'], additionalProperties: false },
           })}`,
           allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none', lightReasoning: true, disableConfiguredThinking: true,
-          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object' },
+          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object',
+            ...(partialReceipt ? { completeArguments: (submitted: Readonly<Record<string, ModelJsonValue>>) => typeof submitted.content === 'string' && submitted.content.trim()
+              ? { ...submitted, content: `${partialReceipt}\n\n${submitted.content.trim()}` } : submitted } : {}),
+          },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'findings', 'lintEdits'], required: ['content', 'findings', 'lintEdits'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'review_publish',
         };

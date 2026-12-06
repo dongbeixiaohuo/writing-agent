@@ -800,7 +800,7 @@ it('routes a saved title intent directly to the specialist and presents the save
     const expert = provider.requests[0]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
-    assert.match(expert.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
+    assert.match(expert.messages[0]!.content, /先核对每条标题的承诺能否由正文兑现.*陌生读者.*放在第一位作为首推/u);
     assert.match(expert.messages[1]!.content, /给三个不同标题/u);
     assert.match(expert.messages[1]!.content, /旧的候选/u);
     assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析|上一轮导语/u);

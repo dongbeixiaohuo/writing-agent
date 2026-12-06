@@ -3811,7 +3811,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
     const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
     assert.ok(titleRequest);
     assert.ok(titleRequest.messages[0]!.content.includes(buildExpertInstructions('title')));
-    assert.match(titleRequest.messages[0]!.content, /最能代表正文主线的标题放在第一位作为首推/u);
+    assert.match(titleRequest.messages[0]!.content, /先核对每条标题的承诺能否由正文兑现.*陌生读者.*放在第一位作为首推/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });

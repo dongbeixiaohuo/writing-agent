@@ -192,10 +192,12 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
         assert.deepEqual(request.tools ?? [], []);
         if (!publicationCalls) {
           assert.ok(state.body.includes(closing) && !state.body.includes(aside), 'the publisher must read after the humanizer');
+          assert.match(request.messages[0]!.content, /选择空间.*用末句作修改锚点/u);
         } else {
           assert.equal(state.body, undefined);
           assert.ok(state.changedContext.some((paragraph: { text: string }) => paragraph.text.includes(revised)));
           assert.ok(state.recheckIssues[0].includes(sentence));
+          assert.match(request.messages[0]!.content, /逐项说明上轮问题是否解决.*全文结论/u);
         }
         publicationCalls++;
         if (situation === 'core' && publicationCalls === 1) {
@@ -238,6 +240,8 @@ for (const situation of ['clean', 'wording', 'core', 'archived-spacing'] as cons
     assert.equal(replay.finalBody, draft.replace(aside, closing).replace(sentence, revised).split(spacing).join('\n\n'));
     assert.equal(publicationCalls, situation === 'core' ? 2 : 1);
     assert.equal(revisionCalls, situation === 'core' ? 1 : 0);
+    const receipt = JSON.parse(replay.reviewArtifacts.find(artifact => artifact.kind === 'review' && artifact.logicalKey.startsWith('review_publish:'))!.content);
+    assert.equal(receipt.content, situation === 'core' ? '本轮复核上轮退回的 1 项，仅覆盖相关段落。\n\n发布审校已完成。' : '发布审校已完成。');
     assert.equal(replay.bodyVersions.at(-1)?.reason, situation === 'wording' || situation === 'archived-spacing' ? 'workflow:review_publish'
       : situation === 'core' ? 'workflow:central_revision' : 'workflow:language_review');
   });
