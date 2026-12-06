@@ -172,6 +172,7 @@ export function providerConnectionMessage(
     AUTH_FAILED: "API Key 无效或没有访问权限，请更新 Key 后重试。",
     INVALID_REQUEST: "服务拒绝了测试请求，请检查服务类型、API 地址和模型 ID。",
     MODEL_RESPONSE_INVALID: "模型响应格式不兼容，请检查服务类型或更换模型。",
+    MODEL_CONTENT_FILTERED: "模型服务因内容审核终止了连接测试，请查看服务商返回的信息。",
     MODEL_REQUIRED_TOOL_MISSING: "模型没有提交必须保存的操作，本轮未完成。你的输入仍保留，可重试这一步。",
     MODEL_OUTPUT_TRUNCATED: "模型回复达到单次输出长度上限，连接验证未完成；这不是 API Key 或账户额度错误。",
     MODEL_UNSUPPORTED: result.stage === "tools"

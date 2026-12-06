@@ -433,6 +433,7 @@ export function lightResearchPolicy(input: {
       AUTH_FAILED: '模型服务无法验证账号或 API Key',
       TIMEOUT: '等待模型回复超时',
       NETWORK_ERROR: '与模型服务的连接中断',
+      MODEL_CONTENT_FILTERED: '模型服务因内容审核停止了这次回复',
       MODEL_RESPONSE_INVALID: '模型回复格式不符合要求',
     };
     const issue = errorCode ? modelIssue[errorCode] ?? '本轮处理未返回可用结果' : '资料工具未返回可用结果';

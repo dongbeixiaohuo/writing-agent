@@ -1,5 +1,6 @@
 import type { WritingProjectProjection } from '../../application/src/index.js'
 import type { RunRecord } from '../../runtime/session/src/index.js'
+import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js'
 import type { DiagnosticOperationStatus, RecoverableRunSummary, RunDiagnosticDecision, RunDiagnosticModelRequest, RunDiagnosticToolGroup, RunDiagnosticToolTarget, RunDiagnosticTraceStep, RunDiagnosticsView } from './protocol.js'
 import { explainRunFailure } from './run-failure-explanation.js'
 import { recordedActorLabel, toolPresentation } from './tool-presentation.js'
@@ -66,7 +67,8 @@ function transportTiming(value: unknown): RunDiagnosticModelRequest['transport']
 }
 
 function errorCode(payload: Readonly<Record<string, unknown>>): string | null {
-  return safeCode(object(payload.error)?.code) ?? safeCode(object(object(payload.result)?.error)?.code) ?? safeCode(payload.code)
+  const code = safeCode(object(payload.error)?.code) ?? safeCode(object(object(payload.result)?.error)?.code) ?? safeCode(payload.code)
+  return recordedModelFailureCode(code, payload.providerDetail)
 }
 
 function sourceHttpStatus(payload: Readonly<Record<string, unknown>>): number | undefined {

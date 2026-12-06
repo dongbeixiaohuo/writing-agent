@@ -12,7 +12,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { INVALID_MESSAGE_START, isModelQuotaError } from "../../../runtime/llm/src/model-service-failures.js";
+import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE } from "../../../runtime/llm/src/model-service-failures.js";
 import { interruptedStream, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS } from "../../openai-compatible/src/index.js";
 
 export interface AnthropicCompatibleModelCapabilities {
@@ -493,18 +493,20 @@ function responseFacts(response: Response): {
 
 async function mapHttpError(response: Response, redact: readonly string[] = []): Promise<ModelError> {
   const rawBody = await readLimitedErrorBody(response);
+  let code = "";
   let type = "";
   let message = "";
   try {
     const parsed: unknown = JSON.parse(rawBody);
     if (isRecord(parsed) && isRecord(parsed.error)) {
+      if (typeof parsed.error.code === "string") code = parsed.error.code;
       if (typeof parsed.error.type === "string") type = parsed.error.type;
       if (typeof parsed.error.message === "string") message = parsed.error.message;
     }
   } catch {
     // HTTP status remains authoritative for malformed gateway responses.
   }
-  const detail = `${type} ${message}`.toLowerCase();
+  const detail = `${code} ${type} ${message}`.toLowerCase();
   const upstreamMessage = sanitizeProviderErrorDetail(message, redact);
   const facts = {
     ...responseFacts(response),
@@ -517,6 +519,10 @@ async function mapHttpError(response: Response, redact: readonly string[] = []):
       retryable: false,
       ...facts,
     };
+  }
+  if ((response.status === 400 || response.status === 403 || response.status === 422) &&
+      isModelContentFilter(code, type, upstreamMessage)) {
+    return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false, ...facts };
   }
   if (response.status === 401 || response.status === 403) {
     return {
@@ -597,6 +603,9 @@ function embeddedStreamError(value: Record<string, unknown>, redact: readonly st
   }
   if (type === 'authentication_error' || type === 'permission_error') {
     return { code: 'AUTH_FAILED', message: '模型服务拒绝了凭据或权限', retryable: false, ...detailField };
+  }
+  if (isModelContentFilter(code, type, providerDetail)) {
+    return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false, ...detailField };
   }
   if (type === "overloaded_error" || type === "api_error") {
     return {

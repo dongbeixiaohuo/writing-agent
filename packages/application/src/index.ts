@@ -32,7 +32,7 @@ import type {
   SessionRecord,
   SessionStore,
 } from "../../runtime/session/src/index.js";
-import { retryableWritingOutputStage } from "../../runtime/session/src/index.js";
+import { retryableWritingFailure } from "../../runtime/session/src/index.js";
 import type { FactCheckHandoffInput, FactCheckHandoffResult } from '../../storage/src/fact-check-handoff.js';
 import type { WorkspaceStorage } from '../../storage/src/index.js';
 import {
@@ -2069,7 +2069,7 @@ export class WritingApplicationService {
     if (
       run === null ||
       (run.status !== "interrupted" && run.status !== "waiting_user" && run.status !== "budget_exhausted" &&
-        !(run.status === 'failed' && retryableWritingOutputStage(run, this.#storage.listRunEvents(run.id))))
+        !(run.status === 'failed' && retryableWritingFailure(run, this.#storage.listRunEvents(run.id))))
     ) {
       throw new ApplicationServiceError(
         "RUN_NOT_RESUMABLE",
@@ -2095,7 +2095,7 @@ export class WritingApplicationService {
     const preservePendingAssignment = !input.userInstruction?.trim() &&
       (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
         (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(recoveringEvents)) ||
-        retryableWritingOutputStage(run, recoveringEvents) !== null ||
+        retryableWritingFailure(run, recoveringEvents) !== null ||
         preservesWritingAssignmentOnRetry(run.stopReason));
     const prepared = this.#prepareDraft(
       { ...input, sessionId: run.sessionId },

@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { isModelQuotaError } from "../../../runtime/llm/src/model-service-failures.js";
+import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -496,6 +496,10 @@ export async function mapHttpError(response: Response, notFoundIsModel = true, r
       ...facts,
     };
   }
+  if ((response.status === 400 || response.status === 403 || response.status === 422) &&
+      isModelContentFilter(code, type, upstreamMessage)) {
+    return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false, ...facts };
+  }
   if (response.status === 401 || response.status === 403) {
     return {
       code: "AUTH_FAILED",
@@ -562,6 +566,10 @@ export function openAIStreamError(error: Record<string, unknown>, redact: readon
     : /\brate_limit_(?:exceeded|error)\b/u.test(fields) ? 'RATE_LIMITED'
       : /\b(?:server_error|service_unavailable|overloaded_error)\b/u.test(fields) ? 'PROVIDER_UNAVAILABLE'
         : /\b(?:invalid_api_key|authentication_error|permission_denied)\b/u.test(fields) ? 'AUTH_FAILED' : 'MODEL_RESPONSE_INVALID';
+  if (code === 'MODEL_RESPONSE_INVALID' && isModelContentFilter(error.code, error.type, providerDetail)) {
+    return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false,
+      ...(providerDetail === undefined ? {} : { providerDetail }) };
+  }
   return { code, message: '模型服务在流中报告错误', retryable: code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE',
     ...(providerDetail === undefined ? {} : { providerDetail }) };
 }
