@@ -1,0 +1,70 @@
+name: Publish tested Desktop RC
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged PR that built and verified the Windows installer
+        required: true
+        type: string
+      publish:
+        description: Publish to GitHub Releases after verification (off for a rehearsal)
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-rc-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.18.0'
+      - name: Verify the merged PR and tested installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: node apps/desktop/scripts/desktop-pr-release.mjs verify "$RUNNER_TEMP/verified-installer" "$PR_NUMBER"
+      - uses: actions/upload-artifact@v4
+        if: inputs.publish
+        with:
+          name: verified-installer
+          path: ${{ runner.temp }}/verified-installer/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.18.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-installer
+          path: ${{ runner.temp }}/verified-installer/
+      - name: Publish the verified bytes and check the public download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node apps/desktop/scripts/desktop-pr-release.mjs publish "$RUNNER_TEMP/verified-installer"

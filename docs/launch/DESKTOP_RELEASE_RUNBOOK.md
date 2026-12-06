@@ -15,16 +15,16 @@
 - 桌面版本来自 `apps/desktop/package.json`，按桌面版本生成安装包；对应包身份测试同步更新。
 - 根 `package.json` / Skill 版本不跟着桌面 RC 任意改动。
 - 桌面 Tag 使用 `desktop-v` 加桌面版本，例如 **命名示例** `desktop-v1.0.0-rc.58`，不是已存在的下载地址。
-- README 第一屏区分桌面与 Skill。发布前只链接 Releases 列表并标注未发布，不制造 404 安装包链接。
+- README 和快速开始使用固定的 GitHub Releases 入口。每版安装包和校验文件放在对应 Release 的附件中。
 - 保留历史 Skill 和旧 Tauri Release；新桌面不使用含混的仓库 `latest` 链接，除非已明确全仓库 latest 策略。
 
 ## 3. 自动与人工验收
 
-现有 `.github/workflows/desktop-rc.yml` 是手动触发的候选构建流程，上传 Actions artifact，只保留 7 天，**不是面向普通用户的下载入口**。当前不自动创建 Release。
+`.github/workflows/packaging.yml` 在 PR 上运行五项必需检查。Windows 桌面任务打包一次，用同一份未签名 EXE 验证新装、自动启动、卸载和从上一公开桌面版升级，归档安装包、校验和及测试回执 7 天。上一版安装包按公开 Release 的校验值验证后再试装。
 
-合并后的最终 SHA 需运行候选工作流，并检查 Runtime、UI、Bridge、Desktop、搜索专项、Python、工作流/镜像、依赖审计和安装测试。`check:runtime` 已要求搜索专项，`test:ui` 包含确认摘要渲染回归。
+合并后在 Actions 从 `main` 运行 **Publish tested Desktop RC**，输入已合并 PR 的编号。默认关闭 `publish`，用于只读演练。工作流核对 PR、必需检查、合并前后的源码文件树以及安装包与测试回执的 SHA-256。演练通过后，在获授权发布时启用 `publish`，由工作流复用该安装包、发布到对应的 GitHub Pre-release，再免登录下载核对 SHA-256。
 
-还需 [Release Gate](../testing/RELEASE_GATE.md) 的真实模型、搜索、干净机、原位升级和人工交互验收。不得把“CI 绿”当作全部业务验收通过。
+业务变更仍按 [Release Gate](../testing/RELEASE_GATE.md) 验收真实交互。产物过期、源码文件树不一致或正式签名时，用 **Desktop RC candidate** 在确认的 `main` SHA 重建并验证后发布。签名工作流和本地交付见下文。
 
 **不要在日常安装环境执行 `test_desktop_installer.ps1` 或升级测试。** 这些脚本会安装/卸载，应在干净 Windows VM/Runner 使用；拒绝检测到真实安装是保护，不要移除保护来强行测试。
 
@@ -34,7 +34,7 @@ GPU 故障路径对照需分别记录 executable 与 userData 的位置。只把
 
 **现有 smoke 结果不能验收正常 GPU 路径。** `WRITING_AGENT_DESKTOP_SMOKE` 会禁用硬件加速与 GPU；历史 OneDrive 与本地短路径两次对照都使用 smoke，即使一者记录 `GPU exitCode=-2147483645`、另一者通过，也只能作为待定位证据。后续经授权的正常 GPU 对照应使用各自独立的 `WRITING_AGENT_DESKTOP_TEST` ID（可见窗口、独立 TEMP 数据、保留 GPU），记录环境变量、exe/app.asar 哈希、路径、同一时间窗的进程日志和界面结果；只运行单元测试或打包通过不能宣称已经完成 GPU/安装验收。
 
-## 4. 锁定最终 commit 后构建
+## 4. 候选产物无法复用或需要签名时重建
 
 优先使用干净 CI checkout。记录 commit SHA、版本、运行链接和测试结果，不从带未审查改动的日常工作区直接公开产物。
 
@@ -87,7 +87,7 @@ if ($signature.Status -eq 'Valid') {
 
 检查候选包不含 Key、用户库、私人稿件、绝对开发路径、源码映射和无关运行时。保留 LICENSE、THIRD_PARTY_NOTICES 和构建清单。安装包未签名时，维护者需明确接受公开风险，并在 Release 说明，不要求用户关闭安全防护。
 
-## 6. 创建 Release 草稿并签收
+## 6. 重建后手动发布
 
 得到明确的远端操作授权后：
 
@@ -96,7 +96,7 @@ if ($signature.Status -eq 'Valid') {
 3. 根据 [Release 草稿](DESKTOP_RELEASE_DRAFT.md)填写内容；发布正文中的文档链接改为锁定 Tag 下的 GitHub 完整链接，不把仓库相对路径原样粘到 Release。公开测试版勾选 Pre-release，不设置为仓库 latest。
 4. 上传本版本 `.exe`、`.exe.blockmap` 与 `SHA256SUMS.txt`。支持应用内安装的版本同时上传同一次签名构建生成的 `latest.yml`。核对文件名、大小、签名和哈希，再公开 Release。
 5. 草稿状态下完成维护者签收。批准后 Publish release，再以未登录视角核对资产可访问，重新下载验证哈希。
-6. 将 README 桌面入口改为该 Release 的真实固定链接，或提供真实资产直链；链接只有在公开后才可供普通用户访问。
+6. 核对公开预发布版出现在 GitHub Releases 列表，README 和快速开始从固定入口进入同一个列表。
 
 固定链接格式为 `https://github.com/dongbeixiaohuo/writing-agent/releases/tag/<实际桌面Tag>`，资产直链为 `/releases/download/<实际桌面Tag>/<实际文件名>`。尖括号内容必须替换为已存在的发布值，不把模板贴到首页充当下载按钮。
 
