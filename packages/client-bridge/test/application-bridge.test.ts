@@ -572,6 +572,36 @@ describe("Application Service client bridge", () => {
       bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true });
     }
   });
+  it('loads one conversation on selection and retains the other projects in the sidebar', async t => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bridge-select-scope-'));
+    const storage = openWorkspaceStorage({ workspacePath });
+    const service = new WritingApplicationService({ storage });
+    for (const id of ['first', 'second', 'background']) {
+      seedProject(service, id, id);
+      storage.createSession({ projectId: id, sessionId: `${id}-session`, purpose: 'writing-pack:draft' });
+    }
+    storage.createSession({ projectId: 'second', sessionId: 'older-session', purpose: 'writing-pack:intake' });
+    const bridge = bridgeFor(service);
+    try {
+      const projection = t.mock.method(service, 'getProjectProjection');
+      await bridge.selectSession('second', 'second-session');
+      assert.deepEqual(projection.mock.calls.map(call => call.arguments[0]), ['second']);
+      const snapshot = bridge.getSnapshot();
+      assert.deepEqual(Object.keys(snapshot.timelineBySession), ['second-session']);
+      assert.ok(snapshot.sessions.some(session => session.id === 'background-session'));
+      assert.ok(snapshot.sessions.some(session => session.id === 'older-session'));
+
+      storage.createSession({ projectId: 'background', sessionId: 'new-session', purpose: 'writing-pack:draft' });
+      await bridge.refresh();
+      assert.ok(bridge.getSnapshot().sessions.some(session => session.id === 'new-session'));
+      await bridge.selectSession('second', 'older-session');
+      assert.deepEqual(Object.keys(bridge.getSnapshot().timelineBySession), ['older-session']);
+      await assert.rejects(bridge.selectSession('second', 'background-session'), /SESSION_SCOPE_MISMATCH/);
+      assert.equal(bridge.getSnapshot().selectedSessionId, 'older-session');
+    } finally {
+      bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
   it('publishes streaming text without rebuilding saved projects, then refreshes on a durable write', async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-live-refresh-'));
     const storage = openWorkspaceStorage({ workspacePath });

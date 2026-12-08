@@ -1149,9 +1149,9 @@ export class WritingApplicationService {
     return this.#projectReadIssues.get(projectId);
   }
 
-  tryProjectProjection(projectId: string): WritingProjectProjection | null {
+  tryProjectProjection(projectId: string, loaded?: WritingProjectProjection): WritingProjectProjection | null {
     try {
-      const projection = this.getProjectProjection(projectId);
+      const projection = loaded?.project.id === projectId ? loaded : this.getProjectProjection(projectId);
       // Also validate values subsequently used by the UI, before isolating this project.
       this.getHandoffError(projectId, '');
       this.getProjectStyleSelection(projectId);
@@ -1199,6 +1199,10 @@ export class WritingApplicationService {
 
   listProjects(): readonly ProjectInspection[] {
     return this.#storage.listProjects();
+  }
+
+  listProjectSessions(projectId: string): WritingProjectProjection['sessions'] {
+    return this.#storage.listSessions(projectId);
   }
 
   translateResearchLedger(sources: readonly ResearchDisplaySource[], defaultModel: string) {
@@ -1337,7 +1341,7 @@ export class WritingApplicationService {
         importedAt: material.importedAt,
       })),
       decisions: this.#storage.listActiveDecisions(projectId),
-      sessions: this.#storage.listSessions(projectId),
+      sessions: this.listProjectSessions(projectId),
       runs: this.#storage.listRuns(projectId),
       currentBody:
         currentBodyVersion === null
