@@ -526,6 +526,7 @@ export interface BridgeSnapshot {
   selectedSessionId: string
   projects: readonly ProjectSummary[]
   sessions: readonly SessionSummary[]
+  /** Full history is loaded for the selected session. Sidebar metadata lives in sessions. */
   timelineBySession: Readonly<Record<string, readonly TimelineItem[]>>
   runRecords: readonly RunRecordView[]
   materialProcessWorkspace: MaterialProcessWorkspace

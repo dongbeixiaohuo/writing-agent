@@ -42,6 +42,7 @@ import {
   type CreateProjectInput,
   type DeliveryExportView,
   type ExportPublicationOptions,
+  type ProjectSummary,
   type ResumeRunOptions,
   type ResearchLedgerView,
   type ResearchTranslationRequest,
@@ -95,6 +96,12 @@ interface CachedCommand<T> {
   readonly kind: string;
   readonly input: string;
   readonly result: Promise<T>;
+}
+
+interface ProjectNavigation {
+  readonly summary: ProjectSummary;
+  readonly sessions: readonly SessionSummary[];
+  readonly eventSequence: number;
 }
 
 const ACTIVE_STATUSES = new Set<RunRecord["status"]>([
@@ -1311,7 +1318,7 @@ export class ApplicationClientBridge implements ClientBridge {
   readonly #commands = new Map<string, CachedCommand<unknown>>();
   #snapshot: BridgeSnapshot;
   #pollTimer: ReturnType<typeof setInterval> | null = null;
-  readonly #eventSeqByProject = new Map<string, number>();
+  #navigationByProject = new Map<string, ProjectNavigation>();
   #lastLiveRefreshAt = 0;
   #disposed = false;
   #handoffError: { projectId: string; error: NonNullable<BridgeSnapshot['lastError']> } | null = null;
@@ -1454,21 +1461,19 @@ export class ApplicationClientBridge implements ClientBridge {
     };
   };
 
-  // The poll exists to pick up data changes. A full snapshot rebuild replays
-  // every project's events (tens of ms on grown workspaces), so idle ticks
-  // must not pay it: rebuild only when some project recorded a newer event
-  // (or the project set itself changed). Probe errors fail open into a full
-  // refresh, preserving the existing offline reporting path.
+  // Idle ticks only probe for changes. A changed project refreshes its sidebar
+  // summary, and the selected project supplies the full conversation.
   //
   async #refreshWhenDirty(): Promise<void> {
     if (this.#disposed) return;
     try {
       const projects = this.#service.listProjects();
       const dirty =
-        projects.length !== this.#eventSeqByProject.size ||
+        projects.length !== this.#navigationByProject.size ||
         projects.some((project) => {
-          const known = this.#eventSeqByProject.get(project.id);
-          return known === undefined || this.#service.hasProjectEventsAfter(project.id, known);
+          const known = this.#navigationByProject.get(project.id);
+          return known === undefined || known.summary.revision !== project.revision ||
+            this.#service.hasProjectEventsAfter(project.id, known.eventSequence);
         });
       if (dirty || this.#snapshot.connection === "offline") {
         await this.refresh();
@@ -1528,6 +1533,7 @@ export class ApplicationClientBridge implements ClientBridge {
         this.#snapshot.revision + 1,
         this.#snapshot.settings,
         null,
+        projection,
       ),
       true,
     );
@@ -2561,6 +2567,11 @@ export class ApplicationClientBridge implements ClientBridge {
     if (this.#disposed) return;
     try {
       this.#service.continuePendingHandoffs(this.#model);
+      // Re-read isolated projects on refresh so a local repair is visible even
+      // when the repaired data carries the same revision and event sequence.
+      for (const [id, project] of this.#navigationByProject) {
+        if (project.summary.readIssue) this.#navigationByProject.delete(id);
+      }
       const next = this.#buildSnapshot(
         this.#snapshot.selectedProjectId,
         this.#snapshot.selectedSessionId,
@@ -2649,20 +2660,51 @@ export class ApplicationClientBridge implements ClientBridge {
     revision: number,
     settings: UiSettings,
     lastError: BridgeSnapshot["lastError"],
+    loadedProjection?: WritingProjectProjection,
   ): BridgeSnapshot {
     const projects = this.#service.listProjects();
-    const projections = projects.flatMap(project => {
-      const projection = this.#service.tryProjectProjection(project.id);
-      return projection && !this.#service.getProjectReadIssue(project.id) ? [projection] : [];
-    });
-    this.#eventSeqByProject.clear();
+    const hasRequestedProject = projects.some(project => project.id === requestedProjectId);
+    let selectedProjection: WritingProjectProjection | undefined;
+    const navigation = new Map<string, ProjectNavigation>();
     for (const project of projects) {
-      this.#eventSeqByProject.set(project.id, this.#service.getProjectEventSequence(project.id));
+      const needsConversation = hasRequestedProject ? project.id === requestedProjectId : selectedProjection === undefined;
+      const known = this.#navigationByProject.get(project.id);
+      const eventSequence = this.#service.getProjectEventSequence(project.id);
+      const readIssue = this.#service.getProjectReadIssue(project.id);
+      if (!needsConversation && known?.eventSequence === eventSequence && known.summary.revision === project.revision &&
+          known.summary.readIssue === readIssue) {
+        // A session can be created before its first run records a project event.
+        const sessions = readIssue ? [] : this.#service.listProjectSessions(project.id);
+        if (sessions.length === known.summary.sessionIds.length && sessions.every((session, index) => session.id === known.summary.sessionIds[index])) {
+          navigation.set(project.id, known);
+          continue;
+        }
+      }
+
+      const projection = this.#service.tryProjectProjection(project.id, loadedProjection);
+      const currentIssue = this.#service.getProjectReadIssue(project.id);
+      const readable = currentIssue ? null : projection;
+      if (needsConversation && readable) selectedProjection = readable;
+      const first = readable && project.id.startsWith('project:') ? initialConversation(readable, project.id.slice(8)) : undefined;
+      navigation.set(project.id, {
+        eventSequence: this.#service.getProjectEventSequence(project.id),
+        summary: { id: project.id, name: project.name, revision: project.revision, updatedAt: project.updatedAt,
+          ...(first ? { initialConversation: first } : {}),
+          sessionIds: readable?.sessions.map(session => session.id) ?? [], latestProjectSeq: readable?.latestProjectSeq ?? 0,
+          ...(currentIssue ? { readIssue: currentIssue } : {}) },
+        sessions: readable?.sessions.map(session => ({
+          id: session.id,
+          projectId: session.projectId,
+          title: session.purpose === 'writing-pack:draft' ? '写作草稿'
+            : ['writing-pack:intake', 'writing-pack:author-conversation'].includes(session.purpose) ? '共创对话' : session.purpose,
+          relativeTime: relativeTime(session.createdAt),
+          status: sessionStatus(readable.runs.filter(run => run.sessionId === session.id)),
+        })) ?? [],
+      });
     }
+    this.#navigationByProject = navigation;
     // A selected unreadable project must stay selected: never route its commands to a healthy sibling.
-    const selectedProjectId = projects.some(project => project.id === requestedProjectId)
-      ? requestedProjectId : projections[0]?.project.id ?? projects[0]?.id ?? "";
-    const selectedProjection = projections.find(projection => projection.project.id === selectedProjectId);
+    const selectedProjectId = hasRequestedProject ? requestedProjectId : selectedProjection?.project.id ?? projects[0]?.id ?? '';
     const selectedIssue = this.#service.getProjectReadIssue(selectedProjectId);
     const selectedSession = (() => {
       if (!selectedProjection || requestedSessionId === null || requestedSessionId === '') return undefined;
@@ -2676,10 +2718,7 @@ export class ApplicationClientBridge implements ClientBridge {
       )) ?? sessions.at(-1);
     })();
     const selectedSessionId = selectedSession?.id ?? "";
-    const allRuns = projections.flatMap((projection) => projection.runs);
-    const selectedRuns = allRuns.filter(
-      (run) => run.sessionId === selectedSessionId,
-    );
+    const selectedRuns = selectedProjection?.runs.filter(run => run.sessionId === selectedSessionId) ?? [];
     const activeRun = [...selectedRuns]
       .reverse()
       .find((run) => ACTIVE_STATUSES.has(run.status));
@@ -2704,41 +2743,11 @@ export class ApplicationClientBridge implements ClientBridge {
       connection: activeRun === undefined ? "ready" : "running",
       selectedProjectId,
       selectedSessionId,
-      projects: projects.map(project => {
-        const projection = projections.find(value => value.project.id === project.id);
-        const readIssue = this.#service.getProjectReadIssue(project.id);
-        const first = projection && project.id.startsWith('project:') ? initialConversation(projection, project.id.slice(8)) : undefined;
-        return { id: project.id, name: project.name, revision: project.revision, updatedAt: project.updatedAt,
-          ...(first ? { initialConversation: first } : {}),
-          sessionIds: projection?.sessions.map(session => session.id) ?? [], latestProjectSeq: projection?.latestProjectSeq ?? 0,
-          ...(readIssue ? { readIssue } : {}) };
-      }),
-      sessions: projections.flatMap((projection) =>
-        projection.sessions.map((session) => {
-          const runs = projection.runs.filter(
-            (run) => run.sessionId === session.id,
-          );
-          return {
-            id: session.id,
-            projectId: session.projectId,
-            title:
-              session.purpose === "writing-pack:draft"
-                ? "写作草稿"
-                : ['writing-pack:intake', 'writing-pack:author-conversation'].includes(session.purpose) ? '共创对话'
-                : session.purpose,
-            relativeTime: relativeTime(session.createdAt),
-            status: sessionStatus(runs),
-          };
-        }),
-      ),
-      timelineBySession: Object.fromEntries(
-        projections.flatMap((projection) =>
-          projection.sessions.map((session) => [
-            session.id,
-            timelineForSession(projection, session.id),
-          ]),
-        ),
-      ),
+      projects: [...navigation.values()].map(project => project.summary),
+      sessions: [...navigation.values()].flatMap(project => project.sessions),
+      timelineBySession: selectedProjection && selectedSessionId
+        ? { [selectedSessionId]: timelineForSession(selectedProjection, selectedSessionId) }
+        : {},
       runRecords: selectedRunViews,
       materialProcessWorkspace: {
         materials: selectedProjection?.materials.map((material) => ({
