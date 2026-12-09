@@ -592,6 +592,8 @@ for (const [name, responses, succeeds] of [
   ['accepts one Markdown fence without retrying', ['  ```JSON\r\n' + validReviewJson + '\r\n```  '], true],
   ['rejects prose before the fence', ['审稿如下\n```json\n' + validReviewJson + '\n```', validReviewJson], true],
   ['repairs invalid JSON', ['{"content":', validReviewJson], true],
+  ['preserves a previous assessment during a format-only repair', ['给作者的评语\n问题与等级已经确定', validReviewJson], true],
+  ['recovers a complete alternate envelope without another request', ['already assessed'], true],
   ['stops repeated malformed JSON', ['{"content":', '{"content":'], false],
   ['bounds invalid JSON objects', ['[]', 'null', '{"number":1e1000}'], false],
   ['rejects a conflicting fixed stage inside a fence', ['```json\n{"stage":"draft","content":"wrong actor","findings":[]}\n```', validReviewJson], true],
@@ -622,7 +624,11 @@ it(`JSON text output ${name}`, async () => {
     const runtime = new AgentRuntime({ provider: new Provider(), sessions: storage, tools,
       requestPolicy: () => ({ scopeId: 'review', actor: 'review_editor', allowedTools: ['save'], modelTools: [], systemPrompt: 'review', userMessage: 'review',
         outputPreview: { id: 'must-not-preview', stage: 'review_editor' }, textAudience: 'conversation',
-        textOutputTool: { name: 'save', arguments: { stage: 'review_editor' }, format: 'json_object' },
+        textOutputTool: { name: 'save', arguments: { stage: 'review_editor' }, format: 'json_object',
+          ...(name === 'preserves a previous assessment during a format-only repair'
+            ? { formatRepairInstruction: '只修格式，给出完整 JSON。' } : {}),
+          ...(name === 'recovers a complete alternate envelope without another request'
+            ? { recoverJson: (text: string) => text === 'already assessed' ? JSON.parse(validReviewJson) : null } : {}) },
         roleToolFields: { save: { allowed: ['stage', 'content', 'findings'], required: ['findings'] } },
         authorizeTool: call => (call.arguments as { stage?: string }).stage === 'review_editor' }),
       onModelStream: event => { if (event.textAudience || event.outputPreview) previews.push(event); },
@@ -638,6 +644,10 @@ it(`JSON text output ${name}`, async () => {
     assert.equal(localCalls.length, name === 'applies local role field constraints' ? 2 : succeeds ? 1 : 0);
     assert.ok(localCalls.every(event => (event.payload.arguments as { stage?: string }).stage === 'review_editor' && event.payload.previewId === undefined));
     if (requests.length > 1) assert.match(JSON.stringify(requests[1]!.messages), /完整.*JSON/u);
+    if (name === 'preserves a previous assessment during a format-only repair') {
+      assert.deepEqual(requests[1]!.messages.slice(-2).map(({ role, content }) => [role, content]),
+        [['assistant', responses[0]], ['user', '只修格式，给出完整 JSON。']]);
+    }
     if (!succeeds) assert.equal(storage.getRun(result.runId)?.stopReason, 'STAGE_OUTPUT_NOT_SAVED');
   } finally { storage.close(); rmSync(dir, { recursive: true, force: true }); }
 });

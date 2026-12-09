@@ -30,6 +30,10 @@ const findingSchema = z.strictObject({
 });
 const findingsSchema = z.array(findingSchema).max(12);
 const coldFindingsSchema = z.array(findingSchema.omit({ recovery: true }).extend({ evidenceIds: z.array(nonBlank).max(0) })).max(12);
+const editorialFinding = coldFindingsSchema.element.extend({
+  kind: z.enum([...findingSchema.shape.kind.options, 'audience_mismatch', 'minor_repetition']),
+});
+const editorialFindings = z.array(editorialFinding).max(2, '挑选最能改善文章的一到两处，再提交审校意见。');
 const persuasionFinding = coldFindingsSchema.element.omit({ paragraphIds: true, repairTarget: true }).extend({
   kind: z.literal('inference'),
   evidenceIds: z.array(nonBlank).max(0).optional(),
@@ -67,6 +71,20 @@ function toolSchema(schema: z.ZodType) {
 const publicFindingsSchema = z.array(findingSchema.omit({ paragraphIds: true })).max(12);
 export const JSON_SCHEMA = toolSchema(publicFindingsSchema);
 export const COLD_FINDINGS_JSON_SCHEMA = toolSchema(z.array(coldFindingsSchema.element.omit({ paragraphIds: true })).max(12));
+export const EDITORIAL_FINDINGS_JSON_SCHEMA = toolSchema(z.array(editorialFinding.omit({ paragraphIds: true })).max(2));
+
+// Some reviewers return their prose followed by a single, complete findings array.
+// Recover only the envelope. The normal submission still validates each finding and anchor.
+export function recoverEditorialJson(text: string): unknown {
+  const [content, open, rows, close, tail, ...extra] = text.trim().split(/(<\/?findings>)/u);
+  if (!content?.trim() || open !== '<findings>' || close !== '</findings>' || tail !== '' || extra.length) return null;
+  try {
+    const findings: unknown = JSON.parse(rows!);
+    return Array.isArray(findings) ? { content: content.trim(), findings } : null;
+  } catch {
+    return null;
+  }
+}
 export const PERSUASION_FINDINGS_SCHEMA = toolSchema(persuasionFindings);
 export const SOURCE_FOCUS_FINDINGS_SCHEMA = toolSchema(sourceFocusFindings);
 export const COLD_READING_JSON_SCHEMA = toolSchema(coldReadingSchema);
@@ -79,7 +97,13 @@ const auditDefinition = toolSchema(auditSchema.extend({ newFindings: publicFindi
 export const REVISION_AUDIT_JSON_SCHEMA = { ...auditDefinition,
   properties: { ...auditDefinition.properties, reading: READING_JSON_SCHEMA } };
 
-export type ReviewFinding = z.infer<typeof findingSchema> & { originQuote?: string };
+type StandardFinding = z.infer<typeof findingSchema>;
+export type ReviewFinding = Omit<StandardFinding, 'kind'> & {
+  kind: z.infer<typeof editorialFinding>['kind']; originQuote?: string;
+};
+export function isEditorialQualityKind(kind: ReviewFinding['kind']): boolean {
+  return kind === 'other' || kind === 'audience_mismatch' || kind === 'minor_repetition';
+}
 export type ReadingAssessment = z.infer<typeof readingSchema>;
 export type BoundReviewFinding = ReviewFinding & {
   readonly id: string;
@@ -185,7 +209,7 @@ export function parseReadingAssessment(value: unknown, body: string, code: Contr
   return reading;
 }
 
-function readingFinding(reading: ReadingAssessment): ReviewFinding | null {
+function readingFinding(reading: ReadingAssessment): StandardFinding | null {
   return reading.verdict === 'delivered' ? null : {
     kind: 'reader_value', severity: 'required', quote: reading.quote,
     // The quoted moment may be a strength. The unmet reading objective, not
@@ -197,7 +221,7 @@ function readingFinding(reading: ReadingAssessment): ReviewFinding | null {
   };
 }
 
-export function validateReviewFindings(value: unknown, body: string, evidenceIds: ReadonlySet<string>, reading?: ReadingAssessment): ReviewFinding[] {
+export function validateReviewFindings(value: unknown, body: string, evidenceIds: ReadonlySet<string>, reading?: ReadingAssessment): StandardFinding[] {
   const findings = parseContract(findingsSchema, value, 'REVIEW_FINDINGS_INVALID', 'findings');
   const valueFinding = reading && readingFinding(reading);
   if (valueFinding) findings.push(valueFinding);
@@ -209,7 +233,22 @@ export function validateColdReviewFindings(value: unknown, body: string, reading
   return validateReviewFindings(parseContract(coldFindingsSchema, value, 'REVIEW_FINDINGS_INVALID', 'findings'), body, new Set(), reading);
 }
 
-export function validatePublicationFindings(value: unknown, body: string, evidence: ReadonlySet<string>): ReviewFinding[] {
+export function validateEditorialFindings(value: unknown, body: string): ReviewFinding[] {
+  const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings');
+  assertFindingQuotes(findings, body, new Set(), 'REVIEW_FINDINGS_INVALID', 'findings');
+  for (const [index, finding] of findings.entries()) {
+    if (finding.kind === 'audience_mismatch') {
+      if (body.indexOf(finding.quote) !== body.lastIndexOf(finding.quote)) {
+        invalid('REVIEW_FINDINGS_INVALID', '请把结尾行动建议的前后文一起逐字引用，使主笔能准确改到这一处。', `findings.${index}.quote`);
+      }
+      finding.severity = 'required';
+    }
+    if (finding.kind === 'minor_repetition') finding.severity = 'suggestion';
+  }
+  return findings;
+}
+
+export function validatePublicationFindings(value: unknown, body: string, evidence: ReadonlySet<string>): StandardFinding[] {
   const findings = validateReviewFindings(value, body, evidence);
   const paragraphs = articleParagraphs(body);
   for (const [index, finding] of findings.entries()) {

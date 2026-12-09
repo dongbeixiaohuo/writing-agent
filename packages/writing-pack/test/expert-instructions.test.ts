@@ -14,7 +14,7 @@ describe("expert instruction migration", () => {
       assert.match(instruction, /原话按原句引用.*查阅范围和待核状态写在给作者的记录里/u);
     }
     const editor = buildExpertInstructions('review_editor');
-    assert.match(editor, /末节与结尾是否接着回答这件事/);
+    assert.match(editor, /末节与结尾.*开头的追问/);
     assert.doesNotMatch(editor, /材料是否支持|逐段检查成稿中的工作备注/);
     const humanizer = buildExpertInstructions('language_review');
     assert.match(humanizer, /假设仍然写成假设/);
@@ -34,7 +34,10 @@ describe("expert instruction migration", () => {
   });
 
   it('keeps editorial focus, publication cold-read and reader reactions distinct', () => {
-    assert.match(buildExpertInstructions('review_editor'), /换掉了哪个人群或处境/u);
+    const editor = buildExpertInstructions('review_editor');
+    assert.match(editor, /换掉了哪个人群或处境/u);
+    assert.match(editor, /改向能改变处境的人说话.*怎么帮到原来那群人.*照留/u);
+    assert.match(editor, /只留下判断或追问时，无须补做法/u);
     assert.match(buildExpertInstructions('review_publish'), /改变|句子难以理解的语病/u);
     assert.doesNotMatch(buildExpertInstructions('review_publish'), /全文承诺兑现|逐段检查|传播目标/u);
     assert.doesNotMatch(buildExpertInstructions('review_reader'), /可以质疑.*提纲.*文风/u);

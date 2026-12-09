@@ -3,7 +3,8 @@ import test from 'node:test';
 import { Ajv } from 'ajv';
 import {
   JSON_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
-  parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, validateReviewFindings, validateColdReviewFindings, type ReviewFinding,
+  parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, validateReviewFindings, validateColdReviewFindings,
+  validateEditorialFindings, recoverEditorialJson, EDITORIAL_FINDINGS_JSON_SCHEMA, type ReviewFinding,
 } from '../src/review-closure.js';
 
 const oldAttribution = '用了 AI 的员工普遍更难被主管信任。';
@@ -22,6 +23,31 @@ const findings: ReviewFinding[] = [
   { quote: authorView, kind: 'reader_value', severity: 'suggestion', issue: '可能和下一段重复。', repairTarget: '确认这句话是否有独立作用。', evidenceIds: [] },
 ];
 const bound = findings.map((finding, index) => ({ ...finding, id: `review-a:${index + 1}`, bodyVersionId: 'draft-v1', reviewVersionId: 'review-a' }));
+test('editorial findings keep the reader mismatch required and cosmetic repetition optional even if the model reverses priorities', () => {
+  const audience = { quote: '圈出自己负责签字的环节。', kind: 'audience_mismatch', severity: 'suggestion',
+    issue: '新人尚未获得练手机会。', repairTarget: '回到新人如何取得第一次练手机会。', evidenceIds: [] };
+  const repeated = { quote: '这些机会正在减少。', kind: 'minor_repetition', severity: 'required',
+    issue: '前面交代过机会减少。', repairTarget: '删去重述。', evidenceIds: [] };
+  const body = [repeated.quote, audience.quote].join('\n\n');
+  const input = [repeated, audience];
+  const rows = JSON.stringify(input);
+  assert.deepEqual(recoverEditorialJson(`结尾换了读者。\n\n<findings>\n${rows}\n</findings>`),
+    { content: '结尾换了读者。', findings: input });
+  for (const ambiguous of ['<findings>[]</findings>', '评语<findings>[</findings>',
+    '评语<findings>[]</findings>还有意见', '评语<findings>[]</findings><findings>[]</findings>']) {
+    assert.equal(recoverEditorialJson(ambiguous), null);
+  }
+  assert.ok(new Ajv().compile(EDITORIAL_FINDINGS_JSON_SCHEMA)(input));
+  assert.deepEqual(validateEditorialFindings(input, body), [
+    { ...repeated, severity: 'suggestion' }, { ...audience, severity: 'required' },
+  ]);
+  assert.deepEqual(validateEditorialFindings([], body), []);
+  const other = { ...repeated, kind: 'other' };
+  assert.deepEqual(validateEditorialFindings([other], body), [other]);
+  assert.throws(() => validateEditorialFindings([{ ...audience, quote: '原稿没有这句话。' }], body), /quote/u);
+  assert.throws(() => validateEditorialFindings([audience], audience.quote + '\n' + body), /结尾行动建议的前后文/u);
+  assert.throws(() => validateColdReviewFindings(input, body), /kind/u);
+});
 test('blind reading cannot declare the unseen research insufficient or silently discard its reading objection', () => {
   const reading = { verdict: 'revise', takeaway: '还没有具体收获。', quote: authorView, reason: '此段只重复题目。',
     repairTarget: '展开一个具体安排及它与读者判断的联系。', queries: [], questions: [] };

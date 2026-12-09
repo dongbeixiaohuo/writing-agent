@@ -114,7 +114,9 @@ interface RoleToolFields {
 
 type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>> } & (
   { readonly format?: 'text'; readonly contentArgument: string } | { readonly format: 'json_object';
-    readonly completeArguments?: (submitted: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>> | null }
+    readonly completeArguments?: (submitted: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>> | null;
+    readonly recoverJson?: (text: string) => unknown;
+    readonly formatRepairInstruction?: string }
 );
 
 export interface AgentRequestPolicy {
@@ -325,7 +327,12 @@ function textOutputCall(tool: TextOutputTool, text: string, requestId: string): 
     if (tool.format === 'json_object') {
       const trimmed = text.trim();
       const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(trimmed);
-      const parsed: unknown = JSON.parse(fenced?.[1] ?? trimmed);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(fenced?.[1] ?? trimmed);
+      } catch {
+        parsed = tool.recoverJson?.(trimmed);
+      }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'STAGE_OUTPUT_JSON_INVALID';
       const submitted = parsed as Readonly<Record<string, JsonValue>>;
       for (const [field, value] of Object.entries(tool.arguments)) {
@@ -1588,9 +1595,16 @@ export class AgentRuntime {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
         const stopped = rejectTextOutput(policy?.actor, localCall, attempt.text);
         if (stopped) return stopped;
-        messages.push({ role: 'user', content: localCall === 'STAGE_OUTPUT_FIXED_ARGUMENT_CHANGED'
-          ? '程序未保存本次结果。不要更改程序绑定的字段。请用普通回复重新输出一个完整的 JSON 对象。'
-          : '程序未保存本次结果。请用普通回复重新输出一个完整、合法的 JSON 对象，不加 Markdown 代码围栏、前后说明或工具调用。' });
+        if (localCall === 'STAGE_OUTPUT_JSON_INVALID' && textOutputTool?.format === 'json_object' &&
+            textOutputTool.formatRepairInstruction && attempt.text) {
+          const previous = attempt.text.length <= 20_000 ? attempt.text :
+            attempt.text.slice(0, 2_000) + '\n[…中段省略…]\n' + attempt.text.slice(-18_000);
+          messages.push({ role: 'assistant', content: previous }, { role: 'user', content: textOutputTool.formatRepairInstruction });
+        } else {
+          messages.push({ role: 'user', content: localCall === 'STAGE_OUTPUT_FIXED_ARGUMENT_CHANGED'
+            ? '程序未保存本次结果。不要更改程序绑定的字段。请用普通回复重新输出一个完整的 JSON 对象。'
+            : '程序未保存本次结果。请用普通回复重新输出一个完整、合法的 JSON 对象，不加 Markdown 代码围栏、前后说明或工具调用。' });
+        }
         continue executionLoop;
       }
       const harnessTextOutput = localCall !== null;

@@ -210,7 +210,7 @@ export function createSavedOutlineReader(storage: Pick<StoragePort, 'listArtifac
   let reports: Map<string, ArtifactVersion> | undefined;
   return (outline: ArtifactVersion | null): string | undefined => {
     if (!outline || outline.projectId !== projectId || outline.kind !== 'outline' || outline.reason !== 'workflow:outline' ||
-        !outline.operationId.endsWith(':artifact') || !(outline.content.endsWith('\n\n') || outline.content.includes('\n\n> '))) return outline?.content;
+        !outline.operationId.endsWith(':artifact')) return outline?.content;
     reports ??= new Map(storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment').map(r => [r.operationId, r]));
     const report = reports.get(outline.operationId.slice(0, -':artifact'.length) + ':prewriting');
     if (!report) return outline.content;
@@ -218,9 +218,17 @@ export function createSavedOutlineReader(storage: Pick<StoragePort, 'listArtifac
       const data = JSON.parse(report.content);
       if (data?.schemaVersion !== 'prewriting-v1' || data.outlineVersionId !== outline.id) return outline.content;
       const parsed = PrewritingSchema.safeParse(data.assessment);
-      if (parsed.success && parsed.data.decision === 'ready' && isLegacyBookmarkOutline(outline.content, parsed.data)) {
-        return prewritingContent(parsed.data, outline.content);
-      }
+      if (!parsed.success || parsed.data.decision !== 'ready' || !parsed.data.readingRoute) return outline.content;
+      const plan = parsed.data;
+      const rendered = prewritingContent(plan, outline.content);
+      const content = isLegacyBookmarkOutline(outline.content, plan) ? rendered : outline.content;
+      // An imported-source note may follow the saved outline. Keep author edits verbatim.
+      if (content !== rendered && !content.startsWith(rendered.trimEnd() + '\n\n## 参考文章的用途\n\n')) return content;
+      const payoff = plan.readerPayoff;
+      if (content.includes(payoff) || needsOutlineTranslation(payoff)) return content;
+      const firstBreak = content.indexOf('\n\n');
+      if (firstBreak >= 0) return content.slice(0, firstBreak) + `\n\n**读者收获**　${payoff}` + content.slice(firstBreak);
+      return content;
     } catch { /* An unreadable companion report cannot replace the saved text. */ }
     return outline.content;
   };

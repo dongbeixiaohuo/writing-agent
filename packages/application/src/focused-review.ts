@@ -596,6 +596,15 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     return fail(`两条局部修改不能覆盖同一处原文（${p?.id ?? '同一段'}）。该段只交一份修改，涉及多条段落意见时用 alsoResolves 关联其他 findingId。`);
   }
   const revised = replaceSpans(content, changes, fail, reconcileRecorded ? [] : paragraphs);
+  if (!reconcileRecorded) {
+    for (const finding of findings) {
+      if (finding.kind !== 'audience_mismatch' || finding.severity !== 'required') continue;
+      const quote = reviewOriginQuote(content, finding.quote, finding.originQuote) ?? finding.quote;
+      if (quote && content.includes(quote) && revised.includes(quote)) {
+        return fail(`${finding.id} 的必改原句仍在正文中。请实际修订这处读者条件错位，或删除该原句。`);
+      }
+    }
+  }
   for (const finding of retained) {
     const quote = reviewOriginQuote(content, finding.quote, finding.originQuote) ?? finding.quote;
     if (quote && revised.split(quote).length < content.split(quote).length) {

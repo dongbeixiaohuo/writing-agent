@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
+import { createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { confirmedWritingDirection } from '../src/conversation-intake.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
@@ -18,6 +18,28 @@ const ledger = { claims: [{ evidence_id: 'E001', claim_type: 'other', claim_text
   reliability: 'medium', use_boundary: '只说明住所设想，不证明事业布局。', verification_status: 'user_provided' }],
   notes: '研究备注：动机未明。', editorialPlan: editorialPlanFixture(['E001']) };
 const outline = '# 家庭安排\n\n## 居住安排\n讨论报道中的住所设想。';
+
+it('shows the saved payoff once in a complete author outline without changing stored content or writer projection', () => {
+  const plan: PrewritingAssessment = { ...ready(), promise: '加班消息', readerPayoff: '理解晚回消息的顾虑。',
+    readingRoute: { question: '下班后该怎么回应？', moments: [] },
+    narrativePlan: { questionToAnswer: '下班后该怎么回应？', openingSituation: '从收到消息写起。',
+      analysisSections: [{ heading: '顾虑', readerGain: '讨论回应的成本。' }], ending: { focus: '回到个人选择。' } } };
+  const saved = prewritingContent(plan, '');
+  const version = { id: 'o', projectId: 'p', kind: 'outline', reason: 'workflow:outline', operationId: 'op:artifact', content: saved } as any;
+  const report = { operationId: 'op:prewriting', content: JSON.stringify({ schemaVersion: 'prewriting-v1', outlineVersionId: 'o', assessment: plan }) } as any;
+  const read = createSavedOutlineReader({ listArtifactVersions: () => [report] } as any, 'p');
+  const expected = saved.replace('\n\n', `\n\n**读者收获**　${plan.readerPayoff}\n\n`);
+  assert.equal(read(version), expected);
+  assert.equal(version.content, saved, 'presentation does not alter idempotent committed content');
+  assert.equal('readerPayoff' in draftWritingPlan(plan), false);
+  assert.equal(read({ ...version, content: saved + '\n\n## 参考文章的用途\n\n只作创作灵感。' }),
+    `${expected}\n\n## 参考文章的用途\n\n只作创作灵感。`);
+  assert.equal(read({ ...version, content: '作者修改后的提纲' }), '作者修改后的提纲');
+  for (const payoff of [plan.readingRoute!.question, 'Understand what happens next.']) {
+    report.content = JSON.stringify({ schemaVersion: 'prewriting-v1', outlineVersionId: 'o', assessment: { ...plan, readerPayoff: payoff } });
+    assert.equal(read(version), saved, 'skip a repeated question or an untranslated historical note');
+  }
+});
 
 it('repairs the saved outline response shape without asking for another model output', () => {
   const narrativePlan = { questionToAnswer: '怎样给新人留练习机会？', openingSituation: '从招聘变化写起。', ending: { focus: '回到真实任务中的反馈。' } };
