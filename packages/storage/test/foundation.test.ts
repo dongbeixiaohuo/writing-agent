@@ -60,6 +60,7 @@ describe("workspace storage foundation", () => {
       assert.deepEqual(events[0]?.payload, {
         name: "第一篇文章",
         mode: "deep",
+        rolePromptSelection: { sets: {}, legacyRoles: [] },
       });
     } finally {
       storage.close();
@@ -69,6 +70,7 @@ describe("workspace storage foundation", () => {
     try {
       assert.equal(storage.inspectProject("project-1")?.name, "第一篇文章");
       assert.equal(storage.listEvents("project-1", 0).length, 1);
+      assert.deepEqual(storage.rolePrompts().projectConfiguration("project-1").selection, { sets: {}, legacyRoles: [] });
     } finally {
       storage.close();
       rmSync(workspacePath, { recursive: true, force: true });
