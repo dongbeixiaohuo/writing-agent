@@ -245,6 +245,7 @@ test('a saved outline checkpoint reopens the narrative plan bound to its own ver
     const view = snapshot.materialProcessWorkspace.outline!;
     const card = snapshot.timelineBySession.session.find(item => item.kind === 'message' && item.stage === 'outline');
     assert.ok(card?.kind === 'message' && card.body.includes(view.content));
+    assert.ok(view.content.startsWith(question + '\n\n**读者收获**　理解判断标准的变化。'));
     assert.match(view.content, /## 开头[\s\S]*假判例进了法庭[\s\S]*看清谁核对过引文[\s\S]*## 结尾/u);
     assert.doesNotMatch(view.content, /另一次提纲/u);
     assert.equal(f.storage.getArtifactVersion(id)?.content, question + '\n\n');

@@ -59,8 +59,8 @@ import { artifactReadProgress } from './artifact-read-progress.js';
 import { articleSourceFormFindings } from './article-prose-lint.js';
 import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
-import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
-  validateReviewFindings, validatePublicationFindings, validateColdReviewFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment, groupSharedReviewFindings,
+import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
+  validateReviewFindings, validatePublicationFindings, validateColdReviewFindings, validateEditorialFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment, groupSharedReviewFindings,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
 type BodyStage = Extract<ContentStage, "draft" | "central_revision" | "language_review">;
 
@@ -1174,7 +1174,7 @@ const WRITING_STAGE_SCHEMA = {
     prewriting: PREWRITING_JSON_SCHEMA,
     reading: READING_JSON_SCHEMA,
     comparison: REVISION_COMPARISON_SCHEMA,
-    findings: { anyOf: [REVIEW_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA] },
+    findings: { anyOf: [REVIEW_FINDINGS_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA] },
     resolutions: RESOLUTIONS_JSON_SCHEMA,
     audit: REVISION_AUDIT_JSON_SCHEMA,
     paragraphEdits: PARAGRAPH_EDITS_SCHEMA,
@@ -2513,13 +2513,11 @@ export function createWritingWorkflowTools(options: {
         stageArtifact(storage, projectId, context.runId, 'draft')!.content, Boolean(sourceArticleUse))
         : reviewStage && (finalPublication || reviewFindingsRequired(context.runId) || focused && args.stage === 'review_publish' || args.findings !== undefined)
         ? args.stage === 'review_editor'
-          ? validateColdReviewFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
+          ? (finalPublication ? validateEditorialFindings : validateColdReviewFindings)(
+            args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
           : (focused ? validatePublicationFindings : validateReviewFindings)(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content,
             new Set(evidenceIdsFromLedger(stageArtifact(storage, projectId, context.runId, 'research')?.content ?? '')))
         : undefined;
-      if (args.stage === 'review_editor' && finalPublication && (findings?.length ?? 0) > 2) {
-        throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '挑选最能改善文章的一到两处，再提交审校意见。', true);
-      }
       if (focusedCritic && findings) {
         content = findings.length ? findings.map(({ issue }, index) => `${index + 1}. ${issue}`).join('\n\n')
           : '没有发现需要处理的论点漏洞。';

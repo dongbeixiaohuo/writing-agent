@@ -62,6 +62,24 @@ const materialEdit = { kind: 'material', quote: '公开奖金区间', replacemen
 const sources = [{ id: url, text: sourceText, instructionAuthority: 'none' as const }];
 const patch = (edits: unknown[], baseBodyVersionId = 'body') => ({ edits, baseBodyVersionId });
 
+test('required audience mismatch must change its bound sentence, including grouped edits', () => {
+  const wrong = '读者应该立刻要求主管批准。';
+  const other = '另一个判断需要修正。';
+  const article = `# 标题\n\n${wrong}${other}`;
+  const mismatch = { id: 'F1', quote: wrong, kind: 'audience_mismatch', severity: 'required' as const, bodyVersionId: 'body' };
+  const second = { id: 'F2', quote: other, kind: 'other', severity: 'required' as const, bodyVersionId: 'body' };
+  const apply = (edits: unknown[], findings = [mismatch], recorded = false) =>
+    applyReviewEdits(article, 'body', patch(edits), findings, [], recorded).content;
+  assert.throws(() => apply([{ findingId: 'F1', kind: 'retain', reason: '保留原句。' }]), /必改原句/);
+  assert.throws(() => apply([{ findingId: 'F1', kind: 'paragraph', replacement: wrong }]), /必改原句/);
+  assert.throws(() => apply([{ findingId: 'F1', kind: 'drop_claim', quote: other }]), /必改原句|quote/);
+  assert.throws(() => apply([{ findingId: 'F2', kind: 'paragraph', replacement: wrong + '另一个判断已修正。', alsoResolves: ['F1'] }], [mismatch, second]), /alsoResolves|必改原句/);
+  assert.equal(apply([{ findingId: 'F1', kind: 'sentence', replacement: '读者可以先确认自己是否有权提出申请。' }]),
+    article.replace(wrong, '读者可以先确认自己是否有权提出申请。'));
+  assert.equal(apply([{ findingId: 'F1', kind: 'retain', reason: '旧回执。' }], [mismatch], true), article);
+  assert.equal(apply([{ findingId: 'F1', kind: 'retain', reason: '现稿已改。' }], [{ ...mismatch, quote: '旧稿已经不存在。', bodyVersionId: 'old' }]), article);
+});
+
 test('source form is checked in rendered prose while quotations, document titles, and code retain their wording', () => {
   const natural = ['# 报告摘录', '国际劳工组织 2026 年的报告区分了两种效应。', '一篇发布在 Zenodo 上的工作论文讨论了买方。',
     '> 同一份摘录还提到……', '她说：“报告摘录里就有这句话。”记者随后查阅了《文本节选》。',

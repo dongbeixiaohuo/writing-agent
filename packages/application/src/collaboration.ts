@@ -15,7 +15,7 @@ import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
 import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
-import { EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT } from '../../writing-pack/src/expert-instructions.js';
+import { EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide } from './prewriting.js';
@@ -34,7 +34,7 @@ import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
-import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
+import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, recoverEditorialJson, isEditorialQualityKind, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
 import { getPublicationCandidates, pendingPublicationTitleRepair, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle, publicationFactGapContext,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
@@ -49,7 +49,7 @@ import { factMaterialContext, createFactContextTools, type FactBinding } from '.
 import { createFixedFactCheck } from './fixed-fact-check.js';
 import { expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleReferences, sourceArticleUseInstructions, wechatArticleMaterials } from './source-article-writing.js';
 
-const OUTLINE_FOCUS = '从确认的主题和确实撑得起正文的材料，定一个具体的主问题。若开头和主体已经把宽题落到某群人遇到的具体冲突，主问题也写到这个冲突，末节不要退回宽泛的主题词。分析稿用已有 readerGain 点明每节新增的事实、处境或机制；如果删掉本节读者也不会少懂一件事，就合并到前节。核对首尾谈的是谁、他们卡在哪一步。结尾只落在正文已有依据的判断、实际发生的后果或留下的追问。有人提出一种说法，只能说明他做了这个动作；要落到他人接受、行为改变或造成结果，须有对应经过。落点需要当事人并没有的权限或机会时，回到他们实际能做的事，或写清由谁改变这个处境。随笔可以收在同一个感受或动作上。';
+const OUTLINE_FOCUS = OUTLINE_READER_PAYOFF + '从确认的主题和材料定一个具体的主问题。若开头和主体已经把宽题落到某群人遇到的具体冲突，主问题也写到这个冲突，末节不要退回宽泛的主题词。分析稿用已有 readerGain 点明每节新增的事实、处境或机制；如果删掉本节读者也不会少懂一件事，就合并到前节。核对首尾谈的是谁、他们卡在哪一步。结尾只落在正文已有依据的判断、实际发生的后果或留下的追问。有人提出一种说法，只能说明他做了这个动作；要落到他人接受、行为改变或造成结果，须有对应经过。落点需要当事人并没有的权限或机会时，回到他们实际能做的事，或写清由谁改变这个处境。随笔可以收在同一个感受或动作上。';
 const COLD_EDITOR_PROMPT = defineRolePrompt('workflow.cold_editor', '编辑审校 · 冷读', agentPersonas.editor,
   '你是第一次读到本文的编辑，判断这篇文章是否值得目标读者花时间。只读文章和作者原话，不继承写作计划。先说读完最值得带走的一点、哪个具体内容使你改变或加深了理解；再沿阅读过程找出最早失去兴趣的位置。重复开头的结论、用不同例子反复证明同一句常识，与越读越有新发现是两回事。最多指出三项影响阅读的根本问题，也说明哪些内容值得保留。reading专门记录阅读收获与继续阅读的动力，逻辑错误另放findings；不能把“限定更准确”当作阅读收获。提出希望文章解决的问题，不代主笔规定句式、段数或编造情节。这轮不查来源，不重写正文。\n' + ADVICE_ROLE_FIT_REVIEW + '\n' + EDITORIAL_FOCUS);
 const EXCERPT_REVISION_PROMPT = defineRolePrompt('workflow.excerpt_revision', '集中修订 · 原句修订', agentPersonas.writer,
@@ -765,15 +765,17 @@ export function createWritingCollaboration(options: {
         const selectedStyle = projectStyleSelection(storage, projectId);
         return {
           scopeId: `editorial-quality:${assignment.decisionId}:${body.id}`, actor: 'review_editor', expectedBodyVersionId: body.id,
-          systemPrompt: workPrompt(EDITORIAL_QUALITY_PROMPT) + '\ncontent 是写给作者的简短评价，包含值得保留的内容。findings 最多两条，逐字引用正文。会明显影响文章特点或阅读收获的建议用 kind=other，并给出具体的 repairTarget。能原样保留时 findings 留空。按 reviewOutputSchema 提交。',
+          systemPrompt: workPrompt(EDITORIAL_QUALITY_PROMPT) + '\n只输出一个符合 reviewOutputSchema 的 JSON 对象，顶层只有 content 和 findings。content 是给作者的评价，交给主笔的轻重写在 findings。结尾的核心建议要求目标读者具备前文明确缺少的条件时，用 kind=audience_mismatch、severity=required，quote 引用该建议，repairTarget 写清如何用稿内已有内容回答原人群的问题。只影响紧凑度的重复用 kind=minor_repetition、severity=suggestion，同一处的删重并入主要问题。其他文章特色问题用 kind=other，按影响分级。最多两条，逐字引用正文。能原样保留时 findings 留空。',
           userMessage: `${styleContext(selectedStyle, 'draft')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_editor', stage: 'review_editor', writingRequirements, confirmedFocus, authorWords, authorReplies, authorClarifications,
             ...sourceFocus, reviewFindingsRequired: true, artifacts: [{ id: body.id, kind: 'body', content: body.content }],
             reviewOutputSchema: { ...reviewOutputSchema, properties: { ...reviewOutputSchema.properties,
-              findings: { ...COLD_FINDINGS_JSON_SCHEMA, maxItems: 2 } } },
+              findings: EDITORIAL_FINDINGS_JSON_SCHEMA } },
           })}`,
           allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
-          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_editor' }, format: 'json_object' },
+          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_editor' }, format: 'json_object',
+            recoverJson: recoverEditorialJson,
+            formatRepairInstruction: '只把上一条审稿结果整理为一个合法 JSON 对象，顶层为 content 和 findings。保留已有的引文、问题、轻重和修改目标，不要重新审稿。' },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'findings'], required: ['content', 'findings'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'review_editor',
         };
@@ -918,7 +920,8 @@ export function createWritingCollaboration(options: {
       const selectedStyle = projectStyleSelection(storage, projectId);
       const excerpt = focusedReview ? workflow.reviewExcerpt(repairBody, findings) : null;
       if (excerpt) {
-        const { id, quote, issue, severity } = excerpt.finding;
+        const { id, quote, issue, severity, kind, repairTarget, reviewVersionId } = excerpt.finding;
+        const editorialReviewId = finalPublication ? stageArtifact(storage, projectId, runId, 'review_editor')?.id : undefined;
         return {
           scopeId: `excerpt-revision:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
           systemPrompt: [workPrompt(EXCERPT_REVISION_PROMPT) + EXCERPT_REVISION_PROMPT_CONTRACT,
@@ -926,7 +929,8 @@ export function createWritingCollaboration(options: {
           userMessage: `${styleContext(selectedStyle, 'central_revision')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: repairBody.id,
             target: { paragraphId: excerpt.paragraphId, quote: excerpt.quote },
-            finding: { id, quote, issue, severity }, ...openingContext,
+            finding: { id, quote, issue, severity,
+              ...(isEditorialQualityKind(kind) && reviewVersionId === editorialReviewId ? { repairTarget } : {}) }, ...openingContext,
             revisionReviews,
             revisionOutputSchema: { type: 'object', properties: { reviewEdits: { ...REVIEW_EXCERPT_SCHEMA,
               properties: { ...REVIEW_EXCERPT_SCHEMA.properties, baseBodyVersionId: { const: repairBody.id } } } },
@@ -984,17 +988,17 @@ export function createWritingCollaboration(options: {
           actor: 'central_revision', stage: 'central_revision', revisionMode: 'paragraphs', ready: current.ready, finished: false,
           nextStage: current.nextStage, inputVersionIds: inputs, unreadArtifactVersionIds: [],
           writingRequirements, confirmedFocus, authorReplies, authorClarifications, taskInstruction: assignment.reason, revisionReviews,
-          ...(findings.some(f => f.kind === 'other') ? sourceFocusContext(!confirmedOpening) : {}), ...openingContext,
+          ...(findings.some(f => isEditorialQualityKind(f.kind)) ? sourceFocusContext(!confirmedOpening) : {}), ...openingContext,
           ...(focusedReview ? { firsthandMaterialIds: writingBrief?.authorAuthorization.firsthandMaterialIds
             .filter(id => authorized.some(material => material.id === id && material.role === 'user_firsthand')) ?? [] } : {}),
           baseBodyVersionId: repairBody.id, paragraphScope,
           ...(precedingBody.length ? { precedingBody } : {}),
           ...(focusedReview ? { sources: workflow.lintSources(runId, finalPublication ? revisionEvidenceScope(findings.filter(finding =>
-            finding.kind !== 'other' || finding.evidenceIds.length > 0)) : undefined) } :
+            !isEditorialQualityKind(finding.kind) || finding.evidenceIds.length > 0)) : undefined) } :
             { sourceReadings: researchReadings(storage, projectId, research, authorized).map(writingSourceReading) }),
           revisionFeedback: { findings: focusedReview ? findings.map(({ id, quote, issue, repairTarget, severity, kind, evidenceIds, bodyVersionId, reviewVersionId }) => ({
             id, quote, issue, severity, kind, evidenceIds,
-            ...(kind === 'other' && reviewVersionId === editorialReviewId ? { repairTarget } : {}),
+            ...(isEditorialQualityKind(kind) && reviewVersionId === editorialReviewId ? { repairTarget } : {}),
             ...(bodyVersionId !== repairBody.id && !repairBody.content.includes(quote)
               ? { allowedEdits: ['retain'], instruction: '旧稿引文已不在当前正文。说明现在怎样表述，保留给终审逐条核对。' } : {}),
             targetParagraphIds: reviewTargetParagraphs(repairBody.content, originQuotes.get(id) ?? quote, reviewParagraphs).map(p => p.id),
