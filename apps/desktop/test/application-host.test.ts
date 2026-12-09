@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   CredentialBroker,
@@ -84,6 +85,50 @@ test('desktop prompt defaults reach the model and existing manuscripts retain th
     } finally { audit.close(); }
     await renderer.rolePrompts.setDefault({ roleId, id: 'builtin' });
     await assert.rejects(renderer.rolePrompts.setDefault({ roleId: 'conversation.proposal', id: first }), { code: 'ROLE_PROMPT_VERSION_NOT_FOUND' });
+    const group = (await renderer.rolePrompts.listSets()).groups.find(entry => entry.uses.some(use => use.id === roleId))!;
+    const text = '先问作者想写给谁。';
+    const values = { ...group.sets[0]!.values, [roleId]: text, 'conversation.intake_save': text };
+    const scopes = [];
+    for (const name of ['访谈甲', '访谈乙']) {
+      const id = await renderer.rolePrompts.saveSet({ group: group.group, name, values });
+      await renderer.rolePrompts.setDefaultSet({ group: group.group, id });
+      const priorCalls = seen.length;
+      await renderer.startConversation('写一篇通勤观察');
+      const deadline = Date.now() + 10_000;
+      while (host.bridge.getSnapshot().connection !== 'ready' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10)); await host.bridge.refresh();
+      }
+      const { selectedProjectId: projectId, selectedSessionId: sessionId } = host.bridge.getSnapshot();
+      const scope = { projectId, sessionId, group: group.group };
+      const { records } = await renderer.rolePrompts.usage!(scope);
+      assert.ok(seen[priorCalls]?.includes(text));
+      assert.ok(records.some(row => row.roleId === roleId && row.basis === 'recorded' && row.setName === name && row.instruction === text));
+      assert.equal(records.some(row => row.roleId === 'conversation.intake_save'), false, 'no save-only request was dispatched');
+      if (scopes[0]) await assert.rejects(renderer.rolePrompts.usage!(scopes[0].scope), { code: 'TRACE_SCOPE_MISMATCH' });
+      scopes.push({ scope, name });
+      await renderer.rolePrompts.saveSet({ group: group.group, id, name: name + '改名后', values: { ...values, [roleId]: '后来改的指令' } });
+    }
+    const historical = openWorkspaceStorage({ workspacePath: root, readOnly: true });
+    try {
+      const service = new WritingApplicationService({ storage: historical });
+      for (const { scope, name } of scopes) {
+        const result = service.rolePromptLibrary({ action: 'usage', ...scope });
+        assert.ok(result && typeof result === 'object' && 'records' in result && result.records.some(row => row.setName === name && row.instruction === text));
+      }
+    } finally { historical.close(); }
+    // Recreate the rows written by older clients, which saved the request but neither
+    // the group name nor a dispatch receipt. Identical texts cannot identify the block.
+    const legacy = new DatabaseSync(join(root, '.writing-agent', 'workspace.sqlite3'));
+    const scope = scopes[0]!.scope;
+    try {
+      legacy.prepare("UPDATE events SET payload_json = json_remove(payload_json, '$.promptUses', '$.rolePromptSelection') WHERE project_id = ? AND type IN ('request.dispatch_attempted','project.created')").run(scope.projectId);
+    } finally { legacy.close(); }
+    const old = openWorkspaceStorage({ workspacePath: root, readOnly: true });
+    try {
+      const result = new WritingApplicationService({ storage: old }).rolePromptLibrary({ action:'usage', ...scope });
+      assert.ok(result && typeof result === 'object' && 'records' in result);
+      assert.ok(result.records.some(row => row.setName === null && row.roleId === null && row.instruction.includes(text)));
+    } finally { old.close(); }
   } finally { renderer.dispose(); host.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

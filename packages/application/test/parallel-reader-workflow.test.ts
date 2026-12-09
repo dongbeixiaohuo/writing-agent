@@ -8,6 +8,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { ImmediateWorkflowProvider } from '../../client-bridge/test/helpers/workflow-provider.js';
 import { createApplicationBridge } from '../../client-bridge/src/application-bridge.js';
 import { DEFAULT_READER_GROUP } from '../../writing-core/src/reader-group.js';
+import type { RolePromptUsageRecord } from '../../writing-core/src/role-prompts.js';
 import { WritingApplicationService } from '../src/index.js';
 import { collaborationState, readerSimulationFixtureEvents, readerSimulationFixtureIdentity } from './collaboration-fixture.js';
 import { withCheckpointIntent, withIntentFixture } from './intent-fixture.js';
@@ -109,6 +110,15 @@ for (const selection of ['custom', 'explicit default', 'implicit default'] as co
     const requests = provider.requests.filter(request => customReaders.some(reader => reader.prompt === request.messages[0]?.content));
     assert.equal(requests.length, 3);
     assert.equal(new Set(requests.map(request => request.requestId)).size, 3);
+    const usage = f.app.rolePromptLibrary({ action:'usage', projectId:'p', sessionId:first.sessionId, group:'读者三人组' });
+    assert.ok(usage && typeof usage === 'object' && 'records' in usage);
+    for (const [index, reader] of customReaders.entries()) {
+      const sent = requests.find(request => request.messages[0]?.content === reader.prompt);
+      const use: RolePromptUsageRecord | undefined = usage.records.find(row => row.requestId === sent?.requestId);
+      assert.equal(use?.instruction, reader.prompt);
+      assert.equal(use?.roleId, `reader.${index}`);
+      assert.equal(use?.setName, selection === 'custom' ? '自定义' : DEFAULT_READER_GROUP.name);
+    }
     for (const request of requests) {
       assert.deepEqual(request.messages.map(message => message.role), ['system', 'user']);
       assert.doesNotMatch(JSON.stringify(request.messages), /自定义感受/u);

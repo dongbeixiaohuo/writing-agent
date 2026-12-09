@@ -3,11 +3,13 @@ import clsx from 'clsx'
 import type { RolePromptLibrary, RolePromptSet, RolePromptSetGroup } from '../../../client-bridge/src/protocol.ts'
 import { DEFAULT_READER_GROUP, type ReaderGroup } from '../../../writing-core/src/reader-group.js'
 import { rolePromptTextLimit } from '../../../writing-core/src/role-prompts.js'
+import { getRolePromptUsage } from '../../../writing-core/src/role-prompt-usage.js'
 import { BrandMark } from '../brand/BrandMark.tsx'
 import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, type AgentPersona } from './agent-personas.ts'
 import { CheckIcon, CloseIcon, EditIcon, PlusIcon, SearchIcon } from './Icons.tsx'
 import type { ReaderLibrary } from './ReaderLibrary.tsx'
+import { RolePromptUsageHistory } from './RolePromptUsageHistory.tsx'
 import css from './RolePromptsDialog.module.css'
 
 type PromptSet = RolePromptSet & { readerNames?: readonly string[] }
@@ -76,10 +78,11 @@ function savedAt(kind: SaveKind): SaveStatus {
   return { kind: 'saved', text: (kind === 'manual' ? '已保存' : '已自动保存') + ' · ' + time }
 }
 
-export function RolePromptsDialog({ api, readerLibrary, readerSelection, initialGroup, productName, onClose }: {
+export function RolePromptsDialog({ api, readerLibrary, readerSelection, usageContext, initialGroup, productName, onClose }: {
   api?: RolePromptLibrary
   readerLibrary?: ReaderLibrary
   readerSelection: { canSelect: boolean; newProject: boolean }
+  usageContext?: { projectId: string; sessionId: string }
   initialGroup: string
   productName: string
   onClose: () => void
@@ -396,10 +399,21 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
   const readerLoadError = isReaders && !ready ? readerLibrary?.error : undefined
   const mainUses = role?.uses.filter(use => !isWriter || Object.hasOwn(writerMainUses, use.id)) ?? []
   const otherUses = isWriter ? role?.uses.filter(use => !Object.hasOwn(writerMainUses, use.id)) ?? [] : []
+  const workspaceOnly = role?.uses.every(use => getRolePromptUsage(use.id)?.scope === 'workspace')
+  const isDefaultSet = displayedSetId === role?.defaultId
+  let activation = isDefaultSet
+    ? '新项目创建时采用届时保存的默认写作提示词。切换默认只影响之后新建的项目。'
+    : '把这套设为默认后，之后新建的项目会采用这套写作提示词。'
+  if (isReaders) activation = '已选用这套的项目会在下次试读或重测时读取保存后的内容。设为默认用于之后的新创作。'
+  else if (workspaceOnly) activation = isDefaultSet
+    ? '下次调用此工具时会读取保存后的默认组。'
+    : '把这套设为默认后，下次调用此工具时会使用。'
   const renderUse = (use: Role['uses'][number], index: number) => {
     if (!shownSet) return null
     const compact = use.id === 'conversation.proposal' || use.id === 'conversation.intake_save'
     const fieldId = 'role-prompt-entry-' + use.id
+    const usage = getRolePromptUsage(use.id)
+    const describedBy = usage && fieldId + '-usage'
     return <section key={use.id} className={clsx(css.block, !compact && css.full)}>
       {isReaders && <label className={css.readerName}>{use.name}姓名<input value={shownSet.readerNames?.[index] ?? ''} disabled={fieldsLocked}
         maxLength={100} onChange={event => {
@@ -407,7 +421,11 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
           changeDraft({ ...current, readerNames: (current.readerNames ?? []).map((name, slot) => slot === index ? event.target.value : name) })
         }} /></label>}
       <label htmlFor={fieldId}>{isWriter ? writerMainUses[use.id] ?? use.name : use.name}{isReaders ? '提示词' : ''}</label>
-      <textarea id={fieldId} value={shownSet.values[use.id] ?? use.text} disabled={fieldsLocked} spellCheck={false}
+      {usage && <p className={css.whenUsed} id={describedBy}>
+        <strong>什么时候用</strong> {usage.whenUsed}
+        {usage.scope === 'workspace' && !workspaceOnly && ' 下次调用时读取当前默认组的内容。'}
+      </p>}
+      <textarea id={fieldId} aria-describedby={describedBy} value={shownSet.values[use.id] ?? use.text} disabled={fieldsLocked} spellCheck={false}
         rows={compact ? 2 : use.text.length > 200 ? 4 : 3} maxLength={isReaders ? 12_000 : rolePromptTextLimit(use.id)}
         onChange={event => {
           const current = draftRef.current ?? shownSet
@@ -497,6 +515,11 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, initial
                   {displayedSetId !== readerLibrary?.selectedId && readerSelection.canSelect && <button className={css.newSet} type="button" disabled={controlsLocked} onClick={selectReaders}>{readerSelection.newProject ? '用于新创作' : '用于本篇'}</button>}
                   {displayedSetId !== DEFAULT_READER_GROUP.id && <button className={css.newSet} type="button" disabled={controlsLocked} onClick={deleteReaders}>删除读者组</button>}
                 </div>}
+                <p className={css.activation}><strong>生效时间</strong> {activation}</p>
+                {usageContext && workspaceOnly && <p className={css.whenUsed}>这项工具单独运行。稿件的模型请求记录只包含本次写作会话。</p>}
+                {usageContext && !workspaceOnly && api?.usage && <RolePromptUsageHistory
+                  key={JSON.stringify([usageContext.projectId, usageContext.sessionId, role.group])} {...usageContext}
+                  group={role.group} load={api.usage} />}
               </section>
               <div className={css.blocksHeading}><h4>{isWriter ? '常用提示词' : '各用途提示词'}</h4>
                 {!isWriter && <span>{role.uses.length} 项用途</span>}</div>

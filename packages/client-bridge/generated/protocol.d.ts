@@ -567,6 +567,7 @@ export interface BridgeSnapshot {
     selectedSessionId: string;
     projects: readonly ProjectSummary[];
     sessions: readonly SessionSummary[];
+    /** Full history is loaded for the selected session. Sidebar metadata lives in sessions. */
     timelineBySession: Readonly<Record<string, readonly TimelineItem[]>>;
     runRecords: readonly RunRecordView[];
     materialProcessWorkspace: MaterialProcessWorkspace;
@@ -695,6 +696,23 @@ export interface RolePromptSetGroup {
     sets: RolePromptSet[];
 }
 export interface RolePromptLibrary {
+    usage?(input: {
+        projectId: string;
+        sessionId: string;
+        group: string;
+    }): Promise<{
+        records: Array<{
+            runId: string;
+            stepId: string;
+            requestId: string;
+            occurredAt: string;
+            roleId: string | null;
+            useName: string;
+            setName: string | null;
+            basis: 'recorded' | 'matched' | 'unknown';
+            instruction: string;
+        }>;
+    }>;
     list(): Promise<{
         roles: Array<RolePromptDefinition & {
             defaultId: string;

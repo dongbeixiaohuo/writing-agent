@@ -1751,6 +1751,7 @@ export function WritingAgentShell({
       {rolePromptsGroup !== null && <RolePromptsDialog key={JSON.stringify([snapshot.workspaceId, readerProjectId])}
         initialGroup={rolePromptsGroup} productName={brand.productName}
         {...(bridge.rolePrompts ? { api: bridge.rolePrompts } : {})} {...(bridge.readerLibrary ? { readerLibrary } : {})}
+        {...(readerProjectId && snapshot.selectedSessionId ? { usageContext: { projectId: readerProjectId, sessionId: snapshot.selectedSessionId } } : {})}
         readerSelection={{
           newProject: !readerProjectId,
           canSelect: !readerProjectId || (!snapshot.activeRunId && !viewingHistory && composerRecoveryMode(snapshot.recoverableRuns, snapshot.selectedSessionId) !== 'decision'),

@@ -24,6 +24,7 @@ export const RolePromptCommandSchema = z.discriminatedUnion('action', [
   }).strict(),
   z.object({ action: z.literal('setDefault'), roleId, id: versionId }).strict(),
   z.object({ action: z.literal('listSets') }).strict(),
+  z.object({ action: z.literal('usage'), projectId: z.string().min(1).max(512), sessionId: z.string().min(1).max(512), group }).strict(),
   z.object({ action: z.literal('saveSet'), group, id: versionId.optional(), name, values: z.record(roleId, text) }).strict(),
   z.object({ action: z.literal('setDefaultSet'), group, id: versionId }).strict(),
 ]).refine(command => {
@@ -36,3 +37,15 @@ export const RolePromptCommandSchema = z.discriminatedUnion('action', [
 
 export type RolePromptCommand = z.infer<typeof RolePromptCommandSchema>;
 export interface RolePromptDefinition { id: string; name: string; group: string; text: string }
+
+export interface RolePromptUsageRecord {
+  runId: string;
+  stepId: string;
+  requestId: string;
+  occurredAt: string;
+  roleId: string | null;
+  useName: string;
+  setName: string | null;
+  basis: 'recorded' | 'matched' | 'unknown';
+  instruction: string;
+}

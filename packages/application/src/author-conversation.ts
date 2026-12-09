@@ -90,6 +90,7 @@ export function recentAuthorConversationHistory(storage: WritingApplicationStora
 export function startAuthorConversation(options: {
   authorWebFetcher?: AuthorWebFetcher;
   onModelStream?: import('../../runtime/agent/src/index.js').AgentRuntimeOptions['onModelStream'];
+  tracePolicy?: import('../../runtime/agent/src/index.js').AgentRuntimeOptions['tracePolicy'];
   storage: WritingApplicationStorage;
   provider: ModelProvider;
   resolveModel?: ModelRouteResolver;
@@ -479,6 +480,7 @@ export function startAuthorConversation(options: {
     : body && factCheckAuthorized && !response ? 'request_author_fact_check'
     : fullWritingAuthorized && !response ? 'request_author_full_writing' : null;
   const runtime = new AgentRuntime({ provider, sessions: storage, tools: ToolRegistry.create(definitions),
+    ...(options.tracePolicy ? { tracePolicy: options.tracePolicy } : {}),
     ...(options.resolveModel === undefined ? {} : { resolveModel: options.resolveModel }),
     ...(options.onModelStream ? { onModelStream: options.onModelStream } : {}),
     ...(options.idFactory ? { idFactory: options.idFactory } : {}),

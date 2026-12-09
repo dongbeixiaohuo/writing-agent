@@ -2905,7 +2905,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             now,
             now,
           );
-        this.rolePrompts().pinDefaults(command.projectId);
+        const rolePromptSelection = this.rolePrompts().pinDefaults(command.projectId);
         const readerGroupId = command.readerGroupId ?? this.readerGroups().defaultId();
         this.readerGroups().select(command.projectId, readerGroupId);
         this.insertEvent(
@@ -2914,7 +2914,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           "project.created",
           command.actor,
           command.operationId,
-          { name: command.name, mode: command.mode,
+          { name: command.name, mode: command.mode, rolePromptSelection,
             ...(command.conversationInputHash ? { conversationInputHash: command.conversationInputHash } : {}) },
           now,
         );

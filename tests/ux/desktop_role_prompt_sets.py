@@ -59,6 +59,8 @@ def exercise_writer(dialog, roster, reopen):
     layout = dialog.get_by_label("分节位置修复", exact=True)
     expect(draft).to_be_editable()
     expect(revision).to_be_editable()
+    expect(draft).to_have_accessible_description(re.compile("提纲已排好阅读路线"))
+    expect(revision).to_have_accessible_description(re.compile("有需逐条处理的意见"))
     assert "每段往前走一步" in draft.input_value()
     assert "## 跨段修订" in revision.input_value()
     expect(layout).to_be_hidden()
@@ -68,6 +70,8 @@ def exercise_writer(dialog, roster, reopen):
     draft.fill("专栏主笔：从具体动作写起。")
     other.click()
     expect(layout).to_be_editable()
+    expect(layout).to_have_accessible_description(re.compile("找每节的起点"))
+    expect(dialog.get_by_label("风格试写", exact=True)).to_have_accessible_description(re.compile("下次调用时读取当前默认组"))
     layout.fill("沿用作者确认的顺序标出分节。")
     other.click()
     expect(dialog.locator("textarea:visible")).to_have_count(2)
@@ -83,6 +87,7 @@ def exercise_writer(dialog, roster, reopen):
     expect(layout).to_have_value("沿用作者确认的顺序标出分节。")
     dialog.get_by_role("button", name="常用方案", exact=True).click()
     expect(draft).not_to_have_value("专栏主笔：从具体动作写起。")
+    expect(dialog.get_by_text("把这套设为默认后，之后新建的项目", exact=False)).to_be_visible()
 
 
 def exercise(page, prompts):
@@ -103,6 +108,7 @@ def exercise(page, prompts):
     roster = dialog.get_by_role("navigation", name="角色列表")
     roles = roster.locator("button[aria-current]").evaluate_all("buttons => buttons.map(b => b.getAttribute('aria-label'))")
     assert len(roles) >= 22 and "读者三人组" in roles and "应用工具" in roles
+    usage_count = 0
     for role in roles:
         role_button = roster.get_by_role("button", name=role, exact=True)
         if not role_button.count():
@@ -111,11 +117,19 @@ def exercise(page, prompts):
         expect(role_button).to_have_attribute("aria-current", "true")
         expect(dialog.locator("textarea").first).to_be_editable()
         assert all(field.input_value().strip() for field in dialog.locator("textarea").all())
+        assert dialog.locator("textarea").evaluate_all("""fields => fields.every(field => {
+          const description = document.getElementById(field.getAttribute('aria-describedby'))
+          return description?.textContent.includes('什么时候用')
+        })"""), f"Missing use explanation for {role}"
+        usage_count += dialog.locator("textarea").count()
+    assert usage_count == 61
 
     exercise_writer(dialog, roster, reopen)
 
     roster.get_by_role("button", name="读者三人组", exact=True).click()
     expect(dialog.locator("textarea")).to_have_count(3)
+    expect(dialog.get_by_text("下次试读或重测", exact=False)).to_be_visible()
+    expect(dialog.get_by_label("读者 A提示词", exact=True)).to_have_accessible_description(re.compile("第一位读者"))
     dialog.locator("textarea").first.fill("读者甲只说自己的感受。")
     dialog.get_by_role("button", name="保存", exact=True).click()
     expect(dialog.get_by_role("status")).to_contain_text(re.compile("已(自动)?保存"))
@@ -153,11 +167,24 @@ def exercise(page, prompts):
     assert len(prompts) == 2, f"Expected a public reply and a save request, got {len(prompts)}"
     for sent, required, excluded in [(prompts[0], interview, save_reply), (prompts[1], save_reply, interview)]:
         assert required in sent and excluded not in sent and "默认组：先问写作场景。" not in sent
+    open_library.click()
+    history = dialog.get_by_role("region", name="本会话实际使用")
+    history.get_by_role("button", name="查看本会话实际使用").click()
+    record = history.locator("summary").filter(has_text="需求回复保存")
+    expect(record).to_be_visible()
+    expect(record).to_contain_text("访谈采写")
+    record.click()
+    expect(history.locator("pre:visible")).to_contain_text(save_reply)
+    roster.get_by_role("button", name="读者三人组").click()
+    expect(history.locator("pre")).to_have_count(0)
+    history.get_by_role("button", name="查看本会话实际使用").click()
+    expect(history.get_by_text("本会话暂无该角色的可查使用记录。")).to_be_visible()
+    close_library.click()
     page.get_by_label("读者三人组", exact=True).select_option("__manage__")
     expect(dialog.locator("textarea")).to_have_count(3)
     expect(dialog.locator("textarea").first).to_have_value("读者甲只说自己的感受。")
     close_library.click()
-    print(f"{len(roles)} roles, writer disclosure and hidden-use readback, manual and automatic readback, selected prompts on the wire: passed.")
+    print(f"{len(roles)} roles, {usage_count} use descriptions, writer disclosure, manual and automatic readback, selected prompts on the wire, and role usage history: passed.")
 
 
 def run(electron, root, server):
