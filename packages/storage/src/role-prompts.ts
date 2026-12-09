@@ -128,12 +128,50 @@ export class RolePromptStore {
     });
   }
 
-  pinDefaults(projectId: string): void {
+  pinDefaults(projectId: string) {
     this.database.prepare(`
       ${globalPrompts}
       INSERT INTO project_role_prompts(project_id, role_id, text)
       SELECT ?, role_id, text FROM active_prompts
     `).run(projectId);
+    // Store names at project creation. A later rename or default switch must not rewrite history.
+    const selected = this.database.prepare(`SELECT d.role_group, s.name
+      FROM role_prompt_set_defaults d JOIN role_prompt_sets s
+      ON s.role_group = d.role_group AND s.id = d.set_id`).all();
+    return {
+      sets: Object.fromEntries(selected.map(row => [String(row.role_group), String(row.name)])) as Record<string, string>,
+      legacyRoles: this.database.prepare('SELECT role_id FROM role_prompt_defaults').all().map(row => String(row.role_id)),
+    };
+  }
+
+  projectConfiguration(projectId: string) {
+    const row = this.database.prepare(`SELECT json_extract(payload_json, '$.rolePromptSelection') AS selection
+      FROM events WHERE project_id = ? AND project_seq = 1 AND type = 'project.created'`).get(projectId);
+    const selection = row?.selection ? JSON.parse(String(row.selection)) as {
+      sets: Record<string, string>; legacyRoles: string[];
+    } : null;
+    const values = this.database.prepare('SELECT role_id, text FROM project_role_prompts WHERE project_id = ?').all(projectId);
+    return { selection, values: new Map(values.map(row => [String(row.role_id), String(row.text)])) };
+  }
+
+  requestInstructions(projectId: string, sessionId: string) {
+    // Read only issued requests in this conversation. The runtime keeps its system instruction first.
+    // The LEFT JOIN also retains old dispatches whose snapshot is unavailable.
+    return this.database.prepare(`SELECT e.run_id AS runId, e.id AS stepId, e.occurred_at AS occurredAt,
+      json_extract(e.payload_json, '$.requestId') AS requestId, json_extract(e.payload_json, '$.actor') AS actor,
+      json_extract(e.payload_json, '$.promptUses') AS receipt,
+      CASE WHEN json_extract(s.request_json, '$.messages[0].role') = 'system'
+        THEN json_extract(s.request_json, '$.messages[0].content') END AS instruction
+      FROM runs r JOIN events e ON e.run_id = r.id AND e.project_id = r.project_id
+      LEFT JOIN request_snapshots s ON s.id = json_extract(e.payload_json, '$.snapshotId')
+        AND s.request_id = json_extract(e.payload_json, '$.requestId') AND s.run_id = r.id
+        AND s.project_id = r.project_id AND s.session_id = r.session_id
+      WHERE r.project_id = ? AND r.session_id = ? AND e.type = 'request.dispatch_attempted'
+      ORDER BY e.project_seq`).all(projectId, sessionId).map(row => ({
+        runId: String(row.runId), stepId: String(row.stepId), requestId: String(row.requestId), occurredAt: String(row.occurredAt),
+        actor: String(row.actor ?? ''), receipt: typeof row.receipt === 'string' ? JSON.parse(row.receipt) as unknown : null,
+        instruction: typeof row.instruction === 'string' ? row.instruction : '',
+      }));
   }
 
   override(roleId: string, projectId?: string): string | undefined {

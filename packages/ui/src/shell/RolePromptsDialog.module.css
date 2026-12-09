@@ -359,6 +359,50 @@
 .dialog .quietButton { background: transparent; }
 .dialog .problem { color: #913d2e; font-size: 12px; }
 
+.dialog .activation,
+.dialog .whenUsed,
+.dialog .usageNotice {
+  color: var(--soft);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.dialog .activation { margin-top: 12px; }
+.dialog .whenUsed { margin-top: 3px; }
+.activation strong, .whenUsed strong { margin-right: 4px; font-weight: 600; }
+
+.usageHistory { margin-top: 8px; }
+.dialog .usageHistory > button { padding-left: 0; }
+.dialog .usageNotice { margin-top: 5px; }
+
+.usageList {
+  display: grid;
+  gap: 6px;
+  max-height: 400px;
+  margin: 8px 0 0;
+  padding: 0 6px 0 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.usageRecord {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fffdf8;
+}
+
+.usageRecord summary { cursor: pointer; }
+.usageRecord strong { font-weight: 600; }
+.usageRecord :is(span, time) { margin-left: 10px; color: var(--soft); font-size: 12px; }
+.dialog .usageRecord p { margin: 6px 0 4px; color: var(--soft); font-size: 12px; }
+.usageInstruction {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: 400 13px/1.65 var(--sans);
+}
+
 .blocksHeading {
   display: flex;
   align-items: baseline;

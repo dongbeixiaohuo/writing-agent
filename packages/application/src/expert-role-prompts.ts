@@ -1,7 +1,7 @@
 import { buildExpertInstructions, EXPERT_INSTRUCTION_CATALOG, EXPERT_ROLES,
   getExpertRolePrompt, type ExpertRole } from '../../writing-pack/src/expert-instructions.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
-import { defineRolePrompt, rolePrompt, type RolePrompt, type RolePromptOverrides } from './role-prompt.js';
+import { defineRolePrompt, rolePrompt, selectedPromptText, type RolePrompt, type RolePromptOverrides } from './role-prompt.js';
 
 type ProfileRole = Exclude<ExpertRole, 'review_reader'>;
 
@@ -18,16 +18,16 @@ for (const role of EXPERT_ROLES) {
 export const EXPERT_ROLE_PROMPTS = [...expertPrompts.values()];
 
 export function expertInstructions(source: RolePromptOverrides, role: string, projectId: string): string {
-  if (role === 'language_review') {
-    return source.getRolePromptOverride?.('expert.language_review', projectId)
-      ?? source.getRolePromptOverride?.('workflow.final_lint', projectId)
-      ?? source.getRolePromptOverride?.('workflow.language', projectId)
-      ?? getExpertRolePrompt(role);
-  }
-  if (role === 'title') {
-    const saved = source.getRolePromptOverride?.('expert.title', projectId)
-      ?? source.getRolePromptOverride?.('workflow.title', projectId);
-    return buildExpertInstructions(role, saved);
+  if (role === 'language_review' || role === 'title') {
+    const id = `expert.${role}`;
+    const ids = role === 'title' ? [id, 'workflow.title'] : [id, 'workflow.final_lint', 'workflow.language'];
+    let text: string | undefined;
+    for (const candidate of ids) {
+      const saved = source.getRolePromptOverride?.(candidate, projectId);
+      if (saved !== undefined) { text = selectedPromptText(candidate, saved); break; }
+    }
+    text ??= selectedPromptText(id, getExpertRolePrompt(role));
+    return role === 'title' ? buildExpertInstructions(role, text) : text;
   }
   const definition = expertPrompts.get(role as ProfileRole);
   return buildExpertInstructions(role, definition && rolePrompt(source, definition, projectId));

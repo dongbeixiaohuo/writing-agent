@@ -636,6 +636,9 @@ export interface RolePromptSetGroup {
 }
 
 export interface RolePromptLibrary {
+  usage?(input: { projectId: string; sessionId: string; group: string }): Promise<{
+    records: import('../../writing-core/src/role-prompts.js').RolePromptUsageRecord[]
+  }>
   list(): Promise<{roles: Array<RolePromptDefinition & {
     defaultId: string
     versions: Array<{id: string; name: string; text: string}>

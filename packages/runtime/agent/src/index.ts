@@ -77,6 +77,8 @@ export interface ResearchModelInterruption {
 }
 
 export interface AgentRuntimeOptions {
+  /** Local dispatch metadata. Never included in the provider request or its hash. */
+  readonly tracePolicy?: (policy: NonNullable<AgentRuntimeOptions['requestPolicy']>) => NonNullable<AgentRuntimeOptions['requestPolicy']>;
   readonly onModelStream?: (input: { projectId: string; sessionId: string; runId: string; requestId: string; actor?: string; lifecycle?: 'started' | 'finished'; textAudience?: 'conversation'; outputPreview?: StageOutputPreview; parallelTextProgress?: { readonly requests:number; readonly completed:number; readonly failed:number; readonly total:number }; event: ModelEvent | null }) => void;
   readonly provider: ModelProvider;
   readonly resolveModel?: ModelRouteResolver;
@@ -120,6 +122,7 @@ type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Reco
 );
 
 export interface AgentRequestPolicy {
+  readonly promptUses?: JsonValue;
   /** Runtime-owned diagnostic identity; never taken from tool arguments. */
   readonly actor?: string;
   /** Limits actual provider dispatches, including retries across restarts, for this fact-check binding. */
@@ -188,7 +191,7 @@ export interface AgentRequestPolicy {
   /** Bounded, isolated text-only children owned by this parent run. No tools,
    * cross-child history or automatic retries. Results use the normal save tool. */
   readonly parallelTextTasks?: {
-    readonly tasks: readonly { readonly id: string; readonly actor: string; readonly messages: readonly ModelMessage[] }[];
+    readonly tasks: readonly { readonly id: string; readonly actor: string; readonly messages: readonly ModelMessage[]; readonly promptUses?: JsonValue }[];
     readonly timeoutMs: number;
     readonly maxOutputTokens?: number;
     readonly validate: (text: string) => boolean;
@@ -465,7 +468,7 @@ export class AgentRuntime {
     this.#resolveModel = options.resolveModel;
     this.#tools = options.tools;
     this.#sessions = options.sessions;
-    this.#requestPolicy = options.requestPolicy;
+    this.#requestPolicy = options.requestPolicy && options.tracePolicy ? options.tracePolicy(options.requestPolicy) : options.requestPolicy;
     this.#idFactory = options.idFactory ?? randomUUID;
     this.#createPermissionGrant =
       options.createPermissionGrant ?? createToolPermissionGrant;
@@ -1006,7 +1009,8 @@ export class AgentRuntime {
       this.#sessions.prepareRuntimeOperation({ projectId, runId, operationId, kind:'model_request', effect:'external_side_effect',
         input:{ requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id } });
       const dispatched = this.#sessions.dispatchRuntimeOperation({ projectId, runId, operationId, eventType:'request.dispatch_attempted',
-        eventPayload:{ actor:task.actor, requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id }, budgetUse:{ modelRequests:1 } });
+        eventPayload:{ actor:task.actor, requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id,
+          ...(task.promptUses ? { promptUses: task.promptUses } : {}) }, budgetUse:{ modelRequests:1 } });
       if (!dispatched.dispatched) return { ...identity, ok:false as const, code:'BUDGET_EXHAUSTED' };
       const controller = new AbortController();
       let stop!: () => void;
@@ -1328,6 +1332,8 @@ export class AgentRuntime {
         }
 
         const outputRecoveryAttempt = pendingOutputRecoveryAttempt;
+        const firstMessage = request.messages[0];
+        const promptUses = firstMessage?.role === 'system' && firstMessage.content === policy?.systemPrompt ? policy?.promptUses : undefined;
         pendingOutputRecoveryAttempt = 0;
         let attemptIndex = 0;
         for (;;) {
@@ -1358,6 +1364,7 @@ export class AgentRuntime {
             runId,
             eventType: "request.dispatch_attempted",
             eventPayload: { ...(policy?.actor ? { actor: policy.actor } : {}), ...(policy?.fixedFactBinding ? { fixedFactBinding:policy.fixedFactBinding } : {}),
+              ...(promptUses ? { promptUses } : {}),
               ...(policy?.fixedFactEvidence ? { fixedFactEvidence: policy.fixedFactEvidence } : {}),
               ...(research ? { researchScopeId: research.scopeId, researchDeadlineAt: research.deadlineAt } : {}),
               requestId, snapshotId, attemptIndex, outputRecoveryAttempt },

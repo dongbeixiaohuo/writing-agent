@@ -19,16 +19,19 @@ export function createReaderTextTasks(input: {
   // A confirmed publication title replaces the leading working heading for trial reading.
   const body = input.title ? input.article.replace(/^ {0,3}#[\t ]+[^\r\n]*(?:\r?\n|$)/u, '').trimStart() : input.article;
   const article = [input.title ? `# ${input.title}` : '', input.distributionCopy, body].filter(Boolean).join('\n\n');
-  const readers = (input.readerGroup ?? DEFAULT_READER_GROUP).readers.map((reader, index) => {
+  const group = input.readerGroup ?? DEFAULT_READER_GROUP;
+  const readers = group.readers.map((reader, index) => {
     const id = ['a', 'b', 'c'][index]!;
     return { ...reader, id, actor: `review_reader_${id}` };
   });
   return {
     timeoutMs: 90000,
     maxOutputTokens: 2048,
-    tasks: readers.map(reader => ({
+    tasks: readers.map((reader, index) => ({
       id: reader.id,
       actor: reader.actor,
+      promptUses: [{ roleId: `reader.${index}`, group: '读者三人组', useName: `读者 ${reader.id.toUpperCase()} · ${reader.name}`,
+        setName: group.name, start: 0, end: reader.prompt.length }],
       messages: [
         { role: 'system', content: reader.prompt },
         { role: 'user', content: article },

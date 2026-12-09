@@ -1858,6 +1858,8 @@ export class ApplicationClientBridge implements ClientBridge {
 
   readonly rolePrompts = rolePromptLibrary(async command => {
     this.#ensureLive();
+    if (command.action === 'usage' && (command.projectId !== this.#snapshot.selectedProjectId ||
+      command.sessionId !== this.#snapshot.selectedSessionId)) throw new Error('TRACE_SCOPE_MISMATCH');
     return this.#service.rolePromptLibrary(command);
   });
 

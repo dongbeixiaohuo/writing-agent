@@ -2,28 +2,7 @@ import type { WritingApplicationService } from '../../application/src/index.js';
 import type { RunTraceDetail } from './protocol.js';
 import { requestInputBreakdown } from './request-input-breakdown.js';
 
-const REDACTED = '[已隐藏敏感信息]';
-const PRIVATE = '[不展示私有推理或服务商续传数据]';
-const SECRET_KEY = /^(?:authorization|proxyAuthorization|api[-_]?key|access[-_]?token|refresh[-_]?token|secret|client[-_]?secret|password|credential(?:Reference)?|cookie|set-cookie|signature)$/iu;
-const PRIVATE_KEY = /^(?:reasoning(?:_content)?|thinking|providerContinuation|encrypted_content|reasoning_details)$/iu;
-
-function redactText(text: string): string {
-  return text
-    .replace(/<(think|thinking|analysis|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/giu, PRIVATE)
-    .replace(/\b(?:sk|tvly|sk-ant)-[\w-]{8,}/gu, REDACTED)
-    .replace(/\bBearer\s+[A-Za-z\d._~+\/-]+=*/giu, `Bearer ${REDACTED}`)
-    .replace(/((?:api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|authorization|credentialReference)\s*[=:]\s*["']?)[^\s"',;&}\]]+/giu, `$1${REDACTED}`)
-    .replace(/https?:\/\/[^\s<>"']+/giu, value => {
-      try {
-        const url = new URL(value);
-        if (url.username || url.password) { url.username = ''; url.password = ''; }
-        for (const key of [...url.searchParams.keys()]) if (SECRET_KEY.test(key) || /token|signature|secret|key/iu.test(key)) url.searchParams.set(key, REDACTED);
-        return url.toString();
-      } catch { return value; }
-    })
-    .replace(/\b[A-Z]:[\\/][^\r\n"<>]+/giu, '[本机路径已隐藏]')
-    .replace(/\/(?:Users|home)\/[^\s"<>]+/gu, '[本机路径已隐藏]');
-}
+import { REDACTED, PRIVATE, SECRET_KEY, PRIVATE_KEY, redactText } from '../../writing-core/src/trace-text.js';
 
 /** Best-effort local display redaction; this is not an authorization to publish project content. */
 function redact(value: unknown, depth = 0): unknown {
@@ -60,6 +39,12 @@ export function runTraceDetail(source: ReturnType<WritingApplicationService['get
     sections.push({ id, label, format, text: text.slice(0, 64_000), totalCharacters: text.length, truncated: text.length > 64_000 });
   };
   if (isModel) {
+    const uses = Array.isArray(step.payload.promptUses) ? step.payload.promptUses.flatMap(item => {
+      const use = object(item);
+      if (typeof use?.useName !== 'string') return [];
+      return [redactText(`${use.useName}（${typeof use.setName === 'string' ? use.setName : '当时组名未记录'}）`)];
+    }) : [];
+    if (uses.length) notes.push(`这次请求使用了${uses.join('、')}。`);
     if (snapshot) {
       add('input', '实际发送的消息与参数', { model: snapshot.model, messages: snapshot.request.messages, parameters: snapshot.request.parameters,
         adapterVersion: snapshot.adapterVersion, assemblyVersion: snapshot.assemblyVersion, requestHash: snapshot.requestHash });
