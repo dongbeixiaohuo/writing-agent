@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import type { DesktopFailureAnalysisResult } from '../../../client-bridge/src/desktop-bridge.ts'
-import type { BridgeSnapshot, DiagnosticOperationStatus, RunDiagnosticTraceStep, RunRecordView, RunTraceDetail } from '../../../client-bridge/src/protocol.ts'
-import { explainRunFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
+import type { BridgeSnapshot, DiagnosticOperationStatus, ModelConnectionTarget, RunDiagnosticTraceStep, RunRecordView, RunTraceDetail } from '../../../client-bridge/src/protocol.ts'
+import { explainRunFailure, modelConnectionLabel } from '../../../client-bridge/src/run-failure-explanation.ts'
 import { recordedActorLabel, TOOL_PRESENTATION } from '../../../client-bridge/src/tool-presentation.ts'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 
@@ -22,12 +22,17 @@ const TABS = [
 function stepFailure(step: RunDiagnosticTraceStep | null) {
   if (!step || (step.status !== 'failed' && step.status !== 'outcome_unknown')) return null
   return explainRunFailure({ kind: step.kind, status: step.status, technicalName: step.technicalName,
-    errorCode: step.errorCode, transportPhase: step.transport?.phase, httpStatus: step.httpStatus })
+    errorCode: step.errorCode, transportPhase: step.transport?.phase, httpStatus: step.providerHttpStatus ?? step.httpStatus,
+    modelFailureEvidence: step.modelFailureEvidence, receivedHeaders: step.stream ? step.stream.headersMs !== null : undefined })
 }
 
-function FailureSummary({ failure }: { failure: ReturnType<typeof explainRunFailure> }) {
-  return <span className="run-trace-failure"><strong>{failure.title}</strong><span>{failure.detail}</span>
-    <span><b>可以怎么做</b>{failure.remediation}</span></span>
+function FailureSummary({ failure, target, resolvedAt, compact = false, actionable = true }: { failure: ReturnType<typeof explainRunFailure>
+  target?: ModelConnectionTarget | undefined; resolvedAt?: string | undefined; compact?: boolean; actionable?: boolean }) {
+  return <span className="run-trace-failure"><strong>{failure.title}</strong>
+    {target && <span>{modelConnectionLabel(target)}</span>}
+    {resolvedAt && <span>{new Date(resolvedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })} 重试成功，回复已保存。</span>}
+    {!compact && <span>{failure.detail}</span>}
+    {!compact && !resolvedAt && actionable && <span><b>可以怎么做</b>{failure.remediation}</span>}</span>
 }
 
 type InspectorTab = typeof TABS[number]['id']
@@ -194,6 +199,10 @@ export interface RunTraceProps {
   loadDetail?: ((runId: string, stepId: string) => Promise<RunTraceDetail>) | undefined
   analyzeFailure?: ((runId: string, stepId: string) => Promise<DesktopFailureAnalysisResult>) | undefined
   openFailureSettings?: (() => void) | undefined
+  verifyModel?: ((target: ModelConnectionTarget) => void) | undefined
+  continueFromConversation?: (() => void) | undefined
+  openSavedReply?: ((id: string) => void) | undefined
+  recoveryRunId?: string | undefined
   scope?: { stepIds: readonly string[]; includeLive: boolean } | {
     stepIdsByRun: ReadonlyMap<string, readonly string[]>
     liveRunId: string | null
@@ -240,7 +249,8 @@ function FailureAnalysis({ analyze, openSettings }: { analyze: () => Promise<Des
   </section>
 }
 
-export function RunTrace({ records, activeRunId = null, liveActivity = null, loadDetail, analyzeFailure, openFailureSettings, scope, now }: RunTraceProps) {
+export function RunTrace({ records, activeRunId = null, liveActivity = null, loadDetail, analyzeFailure, openFailureSettings,
+  verifyModel, continueFromConversation, openSavedReply, recoveryRunId, scope, now }: RunTraceProps) {
   const panelId = useId()
   const [currentTime, setCurrentTime] = useState(() => now ?? Date.now())
   const [query, setQuery] = useState('')
@@ -403,9 +413,11 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
   if (timeline.length === 0) return <p className="run-trace-empty">还没有可显示的模型、Agent 或工具执行记录。</p>
 
   const selectedStep = selectedEntry?.step ?? null
+  const selectedRecord = selectedEntry?.record ?? null
   const selectedActor = selectedStep ? traceActorName(selectedStep.actorLabel, true) : undefined
   const selectedFailure = stepFailure(selectedStep)
-  const selectedRecord = selectedEntry?.record ?? null
+  const isCurrentFailure = selectedFailure && selectedRecord?.id === recoveryRunId && selectedStep?.kind === 'model' &&
+    selectedRecord?.diagnostics?.trace?.findLast(step => step.kind === 'model')?.id === selectedStep.id
   const selectedLive = selectedEntry?.live && selectedStep?.kind === 'model' && selectedStep.status === 'pending' && selectedEntry.live.requestId === selectedStep.requestId ? selectedEntry.live : null
   const selectedRunOngoing = selectedRecord?.status === 'running' || selectedRecord?.status === 'queued'
   const selectedStopped = selectedStep?.status === 'pending' && !selectedRunOngoing
@@ -450,7 +462,8 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
                   {stoppedDetail && <span className="run-trace-live-detail">{stoppedDetail}</span>}
                   {step.inputPreview && <span className="run-trace-preview"><b>输入</b>{step.inputPreview}</span>}{step.outputPreview && !failure && <span className="run-trace-preview"><b>输出</b>{step.outputPreview}</span>}
                   {step.stream?.firstContentMs != null && <span className="run-trace-stream">开始返回内容 {metric(step.stream.firstContentMs)}</span>}
-                  {failure && <FailureSummary failure={failure} />}
+                  {failure && <FailureSummary failure={failure} target={step.connectionTarget} resolvedAt={step.kind === 'model' ? record.successfulRetry?.occurredAt : undefined}
+                    compact={step.kind === 'model' && Boolean(step.connectionTarget)} />}
                 </span>
               </button>
             </li>
@@ -469,9 +482,19 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
           {!selectedEntry && <div className="run-trace-inspector-empty"><span aria-hidden="true">↳</span><p>选择一次模型请求、工具调用或 Agent 调度。详情只在选择后读取，不会批量加载历史载荷。</p></div>}
           {selectedEntry && activeTab === 'overview' && <div className="run-trace-overview">
             {selectedStep!.inputPreview && <div className="run-trace-overview-summary"><span>输入摘要</span><p>{selectedStep!.inputPreview}</p></div>}
-            {selectedFailure ? <FailureSummary failure={selectedFailure} /> : selectedStep!.outputPreview &&
+            {selectedFailure ? <FailureSummary failure={selectedFailure} target={selectedStep!.connectionTarget}
+              resolvedAt={selectedStep!.kind === 'model' ? selectedRecord!.successfulRetry?.occurredAt : undefined}
+              actionable={selectedStep!.kind !== 'model' || Boolean(isCurrentFailure)} /> : selectedStep!.outputPreview &&
               <div className="run-trace-overview-summary"><span>结果摘要</span><p>{selectedStep!.outputPreview}</p></div>}
-            {selectedFailure && analyzeFailure && <FailureAnalysis key={selectedKey}
+            {selectedStep!.searchServiceResults?.map(result => <p key={result}>{result}</p>)}
+            {selectedFailure && selectedStep!.kind === 'model' && selectedRecord!.successfulRetry?.messageId && openSavedReply &&
+              <button type="button" className="run-trace-detail-button" onClick={() => openSavedReply(selectedRecord!.successfulRetry!.messageId!)}>查看成功回复</button>}
+            {isCurrentFailure && !selectedRecord!.successfulRetry &&
+              <div className="run-trace-recovery-actions">
+                {verifyModel && selectedStep!.connectionTarget && <button type="button" onClick={() => verifyModel(selectedStep!.connectionTarget!)}>验证这个模型</button>}
+                {continueFromConversation && <button type="button" onClick={continueFromConversation}>回到对话重试</button>}
+              </div>}
+            {selectedFailure && !selectedRecord!.successfulRetry && analyzeFailure && <FailureAnalysis key={selectedKey}
               analyze={() => analyzeFailure(selectedRecord!.id, selectedStep!.id)} openSettings={openFailureSettings} />}
             <dl className="run-trace-meta">
               <div><dt>状态</dt><dd>{selectedStopped ? '已停止等待' : STATUS[selectedStep!.status]}{selectedIsCurrent ? ' · 当前活动' : ''}</dd></div><div><dt>类型</dt><dd>{selectedStep!.kind === 'model' ? '模型请求' : selectedStep!.kind === 'tool' ? '工具调用' : 'Agent 调度'}</dd></div>
@@ -487,8 +510,9 @@ export function RunTrace({ records, activeRunId = null, liveActivity = null, loa
                 {selectedFailure && <div><dt>错误代码</dt><dd>{selectedStep!.errorCode ?? '未记录'}</dd></div>}
                 {selectedStep!.technicalName && <div><dt>技术名称</dt><dd>{selectedStep!.technicalName}</dd></div>}
                 {(selectedStep!.httpStatus ?? selectedStep!.providerHttpStatus) !== undefined && <div><dt>HTTP 状态</dt><dd>{selectedStep!.httpStatus ?? selectedStep!.providerHttpStatus}</dd></div>}
-                <div><dt>模型服务</dt><dd>{detail?.provider ?? '未记录'}</dd></div><div><dt>模型</dt><dd>{detail?.model ?? '未记录'}</dd></div>
-                <div><dt>请求编号</dt><dd>{detail?.requestId ?? selectedStep!.requestId ?? '未记录'}</dd></div>
+                <div><dt>模型服务</dt><dd>{selectedStep!.connectionTarget?.provider ?? detail?.provider ?? '未记录'}</dd></div><div><dt>模型</dt><dd>{selectedStep!.connectionTarget?.model ?? detail?.model ?? '未记录'}</dd></div>
+                <div><dt>本地请求编号</dt><dd>{detail?.requestId ?? selectedStep!.requestId ?? '未记录'}</dd></div>
+                {selectedStep!.providerRequestId && <div><dt>服务方请求编号</dt><dd>{selectedStep!.providerRequestId}</dd></div>}
                 <div><dt>调用编号</dt><dd>{detail?.callId ?? '未记录'}</dd></div>
               </dl>
               {detail && detail.notes.length > 0 && <ul className="run-trace-notes">{detail.notes.map((note, index) => <li key={`${String(index)}:${note}`}>{note}</li>)}</ul>}

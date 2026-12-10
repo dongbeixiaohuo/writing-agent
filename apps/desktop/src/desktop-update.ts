@@ -110,7 +110,8 @@ export class DesktopUpdate {
     } catch (error) {
       if (this.#stopped) return;
       this.#options.logFailure('check', error);
-      this.#publish(manual ? { phase: 'error', operation: 'check', message: '暂时连不上 GitHub 或读不到版本信息，过一会儿可以再查。' } : previous);
+      this.#publish(manual || previous.phase !== 'available'
+        ? { phase: 'error', operation: 'check', message: '没能从 GitHub 确认是否有更新。可以稍后点「检查更新」。' } : previous);
     } finally { this.#work = null; }
   }
 
@@ -132,7 +133,11 @@ export class DesktopUpdate {
     } catch (error) {
       if (this.#stopped) return;
       this.#options.logFailure('download', error);
-      this.#publish({ phase: 'error', operation: 'download', message: '更新未能下载或通过校验。可以重试，也可以到 GitHub 查看这个版本。' });
+      const badFile = error instanceof Error && (/^UPDATE_(?:SIGNATURE_CHECK_FAILED|SIGNER_NOT_CONFIGURED|MANIFEST_MISMATCH|INSTALLER_UNVERIFIED)$/u.test(error.message) ||
+        ('code' in error && error.code === 'ERR_UPDATER_CHECKSUM_MISMATCH'));
+      this.#publish({ phase: 'error', operation: 'download', message: badFile
+        ? '安装包校验未通过，本次没有安装。可以重试下载，或在 GitHub 查看这个版本。'
+        : '没能下载更新。可以检查网络和磁盘空间后重试，或在 GitHub 查看这个版本。' });
     } finally { this.#work = null; }
   }
 

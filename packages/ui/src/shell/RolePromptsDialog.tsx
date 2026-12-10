@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { RolePromptLibrary, RolePromptSet, RolePromptSetGroup } from '../../../client-bridge/src/protocol.ts'
 import { DEFAULT_READER_GROUP, type ReaderGroup } from '../../../writing-core/src/reader-group.js'
-import { rolePromptTextLimit } from '../../../writing-core/src/role-prompts.js'
+import { ROLE_PROMPT_LIBRARY_MESSAGES, rolePromptTextLimit } from '../../../writing-core/src/role-prompts.js'
 import { getRolePromptUsage } from '../../../writing-core/src/role-prompt-usage.js'
 import { BrandMark } from '../brand/BrandMark.tsx'
 import { AgentAvatar } from './AgentAvatar.tsx'
@@ -219,8 +219,11 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, usageCo
         setStatus(dirtyStatus)
       }
       return true
-    }).catch(() => {
-      setStatus({ kind: 'error', text: '保存失败，修改仍在编辑器中。' })
+    }).catch((error: unknown) => {
+      const code = error instanceof Error ? ('code' in error ? error.code : error.message) : null
+      const reason = typeof code === 'string' && Object.hasOwn(ROLE_PROMPT_LIBRARY_MESSAGES, code)
+        ? ROLE_PROMPT_LIBRARY_MESSAGES[code as keyof typeof ROLE_PROMPT_LIBRARY_MESSAGES] : '保存没完成，可以点「保存」再试。'
+      setStatus({ kind: 'error', text: `${reason}修改仍在编辑器中。` })
       return false
     }).finally(() => { inFlight.current = null })
     inFlight.current = operation

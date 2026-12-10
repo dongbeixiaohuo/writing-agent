@@ -8,6 +8,7 @@ import { explainRunFailure } from '../../../packages/client-bridge/src/run-failu
 import { toolPresentation } from '../../../packages/client-bridge/src/tool-presentation.js';
 import type { GroupModelSelection } from '../../../packages/client-bridge/src/model-groups.js';
 import type { ModelProvider, ModelRequest } from '../../../packages/runtime/llm/src/index.js';
+import { ModelRequestFailure } from '../../../packages/runtime/llm/src/model-service-failures.js';
 
 export function saveFailureAnalysisModel(path: string, selection: GroupModelSelection | null): void {
   const temporary = path + '.tmp-' + randomUUID();
@@ -85,7 +86,7 @@ async function readAnalysis(provider: ModelProvider, request: ModelRequest) {
   let completed = false;
   for await (const event of provider.stream(request)) {
     if (request.signal?.aborted) throw request.signal.reason;
-    if (event.type === 'error') throw new Error('FAILURE_ANALYSIS_REQUEST_FAILED');
+    if (event.type === 'error') throw new ModelRequestFailure('FAILURE_ANALYSIS_REQUEST_FAILED', provider.id, request.model, event.error);
     if (event.type === 'text_delta') {
       text += event.delta;
       if (text.length > 4000) throw new Error('FAILURE_ANALYSIS_RESPONSE_INVALID');

@@ -180,9 +180,11 @@ export async function executeResearchBatch(options: {
         else if (output?.mode !== 'external') reason = output?.failureCode ?? 'SEARCH_UNAVAILABLE';
         else if (!originals.length) reason = 'SEARCH_NO_RESULTS';
         const quota = { queryDispatched, quotaCharged: queryDispatched };
+        const searchAttempts = output?.attempts;
         const result: ToolExecutionResult = reason ? { ok: false, callId, operationId, runId, toolName: TOOL_NAME,
           error: { code: reason, message: timedOut ? (pendingApproval ? '等待外发授权达到本批时限。' : '研究搜索达到本批时限。') :
-            output?.notice ?? (raw.ok ? '研究搜索未取得结果。' : raw.error.message), retryable: false, details: quota } } : raw;
+            output?.notice ?? (raw.ok ? '研究搜索未取得结果。' : raw.error.message), retryable: false,
+            details: { ...quota, ...(searchAttempts ? { attempts: searchAttempts.map(attempt => ({ ...attempt })) } : {}) } } } : raw;
         storage.settleRuntimeOperation({ projectId, runId, operationId, state: result.ok ? 'completed' : 'failed',
           eventType: result.ok ? 'tool.completed' : 'tool.failed', eventPayload: { ...receipt, ...quota, result },
           ...(result.ok ? { result: result as unknown as JsonValue } : { error: result as unknown as JsonValue }) });

@@ -693,8 +693,10 @@ export function createFactSearchTools(options: {
           } finally { providerDeadline.dispose(); }
         }
         const pureTimeout = attempts.length > 0 && attempts.every(a => a.errorCode === 'SEARCH_REQUEST_TIMEOUT');
-        const noResults = attempts.some(a => a.errorCode === 'SEARCH_NO_RESULTS');
-        const failureCode = noResults ? 'SEARCH_NO_RESULTS' : pureTimeout ? 'SEARCH_REQUEST_TIMEOUT' : 'SEARCH_UNAVAILABLE';
+        const noResults = attempts.length > 0 && attempts.every(a => a.errorCode === 'SEARCH_NO_RESULTS');
+        const failedCodes = [...new Set(attempts.map(a => a.errorCode).filter(code => code && code !== 'SEARCH_NO_RESULTS'))];
+        const failureCode = noResults ? 'SEARCH_NO_RESULTS' : pureTimeout ? 'SEARCH_REQUEST_TIMEOUT'
+          : failedCodes.length === 1 ? failedCodes[0]! : 'SEARCH_UNAVAILABLE';
         const failure: FactSearchResult = { ...base, mode: 'unavailable', failureCode, queryDispatched,
           quotaCharged: queryDispatched && !knownQuery, notice: noResults
             ? '搜索未返回可用结果。可沿同一问题换词，或使用已有材料继续，未查到的内容不当成已核实。'

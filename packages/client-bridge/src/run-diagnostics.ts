@@ -1,8 +1,9 @@
 import type { WritingProjectProjection } from '../../application/src/index.js'
 import type { RunRecord } from '../../runtime/session/src/index.js'
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js'
-import type { DiagnosticOperationStatus, RecoverableRunSummary, RunDiagnosticDecision, RunDiagnosticModelRequest, RunDiagnosticToolGroup, RunDiagnosticToolTarget, RunDiagnosticTraceStep, RunDiagnosticsView } from './protocol.js'
+import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RecoverableRunSummary, RunDiagnosticDecision, RunDiagnosticModelRequest, RunDiagnosticToolGroup, RunDiagnosticToolTarget, RunDiagnosticTraceStep, RunDiagnosticsView } from './protocol.js'
 import { explainRunFailure } from './run-failure-explanation.js'
+import { searchReceiptDetails } from './research-searches.js'
 import { recordedActorLabel, toolPresentation } from './tool-presentation.js'
 import { isSearchProvider, searchProviderName } from '../../writing-core/src/search-providers.js'
 
@@ -71,6 +72,28 @@ function errorCode(payload: Readonly<Record<string, unknown>>): string | null {
   return recordedModelFailureCode(code, payload.providerDetail)
 }
 
+function modelConnection(payload: Readonly<Record<string, unknown>>): ModelConnectionTarget | undefined {
+  const provider = safeDescription(payload.provider)
+  const model = safeDescription(payload.model)
+  if (!provider || !model) return undefined
+  const profile = object(payload.connectionProfile)
+  const profileId = safeId(profile?.id)
+  const profileName = safeDescription(profile?.name)
+  return { provider, model, ...(profileId ? { profileId } : {}), ...(profileName ? { profileName } : {}) }
+}
+
+function modelFailureEvidence(payload: Readonly<Record<string, unknown>>): ModelFailureEvidence | undefined {
+  const status = count(payload.providerHttpStatus)
+  const httpStatus = status !== null && status >= 100 && status <= 599 ? status : undefined
+  const { connectionIssue } = payload
+  const retryAfterMs = count(payload.retryAfterMs)
+  const issue = connectionIssue === 'dns' || connectionIssue === 'tls' || connectionIssue === 'disconnected' || connectionIssue === 'refused'
+    ? connectionIssue : undefined
+  if (httpStatus === undefined && !issue && !retryAfterMs) return undefined
+  return { ...(httpStatus === undefined ? {} : { httpStatus }), ...(issue ? { connectionIssue: issue } : {}),
+    ...(retryAfterMs ? { retryAfterMs } : {}) }
+}
+
 function sourceHttpStatus(payload: Readonly<Record<string, unknown>>): number | undefined {
   const error = object(payload.error) ?? object(object(payload.result)?.error)
   const status = count(object(error?.details)?.httpStatus)
@@ -112,8 +135,12 @@ interface MutableRequest extends RunDiagnosticModelRequest {
   toolNames: string[]
   inputPreview: string
   outputPreview: string | null
+  connectionTarget?: ModelConnectionTarget
+  modelFailureEvidence?: ModelFailureEvidence
+  providerRequestId?: string
 }
 interface MutableTool {
+  searchServiceResults?: readonly string[]
   order: number
   id: string
   segmentId: string
@@ -354,7 +381,7 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
   if (run.stopReason !== 'UNKNOWN_EXTERNAL_OUTCOME') return undefined
   const unknown = new Map<string, NonNullable<RecoverableRunSummary['interruption']>>()
   const requestActors = new Map<string, string>()
-  const targets = new Map<string, { provider: string; model: string }>()
+  const targets = new Map<string, ModelConnectionTarget>()
   let replyAccepted = false
   for (const event of projection.events) {
     if (event.runId !== run.id) continue
@@ -364,9 +391,9 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
       targets.clear()
       replyAccepted = typeof event.payload.displayInstruction === 'string' && event.payload.displayInstruction.trim().length > 0
     } else if (event.type === 'request.prepared') {
-      const { requestId, provider, model } = event.payload
-      if (typeof requestId === 'string' && typeof provider === 'string' && safeDescription(provider) === provider &&
-          typeof model === 'string' && safeDescription(model) === model) targets.set(requestId, { provider, model })
+      const { requestId } = event.payload
+      const target = modelConnection(event.payload)
+      if (target && typeof requestId === 'string') targets.set(requestId, target)
     } else if (event.type === 'request.dispatch_attempted') {
       const actorLabel = recordedActorLabel(event.payload.actor)
       if (actorLabel) requestActors.set(event.operationId, actorLabel)
@@ -375,13 +402,18 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
       const actorLabel = event.type === 'request.outcome_unknown' ? requestActors.get(event.operationId) : undefined
       const code = errorCode(event.payload)
       const isModel = event.type === 'request.outcome_unknown'
-      const received = isModel ? count(object(event.payload.stream)?.contentEvents) : null
+      const stream = isModel ? object(event.payload.stream) : null
+      const received = count(stream?.contentEvents)
+      const receivedHeaders = stream && Object.hasOwn(stream, 'headersMs') ? count(stream.headersMs) !== null : undefined
       const target = isModel && typeof event.payload.requestId === 'string' ? targets.get(event.payload.requestId) : undefined
+      const evidence = isModel ? modelFailureEvidence(event.payload) : undefined
       unknown.set(event.operationId, { source: event.type.startsWith('request.') ? 'model' : 'tool',
         cause: code === 'TIMEOUT' ? 'timeout' : event.type === 'request.outcome_unknown' && code === 'NETWORK_ERROR' ? 'network' : 'unknown', replyAccepted,
         ...(actorLabel ? { actorLabel } : {}),
         ...(received === null ? {} : { receivedText: received > 0 }),
+        ...(receivedHeaders === undefined ? {} : { receivedHeaders }),
         ...(target ? { connectionTarget: target } : {}),
+        ...(evidence ? { evidence } : {}),
         ...(transport ? { timeoutPhase: transport.phase, timeoutMs: transport.timeoutMs } : {}) })
     } else if (toolStatus(event) === 'completed' || toolStatus(event) === 'failed') {
       unknown.delete(event.operationId)
@@ -396,6 +428,7 @@ export function runDiagnostics(projection: WritingProjectProjection, run: RunRec
   const segments: MutableSegment[] = []
   const modelOperations = new Map<string, MutableRequest>()
   const modelsByRequestId = new Map<string, MutableRequest[]>()
+  const targets = new Map<string, ModelConnectionTarget>()
   const toolOperations = new Map<string, MutableTool>()
   const purpose = projection.events.find(event => event.runId === run.id && event.type === 'run.started')?.payload.purpose
   let current: MutableSegment | undefined
@@ -414,17 +447,24 @@ export function runDiagnostics(projection: WritingProjectProjection, run: RunRec
         modelRequests: [], tools: [], decisions: [] }
       segments.push(current)
     }
+    if (event.type === 'request.prepared') {
+      const target = modelConnection(event.payload)
+      const requestId = safeId(event.payload.requestId)
+      if (target && requestId) targets.set(requestId, target)
+    }
     if (event.type === 'request.dispatch_attempted') {
       const requestId = safeId(event.payload.requestId)
       const attempt = count(event.payload.attemptIndex)
       const recoveryAttempt = count(event.payload.outputRecoveryAttempt)
       const retries = attempt === null && recoveryAttempt === null ? null : (attempt ?? 0) + (recoveryAttempt ?? 0)
       const segmentOrdinal = current.modelRequests.length + 1
+      const target = requestId ? targets.get(requestId) : undefined
       const request: MutableRequest = { id: event.id, order, startedAt: event.occurredAt, completedAt: null, segmentId: current.id,
         requestId, actorLabel: recordedActorLabel(event.payload.actor),
         terminalToolCallIds: [], toolNames: [],
         inputPreview: `本执行段第 ${segmentOrdinal} 次模型请求${retries === null ? '' : retries === 0 ? ' · 首次尝试' : ` · 第 ${retries + 1} 次尝试（已重试 ${retries} 次）`}`,
-        outputPreview: null, status: 'pending', durationMs: null, errorCode: null, usage: null }
+        outputPreview: null, status: 'pending', durationMs: null, errorCode: null, usage: null,
+        ...(target ? { connectionTarget: target } : {}) }
       current.modelRequests.push(request)
       modelOperations.set(event.operationId, request)
       if (requestId) modelsByRequestId.set(requestId, [...(modelsByRequestId.get(requestId) ?? []), request])
@@ -492,16 +532,23 @@ export function runDiagnostics(projection: WritingProjectProjection, run: RunRec
       }
       const httpStatus = count(event.payload.providerHttpStatus)
       if (httpStatus !== null && httpStatus >= 100 && httpStatus <= 599) request.providerHttpStatus = httpStatus
+      const evidence = modelFailureEvidence(event.payload)
+      if (evidence) request.modelFailureEvidence = evidence
+      const upstreamId = safeId(event.payload.providerRequestId)
+      if (upstreamId) request.providerRequestId = upstreamId
       const usage = object(event.payload.usage)
       request.usage = usage === null ? null : { inputTokens: count(usage.inputTokens), outputTokens: count(usage.outputTokens), totalTokens: count(usage.totalTokens) }
       continue
     }
     const tool = toolOperations.get(event.operationId)
     if (tool) {
-      tool.status = status
+      const search = tool.toolName === 'search_fact_sources' || tool.toolName === 'search_research_sources'
+        ? searchReceiptDetails(event.payload.result) : undefined
+      tool.status = search?.failureCode ? 'failed' : status
       tool.completedAt = event.occurredAt
       tool.durationMs = duration(tool.startedAt, event.occurredAt)
-      tool.errorCode = status === 'completed' ? null : errorCode(event.payload)
+      tool.errorCode = search?.failureCode ?? (status === 'completed' ? null : errorCode(event.payload))
+      if (search?.serviceResults.length) tool.searchServiceResults = search.serviceResults
       const httpStatus = sourceHttpStatus(event.payload)
       if (httpStatus !== undefined) tool.httpStatus = httpStatus
       tool.outputPreview = safeToolOutput(tool.toolName, event.payload, status)
@@ -528,18 +575,23 @@ export function runDiagnostics(projection: WritingProjectProjection, run: RunRec
       ...(request.requestId ? { requestId: request.requestId } : {}), ...(request.actorLabel ? { actorLabel: request.actorLabel } : {}),
       durationMs: request.durationMs, inputPreview: request.inputPreview, ...(request.outputPreview ? { outputPreview: request.outputPreview } : {}),
       errorCode: request.errorCode, ...(request.stream ? { stream: request.stream } : {}),
-      ...(request.transport ? { transport: request.transport } : {}), ...(request.providerHttpStatus ? { providerHttpStatus: request.providerHttpStatus } : {}) })),
+      ...(request.transport ? { transport: request.transport } : {}), ...(request.providerHttpStatus ? { providerHttpStatus: request.providerHttpStatus } : {}),
+      ...(request.connectionTarget ? { connectionTarget: request.connectionTarget } : {}),
+      ...(request.modelFailureEvidence ? { modelFailureEvidence: request.modelFailureEvidence } : {}),
+      ...(request.providerRequestId ? { providerRequestId: request.providerRequestId } : {}) })),
     ...segment.tools.map(tool => ({ id: tool.id, order: tool.order, segmentId: tool.segmentId, occurredAt: tool.startedAt, completedAt: tool.completedAt,
       kind: tool.toolName === 'director_decide' || tool.toolName === 'delegate_author_expert' ? 'agent' as const : 'tool' as const,
       status: tool.status, label: toolPresentation(tool.toolName).label, technicalName: tool.toolName,
       ...(tool.caller !== '未记录调用者' ? { actorLabel: tool.caller } : {}), durationMs: tool.durationMs,
       ...(tool.inputPreview ? { inputPreview: tool.inputPreview } : {}), ...(tool.outputPreview ? { outputPreview: tool.outputPreview } : {}), errorCode: tool.errorCode,
-      ...(tool.httpStatus === undefined ? {} : { httpStatus: tool.httpStatus }) })),
+      ...(tool.httpStatus === undefined ? {} : { httpStatus: tool.httpStatus }),
+      ...(tool.searchServiceResults ? { searchServiceResults: tool.searchServiceResults } : {}) })),
   ]).sort((left, right) => Date.parse(left.occurredAt) - Date.parse(right.occurredAt) || left.order - right.order)
   const trace = orderedTrace.map(({ order: _order, ...step }) => step)
   return { segments: segments.map(segment => ({ id: segment.id, label: segment.label, startedAt: segment.startedAt,
     modelRequests: segment.modelRequests.map(({ order: _order, startedAt: _startedAt, completedAt: _completedAt, segmentId: _segmentId,
       requestId: _requestId, actorLabel: _actorLabel, terminalToolCallIds: _terminalToolCallIds, toolNames: _toolNames,
-      inputPreview: _inputPreview, outputPreview: _outputPreview, ...request }) => request),
+      inputPreview: _inputPreview, outputPreview: _outputPreview, connectionTarget: _connectionTarget,
+      modelFailureEvidence: _modelFailureEvidence, providerRequestId: _providerRequestId, ...request }) => request),
     toolGroups: toolGroups(segment.tools, projection), decisions: segment.decisions })), trace }
 }

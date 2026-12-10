@@ -57,6 +57,21 @@ test('run trace starts as a bounded searchable ledger with an explicit inspector
   assert.doesNotMatch(html, /查看旧版分段统计/u)
 })
 
+test('an old model failure shows the historical connection and saved retry result before opening details', () => {
+  const record = recordWithSteps(1)
+  record.successfulRetry = { occurredAt: '2026-10-03T06:48:39.000Z', messageId: 'saved-reply' }
+  record.diagnostics = { ...record.diagnostics!, trace: [{ id: 'failed-intake', segmentId: 'segment-1',
+    occurredAt: '2026-10-03T06:43:39.000Z', completedAt: '2026-10-03T06:43:41.000Z',
+    kind: 'model', label: '模型结果未知', status: 'outcome_unknown', durationMs: 2000, errorCode: 'NETWORK_ERROR',
+    connectionTarget: { provider: 'cc-deepseek', model: 'stepfun-cn/step-5' },
+    stream: { headersMs: null, firstContentMs: null, lastContentMs: null, contentEvents: 0 },
+  }] }
+  const html = renderToStaticMarkup(<RunTrace records={[record]} openSavedReply={() => {}} verifyModel={() => {}} recoveryRunId={record.id} />)
+  assert.match(html, /stepfun-cn\/step-5.*cc-deepseek/u)
+  assert.match(html, /重试成功，回复已保存/u)
+  assert.doesNotMatch(html, /验证这个模型|回到对话重试/u)
+})
+
 test('failed steps show the cause and next action in plain language in the ledger', () => {
   const record = recordWithSteps(1)
   record.diagnostics = { ...record.diagnostics!, trace: [

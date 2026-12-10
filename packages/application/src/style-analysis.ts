@@ -6,6 +6,7 @@ import {
   validateStyleSamples, type StyleDraft, type StyleSample,
 } from "../../writing-core/src/style-profile.js";
 import type { ModelProvider } from "../../runtime/llm/src/index.js";
+import { ModelRequestFailure } from '../../runtime/llm/src/model-service-failures.js';
 import { STYLE_CARD_LIMIT, STYLE_APPLICATION_POLICY, StylePatternSchema, StyleContrastSchema, StylePatternKindSchema, styleStatistics, styleParagraphs, styleExampleText, styleWritingGuide, styleContext, type StylePackage } from '../../writing-core/src/style-package.js';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -127,7 +128,8 @@ kind 使用枚举中的一个值；summary 最多800字符，name 最多100字�
 async function collectText(provider: ModelProvider, request: Parameters<ModelProvider["stream"]>[0], outputLimit: number): Promise<string> {
   let content = ""; let completed = false;
   for await (const event of provider.stream(request)) {
-    if (event.type === "error") throw new Error(event.error.code === "MODEL_OUTPUT_TRUNCATED" ? "STYLE_MODEL_OUTPUT_TRUNCATED" : `STYLE_MODEL_${event.error.code}`);
+    if (event.type === "error") throw new ModelRequestFailure(event.error.code === "MODEL_OUTPUT_TRUNCATED" ? "STYLE_MODEL_OUTPUT_TRUNCATED"
+      : `STYLE_MODEL_${event.error.code}`, provider.id, request.model, event.error);
     if (event.type === "text_delta") { content += event.delta; if (content.length > outputLimit) throw new Error("STYLE_MODEL_OUTPUT_TOO_LARGE"); }
     if (event.type === "completed") { if (event.finishReason !== "stop") throw new Error("STYLE_MODEL_OUTPUT_TRUNCATED"); completed = true; }
   }

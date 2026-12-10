@@ -250,6 +250,7 @@ export type DesktopProviderConnectionResultView =
       readonly retryable: boolean;
       // Sanitized upstream error reason when the provider returned one.
       readonly providerDetail?: string;
+      readonly evidence?: import('./protocol.js').ModelFailureEvidence;
     };
 
 export interface DesktopRpcRequest {

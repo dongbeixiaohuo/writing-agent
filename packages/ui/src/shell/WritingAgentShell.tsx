@@ -245,6 +245,10 @@ export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
   const [translations, setTranslations] = useState<Record<string, ResearchDisplayTranslation | 'pending' | 'failed'>>({})
 
   const [batch, setBatch] = useState<'idle' | 'pending' | 'done' | 'failed'>('idle')
+  const [batchError, setBatchError] = useState('')
+  const [excerptErrors, setExcerptErrors] = useState<Record<string, string>>({})
+  const translationError = (reason: unknown) => reason instanceof Error && reason.message.startsWith('资料')
+    ? reason.message : '没能生成译文，仍可查看外文原文。'
   const needsPublicTranslation = ledger.sources.some(source => source.claims.some(claim => claim.isPublicSearchExcerpt &&
     ((!source.titleZh && needsResearchTranslation(source.title)) || (!claim.quoteZh && needsResearchTranslation(claim.quote)))))
   const translatePublicSources = useCallback(async () => {
@@ -254,7 +258,8 @@ export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
       const result = await translate({ versionId: ledger.versionId })
       setTranslations(previous => ({ ...previous, ...result }))
       setBatch('done')
-    } catch {
+    } catch (reason) {
+      setBatchError(translationError(reason))
       setBatch('failed')
     }
   }, [ledger.versionId, translate])
@@ -268,7 +273,10 @@ export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
     setTranslations(previous => ({ ...previous, [id]: 'pending' }))
     void translate({ versionId: ledger.versionId, evidenceId: id }).then(value => {
       setTranslations(previous => ({ ...previous, [id]: value[id] ?? 'failed' }))
-    }).catch(() => setTranslations(previous => ({ ...previous, [id]: 'failed' })))
+    }).catch(reason => {
+      setTranslations(previous => ({ ...previous, [id]: 'failed' }))
+      setExcerptErrors(previous => ({ ...previous, [id]: translationError(reason) }))
+    })
   }
 
   return <div className={css.researchLedger}>
@@ -298,6 +306,7 @@ export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
               {needsTranslation && !(batch === 'pending' && claim.isPublicSearchExcerpt) && (translate ? <button type="button" className={css.textActionNeutral} disabled={translation === 'pending'}
                 onClick={() => translateExcerpt(claim.id)}>{translation === 'pending' ? '正在翻译…' : translation === 'failed' ? '翻译失败，重试' : '补译这条资料'}</button>
                 : <p className={css.researchBoundary}>这条资料暂无译文</p>)}
+              {translation === 'failed' && <p className={css.researchBoundary}>{excerptErrors[claim.id] ?? '没能生成译文，仍可查看外文原文。'}</p>}
               {(originalTitle || englishQuote || englishPoint || englishBoundary) && <details>
                 <summary>查看外文原文</summary>
                 {originalTitle && <p>{source.title}</p>}
@@ -312,12 +321,14 @@ export function ResearchLedger({ ledger, translate, autoTranslate = false }: {
       </li>
     })}</ul>}
     {batch === 'pending' && <p className={css.researchBoundary} role="status">正在翻译资料…</p>}
-    {batch === 'failed' && <button type="button" className={css.textActionNeutral} onClick={() => void translatePublicSources()}>资料翻译失败，重试</button>}
+    {batch === 'failed' && <><p className={css.researchBoundary} role="status">{batchError}</p><button type="button" className={css.textActionNeutral}
+      onClick={() => void translatePublicSources()}>重试翻译资料</button></>}
     {ledger.notes && <div className={css.researchNotes}><strong>资料缺口与使用限制</strong><p>{ledger.notes}</p></div>}
     {ledger.searches && ledger.searches.length > 0 && <details className={css.researchResults}>
       <summary>查看搜索结果 · {ledger.searches.length} 个搜索词 · {ledger.searches.reduce((n, s) => n + s.results.length, 0)} 条候选</summary>
       {ledger.searches.map(search => <details key={search.query}>
-        <summary>{search.query}<span> · {search.status === 'reused' ? '复用已有结果 · ' : ''}{search.status === 'skipped' ? '跳过' : search.status === 'failed' ? '未取得结果' : search.results.length + ' 条'}</span></summary>
+        <summary>{search.query}<span> · {search.status === 'reused' ? '复用已有结果 · ' : ''}{search.reason ?? (search.status === 'skipped' ? '未发出搜索' : search.status === 'failed' ? '未取得结果' : search.results.length + ' 条')}</span></summary>
+        {search.serviceResults?.map(result => <p key={result}>{result}</p>)}
         <ol>{search.results.map((row, index) => <li key={index}>
           <strong>{row.title}</strong>{row.excerpt && <p>{row.excerpt}</p>}<ResearchSourceAddress url={row.url} />
         </li>)}</ol>
@@ -508,7 +519,7 @@ export function CheckpointDecisionCard({
     <div className={css.checkpointActions}>
       <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>
       <div>
-        {modelInterrupted && onVerifyConnection
+        {(modelInterrupted || recovery.modelFailure) && onVerifyConnection
           ? <button className={preferVerify ? css.primaryAction : css.secondaryAction} type="button" disabled={busy} onClick={onVerifyConnection}>验证模型连接</button>
           : (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
@@ -1376,6 +1387,7 @@ export function WritingAgentShell({
   const openReaderLibrary = () => setRolePromptsGroup(readerRoleGroup)
   const creation = useConversationCreation(bridge, snapshot)
   const [activeTab, setActiveTab] = useState<'conversation' | 'runs'>('conversation')
+  const [replyToShow, setReplyToShow] = useState<string | null>(null)
   const loadTraceDetail = useCallback((runId: string, stepId: string) => bridge.getRunTraceDetail({
     projectId: snapshot.selectedProjectId, sessionId: snapshot.selectedSessionId, runId, stepId,
   }), [bridge, snapshot.selectedProjectId, snapshot.selectedSessionId])
@@ -1583,6 +1595,13 @@ export function WritingAgentShell({
     if (!narrow) setNarrowExpanded(false)
   }, [narrow])
   useLayoutEffect(() => {
+    if (replyToShow && activeTab === 'conversation') {
+      followLatestRef.current = false
+      conversationScrollRef.current?.querySelector(`[data-message-id="${CSS.escape(replyToShow)}"]`)?.scrollIntoView({ block: 'center' })
+      setShowJumpLatest(true)
+      setReplyToShow(null)
+      return
+    }
     if (hero) {
       visibleConversationRef.current = null
       return
@@ -1594,13 +1613,13 @@ export function WritingAgentShell({
       setShowJumpLatest(false)
     }
     scrollToLatest(changedSession)
-  }, [hero, activeTab, snapshot.selectedSessionId, lastMessage?.id, lastMessage?.kind === 'message' && lastMessage.body,
+  }, [hero, activeTab, replyToShow, snapshot.selectedSessionId, lastMessage?.id, lastMessage?.kind === 'message' && lastMessage.body,
     snapshot.liveReply?.phase, snapshot.activeRunId, snapshot.connection, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
 
   const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false) => <CheckpointDecisionCard
     saved={{ body: !!snapshot.deliveryWorkspace.bodyVersionId, brief: !!snapshot.brief }}
     key={recovery.runId} bridge={bridge} recovery={recovery} inlineTitle={inlineTitle}
-    onVerifyConnection={hostConfiguration?.testProviderConnection ? () => openSettings('models', recovery.interruption?.connectionTarget) : undefined}
+    onVerifyConnection={hostConfiguration?.testProviderConnection ? () => openSettings('models', recovery.interruption?.connectionTarget ?? recovery.modelFailure?.connectionTarget) : undefined}
     run={snapshot.runRecords.find(run => run.id === recovery.runId)} runActive={snapshot.activeRunId !== null}
     canApproveCheckpoint={recovery.runId === checkpointApprovalRunId} onContinued={forceFollowLatest}
     onInspect={() => {
@@ -1874,7 +1893,11 @@ export function WritingAgentShell({
             hostConfiguration={hostConfiguration}
           /></div>}
         </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity} workflowContext={snapshot}
-          loadDetail={loadTraceDetail} analyzeFailure={analyzeFailure} openFailureSettings={() => openSettings('data')} /></div>}
+          loadDetail={loadTraceDetail} analyzeFailure={analyzeFailure} openFailureSettings={() => openSettings('data')}
+          recoveryRunId={selectedRecoveries.findLast(run => run.modelFailure || run.interruption?.source === 'model')?.runId}
+          verifyModel={hostConfiguration?.testProviderConnection ? target => openSettings('models', target) : undefined}
+          continueFromConversation={() => { setActiveTab('conversation'); forceFollowLatest() }}
+          openSavedReply={id => { setReplyToShow(id); setActiveTab('conversation') }} /></div>}
       </section>
 
       <aside className={appFrameCss.rightbarCol} aria-label={activePanel?.label ?? '扩展面板'}>

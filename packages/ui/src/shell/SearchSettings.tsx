@@ -21,6 +21,7 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [testing, setTesting] = useState<SearchProvider | null>(null)
+  const [verificationErrors, setVerificationErrors] = useState<Partial<Record<SearchProvider, string>>>({})
   const [dirty, setDirty] = useState(false)
   const busy = saving || testing !== null
   const available = host?.searchStatus !== undefined && host.configureSearch !== undefined
@@ -58,7 +59,7 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
   const verify = async (provider: SearchProvider): Promise<SearchSettingsView | undefined> => {
     if (!host.testSearchConnection) return undefined
     setTesting(provider)
-    setError(null)
+    setVerificationErrors(previous => ({ ...previous, [provider]: '' }))
     setSettings(current => current === null ? current : {
       ...current, verification: { ...current.verification, [provider]: undefined },
     })
@@ -67,7 +68,7 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
       setSettings(result)
       return result
     } catch {
-      setError('连接验证未完成，请稍后重试；未验证成功不标记为可用。')
+      setVerificationErrors(previous => ({ ...previous, [provider]: `暂时无法确认 ${searchProviderName(provider)} 是否可用，可以点「验证连接」重试。` }))
       return undefined
     } finally { setTesting(null) }
   }
@@ -78,6 +79,7 @@ export function SearchSettings({ host }: { host: DesktopHostConfiguration | unde
         {testing === provider ? '正在发送公开测试查询…' : result?.status === 'available' ? '● 已验证可用' : result?.status === 'failed' ? '验证未通过' : '未验证'}
       </span>
       {result && <small className={css.settingHint}>{new Date(result.checkedAt).toLocaleString('zh-CN', { hour12: false })} · {(result.elapsedMs / 1000).toFixed(1)} 秒 · {result.message}</small>}
+      {!dirty && verificationErrors[provider] && <small role="alert">{verificationErrors[provider]}</small>}
       <button type="button" className={css.secondaryAction} disabled={busy || dirty || !host.testSearchConnection || (provider === 'tavily' && !settings?.tavilyKeyConfigured) || (provider === 'deepseek' && !settings?.deepseekKeyConfigured)} onClick={() => void verify(provider)}>验证 {searchProviderName(provider)} 连接{provider === 'deepseek' ? '（1次搜索）' : ''}</button>
     </div>
   }

@@ -8,6 +8,7 @@ export function conversationRetries(events: WritingProjectProjection['events'], 
   const pendingStarts = new Map<string, string>()
   const instructions = new Map<string, unknown>()
   const retired = new Set<string>()
+  const successors = new Map<string, string>()
   const repeatedStarts = new Set<string>()
   const emptyReplies = new Map<string, number>()
   for (const event of events) {
@@ -24,6 +25,7 @@ export function conversationRetries(events: WritingProjectProjection['events'], 
       if (parent) {
         retired.add(parent)
         if (typeof p.displayInstruction === 'string' && instructions.get(parent) === p.displayInstruction) {
+          successors.set(parent, id)
           repeatedStarts.add(id)
           emptyReplies.set(id, emptyReplies.get(parent) ?? 0)
         }
@@ -39,5 +41,5 @@ export function conversationRetries(events: WritingProjectProjection['events'], 
       emptyReplies.delete(id)
     }
   }
-  return { retired, repeatedStarts, emptyReplies }
+  return { retired, repeatedStarts, emptyReplies, successors }
 }

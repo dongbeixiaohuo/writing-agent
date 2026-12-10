@@ -61,7 +61,7 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
 
   const profiles = status?.profiles ?? []
   const matches = connectionTarget ? profiles.filter(profile => profile.providerId === connectionTarget.provider &&
-    profile.models.includes(connectionTarget.model)) : []
+    profile.models.includes(connectionTarget.model) && (!connectionTarget.profileId || profile.profileId === connectionTarget.profileId)) : []
   const targetId = matches.length === 1 ? matches[0]?.profileId : undefined
   useEffect(() => {
     if (targetId) {
@@ -118,11 +118,13 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
   const save = async () => {
     if (!host) return
     setError(null); setNotice(null)
+    let savedModel: string | null = null
     try {
       const input = normalizeProviderSetup({ ...form, models, model: models[selectedModel] ?? '' })
       setBusy(true)
       editRequest.current++; setCheckingKey(false)
       const saved = await host.configureProvider(input)
+      savedModel = input.model
       setStatus(saved); setChoices({}); setConnectionResults({}); setEditing(false); setForm(emptyForm())
       setNotice(`配置已保存，正在验证 ${input.model}…`)
       if (!saved.activeProfileId) throw Error('PROVIDER_PROFILE_NOT_FOUND')
@@ -135,7 +137,10 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
         setNotice(`已保存 ${input.model} 的配置。`)
         setError(`配置已保存。${providerConnectionMessage(result).text}`)
       }
-    } catch (reason) { setNotice(null); setError(explain(reason, '模型配置保存或连接验证未完成')) }
+    } catch (reason) {
+      setNotice(savedModel ? `已保存 ${savedModel} 的配置。` : null)
+      setError(explain(reason, savedModel ? '暂未确认连接是否通过验证，请点「验证连接」再试。' : '模型配置未保存，请重试。'))
+    }
     finally { setBusy(false) }
   }
 

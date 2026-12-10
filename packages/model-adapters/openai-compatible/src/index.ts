@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE } from "../../../runtime/llm/src/model-service-failures.js";
+import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -469,7 +469,8 @@ export function sanitizeProviderErrorDetail(value: unknown, redact: readonly str
 }
 
 export async function mapHttpError(response: Response, notFoundIsModel = true, redact: readonly string[] = []): Promise<ModelError> {
-  const rawBody = await readLimitedErrorBody(response);
+  // An interrupted error body cannot erase the status already returned by the service.
+  const rawBody = await readLimitedErrorBody(response).catch(() => "");
   let code = "";
   let type = "";
   let upstreamMessage: string | undefined;
@@ -703,6 +704,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
         body: encoded,
         signal: deadline.signal,
       });
+      providerRequestId = response.headers.get("x-request-id") ?? undefined;
       if (!response.ok) throw providerFailure(await mapHttpError(response, true, rawCredential === undefined ? [] : [rawCredential]));
       if (response.body === null) {
         throw invalidResponse(
@@ -711,7 +713,6 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
         );
       }
 
-      providerRequestId = response.headers.get("x-request-id") ?? undefined;
       yield { type: "response_activity", phase: "headers" };
       let finishReason:
         | "stop"
@@ -862,11 +863,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
       }
       const timeoutError = deadline.error(providerRequestId);
       if (timeoutError !== undefined) throw providerFailure(timeoutError);
-      throw providerFailure({
-        code: "NETWORK_ERROR",
-        message: "无法连接模型服务",
-        retryable: true,
-      });
+      throw providerFailure(modelNetworkFailure(error, providerRequestId));
     } finally {
       deadline.dispose();
     }

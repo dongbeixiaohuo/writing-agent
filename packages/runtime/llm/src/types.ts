@@ -124,6 +124,7 @@ export interface ModelError {
   readonly status?: number;
   readonly retryAfterMs?: number;
   readonly providerRequestId?: string;
+  readonly connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused';
   readonly transport?: {
     readonly phase: "first_response" | "stream_idle";
     readonly timeoutMs: number;
@@ -198,9 +199,15 @@ export interface ModelProvider {
 }
 
 /** Host-owned role routing. Returning undefined preserves the caller's default binding. */
+export interface ModelRoute {
+  readonly provider: ModelProvider;
+  readonly model: string;
+  readonly connectionProfile?: { readonly id: string; readonly name: string };
+}
+
 export type ModelRouteResolver = (
   actor: string | undefined,
-) => { readonly provider: ModelProvider; readonly model: string } | undefined;
+) => ModelRoute | undefined;
 
 export async function collectModelEvents(
   stream: AsyncIterable<ModelEvent>,

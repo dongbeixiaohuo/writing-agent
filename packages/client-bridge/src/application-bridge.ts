@@ -17,7 +17,7 @@ import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { conversationRetries } from './conversation-retries.js';
-import { modelServiceFailure } from './run-failure-explanation.js';
+import { explainRunFailure, modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
 import { toolPresentation } from './tool-presentation.js';
@@ -493,9 +493,6 @@ function timelineForSession(
   const candidateRowByRun = new Map<string, number>();
   const operationRows = new Map<string, number>();
   const modelRows = new Map<string, number>();
-  const completedRunIds = new Set(
-    projection.runs.filter((run) => run.status === "completed").map((run) => run.id),
-  );
   const displayedArtifactIds = new Set<string>();
   // A no-change polish can reuse the revision's body version. Content identity
   // does not replace stage identity: every checkpoint needs its own visible work.
@@ -729,18 +726,20 @@ function timelineForSession(
         const current = items[row];
         if (current?.kind === "tool") {
           const succeeded = event.type.endsWith(".completed");
+          const toolName = (event.payload.result as { toolName?: unknown } | undefined)?.toolName ?? event.payload.toolName;
+          const webFailure = event.type === 'tool.failed' && toolName === 'read_author_web'
+            ? explainRunFailure({ kind: 'tool', status: 'failed', technicalName: 'read_author_web', errorCode: nestedErrorCode(event.payload) }) : undefined;
           const blockedFact = event.type === 'tool.completed' &&
             (event.payload.result as { toolName?: string } | undefined)?.toolName === 'submit_fact_check' &&
             successfulToolResult(event.payload)?.status !== 'passed';
           const factNeedsWork = blockedFact && !independentFactRunIds.has(event.runId);
-          const recovered = event.type === "tool.failed" && completedRunIds.has(event.runId);
           const outputRecovery = event.type === 'request.failed' &&
             (event.payload.recovery as { kind?: string } | undefined)?.kind === 'output_truncation';
           items[row] = {
             ...current,
-            detail: outputRecovery ? '回复达到输出上限，正在重新生成完整结果；残缺内容不会保存。' : factNeedsWork ? '核查结果已保存 · 问题待处理，写作暂停'
-              : blockedFact ? '核查结果已保存 · 问题待处理，正式导出已关闭' : recovered
-              ? "已自动纠正，最终结果不受影响"
+            ...(webFailure ? { audience: 'conversation', label: webFailure.title } : {}),
+            detail: webFailure ? webFailure.detail + webFailure.remediation : outputRecovery ? '回复达到输出上限，正在重新生成完整结果；残缺内容不会保存。' : factNeedsWork ? '核查结果已保存 · 问题待处理，写作暂停'
+              : blockedFact ? '核查结果已保存 · 问题待处理，正式导出已关闭'
               : succeeded
               ? "已完成"
               : event.type.endsWith("outcome_unknown")
@@ -748,7 +747,7 @@ function timelineForSession(
                 : event.type === "request.failed"
                   ? modelFailureDetail(nestedErrorCode(event.payload), nestedProviderDetail(event.payload))
                   : toolFailureDetail(nestedErrorCode(event.payload)),
-            state: outputRecovery ? 'pending' : !factNeedsWork && (succeeded || recovered) ? "success" : "failure",
+            state: outputRecovery ? 'pending' : !factNeedsWork && succeeded ? "success" : "failure",
           };
         }
       }
@@ -2768,6 +2767,24 @@ export class ApplicationClientBridge implements ClientBridge {
     const selectedSessionId = selectedSession?.id ?? "";
     const selectedRuns = selectedProjection?.runs.filter(run => run.sessionId === selectedSessionId) ?? [];
     const retries = conversationRetries(selectedProjection?.events ?? [], selectedRuns);
+    const savedMessages = selectedProjection && selectedSessionId ? timelineForSession(selectedProjection, selectedSessionId, retries) : [];
+    const savedReplies = new Map<string, NonNullable<RunRecordView['successfulRetry']>>();
+    if (retries.successors.size) {
+      const visibleMessages = new Set(savedMessages.filter(item => item.kind === 'message').map(item => item.id));
+      const retryRuns = new Set(retries.successors.values());
+      const completedRetries = new Set(selectedRuns.filter(run => run.status === 'completed' && retryRuns.has(run.id)).map(run => run.id));
+      for (const event of selectedProjection?.events ?? []) {
+        if (!event.runId || !completedRetries.has(event.runId)) continue;
+        const messageId = event.type === 'tool.completed' ? `${event.id}:reply` : event.type === 'run.completed' ? event.id : null;
+        if (messageId && visibleMessages.has(messageId)) savedReplies.set(event.runId, { occurredAt: event.occurredAt, messageId });
+      }
+      // Events are chronological. Walk backwards so each superseded attempt inherits
+      // the saved reply from the same authorized retry chain.
+      for (const [previous, next] of [...retries.successors].reverse()) {
+        const reply = savedReplies.get(next);
+        if (reply) savedReplies.set(previous, reply);
+      }
+    }
     const activeRun = [...selectedRuns]
       .reverse()
       .find((run) => ACTIVE_STATUSES.has(run.status));
@@ -2778,7 +2795,12 @@ export class ApplicationClientBridge implements ClientBridge {
       .filter((artifact): artifact is WorkflowArtifactView => artifact !== null) ?? [];
     const selectedRunViews = selectedProjection === undefined
       ? []
-      : selectedRuns.map((run) => runRecordView(selectedProjection, run));
+      : selectedRuns.map((run) => {
+        const view = runRecordView(selectedProjection, run);
+        const reply = retries.successors.has(run.id) ? savedReplies.get(run.id) : undefined;
+        return reply ? { ...view, successfulRetry: reply } : view;
+      });
+    const runViews = new Map(selectedRunViews.map(run => [run.id, run]));
     const latestWritingRunId = [...selectedRunViews]
       .reverse()
       .find((run) => run.displayInstruction !== "重新核查当前稿件")?.id ?? null;
@@ -2795,7 +2817,7 @@ export class ApplicationClientBridge implements ClientBridge {
       projects: [...navigation.values()].map(project => project.summary),
       sessions: [...navigation.values()].flatMap(project => project.sessions),
       timelineBySession: selectedProjection && selectedSessionId
-        ? { [selectedSessionId]: timelineForSession(selectedProjection, selectedSessionId, retries) }
+        ? { [selectedSessionId]: savedMessages }
         : {},
       runRecords: selectedRunViews,
       materialProcessWorkspace: {
@@ -2991,6 +3013,10 @@ export class ApplicationClientBridge implements ClientBridge {
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
+          const failureStep = runViews.get(run.id)?.diagnostics?.trace?.findLast(step => step.kind === 'model');
+          const modelFailure = failureStep?.status === 'failed' && modelServiceFailure(failureStep.errorCode)
+            ? { ...(failureStep.connectionTarget ? { connectionTarget: failureStep.connectionTarget } : {}),
+                ...(failureStep.modelFailureEvidence ? { evidence: failureStep.modelFailureEvidence } : {}) } : undefined;
           const emptyReplies = retries.emptyReplies.get(run.id) ?? 0;
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
           return [{
@@ -2998,6 +3024,7 @@ export class ApplicationClientBridge implements ClientBridge {
             sessionId: run.sessionId,
             status: historicalFailure ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
             stopReason: historicalFailure?.stopReason ?? run.stopReason,
+            ...(modelFailure ? { modelFailure } : {}),
             ...(interruption === undefined ? {} : { interruption: interruption.source === 'model' && emptyReplies > 0
               ? { ...interruption, emptyReplies } : interruption }),
             ...checkpoint,

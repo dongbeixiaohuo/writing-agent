@@ -1,3 +1,12 @@
+import type { ModelError } from './types.js';
+
+/** Carries structured provider evidence to the host without changing the tool's error code. */
+export class ModelRequestFailure extends Error {
+  constructor(code: string, readonly provider: string, readonly model: string, readonly failure: ModelError) {
+    super(code);
+  }
+}
+
 /** Known request refusals. The same writing assignment can be retried after correction. */
 export const MODEL_SERVICE_PAUSE_CODES = [
   'QUOTA_EXCEEDED', 'AUTH_FAILED', 'MODEL_UNSUPPORTED', 'INVALID_REQUEST', 'RATE_LIMITED', 'PROVIDER_UNAVAILABLE', 'MODEL_CONTENT_FILTERED',
@@ -22,6 +31,23 @@ export function recordedModelFailureCode<T extends string | null>(code: T, provi
 }
 
 export function isModelQuotaError(status: number | undefined, fields: string): boolean {
-  return status === 402 ||
-    /insufficient[ _-]?(?:quota|credits?|balance)|quota[ _-]?(?:exceeded|exhausted)|billing[ _-]?(?:error|(?:hard[ _-]?)?limit)|credit balance (?:is too low|exhausted)|(?:account|spend)[ _-]?limit[ _-]?(?:exceeded|reached)|(?:余额|额度)不足|(?:额度|配额|余额)已(?:耗尽|用完)/iu.test(fields);
+  if (status === 402 || /insufficient[ _-]?(?:quota|credits?|balance)|billing[ _-]?(?:not[ _-]?active|inactive|disabled|error|(?:hard[ _-]?)?limit)|no (?:remaining |available )?credits?|credit balance (?:is too low|exhausted)|spend[ _-]?limit[ _-]?(?:exceeded|reached)|(?:余额|额度)不足|(?:额度|配额|余额)已(?:耗尽|用完)/iu.test(fields)) return true;
+  if (/rate[ _-]?limit|(?:requests?|tokens?)\s*(?:per|\/)\s*(?:second|minute|hour)|\b(?:rpm|tpm)\b|每(?:秒|分钟|小时)/iu.test(fields)) return false;
+  return /quota[ _-]?(?:exceeded|exhausted)|account[ _-]?limit[ _-]?(?:exceeded|reached)/iu.test(fields);
+}
+
+
+export function modelNetworkFailure(error: unknown, providerRequestId?: string): ModelError {
+  let connectionIssue: ModelError['connectionIssue'];
+  for (let cursor = error, depth = 0; cursor && typeof cursor === 'object' && depth < 4; depth++) {
+    const { code, cause } = cursor as { code?: string; cause?: unknown };
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') connectionIssue = 'dns';
+    else if (typeof code === 'string' && /^(?:CERT_|ERR_TLS_|UNABLE_TO_VERIFY_LEAF_SIGNATURE$|UNABLE_TO_GET_ISSUER_CERT|SELF_SIGNED_CERT_IN_CHAIN$|DEPTH_ZERO_SELF_SIGNED_CERT$)/u.test(code)) connectionIssue = 'tls';
+    else if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET') connectionIssue = 'disconnected';
+    else if (code === 'ECONNREFUSED') connectionIssue = 'refused';
+    if (connectionIssue) break;
+    cursor = cause;
+  }
+  return { code: 'NETWORK_ERROR', message: '无法连接模型服务', retryable: true,
+    ...(connectionIssue ? { connectionIssue } : {}), ...(providerRequestId ? { providerRequestId } : {}) };
 }
