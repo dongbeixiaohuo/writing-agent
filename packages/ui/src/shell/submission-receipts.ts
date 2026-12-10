@@ -5,8 +5,8 @@ export interface PendingSubmission {
 
 type ReceiptAction<T> = { reserve: T } | { remove: string | undefined }
 
-// Commit the receipt with strict durability before a request can reach the
-// host. Chromium can lose a just-written localStorage draft when killed.
+// Persist the operation ID before sending so a restart can reconcile a lost
+// acknowledgement with the host's record of the same message.
 export async function submissionReceipt<T extends PendingSubmission>(key: IDBValidKey, action?: ReceiptAction<T>): Promise<T | null> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const open = indexedDB.open('writing-agent-creation-receipts', 1)
