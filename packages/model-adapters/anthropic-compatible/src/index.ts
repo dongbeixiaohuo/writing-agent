@@ -12,7 +12,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE } from "../../../runtime/llm/src/model-service-failures.js";
+import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure } from "../../../runtime/llm/src/model-service-failures.js";
 import { interruptedStream, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS } from "../../openai-compatible/src/index.js";
 
 export interface AnthropicCompatibleModelCapabilities {
@@ -492,7 +492,8 @@ function responseFacts(response: Response): {
 }
 
 async function mapHttpError(response: Response, redact: readonly string[] = []): Promise<ModelError> {
-  const rawBody = await readLimitedErrorBody(response);
+  // An interrupted error body cannot erase the status already returned by the service.
+  const rawBody = await readLimitedErrorBody(response).catch(() => "");
   let code = "";
   let type = "";
   let message = "";
@@ -805,6 +806,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
         body: encoded,
         signal: deadline.signal,
       });
+      providerRequestId = response.headers.get("request-id") ?? undefined;
       if (!response.ok) throw providerFailure(await mapHttpError(response, [credential]));
       if (response.body === null) {
         throw invalidResponse(
@@ -813,7 +815,6 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
         );
       }
 
-      providerRequestId = response.headers.get("request-id") ?? undefined;
       yield { type: "response_activity", phase: "headers" };
       const blocks = new Map<number, StreamBlock>();
       let startUsage: Record<string, unknown> | undefined;
@@ -845,7 +846,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
           case "ping":
             break;
           case "error":
-            yield { type: "error", error: embeddedStreamError(chunk, [credential]) };
+            yield { type: "error", error: { ...embeddedStreamError(chunk, [credential]), ...(providerRequestId ? { providerRequestId } : {}) } };
             return;
           case "message_start": {
             if (!isRecord(chunk.message)) {
@@ -1074,11 +1075,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
       }
       const timeoutError = deadline.error(providerRequestId);
       if (timeoutError !== undefined) throw providerFailure(timeoutError);
-      throw providerFailure({
-        code: "NETWORK_ERROR",
-        message: "无法连接模型服务",
-        retryable: true,
-      });
+      throw providerFailure(modelNetworkFailure(error, providerRequestId));
     } finally {
       deadline.dispose();
     }

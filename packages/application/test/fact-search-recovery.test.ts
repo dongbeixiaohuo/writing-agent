@@ -7,6 +7,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createToolPermissionGrant } from '../../runtime/tools/src/index.js';
 import { createFactSearchTools } from '../src/fact-search.js';
 import { validateFactSearchDecision, factSearchLimitations, FACT_SEARCH_DECISION_REQUIRED } from '../src/fact-search-recovery.js';
+import { searchReceiptDetails } from '../../client-bridge/src/research-searches.js';
 
 test('search decisions survive rebuild and retries do not add a distinct query', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wa-search-decisions-'));
@@ -97,4 +98,16 @@ test('mixed provider failures charge once; a timeout followed by successful fall
     assert.equal(result.failureCode, success ? undefined : 'SEARCH_UNAVAILABLE');
     assert.deepEqual(result.attempts?.map(a => a.errorCode), ['SEARCH_REQUEST_TIMEOUT', success ? undefined : 'SEARCH_HTTP_401']);
   }
+});
+
+test('one empty search and one rejected key stay distinguishable through the receipt shown to the author', async () => {
+  const scope = createFactSearchTools({ configuration: () => ({ parallelEnabled: false, keenableEnabled: true, tavilyEnabled: true,
+    authorizationMode: 'enabled_services', getTavilyKey: async () => 'offline-test-key' }),
+    fetch: async url => String(url).includes('keenable') ? Response.json({ results: [] }) : new Response(null, { status: 401 }),
+  });
+  const result = await scope.search('有无公开资料');
+  assert.equal(result.failureCode, 'SEARCH_HTTP_401');
+  assert.deepEqual(result.attempts?.map(a => a.errorCode), ['SEARCH_NO_RESULTS', 'SEARCH_HTTP_401']);
+  const receipt = searchReceiptDetails({ ok: true, result });
+  assert.deepEqual(receipt.serviceResults, ['Keenable · 这次搜索没有找到可用结果', 'Tavily · 搜索服务拒绝了密钥']);
 });

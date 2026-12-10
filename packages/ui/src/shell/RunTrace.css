@@ -785,3 +785,17 @@
     scroll-behavior: auto;
   }
 }
+.run-trace-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.run-trace-recovery-actions button,
+.run-trace-detail-button {
+  padding: 6px 12px;
+  border: 1px solid var(--border, #ded8ce);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}

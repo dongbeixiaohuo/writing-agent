@@ -5,7 +5,7 @@ import { STYLE_SAMPLE_LIMIT, ensureStyleSampleCapacity, normalizeStyleUrl, Style
 import { evaluateStylePreview } from '../../../packages/writing-core/src/style-package.js';
 import { readStyleBatch, readStyleDocument, readStyleUrl } from './style-source.js';
 import { styleProviderConfig } from './style-provider.js';
-import { DEFAULT_MODEL_GROUPS, MODEL_GROUPS, type GroupModelSelection, type ModelGroupSelections } from '../../../packages/client-bridge/src/model-groups.js';
+import { DEFAULT_MODEL_GROUPS, MODEL_GROUPS, modelGroupForActor, type GroupModelSelection, type ModelGroupSelections } from '../../../packages/client-bridge/src/model-groups.js';
 import type { SearchSettingsInput } from '../../../packages/client-bridge/src/desktop-bridge.js';
 import type { SearchProvider } from '../../../packages/writing-core/src/search-providers.js';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -463,6 +463,11 @@ export class DesktopApplicationHost {
           stage: result.stage,
           errorCode: result.error.code,
           retryable: result.error.retryable,
+          evidence: {
+            ...(result.error.status === undefined ? {} : { httpStatus: result.error.status }),
+            ...(result.error.connectionIssue ? { connectionIssue: result.error.connectionIssue } : {}),
+            ...(result.error.retryAfterMs === undefined ? {} : { retryAfterMs: result.error.retryAfterMs }),
+          },
           ...(result.error.providerDetail === undefined ? {} : { providerDetail: result.error.providerDetail }),
         };
     if (testedProfileId === loadDesktopProviderCatalog(this.#providerProfilePath).activeProfileId && JSON.stringify(config) === JSON.stringify(this.#providerConfig)) this.#connectionTest = connectionTest;
@@ -685,8 +690,11 @@ export class DesktopApplicationHost {
     const provider = startModel ? providerFor(startModel) : undefined;
     const resolveModel = (actor?: string) => {
       // Profile selection for connection testing never participates in writing routes.
-      const selected = groupProviderConfig(loadDesktopProviderCatalog(this.#providerProfilePath, this.#settingsRecovery), actor);
-      return { provider: providerFor(selected), model: selected.model };
+      const current = loadDesktopProviderCatalog(this.#providerProfilePath, this.#settingsRecovery);
+      const selected = groupProviderConfig(current, actor);
+      const profile = current.profiles.find(p => p.id === current.modelGroups?.[modelGroupForActor(actor)]?.profileId);
+      return { provider: providerFor(selected), model: selected.model,
+        ...(profile ? { connectionProfile: { id: profile.id, name: profile.displayName } } : {}) };
     };
     const service = new WritingApplicationService({
       storage: this.#storage,

@@ -4,7 +4,7 @@ import type {
   RunRecordView,
   WorkflowStageView,
 } from '../../../client-bridge/src/protocol.ts'
-import { modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
+import { modelConnectionLabel, modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
 
 import { agentPersonas, personaForActor, type AgentPersona } from './agent-personas.ts'
 
@@ -151,10 +151,11 @@ export function checkpointCopy(
     description: '已保存的材料和成果仍在。点「重试这一步」可以继续当前任务。',
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
-  const serviceFailure = modelServiceFailure(recovery.stopReason)
+  const serviceFailure = modelServiceFailure(recovery.stopReason, undefined, recovery.modelFailure?.evidence)
   if (serviceFailure) return {
     persona, eyebrow: '模型请求 · 已保存内容保留', title: serviceFailure.title,
-    description: `${serviceFailure.detail}${serviceFailure.remediation}已保存的成果和确认仍会沿用。`,
+    description: [modelConnectionLabel(recovery.modelFailure?.connectionTarget), serviceFailure.detail,
+      serviceFailure.remediation, '已保存的成果和确认仍会沿用。'].filter(Boolean).join(' '),
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
   if (recovery.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') return {
@@ -204,12 +205,16 @@ export function checkpointCopy(
       const savedText = message ? '你的消息已保存在这段对话里，不用再输入。'
         : saved?.body ? '已保存的稿件仍可在「稿件与版本」查看。'
         : saved?.brief ? '写作简报已保存，可以从这一步继续。' : '可以从这一步重试。'
+      const diagnosis = modelServiceFailure(interruption.cause === 'timeout' ? 'TIMEOUT'
+        : interruption.cause === 'network' ? 'NETWORK_ERROR' : null, interruption.timeoutPhase, interruption.evidence, interruption.receivedHeaders)
       return {
         persona, eyebrow: interruption.replyAccepted ? '已收到你的回复 · 已暂停' : '已暂停',
-        title: partial ? '模型回复到一半停了' : empty
+        title: interruption.evidence?.connectionIssue || interruption.evidence?.httpStatus === 504 ? diagnosis?.title ?? '这次没有收到完整回复'
+          : partial ? '模型回复到一半停了' : empty
           ? (message && persona === 'assistant' ? '还没收到汤大姆的回复' : '还没收到模型回复')
           : interruption.cause === 'timeout' ? '等待模型回复超时' : '这次没有收到完整回复',
-        description: savedText + (count > 1 ? `连续 ${count} 次没有收到回复。` : ''),
+        description: [modelConnectionLabel(interruption.connectionTarget), diagnosis?.detail, savedText,
+          count > 1 ? `连续 ${count} 次没有收到回复。` : ''].filter(Boolean).join(' '),
         feedbackPlaceholder: '', primaryAction: message ? '重新发送这条消息' : '重试这一步',
       }
     }

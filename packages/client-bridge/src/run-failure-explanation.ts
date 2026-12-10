@@ -1,4 +1,4 @@
-import type { DiagnosticOperationStatus, RunDiagnosticTraceStep } from './protocol.js'
+import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RunDiagnosticTraceStep } from './protocol.js'
 
 export interface RunFailureExplanation {
   title: string
@@ -13,6 +13,8 @@ export interface RunFailureContext {
   errorCode: string | null
   transportPhase?: 'first_response' | 'stream_idle' | undefined
   httpStatus?: number | undefined
+  modelFailureEvidence?: ModelFailureEvidence | undefined
+  receivedHeaders?: boolean | undefined
 }
 
 const modelServiceFailures = new Map<string, RunFailureExplanation>([
@@ -28,7 +30,42 @@ const modelServiceFailures = new Map<string, RunFailureExplanation>([
   ['MODEL_RESPONSE_INVALID', { title: '模型回了话，但回复格式没对上', detail: 'App 没能用这次回复保存新成果。', remediation: '回到对话重试这一步。反复出现时，可换用已验证的模型。' }],
 ]);
 
-export function modelServiceFailure(code: string | null, phase?: RunFailureContext['transportPhase']): RunFailureExplanation | undefined {
+export function modelConnectionLabel(target?: ModelConnectionTarget): string {
+  return target ? `模型 ${target.model} · 服务 ${target.profileName ?? target.provider}` : '';
+}
+
+export function modelServiceFailure(code: string | null, phase?: RunFailureContext['transportPhase'],
+  evidence?: ModelFailureEvidence, receivedHeaders?: boolean): RunFailureExplanation | undefined {
+  if (code === 'TIMEOUT' && evidence?.httpStatus === 504) return {
+    title: '模型网关等候上游超时', detail: '网关已经回应，但它没能等到上游模型完成请求。',
+    remediation: '稍后重试，或在模型设置里换用其他可用连接。',
+  };
+  if (code === 'AUTH_FAILED' && evidence?.httpStatus === 403) return {
+    title: '模型服务拒绝访问', detail: '服务收到了请求，但拒绝了访问。当前账户的模型权限或服务的访问规则可能有限制。',
+    remediation: '在服务商后台核对模型权限或访问规则，再验证这个模型。',
+  };
+  if (code === 'AUTH_FAILED' && evidence?.httpStatus === 401) return {
+    title: '模型服务拒绝了身份验证', detail: '服务没有接受这次使用的密钥。',
+    remediation: '在「设置 → 模型」核对这条连接的密钥，再验证连接。',
+  };
+  if (code === 'RATE_LIMITED' && evidence?.retryAfterMs) return {
+    title: '模型服务正在限流', detail: `服务暂时接不了更多请求，建议自失败起等待 ${Math.ceil(evidence.retryAfterMs / 1000)} 秒。`,
+    remediation: '等待这段时间后重试这一步。',
+  };
+  if (code === 'NETWORK_ERROR' && evidence?.connectionIssue) {
+    switch (evidence.connectionIssue) {
+      case 'dns': return { title: '无法找到模型服务的地址', detail: '本机未能解析这条模型服务的域名。', remediation: '检查网络和模型设置里的服务地址，再验证连接。' };
+      case 'tls': return { title: '无法建立安全连接', detail: '连接模型服务时遇到证书或安全握手错误。', remediation: '检查本机时间、网络代理或服务证书，再验证连接。' };
+      case 'refused': return { title: '模型服务的地址拒绝了连接', detail: 'App 尝试连接该地址，但对方未接受连接。', remediation: '在模型设置里检查服务地址，或确认网关正在运行。' };
+      case 'disconnected': return { title: '与模型服务的连接中断', detail: '连接在请求期间被断开，App 未收到完整回复。', remediation: '验证这个模型，连接恢复后可以重试这一步。' };
+    }
+  }
+  if (code === 'NETWORK_ERROR' && receivedHeaders !== undefined) return {
+    title: '与模型服务的连接中断',
+    detail: receivedHeaders ? '服务已经开始响应，但 App 没有收到完整回复。'
+      : 'App 没有收到服务回应。记录无法确定是哪一端断开。',
+    remediation: '验证这个模型的连接，再决定是否重试。',
+  };
   if (phase === 'first_response') return {
     title: '模型还没开始回复，等待超时', detail: '在规定时间内，App 没有收到可用的回复。',
     remediation: '稍后重试。反复出现时，在模型设置里测试连接。',
@@ -175,7 +212,7 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
       detail: '这位读者的结果被略过，其他读者可以继续。',
       remediation: '如果所有读者都没有返回，可以稍后再试读。',
     }
-    const serviceFailure = modelServiceFailure(code, transportPhase);
+    const serviceFailure = modelServiceFailure(code, transportPhase, context.modelFailureEvidence ?? (context.httpStatus === undefined ? undefined : { httpStatus: context.httpStatus }), context.receivedHeaders);
     if (serviceFailure) return serviceFailure;
     if (context.status === 'outcome_unknown') return {
       title: '还不知道模型有没有回完',
@@ -245,6 +282,18 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
   }
 
   if (technicalName === 'search_research_sources' || technicalName === 'search_fact_sources') {
+    if (code === 'SEARCH_UNAVAILABLE' || code === 'SEARCH_HTTP_402') return {
+      title: code === 'SEARCH_HTTP_402' ? '搜索账户额度不足' : '有搜索服务没能完成请求',
+      detail: '这次未取得可用的新资料，已有资料仍然保留。',
+      remediation: technicalName === 'search_research_sources'
+        ? '已有材料够用时，可以沿原题继续。也可以在「设置 → 搜索」验证失败的服务。'
+        : '可以在「设置 → 搜索」验证失败的服务，也可以用已有材料继续核查。',
+    }
+    if (code === 'SEARCH_BATCH_DEADLINE' || code === 'SEARCH_APPROVAL_TIMEOUT') return {
+      title: code === 'SEARCH_APPROVAL_TIMEOUT' ? '等待搜索确认超时' : '调研已到搜索时限',
+      detail: '本次保留已取得的资料。',
+      remediation: '可以确认这些资料后继续，或补充其他来源。',
+    }
     if (code === 'SEARCH_HTTP_429') return {
       title: '搜索服务暂时限制了请求',
       detail: '这次搜索没有拿到结果。',
@@ -256,8 +305,10 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
       remediation: '可以让助手换个搜法，也可以用手头的资料继续。',
     }
     if (code === 'SEARCH_API_KEY_REQUIRED' || code === 'SEARCH_HTTP_401' || code === 'SEARCH_HTTP_403') return {
-      title: '这次没能使用搜索服务',
-      detail: '搜索服务缺少可用的账号凭据，或拒绝了请求。',
+      title: code === 'SEARCH_API_KEY_REQUIRED' ? '搜索服务还没配置密钥'
+        : code === 'SEARCH_HTTP_401' ? '搜索服务拒绝了密钥' : '搜索服务拒绝访问',
+      detail: code === 'SEARCH_API_KEY_REQUIRED' ? '这个服务还没有可用密钥。'
+        : code === 'SEARCH_HTTP_401' ? '搜索服务没有接受这次使用的密钥。' : '搜索服务拒绝了当前账户的访问。',
       remediation: '可在搜索设置里检查所用服务，或用已有资料继续。',
     }
     if (code === 'SEARCH_USER_DECLINED') return {

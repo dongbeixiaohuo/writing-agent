@@ -5,7 +5,8 @@ import { liveTraceLabel, RunTrace, traceActorName, traceDuration, type RunTraceP
 import { runDisplayStatus, runProgressSummary, runStopReasonLabel } from './run-records.ts'
 import { taskRunHistory, type ActivityUsage, type RunDetailsSlice, type TaskWorkflowContext } from './workflow-run-history.ts'
 
-type RunRecordProps = Pick<RunTraceProps, 'activeRunId' | 'liveActivity' | 'loadDetail' | 'analyzeFailure' | 'openFailureSettings'>
+type RunRecordProps = Pick<RunTraceProps, 'activeRunId' | 'liveActivity' | 'loadDetail' | 'analyzeFailure' | 'openFailureSettings'
+  | 'verifyModel' | 'continueFromConversation' | 'openSavedReply' | 'recoveryRunId'>
 type TaskHistory = ReturnType<typeof taskRunHistory>
 type StageRow = TaskHistory['stages'][number]
 type OtherRun = TaskHistory['other'][number]

@@ -1819,6 +1819,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           requestId: request.requestId,
           provider: input.provider.id,
           model: request.model,
+          ...(input.connectionProfile ? { connectionProfile: input.connectionProfile } : {}),
           payloadHash,
           requestHash,
           schemaHash,

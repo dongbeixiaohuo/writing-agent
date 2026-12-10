@@ -1,4 +1,5 @@
 import { WORKFLOW_COMMAND_MESSAGES } from '../../../client-bridge/src/workflow-errors.js';
+import { modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.js';
 import type {
   UpdateBriefInput,
 } from "../../../client-bridge/src/protocol.js";
@@ -185,9 +186,14 @@ export function providerConnectionMessage(
     TIMEOUT: "连接测试超时，请检查网络或稍后重试。",
   };
   const base = messages[result.errorCode] ?? "连接验证失败，请检查配置后重试。";
+  const evidence = result.evidence;
+  const known = evidence?.connectionIssue || evidence?.httpStatus === 401 || evidence?.httpStatus === 403 ||
+    evidence?.httpStatus === 504 || evidence?.retryAfterMs;
+  const failure = known ? modelServiceFailure(result.errorCode, undefined, evidence) : undefined;
   return {
     tone: "failure",
-    text: result.providerDetail === undefined ? base : `${base}（上游返回：${result.providerDetail}）`,
+    text: failure ? `${failure.title}。${failure.detail}${failure.remediation}`
+      : result.providerDetail === undefined ? base : `${base}（上游返回：${result.providerDetail}）`,
   };
 }
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ModelProvider } from '../../runtime/llm/src/index.js';
+import { ModelRequestFailure } from '../../runtime/llm/src/model-service-failures.js';
 import { readResearchDisplayTranslation, type ResearchDisplayTranslation } from '../../writing-core/src/research-display-language.js';
 
 export interface ResearchDisplaySource { id: string; title?: string; quote?: string }
@@ -17,7 +18,8 @@ export async function translateResearchDisplay(provider: ModelProvider, model: s
     ],
   })) {
     if (event.type === 'text_delta') text += event.delta;
-    if (text.length > 32_000 || event.type === 'error') throw new Error('RESEARCH_DISPLAY_TRANSLATION_FAILED');
+    if (event.type === 'error') throw new ModelRequestFailure('RESEARCH_DISPLAY_TRANSLATION_FAILED', provider.id, model, event.error);
+    if (text.length > 32_000) throw new Error('RESEARCH_DISPLAY_TRANSLATION_FAILED');
     if (event.type === 'completed') completed = event.finishReason === 'stop';
   }
   if (!completed || signal.aborted) throw new Error('RESEARCH_DISPLAY_TRANSLATION_FAILED');

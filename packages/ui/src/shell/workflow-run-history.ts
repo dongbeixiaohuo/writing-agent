@@ -1,6 +1,7 @@
 import type { BridgeSnapshot, RunDiagnosticTraceStep, RunRecordView, WorkflowStageView, WritingWorkflowStageId } from '../../../client-bridge/src/protocol.ts'
 import { WORKFLOW_STAGE_LABELS } from '../../../client-bridge/src/protocol.ts'
 import { recordedActorStage } from '../../../client-bridge/src/stage-timing.ts'
+import { recordedActorLabel } from '../../../client-bridge/src/tool-presentation.js'
 import { matchingLiveTraceStep, traceActorName } from './RunTrace.tsx'
 import { stageRoleCopy } from './interaction.ts'
 
@@ -190,7 +191,8 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
   const isIllustration = (step: RunDiagnosticTraceStep) =>
     step.technicalName === 'propose_illustration_plan' || step.technicalName === 'confirm_illustration_plan'
   const illustrations = chronological.filter(entry => !entry.actionStage && entry.run.purpose === 'writing-pack:author-conversation' &&
-    (entry.live?.actor === 'illustrator' || entry.trace.some(isIllustration)))
+    (entry.live?.actor === 'illustrator' || entry.trace.some(step => isIllustration(step) || step.actorLabel === recordedActorLabel('illustrator'))))
+  const latestIllustration = illustrations.at(-1)
   const supplemental = (stage: Pick<TaskStageRow, 'id' | 'label' | 'action' | 'status'> &
     Partial<Pick<TaskStageRow, 'statusLabel' | 'detail'>>, entries: typeof chronological = []): TaskStageRow => {
     const usage = mergeUsage(entries.map(entry => entry.total))
@@ -218,9 +220,9 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
       action: '确认简报后进入研究与证据' }),
     ...writing,
     supplemental({ id: 'illustration', label: '配图建议（可选）',
-      status: illustrations.some(entry => entry.live || entry.run.status === 'running') ? 'running'
-        : illustrations.some(entry => entry.trace.some(step => isIllustration(step) && step.status === 'completed')) ? 'completed'
-          : illustrations.length ? 'failed' : 'pending',
+      status: latestIllustration?.live || latestIllustration?.run.status === 'running' ? 'running'
+        : latestIllustration?.run.status === 'completed' && latestIllustration.trace.some(step => isIllustration(step) && step.status === 'completed') ? 'completed'
+          : latestIllustration ? 'failed' : 'pending',
       ...(!illustrations.length ? { statusLabel: '按需发起' } : {}),
       action: '按你的需要整理配图位置和画面建议' }, illustrations),
     supplemental({ id: 'delivery', label: '稿件导出', status: exported ? 'completed' : 'pending',

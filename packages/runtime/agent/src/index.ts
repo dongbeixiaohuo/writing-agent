@@ -11,7 +11,7 @@ import type {
   ModelMessage,
   ModelParameters,
   ModelProvider,
-  ModelRouteResolver,
+  ModelRoute, ModelRouteResolver,
   ModelRequest,
   TokenUsage,
 } from "../../llm/src/index.js";
@@ -408,6 +408,10 @@ function isSafeModelRetry(error: ModelError): boolean {
   );
 }
 
+function validRetryDelay(delay: number | undefined): delay is number {
+  return delay !== undefined && Number.isSafeInteger(Math.ceil(delay)) && delay >= 0;
+}
+
 function isUnknownExternalToolOutcome(
   effect: ToolEffect,
   result: ToolExecutionResult,
@@ -480,7 +484,7 @@ export class AgentRuntime {
     this.#waitBeforeRetry = options.waitBeforeRetry ?? waitBeforeRetry;
   }
 
-  #modelBinding(input: AgentRunInput, actor: string | undefined): { readonly provider: ModelProvider; readonly model: string } {
+  #modelBinding(input: AgentRunInput, actor: string | undefined): ModelRoute {
     return this.#resolveModel?.(actor ?? 'intake') ?? { provider: this.#provider, model: input.model };
   }
 
@@ -941,7 +945,7 @@ export class AgentRuntime {
     // The exact assignment, body, personas, model and output cap bind reuse.
     // Completed children survive process replacement; only explicit resume
     // permits another attempt at children that failed in an earlier segment.
-    let bindings: Map<string, { readonly provider: ModelProvider; readonly model: string }>;
+    let bindings: Map<string, ModelRoute>;
     try {
       bindings = new Map(batch.tasks.map(task => [task.id, this.#modelBinding(input, task.actor)]));
     } catch (error) {
@@ -987,6 +991,7 @@ export class AgentRuntime {
           toolChoice:'none', ...(batch.maxOutputTokens === undefined ? {} : { maxOutputTokens:Math.min(input.parameters.maxOutputTokens ?? batch.maxOutputTokens, batch.maxOutputTokens) }) } };
         const providerSnapshot = binding.provider.snapshotRequest(request);
         this.#sessions.saveRequestSnapshot({ snapshotId, projectId, sessionId, runId, request,
+          ...(binding.connectionProfile ? { connectionProfile: binding.connectionProfile } : {}),
           provider:{ id:binding.provider.id, adapterVersion:binding.provider.adapterVersion, ...providerSnapshot }, toolSchemas:[],
           assemblyVersion:REQUEST_ASSEMBLY_VERSION, contentReferences:contentReferences(request.messages) });
         return { task, request, requestId, snapshotId, operationId, provider:binding.provider, providerSnapshot };
@@ -1037,6 +1042,8 @@ export class AgentRuntime {
               ...(attempt?.error?.status ? { providerHttpStatus:attempt.error.status } : {}),
               ...(attempt?.error?.providerDetail ? { providerDetail:attempt.error.providerDetail } : {}),
               ...(attempt?.error?.providerRequestId ? { providerRequestId:attempt.error.providerRequestId } : {}),
+              ...(attempt?.error?.connectionIssue ? { connectionIssue:attempt.error.connectionIssue } : {}),
+              ...(validRetryDelay(attempt?.error?.retryAfterMs) ? { retryAfterMs:attempt.error.retryAfterMs } : {}),
               ...(attempt?.text ? { responseText:attempt.text, responseTextHash:contentHash(attempt.text) } : {}),
               ...(plan.providerSnapshot.outputTokenLimit ? { outputTokenLimit:plan.providerSnapshot.outputTokenLimit } : {}) }) };
       // Text-only children cannot change external business state. An uncertain
@@ -1170,7 +1177,7 @@ export class AgentRuntime {
         interruptResearch(research.scopeId, researchBudgetFailure);
         continue executionLoop;
       }
-      let binding: { readonly provider: ModelProvider; readonly model: string } | null = null;
+      let binding: ModelRoute | null = null;
       if (!localTool) {
         try {
           binding = this.#modelBinding(input, policy?.actor);
@@ -1315,6 +1322,7 @@ export class AgentRuntime {
             sessionId,
             runId,
             request,
+            ...(binding.connectionProfile ? { connectionProfile: binding.connectionProfile } : {}),
             provider: {
               id: binding.provider.id,
               adapterVersion: binding.provider.adapterVersion,
@@ -1425,6 +1433,8 @@ export class AgentRuntime {
               ...(modelError?.providerDetail === undefined ? {} : { providerDetail: modelError.providerDetail }),
               ...(providerSnapshot.outputTokenLimit === undefined ? {} : { outputTokenLimit: providerSnapshot.outputTokenLimit }),
               ...(modelError?.providerRequestId === undefined ? {} : { providerRequestId: modelError.providerRequestId }),
+              ...(modelError?.connectionIssue === undefined ? {} : { connectionIssue: modelError.connectionIssue }),
+              ...(validRetryDelay(modelError?.retryAfterMs) ? { retryAfterMs: modelError.retryAfterMs } : {}),
               ...(modelError?.code === "MODEL_OUTPUT_TRUNCATED" ? {
                 partialTextLength: attempt.text.length, partialTextHash: contentHash(attempt.text),
               } : {}),
@@ -1493,7 +1503,7 @@ export class AgentRuntime {
                 const validDate = Number.isSafeInteger(retryNotBefore) && retryNotBefore <= 8_640_000_000_000_000 && retryDelay >= 0;
                 return this.#deferProviderRetry(active, { provider: binding.provider.id, model: binding.model,
                   providerCode: modelError.code,
-                  ...(Number.isSafeInteger(Math.ceil(retryDelay)) && retryDelay >= 0 ? { retryAfterMs: retryDelay } : {}),
+                  ...(validRetryDelay(retryDelay) ? { retryAfterMs: retryDelay } : {}),
                   ...(validDate ? { retryNotBefore } : { invalidRetryAfter: true }) });
               }
               if (policy?.pauseOnModelFailure?.includes(failure.code) &&

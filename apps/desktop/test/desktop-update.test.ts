@@ -91,28 +91,38 @@ test('signed update waits until all work is saved and starts the installer exact
 test('offline checks, bad downloads and a failed launch leave actionable retry states', async () => {
   const failures: string[] = [];
   let offline = true;
-  let badDownload = true;
+  let downloadFailure: string | null = 'UPDATE_INSTALLER_UNVERIFIED';
   let badLaunch = true;
   const update = new DesktopUpdate({
     version: '1.0.0-rc.116', canInstallInApp: true,
     async listReleases() { if (offline) throw new Error('offline'); return [release('1.0.0-rc.125')]; },
-    async download() { if (badDownload) throw new Error('bad signature'); return 'verified'; },
+    async download() { if (downloadFailure) throw new Error(downloadFailure); return 'verified'; },
     safeToRestart: () => true, async install() { if (badLaunch) throw new Error('spawn failed'); },
     openRelease: async () => {}, publish: () => {}, logFailure: operation => failures.push(operation),
   });
   await update.check();
-  assert.equal((await update.request('status')).phase, 'idle');
+  const automatic = await update.request('status');
+  assert.ok(automatic.phase === 'error');
+  assert.equal(automatic.operation, 'check');
+  assert.match(automatic.message, /没能从 GitHub 确认是否有更新/u);
   assert.equal((await update.request('check')).phase, 'error');
   offline = false;
   assert.equal((await update.request('check')).phase, 'available');
-  assert.equal((await update.request('download')).phase, 'error');
+  const badPackage = await update.request('download');
+  assert.ok(badPackage.phase === 'error');
+  assert.equal(badPackage.operation, 'download');
+  assert.match(badPackage.message, /安装包校验未通过，本次没有安装/u);
   assert.equal((await update.request('install')).phase, 'error');
-  badDownload = false;
+  downloadFailure = 'download connection disconnected';
+  const interrupted = await update.request('download');
+  assert.ok(interrupted.phase === 'error');
+  assert.match(interrupted.message, /没能下载更新/u);
+  downloadFailure = null;
   assert.equal((await update.request('download')).phase, 'ready');
   assert.equal((await update.request('install')).phase, 'error');
   badLaunch = false;
   assert.equal((await update.request('install')).phase, 'installing');
-  assert.deepEqual(failures, ['check', 'check', 'download', 'install']);
+  assert.deepEqual(failures, ['check', 'check', 'download', 'download', 'install']);
 });
 
 test('signed build offers a release missing update metadata as a manual download', async () => {

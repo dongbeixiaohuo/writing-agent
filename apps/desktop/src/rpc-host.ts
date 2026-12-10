@@ -1,5 +1,7 @@
 import { UI_BRIDGE_PROTOCOL_VERSION, type ClientBridge } from "../../../packages/client-bridge/src/protocol.js";
 import { WORKFLOW_COMMAND_MESSAGES } from '../../../packages/client-bridge/src/workflow-errors.js';
+import { modelConnectionLabel, modelServiceFailure } from '../../../packages/client-bridge/src/run-failure-explanation.js';
+import { ModelRequestFailure } from '../../../packages/runtime/llm/src/model-service-failures.js';
 import { STYLE_SAMPLE_LIMIT_MESSAGE } from '../../../packages/writing-core/src/style-profile.js';
 import { READER_LIBRARY_MESSAGES } from '../../../packages/writing-core/src/reader-group.js';
 import type {
@@ -49,6 +51,7 @@ const publicMessages: Readonly<Record<string, string>> = {
   STYLE_MODEL_OUTPUT_TRUNCATED: '模型输出被截断，本次未保存；请稍后重试或减少样文。',
   STYLE_MODEL_OUTPUT_TOO_LARGE: '模型输出超出本次范围，已停止且未保存；可稍后重试。',
   STYLE_MODEL_FAILED: '模型请求未成功完成，请检查模型连接后重试；样文仍保留。',
+  RESEARCH_DISPLAY_TRANSLATION_FAILED: '这次未能生成可用译文。资料原文仍可查看，可以重试翻译。',
   TRACE_SCOPE_MISMATCH: '记录不属于当前对话，请返回当前对话重新选择。',
   TRACE_SELECTION_INVALID: '记录选择无效，请重新选择执行步骤。',
   TRACE_STEP_NOT_FOUND: '未找到这一步的持久记录，可能尚未保存。',
@@ -137,6 +140,22 @@ const publicMessages: Readonly<Record<string, string>> = {
 };
 
 export function safeDesktopFailure(error: unknown): DesktopRpcResponse {
+  if (error instanceof ModelRequestFailure && error.message !== 'STYLE_MODEL_OUTPUT_TRUNCATED') {
+    const translation = error.message === 'RESEARCH_DISPLAY_TRANSLATION_FAILED';
+    const analysis = error.message === 'FAILURE_ANALYSIS_REQUEST_FAILED';
+    const { failure } = error;
+    const diagnosis = modelServiceFailure(failure.code, failure.transport?.phase, {
+      ...(failure.status === undefined ? {} : { httpStatus: failure.status }),
+      ...(failure.connectionIssue ? { connectionIssue: failure.connectionIssue } : {}),
+      ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+    });
+    const identity = /^[\w./:@-]{1,160}$/u.test(error.model) && /^[\w./:@-]{1,160}$/u.test(error.provider) &&
+      !/(?:sk-|[?&]|api[_-]?key)/iu.test(error.model + error.provider)
+      ? modelConnectionLabel({ model: error.model, provider: error.provider }) : '';
+    return rpcError(translation || analysis ? error.message : 'STYLE_MODEL_FAILED',
+      [translation ? '资料翻译未完成，原文仍可查看。' : analysis ? '用于分析报错的模型没有完成分析。' : '风格处理未完成，样文仍保留。', identity,
+        diagnosis?.title ? `${diagnosis.title}。${diagnosis.detail}${diagnosis.remediation}` : '可在模型设置验证连接后重试。'].filter(Boolean).join(' '));
+  }
   const candidate = typeof error === "object" && error !== null && "code" in error
     ? error.code
     : error instanceof Error && /^[A-Z][A-Z0-9_]{2,63}$/u.test(error.message)

@@ -47,9 +47,17 @@ export function createReaderTextTasks(input: {
           const quote = result.text.trim().split(/\r\n|[\r\n]/u).map(line => `> ${line}`).join('\n');
           return `${heading}\n\n${quote}`;
         }
+        const serviceReasons: Readonly<Record<string, string>> = {
+          AUTH_FAILED: '模型服务拒绝了访问，请在模型设置验证试读所用的连接。',
+          QUOTA_EXCEEDED: '试读所用的模型服务额度不足，请检查服务账户。',
+          RATE_LIMITED: '试读所用的模型服务请求过多，可稍后重试。',
+          NETWORK_ERROR: '试读时与模型服务的连接中断，可在运行记录验证试读所用的连接。',
+          PROVIDER_UNAVAILABLE: '试读所用的模型服务暂时不可用，可稍后重试。',
+        };
         const reason = result?.code === 'TIMEOUT' || result?.code === 'PARALLEL_TASK_TIMEOUT'
           ? '这位读者等待较久，暂时没能完成反馈。'
-          : result?.code === 'PARALLEL_TEXT_INVALID' ? '这位读者的反馈暂时无法使用。' : '这位读者暂时没能完成反馈。';
+          : result?.code === 'PARALLEL_TEXT_INVALID' ? '这位读者的反馈暂时无法使用。'
+          : (result?.code && serviceReasons[result.code]) || '这位读者暂时没能完成反馈。';
         return `${heading} · 反馈未完成\n\n${reason}`;
       }),
     ].join('\n\n'),

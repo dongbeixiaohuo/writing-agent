@@ -188,6 +188,7 @@ export interface SaveRequestSnapshotInput {
   readonly sessionId: string;
   readonly runId: string;
   readonly request: ModelRequest;
+  readonly connectionProfile?: { readonly id: string; readonly name: string };
   readonly provider: {
     readonly id: string;
     readonly adapterVersion: string;

@@ -64,6 +64,8 @@ export interface ResearchLedgerView {
   searches?: readonly {
     query: string
     status: 'completed' | 'reused' | 'failed' | 'skipped'
+    reason?: string
+    serviceResults?: readonly string[]
     results: readonly { title: string; url: string; excerpt: string }[]
   }[]
   sources: readonly {
@@ -146,6 +148,7 @@ export interface RunRecordView {
   id: string
   status: 'queued' | 'running' | 'waiting_user' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'budget_exhausted' | 'interrupted'
   displayInstruction: string
+  successfulRetry?: { occurredAt: string; messageId?: string }
   startedAt: string
   completedAt: string | null
   stopReason: string | null
@@ -229,6 +232,19 @@ export interface RunDiagnosticSegment {
   decisions: readonly RunDiagnosticDecision[]
 }
 
+export interface ModelConnectionTarget {
+  provider: string
+  model: string
+  profileId?: string
+  profileName?: string
+}
+
+export interface ModelFailureEvidence {
+  httpStatus?: number
+  connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused'
+  retryAfterMs?: number
+}
+
 export interface RunDiagnosticTraceStep {
   id: string
   segmentId: string
@@ -248,6 +264,10 @@ export interface RunDiagnosticTraceStep {
   stream?: RunDiagnosticModelRequest['stream']
   transport?: RunDiagnosticModelRequest['transport']
   providerHttpStatus?: number
+  connectionTarget?: ModelConnectionTarget
+  modelFailureEvidence?: ModelFailureEvidence
+  providerRequestId?: string
+  searchServiceResults?: readonly string[]
 }
 
 export interface RunDiagnosticsView {
@@ -498,9 +518,10 @@ export interface RecoverableRunSummary {
   nextStage: WritingWorkflowStageId | null
   validationFailure?: { code: string; tool: string; explanation: string }
   retryNotBefore?: number
+  modelFailure?: { connectionTarget?: ModelConnectionTarget; evidence?: ModelFailureEvidence }
   interruption?: { source: 'model' | 'tool'; cause: 'timeout' | 'network' | 'unknown'; replyAccepted: boolean; actorLabel?: string;
-    timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number; emptyReplies?: number; receivedText?: boolean;
-    connectionTarget?: { provider: string; model: string } }
+    timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number; emptyReplies?: number; receivedText?: boolean; receivedHeaders?: boolean;
+    connectionTarget?: ModelConnectionTarget; evidence?: ModelFailureEvidence }
   inputRequest?: { reason: string; questions: readonly string[]; kind?: 'publication_selection' | 'search_recovery';
     searchRecovery?: { requestId: string; kind: 'timeout' | 'failure' | 'limit'; query: string; used: number; limit: number; attemptsUsed: number; attemptsLimit: number; reason: string };
     candidateVersionId?: string; candidates?: readonly PublicationChoiceView[] }

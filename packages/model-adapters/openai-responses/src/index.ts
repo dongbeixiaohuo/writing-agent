@@ -3,6 +3,7 @@ import {
   type ProviderRequestSnapshot, type ProviderStreamEvent, type ProviderTokenUsage,
 } from '../../../runtime/llm/src/index.js';
 import { TransportDeadline } from '../../../runtime/llm/src/transport-deadline.js';
+import { modelNetworkFailure } from '../../../runtime/llm/src/model-service-failures.js';
 import {
   validateBaseURL, validateCredential, serializeMessages, invalidRequest, invalidResponse,
   interruptedStream, mapHttpError, openAIStreamError, parseSse, DEFAULT_MAX_OUTPUT_TOKENS, type OpenAICompatibleProviderOptions,
@@ -176,10 +177,10 @@ export class OpenAIResponsesProvider extends ModelProviderBase {
       throw interruptedStream(providerRequestId);
     } catch (error) {
       if (request.signal?.aborted) throw new ModelProviderFailure({ code: 'ABORTED', message: '模型请求已取消', retryable: false });
+      if (error instanceof ModelProviderFailure) throw new ModelProviderFailure({ ...error.failure, ...(providerRequestId ? { providerRequestId } : {}) });
       const timeout = deadline.error(providerRequestId);
       if (timeout) throw new ModelProviderFailure(timeout);
-      if (error instanceof ModelProviderFailure) throw new ModelProviderFailure({ ...error.failure, ...(providerRequestId ? { providerRequestId } : {}) });
-      throw new ModelProviderFailure({ code: 'NETWORK_ERROR', message: '无法连接模型服务', retryable: true });
+      throw new ModelProviderFailure(modelNetworkFailure(error, providerRequestId));
     } finally { deadline.dispose(); }
   }
 }
