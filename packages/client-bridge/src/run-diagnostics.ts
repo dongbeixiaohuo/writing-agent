@@ -354,13 +354,19 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
   if (run.stopReason !== 'UNKNOWN_EXTERNAL_OUTCOME') return undefined
   const unknown = new Map<string, NonNullable<RecoverableRunSummary['interruption']>>()
   const requestActors = new Map<string, string>()
+  const targets = new Map<string, { provider: string; model: string }>()
   let replyAccepted = false
   for (const event of projection.events) {
     if (event.runId !== run.id) continue
     if (event.type === 'run.resumed') {
       unknown.clear()
       requestActors.clear()
+      targets.clear()
       replyAccepted = typeof event.payload.displayInstruction === 'string' && event.payload.displayInstruction.trim().length > 0
+    } else if (event.type === 'request.prepared') {
+      const { requestId, provider, model } = event.payload
+      if (typeof requestId === 'string' && typeof provider === 'string' && safeDescription(provider) === provider &&
+          typeof model === 'string' && safeDescription(model) === model) targets.set(requestId, { provider, model })
     } else if (event.type === 'request.dispatch_attempted') {
       const actorLabel = recordedActorLabel(event.payload.actor)
       if (actorLabel) requestActors.set(event.operationId, actorLabel)
@@ -368,9 +374,14 @@ export function recoveryInterruption(projection: WritingProjectProjection, run: 
       const transport = event.type === 'request.outcome_unknown' ? transportTiming(event.payload.transport) : undefined
       const actorLabel = event.type === 'request.outcome_unknown' ? requestActors.get(event.operationId) : undefined
       const code = errorCode(event.payload)
+      const isModel = event.type === 'request.outcome_unknown'
+      const received = isModel ? count(object(event.payload.stream)?.contentEvents) : null
+      const target = isModel && typeof event.payload.requestId === 'string' ? targets.get(event.payload.requestId) : undefined
       unknown.set(event.operationId, { source: event.type.startsWith('request.') ? 'model' : 'tool',
         cause: code === 'TIMEOUT' ? 'timeout' : event.type === 'request.outcome_unknown' && code === 'NETWORK_ERROR' ? 'network' : 'unknown', replyAccepted,
         ...(actorLabel ? { actorLabel } : {}),
+        ...(received === null ? {} : { receivedText: received > 0 }),
+        ...(target ? { connectionTarget: target } : {}),
         ...(transport ? { timeoutPhase: transport.phase, timeoutMs: transport.timeoutMs } : {}) })
     } else if (toolStatus(event) === 'completed' || toolStatus(event) === 'failed') {
       unknown.delete(event.operationId)

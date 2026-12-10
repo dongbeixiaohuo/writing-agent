@@ -63,6 +63,7 @@ const publicMessages: Readonly<Record<string, string>> = {
   PROVIDER_SETTINGS_BUSY: '正在保存模型配置，请稍后重试。',
   PROVIDER_CATALOG_UNAVAILABLE: '暂时无法获取模型目录，可以直接填写服务商提供的模型 ID。',
   EMPTY_MESSAGE: '未收到要发送的内容，请输入内容后再发送。',
+  IDEMPOTENCY_KEY_REUSED: '这条发送编号已用于其他消息，请先核对会话里的发送记录。',
   FACT_GATE_NOT_PASSED: '当前版本尚未通过事实核查，请先处理核查问题再导出。',
   EXPORT_SELECTION_CHANGED: '稿件或项目已变化，请查看当前版本后重新导出。',
   EXPORT_WRITING_ACTIVE: '文章仍在处理中，请等待处理结束后再导出。',
@@ -82,15 +83,22 @@ const publicMessages: Readonly<Record<string, string>> = {
   DESKTOP_PROVIDER_INPUT_INVALID: "Desktop provider configuration is invalid",
   DESKTOP_PROVIDER_PROFILE_INVALID: "Desktop provider profile is invalid",
   INSECURE_PROVIDER_URL_REJECTED: "Provider URL must use HTTP or HTTPS",
-  LOCK_CONFLICT: "The requested content is locked",
+  LOCK_CONFLICT: '涉及已锁定的正文，请到「稿件与差异」查看。',
+  LOCK_NOT_FOUND: '这处正文已经解锁，请查看当前稿件。',
+  BODY_DOCUMENT_MISSING: '暂时无法读取需要的正文，请到「版本历史」查看。',
+  BODY_VERSION_REQUIRED: '没有可操作的已保存正文，请先查看稿件。',
+  BASE_VERSION_CONFLICT: '正文版本已变化，请查看当前稿件。',
+  PROPOSAL_NOT_FOUND: '找不到这份修改建议，请查看当前稿件。',
+  PROPOSAL_NOT_PENDING: '这份建议已处理或失效，请查看当前稿件。',
+  ROLLBACK_TARGET_NOT_FOUND: '找不到要回退的旧版本，请到「版本历史」重新选择。',
   MODEL_PROVIDER_REQUIRED: "请先在设置中为三档各选一个已验证的模型。",
   MODEL_TOOLS_UNVERIFIED: "The selected model is not verified for tool calling",
   PROJECT_NOT_FOUND: "The selected project is unavailable",
-  PROJECT_REVISION_CONFLICT: "The project changed; refresh before writing",
+  PROJECT_REVISION_CONFLICT: '项目状态已更新，请查看当前项目后再试。',
   PROJECT_SELECTION_REQUIRED: "A project must be selected before writing",
   PROVIDER_URL_INVALID: "Provider URL is invalid",
   REVISION_BUDGET_EXCEEDS_PLAN: "The revision budget exceeds the writing plan",
-  REVISION_CONFLICT: "The project changed; refresh before saving",
+  REVISION_CONFLICT: '稿件或项目状态已更新，请查看当前稿件。',
   RUN_ALREADY_ACTIVE: "A writing run is already active",
   USER_INSTRUCTION_TOO_LARGE: "The writing instruction is too large",
   WRITING_BRIEF_REQUIRED: "A writing brief is required before writing",
@@ -108,6 +116,7 @@ const publicMessages: Readonly<Record<string, string>> = {
   BACKUP_DESTINATION_EXISTS: "The selected backup file already exists",
   BACKUP_TARGET_IS_LIVE_DATABASE: "The live workspace database cannot be used as its own backup",
   BACKUP_VERIFICATION_FAILED: "The workspace backup failed integrity verification",
+  WORKSPACE_BACKUP_WRITE_FAILED: '工作区备份未完成，请检查目标目录写入权限和磁盘空间。',
   DATABASE_NOT_FOUND: "The selected workspace backup does not exist",
   UNRECOGNIZED_DATABASE: "The selected file is not a recognized Writing Agent workspace backup",
   SCHEMA_UNSUPPORTED: "The selected workspace backup uses an unsupported schema version",
@@ -118,8 +127,13 @@ const publicMessages: Readonly<Record<string, string>> = {
   RESTORE_VERIFICATION_FAILED: "The restored workspace failed integrity verification",
   PROJECT_DELETE_CONFIRMATION_MISMATCH: "The project name confirmation does not match",
   PROJECT_DELETE_RUN_ACTIVE: "Stop the selected project's active task before deleting it",
-  STORAGE_WRITE_FAILED: "The workspace change was rolled back",
-  STORAGE_READ_ONLY: "The workspace is read-only",
+  STORAGE_WRITE_FAILED: '工作区改动未能保存，请检查磁盘空间和写入权限。',
+  STORAGE_READ_ONLY: '当前工作区无法写入。',
+  EXPORT_BODY_NOT_CURRENT: '正文版本已变化，请查看当前稿件后再备份。',
+  EXPORT_WRITE_FAILED: '文件未能写出，请检查目标目录写入权限和磁盘空间。',
+  WORKING_COPY_INCOMPLETE: '工作备份写入未完成，请检查工作区的导出目录。',
+  EXPORT_TARGET_CONFLICT: '目标位置已有其他文件，请检查工作区的导出目录。',
+  EXPORT_FILE_MISMATCH: '已有文件未通过校验，请检查工作区的导出目录。',
 };
 
 export function safeDesktopFailure(error: unknown): DesktopRpcResponse {
@@ -132,6 +146,9 @@ export function safeDesktopFailure(error: unknown): DesktopRpcResponse {
     ? candidate
     : typeof candidate === 'string' && candidate.startsWith('STYLE_MODEL_') ? 'STYLE_MODEL_FAILED'
     : "DESKTOP_COMMAND_FAILED";
+  if (code === 'LOCK_CONFLICT' && typeof error === 'object' && error !== null && 'blockId' in error && typeof error.blockId === 'string') {
+    return { ok: false, error: { code, message: publicMessages[code]!, blockId: error.blockId } };
+  }
   return rpcError(code, publicMessages[code] ?? "Desktop command failed");
 }
 
@@ -196,6 +213,10 @@ export async function dispatchDesktopRpc(
         break;
       case "sendMessage":
         result = await bridge.sendMessage(...request.args as Parameters<ClientBridge["sendMessage"]>);
+        break;
+      case "findMessageReceipt":
+        if (!bridge.findMessageReceipt) throw new Error("RPC_METHOD_UNSUPPORTED");
+        result = await bridge.findMessageReceipt(...request.args as Parameters<NonNullable<ClientBridge["findMessageReceipt"]>>);
         break;
       case "startConversation":
         result = await bridge.startConversation(...request.args as Parameters<ClientBridge["startConversation"]>);

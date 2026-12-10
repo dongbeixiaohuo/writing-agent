@@ -17,7 +17,7 @@ const binaryRoot = process.platform === 'win32' ? mkdtempSync(join(tmpdir(), 'wa
 if (binaryRoot) cpSync(dirname(devElectron), binaryRoot, { recursive: true });
 after(() => { if (binaryRoot) rmSync(binaryRoot, { recursive: true, force: true, maxRetries: 3 }); });
 const electron = binaryRoot ? join(binaryRoot, basename(devElectron)) : devElectron;
-for (const scenario of ['project', 'navigation', 'paragraph', 'isolation']) {
+for (const scenario of ['project', 'navigation', 'paragraph', 'isolation', 'message-receipt']) {
   test(`Electron draft recovery: ${scenario}`, t => {
     const id = 'batch2-' + randomUUID().replaceAll('-', '');
     const root = join(tmpdir(), 'writing-agent-desktop-test-' + id);

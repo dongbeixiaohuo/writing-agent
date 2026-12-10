@@ -5152,10 +5152,13 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
       return response;
     } catch (error) {
       this.rollbackQuietly();
-      const code =
-        error instanceof ExportFileError
-          ? error.code
-          : "EXPORT_WRITE_FAILED";
+      let code = error instanceof ExportFileError ? error.code : "EXPORT_WRITE_FAILED";
+      if (!(error instanceof ExportFileError) && rowInput.mode === "working_copy") {
+        const hasBody = existsSync(exportTargetPath(this.databasePath, rowInput.relative_path));
+        const hasManifest = rowInput.manifest_relative_path !== null &&
+          existsSync(exportTargetPath(this.databasePath, rowInput.manifest_relative_path));
+        if (hasBody || hasManifest) code = "WORKING_COPY_INCOMPLETE";
+      }
       return failure(
         rowInput.operation_id,
         code,
@@ -5339,6 +5342,13 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           "Created backup did not pass schema and integrity verification",
         );
       }
+      const manifest: BackupManifest = {
+        path: destination,
+        sizeBytes: statSync(temporaryPath).size,
+        sha256: fileSha256(temporaryPath),
+        schemaVersion: inspection.schemaVersion,
+        createdAt: this.clock(),
+      };
       if (existsSync(destination)) {
         throw new StorageOpenError(
           "BACKUP_DESTINATION_EXISTS",
@@ -5346,13 +5356,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         );
       }
       renameSync(temporaryPath, destination);
-      return {
-        path: destination,
-        sizeBytes: statSync(destination).size,
-        sha256: fileSha256(destination),
-        schemaVersion: inspection.schemaVersion,
-        createdAt: this.clock(),
-      };
+      return manifest;
     } finally {
       if (existsSync(temporaryPath)) rmSync(temporaryPath, { force: true });
     }

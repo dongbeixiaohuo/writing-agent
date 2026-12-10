@@ -31,7 +31,7 @@ test('search-settings save and partial rollback failures retain actionable safe 
   }
 });
 
-test('publication preload preserves safe error codes in standard Error.message across contextBridge', async () => {
+test('publication and workspace backup preload preserve safe error codes across contextBridge', async () => {
   const output = buildSync({ entryPoints: ['apps/desktop/src/preload.ts'], bundle: true, platform: 'node',
     format: 'cjs', external: ['electron'], write: false, logLevel: 'silent' }).outputFiles[0]!.text;
   let api: DesktopHostApi | undefined;
@@ -51,6 +51,8 @@ test('publication preload preserves safe error codes in standard Error.message a
   }
   code = 'EXPORT_RECEIPT_NOT_FOUND';
   await assert.rejects(api.revealPublication('missing'), (error: Error) => error.message === code);
+  code = 'WORKSPACE_BACKUP_WRITE_FAILED';
+  await assert.rejects(api.backupWorkspace(), (error: Error) => error.message === code);
 });
 
 test('real Electron contextBridge preserves publication errors without relying on custom code properties',

@@ -77,6 +77,7 @@ export interface ResearchLedgerView {
 
 export interface ToolActivity {
   audience?: 'conversation'
+  recoveryRunId?: string
   id: string
   kind: 'tool'
   label: string
@@ -498,7 +499,8 @@ export interface RecoverableRunSummary {
   validationFailure?: { code: string; tool: string; explanation: string }
   retryNotBefore?: number
   interruption?: { source: 'model' | 'tool'; cause: 'timeout' | 'network' | 'unknown'; replyAccepted: boolean; actorLabel?: string;
-    timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number }
+    timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number; emptyReplies?: number; receivedText?: boolean;
+    connectionTarget?: { provider: string; model: string } }
   inputRequest?: { reason: string; questions: readonly string[]; kind?: 'publication_selection' | 'search_recovery';
     searchRecovery?: { requestId: string; kind: 'timeout' | 'failure' | 'limit'; query: string; used: number; limit: number; attemptsUsed: number; attemptsLimit: number; reason: string };
     candidateVersionId?: string; candidates?: readonly PublicationChoiceView[] }
@@ -545,6 +547,11 @@ export interface BridgeSnapshot {
 }
 
 export interface MessageOwner { workspaceId: string; projectId: string; sessionId: string }
+
+export interface MessageReceipt {
+  runId: string
+  sessionId: string
+}
 
 export interface BridgeCommandOptions {
   /** Origin captured when composing, never inferred after an async boundary. */
@@ -683,6 +690,7 @@ export interface ClientBridge {
   startConversation(text: string, options?: BridgeCommandOptions): Promise<{ runId: string }>
   confirmConversation(proposalVersionId: string, options?: BridgeCommandOptions): Promise<{ runId: string }>
   sendMessage(text: string, options?: BridgeCommandOptions): Promise<{ runId: string }>
+  findMessageReceipt?(text: string, owner: MessageOwner, operationId: string): Promise<MessageReceipt | null>
   runFactCheck(options?: BridgeCommandOptions): Promise<{ runId: string }>
   cancelRun(runId: string, options?: BridgeCommandOptions): Promise<void>
   resumeRun(

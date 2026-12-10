@@ -1,49 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BridgeCommandOptions, BridgeSnapshot, ClientBridge } from '../../../client-bridge/src/protocol.js'
 import { clearNewProjectDraftIfMatches, draftKey, readDraft, saveDraft } from './draft-storage.js'
+import { submissionReceipt, type PendingSubmission } from './submission-receipts.js'
 
-interface PendingCreation {
-  operationId: string
-  text: string
+interface PendingCreation extends PendingSubmission {
   styleSelection?: BridgeCommandOptions['styleSelection']
   readerGroupId?: string
 }
 
-// Chromium can lose a just-written draft when the desktop process is killed.
-// Commit the receipt with strict durability *before* the host can start a paid request.
-type ReceiptAction = { reserve: PendingCreation } | { remove: string | undefined }
-async function receipt(workspace: string, action?: ReceiptAction): Promise<PendingCreation | null> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const open = indexedDB.open('writing-agent-creation-receipts', 1)
-    open.onupgradeneeded = () => open.result.createObjectStore('pending')
-    open.onsuccess = () => resolve(open.result)
-    open.onerror = () => reject(open.error)
-    open.onblocked = () => reject(Error('CREATE_RECEIPT_BLOCKED'))
-  })
-  try {
-    return await new Promise<PendingCreation | null>((resolve, reject) => {
-      const tx = db.transaction('pending', action ? 'readwrite' : 'readonly', { durability: 'strict' })
-      const store = tx.objectStore('pending')
-      const get = store.get(workspace)
-      let previous: PendingCreation | null = null
-      let reason: string | undefined
-      get.onsuccess = () => {
-        previous = get.result ?? null
-        if (action && 'remove' in action && action.remove === undefined) { store.delete(workspace); return }
-        if (previous && (typeof previous.operationId !== 'string' || !previous.operationId || typeof previous.text !== 'string')) {
-          reason = 'CREATE_RECEIPT_UNREADABLE'
-          tx.abort()
-        } else if (action && 'reserve' in action && !previous) store.add(action.reserve, workspace)
-        else if (action && 'remove' in action && previous) {
-          if (previous.operationId === action.remove) store.delete(workspace)
-          else { reason = 'CREATE_RECEIPT_CHANGED'; tx.abort() }
-        }
-      }
-      tx.oncomplete = () => resolve(previous)
-      tx.onabort = () => reject(Error(reason ?? tx.error?.message ?? 'CREATE_RECEIPT_UNAVAILABLE'))
-    })
-  } finally { db.close() }
-}
+const receipt = submissionReceipt<PendingCreation>
 
 export function useConversationCreation(bridge: ClientBridge, snapshot: BridgeSnapshot) {
   const [pending, setPending] = useState<PendingCreation | null>(null)

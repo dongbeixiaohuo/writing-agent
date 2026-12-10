@@ -42,7 +42,7 @@ import {
   probeModelConnection,
   type ModelProvider,
 } from "../../../packages/runtime/llm/src/index.js";
-import { openWorkspaceStorage } from "../../../packages/storage/src/index.js";
+import { openWorkspaceStorage, StorageOpenError } from "../../../packages/storage/src/index.js";
 import { assertNoPendingWorkspaceRestore } from "./workspace-restore.js";
 import {
   loadDesktopProviderProfile,
@@ -606,7 +606,10 @@ export class DesktopApplicationHost {
     // A saved question awaiting the author has no active writer. It may belong
     // to the very project that needs a safety backup before recovery.
     if (this.#hasExecutingRun()) throw new Error("ACTIVE_RUNS_PRESENT");
-    const backup = await this.#storage.createBackup(resolve(outputPath));
+    const backup = await this.#storage.createBackup(resolve(outputPath)).catch((reason: unknown) => {
+      if (reason instanceof StorageOpenError) throw reason;
+      throw new Error('WORKSPACE_BACKUP_WRITE_FAILED', { cause: reason });
+    });
     return {
       fileName: basename(backup.path),
       byteLength: backup.sizeBytes,

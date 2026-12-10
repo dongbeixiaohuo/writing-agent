@@ -449,6 +449,47 @@ test('English research cards keep a separate Chinese translation and can transla
   } finally { f.close(); }
 });
 
+test('only linked retries of the same message share an empty-reply count and one visible original', async () => {
+  const f = await fixture('writing-pack:intake');
+  const projectId = 'project', sessionId = 'session', purpose = 'writing-pack:intake';
+  const start = (runId: string, operationId: string) => f.storage.startRun({
+    projectId, sessionId, runId, operationId, planVersion: 'test', purpose, displayInstruction: '开始',
+  });
+  const interrupt = (runId: string, contentEvents: number) => {
+    const requestId = runId + ':model';
+    f.storage.recordRunEvent({ projectId, runId, operationId: requestId, type: 'request.prepared',
+      payload: { requestId, provider: 'service-a', model: 'model-b' } });
+    f.storage.recordRunEvent({ projectId, runId, operationId: requestId, type: 'request.outcome_unknown',
+      payload: { requestId, error: { code: 'NETWORK_ERROR' }, stream: { contentEvents } } });
+    f.storage.finishRun({ projectId, runId, operationId: runId + ':wait', status: 'waiting_user', stopReason: 'UNKNOWN_EXTERNAL_OUTCOME' });
+  };
+  try {
+    let previous = 'run';
+    interrupt(previous, 0);
+    for (const id of ['second', 'third']) {
+      f.service.cancelConversationTurn({ projectId, runId: previous, operationId: id + ':retire', reason: 'conversation_retry_authorized' });
+      start(id, id + ':intake');
+      interrupt(id, 0);
+      previous = id;
+    }
+    const snapshot = await f.snapshot();
+    assert.equal(snapshot.recoverableRuns.length, 1);
+    const issue = snapshot.recoverableRuns[0]?.interruption;
+    assert.equal(issue?.emptyReplies, 3);
+    assert.equal(issue?.receivedText, false);
+    assert.deepEqual(issue?.connectionTarget, { provider: 'service-a', model: 'model-b' });
+    const messages = (s: typeof snapshot) => s.timelineBySession[sessionId]?.filter(i => i.kind === 'message' && i.role === 'user');
+    assert.equal(messages(snapshot)?.length, 1);
+    f.service.cancelConversationTurn({ projectId, runId: previous, operationId: 'manual-stop', reason: 'user_stop' });
+    start('independent', 'new-message');
+    interrupt('independent', 2);
+    const next = await f.snapshot();
+    assert.equal(messages(next)?.length, 2, 'deliberately sending identical text is a new turn');
+    assert.equal(next.recoverableRuns[0]?.interruption?.receivedText, true);
+    assert.equal(next.recoverableRuns[0]?.interruption?.emptyReplies, undefined);
+  } finally { f.close(); }
+});
+
 test('recovery explains the current model interruption and an accepted reply without reusing old failures', async () => {
   const f = await fixture();
   try {

@@ -1,4 +1,4 @@
-import { assertMessageOwner, messageOwner } from './message-owner.js';
+import { assertMessageProject, assertPossibleMessageReplay, messageOwner } from './message-owner.js';
 import { rolePromptLibrary } from './role-prompts.js';
 import type { SearchProvider, SearchProviderFlags } from '../../writing-core/src/search-providers.js';
 import type { GroupModelSelection } from './model-groups.js';
@@ -6,6 +6,8 @@ import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-co
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
   type BridgeCommandOptions,
+  type MessageOwner,
+  type MessageReceipt,
   type BridgeHandshake,
   type BridgeSnapshot,
   type ClientBridge,
@@ -41,6 +43,7 @@ export type DesktopRpcMethod =
   | "updateBrief"
   | "confirmBrief"
   | "sendMessage"
+  | "findMessageReceipt"
   | "startConversation"
   | "confirmConversation"
   | "runFactCheck"
@@ -95,6 +98,7 @@ export const DESKTOP_RPC_METHODS = Object.freeze([
   "updateBrief",
   "confirmBrief",
   "sendMessage",
+  "findMessageReceipt",
   "startConversation",
   "confirmConversation",
   "runFactCheck",
@@ -262,7 +266,7 @@ export type DesktopRpcResponse =
     }
   | {
       readonly ok: false;
-      readonly error: { readonly code: string; readonly message: string };
+      readonly error: { readonly code: string; readonly message: string; readonly blockId?: string };
     };
 
 export interface DesktopRendererApi {
@@ -558,7 +562,7 @@ export class DesktopClientBridge implements ClientBridge {
     options: BridgeCommandOptions = {},
   ): Promise<{ runId: string }> {
     const owner = options.owner ?? messageOwner(this.#snapshot);
-    assertMessageOwner(this.#snapshot, owner);
+    assertPossibleMessageReplay(this.#snapshot, owner, options.operationId);
     const result = record(await this.#invoke(
       "sendMessage",
       text,
@@ -570,6 +574,15 @@ export class DesktopClientBridge implements ClientBridge {
       throw new Error("DESKTOP_BRIDGE_RESPONSE_INVALID");
     }
     return { runId: result.runId };
+  }
+
+  async findMessageReceipt(text: string, owner: MessageOwner, operationId: string): Promise<MessageReceipt | null> {
+    assertMessageProject(this.#snapshot, owner);
+    const response = await this.#invoke('findMessageReceipt', text, owner, operationId);
+    if (response === null) return null;
+    const result = record(response);
+    if (typeof result.runId !== 'string' || typeof result.sessionId !== 'string') throw new Error('DESKTOP_BRIDGE_RESPONSE_INVALID');
+    return { runId: result.runId, sessionId: result.sessionId };
   }
 
   async runFactCheck(
@@ -743,9 +756,8 @@ export class DesktopClientBridge implements ClientBridge {
       args,
     });
     if (!response.ok) {
-      const error = new Error(response.error.message) as Error & { code: string };
-      error.code = response.error.code;
-      throw error;
+      const { code, message, blockId } = response.error;
+      throw Object.assign(new Error(message), { code }, blockId === undefined ? {} : { blockId });
     }
     if (response.snapshot) this.#accept(response.snapshot);
     return response.result;

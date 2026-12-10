@@ -462,6 +462,60 @@ async function waitUntil(check: () => boolean, timeoutMs = 2_000): Promise<void>
 }
 
 describe("Application Service client bridge", () => {
+  it('finds and replays a lost desktop acknowledgement from disk after the first message creates a session', async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bridge-message-receipt-'));
+    let storage = openWorkspaceStorage({ workspacePath });
+    const provider = new MissingInputProvider();
+    let service = new WritingApplicationService({ storage, provider });
+    seedProject(service, 'project-receipt', 'test');
+    let bridge = bridgeFor(service);
+    let dropAcknowledgement = true;
+    const connect = () => new DesktopClientBridge({
+      invoke: async request => {
+        const reply = await dispatchDesktopRpc(bridge, request);
+        if (dropAcknowledgement && request.method === 'sendMessage' && reply.ok) {
+          dropAcknowledgement = false;
+          throw Error('test: renderer did not receive committed result');
+        }
+        return reply;
+      },
+      subscribe: () => () => {},
+    });
+    let renderer = connect();
+    try {
+      await renderer.handshake();
+      const owner = { workspaceId: 'workspace-test', projectId: 'project-receipt', sessionId: '' };
+      assert.equal(renderer.getSnapshot().selectedSessionId, '');
+      const text = '开始';
+      const options = { owner, operationId: 'ordinary-message-receipt' };
+      await assert.rejects(renderer.sendMessage(text, options), /did not receive committed result/);
+      const [start] = service.getProjectProjection(owner.projectId).events.filter(event => event.type === 'run.started');
+      assert.ok(start);
+      assert.equal(start.operationId, options.operationId);
+      assert.equal(start.payload.displayInstruction, text);
+      const runId = start.runId!;
+      const sessionId = storage.getRun(runId)!.sessionId;
+      await waitUntil(() => storage.getRun(runId)?.status === 'waiting_user');
+      const modelRequests = provider.prompts.length;
+      renderer.dispose();
+      bridge.dispose();
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath });
+      service = new WritingApplicationService({ storage, provider });
+      bridge = bridgeFor(service);
+      renderer = connect();
+      await renderer.handshake();
+      assert.equal(renderer.getSnapshot().selectedSessionId, sessionId);
+      assert.equal(await renderer.findMessageReceipt('其他消息', owner, 'absent-id'), null);
+      assert.deepEqual(await renderer.findMessageReceipt(text, owner, options.operationId), { runId, sessionId });
+      await assert.rejects(renderer.findMessageReceipt('篡改后的文字', owner, options.operationId), { code: 'IDEMPOTENCY_KEY_REUSED' });
+      assert.deepEqual(await Promise.all([renderer.sendMessage(text, options), renderer.sendMessage(text, options)]), [{ runId }, { runId }]);
+      assert.equal(service.getProjectProjection(owner.projectId).runs.length, 1);
+      assert.equal(storage.listRunEvents(runId).filter(event => event.type === 'run.started').length, 1);
+      assert.equal(provider.prompts.length, modelRequests);
+    } finally { renderer.dispose(); bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+  });
+
   it('routes a material answer to its input wait without recursively resuming a newer checkpoint', async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-multiple-waits-'));
     const storage = openWorkspaceStorage({ workspacePath });
@@ -525,6 +579,16 @@ describe("Application Service client bridge", () => {
       assert.equal(storage.getRun(started.runId)?.sessionId, sessionId);
       assert.ok(storage.listRunEvents(started.runId).some(event => event.type === 'run.resumed' && event.payload.displayInstruction === answer));
       assert.ok(provider.prompts.some(prompt => prompt.includes('具体想写什么主题') && prompt.includes(answer)));
+      const requestCount = provider.prompts.length;
+      bridge.dispose();
+      bridge = bridgeFor(service);
+      await bridge.selectSession('project-input', sessionId);
+      const owner = { workspaceId: 'workspace-test', projectId: 'project-input', sessionId };
+      assert.ok(bridge.findMessageReceipt);
+      assert.deepEqual(await bridge.findMessageReceipt(answer, owner, 'answer-missing-input'), { runId: started.runId, sessionId });
+      assert.deepEqual(await bridge.sendMessage(answer, { owner, operationId: 'answer-missing-input' }), resumed);
+      assert.equal(storage.listRunEvents(started.runId).filter(event => event.type === 'run.resumed').length, 1);
+      assert.equal(provider.prompts.length, requestCount);
     } finally {
       bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true });
     }
@@ -800,6 +864,85 @@ describe("Application Service client bridge", () => {
       assert.deepEqual(bridge.getSnapshot().revisionWorkspace.blocks, []);
       assert.deepEqual(bridge.getSnapshot().revisionWorkspace.proposals, []);
     } finally {
+      bridge.dispose();
+      storage.close();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
+  it("reports rejected writes, lock conflicts, and unchanged proposals without replacing the saved body", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "wa-bridge-revision-receipts-"));
+    let failWrites = false;
+    const storage = openWorkspaceStorage({
+      workspacePath,
+      faultInjector: point => {
+        if (failWrites && point === "before_transaction_commit") throw new Error("storage write blocked");
+      },
+    });
+    const service = new WritingApplicationService({ storage });
+    seedProject(service, "project-1", "修改反馈");
+    storage.createSession({ projectId: "project-1", sessionId: "project-1-session", purpose: "draft" });
+    const body = storage.commitArtifactVersion({
+      operationId: "revision-receipt-original",
+      projectId: "project-1",
+      expectedProjectRevision: 2,
+      kind: "body",
+      logicalKey: "main",
+      baseVersionId: null,
+      content: "# 稿件标题\n\n这段已经保存。",
+      reason: "初稿",
+      actor,
+    });
+    assert.ok(body.ok);
+    const bridge = bridgeFor(service);
+    const renderer = new DesktopClientBridge({
+      invoke: request => dispatchDesktopRpc(bridge, request),
+      subscribe: listener => bridge.subscribe(() => listener(bridge.getSnapshot())),
+    });
+    const unsubscribe = renderer.subscribe(() => {});
+    try {
+      await renderer.handshake();
+      await renderer.selectSession("project-1", "project-1-session");
+      const { blocks, bodyVersionId } = renderer.getSnapshot().revisionWorkspace;
+      assert.equal(bodyVersionId, body.result.versionId);
+      const paragraph = blocks[1]!;
+      const propose = (content: string) => renderer.proposeRevision({
+        baseBodyVersionId: bodyVersionId!,
+        instruction: "调整一段",
+        edits: [{ type: "replace", targetBlockId: paragraph.id, baseBlockHash: paragraph.contentHash, content }],
+      });
+      const unchanged = await propose(paragraph.content);
+      assert.deepEqual(await renderer.acceptRevision(unchanged.proposalId), {
+        status: "no_change", versionId: bodyVersionId,
+      });
+      assert.equal(renderer.getSnapshot().revisionWorkspace.versions.length, 1);
+
+      const kept = await propose("这一版供比较。");
+      failWrites = true;
+      await assert.rejects(renderer.rejectRevision(kept.proposalId, "保留原稿"), { code: "STORAGE_WRITE_FAILED" });
+      await assert.rejects(renderer.acceptRevision(kept.proposalId), { code: "STORAGE_WRITE_FAILED" });
+      failWrites = false;
+      assert.equal(renderer.getSnapshot().revisionWorkspace.proposals.find(proposal => proposal.id === kept.proposalId)?.status, "proposed");
+      assert.equal(renderer.getSnapshot().revisionWorkspace.bodyVersionId, bodyVersionId);
+      await renderer.rejectRevision(kept.proposalId, "保留原稿");
+      assert.equal(renderer.getSnapshot().revisionWorkspace.proposals.find(proposal => proposal.id === kept.proposalId)?.status, "rejected");
+
+      const laterLocked = await propose("尝试替换后来锁定的段落。");
+      await renderer.setBlockLock(bodyVersionId!, paragraph.id, paragraph.contentHash, "lock");
+      await assert.rejects(renderer.acceptRevision(laterLocked.proposalId), { code: "LOCK_CONFLICT", blockId: paragraph.id });
+      assert.equal(renderer.getSnapshot().revisionWorkspace.proposals.find(proposal => proposal.id === laterLocked.proposalId)?.status, "conflicted");
+      assert.equal(renderer.getSnapshot().revisionWorkspace.bodyVersionId, bodyVersionId);
+
+      await renderer.setBlockLock(bodyVersionId!, paragraph.id, paragraph.contentHash, "unlock");
+      const outdated = await propose("不覆盖随后保存的正文。");
+      const newer = await renderer.saveBody(bodyVersionId!, "# 稿件标题\n\n更新后的正文。", "已保存的后续修改");
+      await assert.rejects(renderer.acceptRevision(outdated.proposalId), { code: "REVISION_CONFLICT" });
+      assert.equal(renderer.getSnapshot().revisionWorkspace.bodyVersionId, newer.versionId);
+      assert.match(renderer.getSnapshot().previewDocument.body, /更新后的正文。/u);
+      assert.equal(renderer.getSnapshot().revisionWorkspace.versions.length, 2);
+    } finally {
+      unsubscribe();
+      renderer.dispose();
       bridge.dispose();
       storage.close();
       rmSync(workspacePath, { recursive: true, force: true });

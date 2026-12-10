@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { BridgeSnapshot, ClientBridge, PublicationLayoutPreset } from '../../../client-bridge/src/protocol.ts'
 import type { DesktopHostConfiguration, DesktopPublicationSaveResult } from '../../../client-bridge/src/desktop-bridge.ts'
 import { deliveryActionState } from './delivery.ts'
+import { bodyVersionLabel, documentActionCode, factCheckStartErrorMessage, workingCopyErrorMessage } from './document-action-messages.ts'
 import { factVerificationNotice } from './publication-gate.ts'
 import css from './WritingAgentShell.module.css'
 
@@ -16,10 +17,7 @@ const exportErrors: Record<string, string> = {
 }
 
 export function publicationErrorMessage(reason: unknown): string {
-  const candidate = typeof reason === 'object' && reason !== null
-    ? 'code' in reason && typeof reason.code === 'string' ? reason.code
-      : 'message' in reason && typeof reason.message === 'string' ? reason.message : null
-    : null
+  const candidate = documentActionCode(reason)
   return candidate !== null && Object.hasOwn(exportErrors, candidate)
     ? exportErrors[candidate]!
     : '导出未完成，原因尚未确认。请重试；若仍失败，请反馈操作时间。稿件仍保存在本机。'
@@ -86,9 +84,21 @@ export function ConversationExportCard({ bridge, snapshot, hostConfiguration, on
     if (inFlight.current) return
     inFlight.current = true; setBusy(true); setError(null); setNotice(null)
     try {
-      if (action === 'recheck') { await bridge.runFactCheck(); if (mounted.current) setNotice('已请事实核查 Agent 检查当前稿件，正文保持不变。') }
-      else { const result = await bridge.saveWorkingCopy(); if (mounted.current) setNotice(`工作备份已保存：${result.relativePath}。这是工作稿备份，不代表可以正式发布。`) }
-    } catch { if (mounted.current) setError('操作尚未完成。请先确认发布标题和证据材料，稿件仍在本机。') }
+      if (action === 'recheck') {
+        await bridge.runFactCheck()
+        if (mounted.current) setNotice('已启动事实核查，可以到「核查与来源」查看结果。')
+      } else {
+        const live = bridge.getSnapshot()
+        if (live.selectedProjectId !== snapshot.selectedProjectId || live.deliveryWorkspace.bodyVersionId !== snapshot.deliveryWorkspace.bodyVersionId)
+          throw new Error('DOCUMENT_SELECTION_CHANGED')
+        if (live.activeRunId !== null || live.connection === 'running') throw new Error('DOCUMENT_WRITE_BUSY')
+        const result = await bridge.saveWorkingCopy()
+        const version = bodyVersionLabel(snapshot, result.bodyVersionId) ?? '正文'
+        if (mounted.current) setNotice(`${version}的工作备份已保存至工作区：${result.relativePath}`)
+      }
+    } catch (reason) {
+      if (mounted.current) setError(action === 'backup' ? workingCopyErrorMessage(reason, snapshot) : factCheckStartErrorMessage(reason, snapshot))
+    }
     finally { inFlight.current = false; if (mounted.current) { setBusy(false); onContentChange() } }
   }
   return <section className={css.conversationExport} aria-label="文章导出" data-ready={ready}>

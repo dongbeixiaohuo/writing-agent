@@ -127,6 +127,14 @@ test('a damaged draft waiting for confirmation can be backed up before repair; a
       assert.equal(snapshot.prepare("SELECT document_json FROM body_documents WHERE project_id='damaged'").get()?.document_json, 'damaged-bytes');
       assert.equal(snapshot.prepare("SELECT status FROM runs WHERE id='waiting'").get()?.status, 'waiting_user');
     } finally { snapshot.close(); }
+    const blockedDestination = join(root, 'blocked-backup-directory');
+    writeFileSync(blockedDestination, 'pre-existing file at the chosen parent');
+    const unavailable = join(blockedDestination, 'workspace.sqlite3');
+    await assert.rejects(host.writeWorkspaceBackup(unavailable), /WORKSPACE_BACKUP_WRITE_FAILED/);
+    assert.equal(existsSync(unavailable), false);
+    assert.equal(readFileSync(blockedDestination, 'utf8'), 'pre-existing file at the chosen parent');
+    assert.ok(host.bridge.getSnapshot().projects.find(project => project.id === 'healthy'));
+    assert.ok(host.bridge.getSnapshot().projects.find(project => project.id === 'damaged')?.readIssue);
     const running = openWorkspaceStorage({ workspacePath: root });
     try { running.startRun({ projectId: 'healthy', sessionId: 'healthy', runId: 'running', planVersion: 'test' }); }
     finally { running.close(); }
