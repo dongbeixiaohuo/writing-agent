@@ -1,9 +1,11 @@
-import { assertMessageOwner, messageOwner } from './message-owner.js';
+import { assertMessageProject, assertPossibleMessageReplay, messageOwner } from './message-owner.js';
 import { rolePromptLibrary } from './role-prompts.js';
 import type { ReaderLibraryCommand, ReaderLibraryResult } from '../../writing-core/src/reader-group.js';
 import {
   UI_BRIDGE_PROTOCOL_VERSION,
   type BridgeCommandOptions,
+  type MessageOwner,
+  type MessageReceipt,
   type BridgeHandshake,
   type BridgeSnapshot,
   type ClientBridge,
@@ -26,7 +28,7 @@ export interface WebClientBridgeOptions {
 }
 
 interface ErrorEnvelope {
-  readonly error?: { readonly code?: unknown; readonly message?: unknown };
+  readonly error?: { readonly code?: unknown; readonly message?: unknown; readonly blockId?: unknown };
 }
 
 export class WebBridgeError extends Error {
@@ -432,9 +434,9 @@ export class WebClientBridge implements ClientBridge {
     options: BridgeCommandOptions = {},
   ): Promise<{ runId: string }> {
     const owner = options.owner ?? messageOwner(this.#snapshot);
-    assertMessageOwner(this.#snapshot, owner);
+    assertPossibleMessageReplay(this.#snapshot, owner, options.operationId);
     await this.#ensureHandshake();
-    assertMessageOwner(this.#snapshot, owner);
+    assertPossibleMessageReplay(this.#snapshot, owner, options.operationId);
     const response = await this.#sessionRequest("/api/v6/command/start-run", {
       generation: this.#snapshot.generation,
       operationId: options.operationId ?? this.#operationIdFactory(),
@@ -453,6 +455,21 @@ export class WebClientBridge implements ClientBridge {
       );
     }
     return { runId: result.runId };
+  }
+
+  async findMessageReceipt(text: string, owner: MessageOwner, operationId: string): Promise<MessageReceipt | null> {
+    assertMessageProject(this.#snapshot, owner);
+    await this.#ensureHandshake();
+    assertMessageProject(this.#snapshot, owner);
+    const response = await this.#sessionRequest('/api/v6/message-receipt', {
+      generation: this.#snapshot.generation, text, owner, operationId,
+    });
+    if (response.result === null) return null;
+    const result = responseRecord(response.result);
+    if (typeof result.runId !== 'string' || typeof result.sessionId !== 'string') {
+      throw new WebBridgeError('INVALID_HOST_RESPONSE', 'Local runtime did not return a message receipt', 502);
+    }
+    return { runId: result.runId, sessionId: result.sessionId };
   }
 
   async runFactCheck(
@@ -908,7 +925,9 @@ export class WebClientBridge implements ClientBridge {
         typeof envelope.error?.message === "string"
           ? envelope.error.message
           : "Local bridge request failed";
-      throw new WebBridgeError(code, message, response.status);
+      const error = new WebBridgeError(code, message, response.status);
+      const blockId = envelope.error?.blockId;
+      throw code === 'LOCK_CONFLICT' && typeof blockId === 'string' ? Object.assign(error, { blockId }) : error;
     }
     return responseRecord(payload);
   }

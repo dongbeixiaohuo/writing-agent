@@ -92,6 +92,7 @@ export interface ResearchLedgerView {
 }
 export interface ToolActivity {
     audience?: 'conversation';
+    recoveryRunId?: string;
     id: string;
     kind: 'tool';
     label: string;
@@ -497,6 +498,12 @@ export interface RecoverableRunSummary {
         actorLabel?: string;
         timeoutPhase?: 'first_response' | 'stream_idle';
         timeoutMs?: number;
+        emptyReplies?: number;
+        receivedText?: boolean;
+        connectionTarget?: {
+            provider: string;
+            model: string;
+        };
     };
     inputRequest?: {
         reason: string;
@@ -594,6 +601,10 @@ export interface BridgeSnapshot {
 export interface MessageOwner {
     workspaceId: string;
     projectId: string;
+    sessionId: string;
+}
+export interface MessageReceipt {
+    runId: string;
     sessionId: string;
 }
 export interface BridgeCommandOptions {
@@ -780,6 +791,7 @@ export interface ClientBridge {
     sendMessage(text: string, options?: BridgeCommandOptions): Promise<{
         runId: string;
     }>;
+    findMessageReceipt?(text: string, owner: MessageOwner, operationId: string): Promise<MessageReceipt | null>;
     runFactCheck(options?: BridgeCommandOptions): Promise<{
         runId: string;
     }>;

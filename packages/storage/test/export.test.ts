@@ -265,6 +265,59 @@ describe("durable working-copy and publication exports", () => {
     }
   });
 
+  it("reports no working backup files for an unwritable destination and an incomplete backup after only Markdown was written", () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "wa-working-copy-write-error-"));
+    let breakAfterMarkdown = false;
+    const storage = openWorkspaceStorage({
+      workspacePath,
+      faultInjector: point => {
+        if (breakAfterMarkdown && point === "after_export_file_replace") {
+          breakAfterMarkdown = false;
+          throw new Error("manifest write was interrupted");
+        }
+      },
+    });
+    try {
+      const body = createProjectWithBody(storage);
+      const api = requireExportApi(storage);
+      const command = {
+        operationId: "working-copy-stopped",
+        projectId: "project-1",
+        expectedProjectRevision: body.projectRevision,
+        bodyVersionId: body.result.versionId,
+        actor,
+      };
+      const exportDirectory = join(workspacePath, "exports");
+      writeFileSync(exportDirectory, "a file blocks the export directory");
+      const failed = api.saveWorkingCopy(command);
+      assert.equal(failed.ok, false);
+      assert.equal(failed.code, "EXPORT_WRITE_FAILED");
+      const prepared = api.listExports(command.projectId)[0]!;
+      assert.equal(prepared.state, "prepared");
+      assert.equal(existsSync(absoluteExportPath(workspacePath, prepared.relativePath)), false);
+      assert.equal(existsSync(absoluteExportPath(workspacePath, prepared.manifestRelativePath!)), false);
+      assert.equal(storage.inspectProject(command.projectId)?.latestBodyVersionId, body.result.versionId);
+
+      rmSync(exportDirectory);
+      breakAfterMarkdown = true;
+      const incomplete = api.saveWorkingCopy(command);
+      assert.equal(incomplete.ok, false);
+      assert.equal(incomplete.code, "WORKING_COPY_INCOMPLETE");
+      assert.equal(existsSync(absoluteExportPath(workspacePath, prepared.relativePath)), true);
+      assert.equal(existsSync(absoluteExportPath(workspacePath, prepared.manifestRelativePath!)), false);
+      assert.equal(storage.inspectProject(command.projectId)?.latestBodyVersionId, body.result.versionId);
+
+      const recovered = api.saveWorkingCopy(command);
+      assert.equal(recovered.ok, true, JSON.stringify(recovered));
+      assert.equal(recovered.result.state, "completed");
+      assert.equal(existsSync(absoluteExportPath(workspacePath, prepared.manifestRelativePath!)), true);
+      assert.equal(api.listExports(command.projectId).length, 1);
+    } finally {
+      storage.close();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   it("exports TXT and safe HTML through the same current gate and never overwrites a conflicting target", () => {
     const workspacePath = mkdtempSync(join(tmpdir(), "wa-publication-"));
     const storage = openWorkspaceStorage({ workspacePath });

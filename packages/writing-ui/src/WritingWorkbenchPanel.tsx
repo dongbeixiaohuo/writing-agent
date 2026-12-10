@@ -10,6 +10,11 @@ import type {
 } from '../../client-bridge/src/protocol.ts'
 import type { UiPanelRenderContext } from '../../ui/src/extensions/contracts.ts'
 import { CloseIcon, DocumentIcon } from '../../ui/src/shell/Icons.tsx'
+import { publicationErrorMessage } from '../../ui/src/shell/ConversationExportCard.tsx'
+import {
+  acceptedRevisionMessage, bodyVersionLabel, factCheckStartErrorMessage, keptBodyMessage,
+  outdatedProposalMessage, revisionErrorMessage, workingCopyErrorMessage,
+} from '../../ui/src/shell/document-action-messages.ts'
 import { MarkdownContent } from '../../ui/src/shell/MarkdownContent.tsx'
 import css from '../../ui/src/shell/WritingAgentShell.module.css'
 import { deliveryActionState } from '../../ui/src/shell/delivery.ts'
@@ -17,17 +22,19 @@ import { parseEvidenceLedgerView } from './evidence-ledger-view.js'
 import { factClaimStatusLabel } from './fact-claim-view.js'
 
 type WritingPanelTab = 'read' | 'edit' | 'process' | 'versions' | 'facts' | 'delivery'
+type RunPanelAction = (action: () => Promise<string | void>, errorMessage: (reason: unknown) => string) => Promise<void>
 
 function documentWriteEnabled(snapshot: BridgeSnapshot): boolean {
   return snapshot.mode === 'application' &&
     snapshot.connection !== 'offline' &&
+    snapshot.connection !== 'running' &&
     snapshot.activeRunId === null
 }
 
 export async function guardedDocumentWrite<T>(bridge: ClientBridge, action: () => Promise<T>): Promise<T> {
-  if (!documentWriteEnabled(bridge.getSnapshot())) {
-    throw new Error('当前有任务正在运行，请等待完成或停止后再修改、回滚或保存正文')
-  }
+  const live = bridge.getSnapshot()
+  if (live.mode !== 'application' || live.connection === 'offline') throw new Error('DOCUMENT_WRITE_READ_ONLY')
+  if (!documentWriteEnabled(live)) throw new Error('DOCUMENT_WRITE_BUSY')
   return action()
 }
 
@@ -37,7 +44,7 @@ function RevisionDiff({ proposal }: { proposal: RevisionProposalSummary }) {
       <div className={css.diffHeader}>
         <strong>差异预览</strong>
         <span className={clsx(css.proposalStatus, proposal.status === 'conflicted' && css.proposalConflict)}>
-          {proposal.status === 'proposed' ? '等待接受' : proposal.status === 'accepted' ? '已接受' : proposal.status === 'rejected' ? '已取消' : proposal.status === 'conflicted' ? `冲突 · ${proposal.conflictCode ?? '内容已变化'}` : '已撤回'}
+          {proposal.status === 'proposed' ? '等待接受' : proposal.status === 'accepted' ? '已接受' : proposal.status === 'rejected' ? '已保留原稿' : proposal.status === 'conflicted' ? (proposal.conflictCode === 'LOCK_CONFLICT' ? '涉及已锁定内容' : '稿件已更新') : '已撤回'}
         </span>
       </div>
       <div className={css.diffInstruction}>{proposal.instruction}</div>
@@ -187,7 +194,7 @@ function FactCheckPanel({
   bridge: ClientBridge
   snapshot: BridgeSnapshot
   busy: boolean
-  run: (action: () => Promise<unknown>) => Promise<void>
+  run: RunPanelAction
 }) {
   const workspace = snapshot.factCheckWorkspace
   const importantClaims = workspace.assessment?.claims.filter(claim => claim.risk === 'red') ?? []
@@ -237,7 +244,10 @@ function FactCheckPanel({
         </div>
         <p>{statusDetails[workspace.status]}</p>
         <div className={css.editorActions}>
-          <button type="button" disabled={busy || !canRun} onClick={() => void run(() => bridge.runFactCheck())}>
+          <button type="button" disabled={busy || !canRun} onClick={() => void run(async () => {
+            await bridge.runFactCheck()
+            return '已启动事实核查，可以在此查看结果。'
+          }, reason => factCheckStartErrorMessage(reason, snapshot))}>
             {snapshot.activeRunId !== null ? '已有任务正在运行' : workspace.status === 'not_checked' ? '开始事实核查' : '重新核查当前稿件'}
           </button>
         </div>
@@ -347,7 +357,7 @@ function DeliveryPanel({
   bridge: ClientBridge
   snapshot: BridgeSnapshot
   busy: boolean
-  run: (action: () => Promise<unknown>) => Promise<void>
+  run: RunPanelAction
   exportControls?: ReactNode
 }) {
   const workspace = snapshot.deliveryWorkspace
@@ -382,10 +392,17 @@ function DeliveryPanel({
         <div className={css.editorActions}>
           <button
             type="button"
-            disabled={busy || snapshot.activeRunId !== null || !available.workingCopyEnabled}
-            onClick={() => void run(() => guardedDocumentWrite(bridge, () => bridge.saveWorkingCopy()))}
+            disabled={busy || !documentWriteEnabled(snapshot) || !available.workingCopyEnabled}
+            onClick={() => void run(() => guardedDocumentWrite(bridge, async () => {
+              const live = bridge.getSnapshot()
+              if (live.selectedProjectId !== snapshot.selectedProjectId || live.deliveryWorkspace.bodyVersionId !== workspace.bodyVersionId)
+                throw new Error('DOCUMENT_SELECTION_CHANGED')
+              const result = await bridge.saveWorkingCopy()
+              const version = bodyVersionLabel(snapshot, result.bodyVersionId) ?? '正文'
+              return `${version}的工作备份已保存至工作区：${result.relativePath}`
+            }), reason => workingCopyErrorMessage(reason, snapshot))}
           >
-            保存 Markdown 工作备份
+            保存工作备份
           </button>
         </div>
       </section>
@@ -420,19 +437,25 @@ function DeliveryPanel({
           <button
             type="button"
             disabled={busy || !available.publicationEnabled}
-            onClick={() => void run(() => bridge.exportPublication('txt'))}
+            onClick={() => void run(async () => {
+              const result = await bridge.exportPublication('txt')
+              return `文章已导出至工作区：${result.relativePath}`
+            }, publicationErrorMessage)}
           >
             导出正式 TXT
           </button>
           <button
             type="button"
             disabled={busy || !available.publicationEnabled}
-            onClick={() => void run(() => bridge.exportPublication('html', { layoutPreset }))}
+            onClick={() => void run(async () => {
+              const result = await bridge.exportPublication('html', { layoutPreset })
+              return `文章已导出至工作区：${result.relativePath}`
+            }, publicationErrorMessage)}
           >
             导出{layoutPreset === 'clean' ? '清爽' : layoutPreset === 'editorial' ? '杂志' : '紧凑'} HTML
           </button>
         </div>
-        {!available.publicationEnabled && <p role="status">正式导出需当前核查状态为 passed；失败不会覆盖已有文件。</p>}
+        {!available.publicationEnabled && <p role="status">请在「核查与来源」完成当前稿件的事实核查，再正式导出。</p>}
       </section>
 
       </>}
@@ -447,7 +470,7 @@ function DeliveryPanel({
                 <div>
                   <strong>{record.mode === 'working_copy' ? '工作备份' : '正式交付'} · {record.format.toUpperCase()}</strong>
                   <p>{record.relativePath}</p>
-                  <span>{record.state} · {record.gateStatus} · {new Date(record.completedAt ?? record.createdAt).toLocaleString('zh-CN')}</span>
+                  <span>{record.state === 'completed' ? '已保存' : '保存尚未完成'} · {gateLabels[record.gateStatus]} · {new Date(record.completedAt ?? record.createdAt).toLocaleString('zh-CN')}</span>
                 </div>
               </div>
             ))}
@@ -477,6 +500,8 @@ export function WritingWorkbenchPanel({
   const [instruction, setInstruction] = useState('局部修改正文段落')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const inFlight = useRef(false)
   const workspace = snapshot.revisionWorkspace
   type EditDrafts = { active: string | null; blocks: Record<string, { replacement: string; instruction: string }> }
   const editKey = draftKey('paragraphs', snapshot.workspaceId, snapshot.selectedProjectId, workspace.bodyVersionId ?? '')
@@ -508,27 +533,31 @@ export function WritingWorkbenchPanel({
     setInstruction(draft?.instruction ?? '局部修改正文段落')
     setDraftStatus(restored.error ?? (draft ? '局部修改草稿已恢复' : null))
     if (draft) setTab('edit')
-    setError(null)
   }, [editKey])
 
   useEffect(() => {
     if (!draftsRef.current.active) setTab(requestedTab)
   }, [requestedTab])
 
-  const run = async (action: () => Promise<unknown>): Promise<void> => {
-    if (busy) return
+  const run: RunPanelAction = async (action, errorMessage) => {
+    if (inFlight.current) return
+    inFlight.current = true
     setBusy(true)
     setError(null)
+    setNotice(null)
     try {
-      await action()
+      setNotice(await action() ?? null)
     } catch (reason) {
-      const code = reason instanceof Error && 'code' in reason ? String(reason.code) : null
-      setError(code === null
-        ? reason instanceof Error ? reason.message : '操作失败'
-        : `${code}：${reason instanceof Error ? reason.message : '操作失败'}`)
+      setError(errorMessage(reason))
     } finally {
+      inFlight.current = false
       setBusy(false)
     }
+  }
+
+  const selectedProjectSnapshot = (): BridgeSnapshot => {
+    const live = bridge.getSnapshot()
+    return live.workspaceId === snapshot.workspaceId && live.selectedProjectId === snapshot.selectedProjectId ? live : snapshot
   }
 
   const beginEdit = (block: BodyBlockView): void => {
@@ -547,7 +576,7 @@ export function WritingWorkbenchPanel({
     void run(async () => {
       const liveSnapshot = bridge.getSnapshot()
       if (liveSnapshot.workspaceId !== snapshot.workspaceId || liveSnapshot.selectedProjectId !== snapshot.selectedProjectId || liveSnapshot.revisionWorkspace.bodyVersionId !== workspace.bodyVersionId)
-        throw new Error('稿件已经切换，请回到原稿件恢复局部修改草稿。')
+        throw new Error('DOCUMENT_SELECTION_CHANGED')
       await guardedDocumentWrite(bridge, () => bridge.proposeRevision({
         baseBodyVersionId: workspace.bodyVersionId as string,
         instruction,
@@ -569,7 +598,7 @@ export function WritingWorkbenchPanel({
         setEditingBlockId(null)
         setReplacement('')
       }
-    })
+    }, reason => revisionErrorMessage(reason, 'propose', selectedProjectSnapshot()))
   }
 
   const toggleLock = (block: BodyBlockView): void => {
@@ -579,7 +608,31 @@ export function WritingWorkbenchPanel({
       block.id,
       block.contentHash,
       block.locked ? 'unlock' : 'lock',
-    )))
+    )).then(() => block.locked ? '已解锁，可以编辑这处正文。' : '已锁定这处正文。'),
+    reason => revisionErrorMessage(reason, 'lock', selectedProjectSnapshot()))
+  }
+
+  const resolveRevision = (proposal: RevisionProposalSummary, accept: boolean): void => {
+    void run(() => guardedDocumentWrite(bridge, async () => {
+      const live = bridge.getSnapshot()
+      if (live.workspaceId !== snapshot.workspaceId || live.selectedProjectId !== snapshot.selectedProjectId)
+        throw new Error('DOCUMENT_SELECTION_CHANGED')
+      if (accept) {
+        if (proposal.baseBodyVersionId !== live.revisionWorkspace.bodyVersionId) throw new Error('REVISION_CONFLICT')
+        const result = await bridge.acceptRevision(proposal.id)
+        return acceptedRevisionMessage(selectedProjectSnapshot(), result)
+      }
+      await bridge.rejectRevision(proposal.id, '用户选择保留原稿')
+      return keptBodyMessage(selectedProjectSnapshot())
+    }), reason => revisionErrorMessage(reason, accept ? 'accept' : 'keep', selectedProjectSnapshot(), proposal))
+  }
+
+  const rollback = (version: { id: string; ordinal: number }): void => {
+    void run(() => guardedDocumentWrite(bridge, async () => {
+      const result = await bridge.rollbackBody(version.id, `回退到 v${version.ordinal}`)
+      const created = bodyVersionLabel(selectedProjectSnapshot(), result.versionId) ?? '新版本'
+      return `已将正文 v${version.ordinal} 的内容保存为${created}。正式导出前，请到「核查与来源」重新核查。`
+    }), reason => revisionErrorMessage(reason, 'rollback', selectedProjectSnapshot()))
   }
 
   return (
@@ -605,6 +658,7 @@ export function WritingWorkbenchPanel({
         正文 v{snapshot.previewDocument.version} · 项目修订 {workspace.projectRevision} · {workspace.blocks.length} 个内容块
       </div>
       {error !== null && <div className={css.editorError} role="alert">{error}</div>}
+      {notice !== null && <p role="status">{notice}</p>}
       {tab === 'read' ? (
         <div className={css.manuscriptReader} aria-label="稿件阅读">
           {snapshot.previewDocument.body.trim() ? <>
@@ -650,15 +704,19 @@ export function WritingWorkbenchPanel({
               )}
             </section>
           ))}
-          {pending.map(proposal => (
-            <div className={css.proposalActionsCard} key={proposal.id}>
-              <RevisionDiff proposal={proposal} />
-              <div className={css.editorActions}>
-                <button type="button" disabled={!documentWritable || busy} onClick={() => void run(() => guardedDocumentWrite(bridge, () => bridge.acceptRevision(proposal.id)))}>接受并创建新版本</button>
-                <button type="button" disabled={!documentWritable || busy} onClick={() => void run(() => guardedDocumentWrite(bridge, () => bridge.rejectRevision(proposal.id, '用户取消差异')))}>取消提案</button>
+          {pending.map(proposal => {
+            const stale = proposal.baseBodyVersionId !== workspace.bodyVersionId
+            return (
+              <div className={css.proposalActionsCard} key={proposal.id}>
+                <RevisionDiff proposal={proposal} />
+                {stale && <p>{outdatedProposalMessage(snapshot, proposal)}</p>}
+                <div className={css.editorActions}>
+                  <button type="button" disabled={!documentWritable || busy || stale} onClick={() => resolveRevision(proposal, true)}>接受修改</button>
+                  <button type="button" disabled={!documentWritable || busy} onClick={() => resolveRevision(proposal, false)}>保留原稿</button>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
           {workspace.proposals.filter(proposal => proposal.status === 'conflicted').slice(-3).map(proposal => <RevisionDiff key={proposal.id} proposal={proposal} />)}
         </div>
       ) : (
@@ -666,7 +724,7 @@ export function WritingWorkbenchPanel({
           {[...workspace.versions].reverse().map(version => (
             <div className={clsx(css.versionRow, version.current && css.versionCurrent)} key={version.id}>
               <div><strong>v{version.ordinal}{version.current ? ' · 当前' : ''}</strong><p>{version.reason}</p><span>{version.actorLabel} · {new Date(version.createdAt).toLocaleString('zh-CN')}</span></div>
-              {!version.current && <button type="button" disabled={!documentWritable || busy} onClick={() => void run(() => guardedDocumentWrite(bridge, () => bridge.rollbackBody(version.id, `回退到 v${version.ordinal}`)))}>回退到此版</button>}
+              {!version.current && <button type="button" disabled={!documentWritable || busy} onClick={() => rollback(version)}>回退到此版</button>}
             </div>
           ))}
         </div>

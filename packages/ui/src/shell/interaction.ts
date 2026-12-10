@@ -94,6 +94,7 @@ export interface CheckpointCopy {
 export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
+  saved?: { body: boolean; brief: boolean },
 ): CheckpointCopy {
   if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',
     title: '稿件还有事实问题待处理', description: '查看这次核查指出的原句，你可以在主对话说明怎么修改。',
@@ -196,13 +197,20 @@ export function checkpointCopy(
   if (recovery.stopReason !== 'CO_CREATION_CHECKPOINT') {
     const interruption = recovery.interruption
     if (recovery.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && interruption?.source === 'model') {
-      const cause = interruption.cause === 'timeout' ? 'TIMEOUT' : interruption.cause === 'network' ? 'NETWORK_ERROR' : null
-      const failure = modelServiceFailure(cause, interruption.timeoutPhase)
+      const count = interruption.emptyReplies ?? 0
+      const empty = count > 0 || interruption.receivedText === false || interruption.timeoutPhase === 'first_response'
+      const partial = interruption.receivedText === true || (!empty && interruption.timeoutPhase === 'stream_idle')
+      const message = run?.purpose === 'writing-pack:intake' || run?.purpose === 'writing-pack:author-conversation'
+      const savedText = message ? '你的消息已保存在这段对话里，不用再输入。'
+        : saved?.body ? '已保存的稿件仍可在「稿件与版本」查看。'
+        : saved?.brief ? '写作简报已保存，可以从这一步继续。' : '可以从这一步重试。'
       return {
-        persona, eyebrow: interruption.replyAccepted ? '已收到你的回复 · 当前阶段已暂停' : '当前阶段已暂停',
-        title: failure?.title ?? '模型请求中断',
-        description: `${failure?.detail ?? 'App 没收到能确认结果的模型回复。'}已保存的稿件和确认仍在。重试会重新请求模型，可能再次计费。`,
-        feedbackPlaceholder: '', primaryAction: '重试这一步',
+        persona, eyebrow: interruption.replyAccepted ? '已收到你的回复 · 已暂停' : '已暂停',
+        title: partial ? '模型回复到一半停了' : empty
+          ? (message && persona === 'assistant' ? '还没收到汤大姆的回复' : '还没收到模型回复')
+          : interruption.cause === 'timeout' ? '等待模型回复超时' : '这次没有收到完整回复',
+        description: savedText + (count > 1 ? `连续 ${count} 次没有收到回复。` : ''),
+        feedbackPlaceholder: '', primaryAction: message ? '重新发送这条消息' : '重试这一步',
       }
     }
     return {

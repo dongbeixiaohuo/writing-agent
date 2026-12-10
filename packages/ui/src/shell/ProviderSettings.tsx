@@ -7,6 +7,7 @@ import { PlusIcon, TrashIcon } from './Icons.tsx'
 import css from './WritingAgentShell.module.css'
 import { ModelGroupSettings } from './ModelGroupSettings.tsx'
 import type { GroupModelSelection, ModelGroupSelections } from '../../../client-bridge/src/model-groups.ts'
+import type { RecoverableRunSummary } from '../../../client-bridge/src/protocol.ts'
 
 const emptyForm = (): DesktopProviderSetupInput => ({ profileId: null, displayName: '',
   kind: 'openai_compatible', providerId: 'custom', baseURL: '', model: '', tools: 'supported',
@@ -22,7 +23,8 @@ for (const item of PREFERRED_PROVIDER_PRESETS) {
   else presetGroups.push([item.offering.provider, [item]])
 }
 
-export function ProviderSettings({ host }: { host: DesktopHostConfiguration | undefined }) {
+export function ProviderSettings({ host, connectionTarget }: { host: DesktopHostConfiguration | undefined;
+  connectionTarget?: NonNullable<RecoverableRunSummary['interruption']>['connectionTarget'] }) {
   const [status, setStatus] = useState<DesktopProviderStatusView | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -41,6 +43,7 @@ export function ProviderSettings({ host }: { host: DesktopHostConfiguration | un
   const [changePreset, setChangePreset] = useState(false)
   const editRequest = useRef(0)
   const editorRef = useRef<HTMLFieldSetElement>(null)
+  const connectionButton = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     let active = true
@@ -57,6 +60,15 @@ export function ProviderSettings({ host }: { host: DesktopHostConfiguration | un
   }, [editing])
 
   const profiles = status?.profiles ?? []
+  const matches = connectionTarget ? profiles.filter(profile => profile.providerId === connectionTarget.provider &&
+    profile.models.includes(connectionTarget.model)) : []
+  const targetId = matches.length === 1 ? matches[0]?.profileId : undefined
+  useEffect(() => {
+    if (targetId) {
+      connectionButton.current?.focus({ preventScroll: true })
+      connectionButton.current?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [targetId])
   const existing = profiles.find(profile => profile.profileId === form.profileId)
   const preset = PROVIDER_PRESETS.find(item => item.id === presetId)
   const matchesPreset = preset?.kind === form.kind && preset.baseURL === form.baseURL.trim().replace(/\/+$/u, '')
@@ -179,12 +191,15 @@ export function ProviderSettings({ host }: { host: DesktopHostConfiguration | un
       : '从已验证的模型里，为三档角色各选一个。'}</p>
     <p className={css.settingHint}>已有会话下次继续时使用新配置。请在任务结束或停止后调整。</p>
     {!host ? <p className={css.aboutCopy}>请在桌面版中添加和切换模型。</p> : <>
+      {connectionTarget && status && <p className={css.settingHint}>{targetId
+        ? `已定位到刚才使用的模型 ${connectionTarget.model}。点击「验证连接」可单独测试。`
+        : `刚才使用的模型是 ${connectionTarget.model}。请从当前配置中选择要验证的连接。`}</p>}
       {loading && <p role="status">正在读取模型配置…</p>}
       {status && host.configureModelGroups && <ModelGroupSettings status={status} busy={busy || loading} onChange={groups => void saveGroups(groups)} />}
       <div className={css.providerList} aria-label="已保存的模型供应商">
         {profiles.map(profile => {
           const identity = PROVIDER_PRESETS.find(item => item.id === identifyProviderPreset(profile))
-          const model = choices[profile.profileId] ?? profile.model
+          const model = choices[profile.profileId] ?? (profile.profileId === targetId && connectionTarget ? connectionTarget.model : profile.model)
           const connectionResult = connectionResults[connectionKey(profile.profileId, model)]
           const failedVerification = connectionResult?.ok === false
           const verified = !failedVerification && !(profile.credentialChecked === true && !profile.configured) && Boolean(profile.verifiedModels?.[model] ?? (model === profile.model ? profile.verifiedAt : null))
@@ -204,7 +219,7 @@ export function ProviderSettings({ host }: { host: DesktopHostConfiguration | un
                 onChange={event => { setChoices(current => ({ ...current, [profile.profileId]: event.target.value })); setNotice(null); setError(null) }} disabled={busy}>
                 {profile.models.map(id => <option value={id} key={id}>{id}</option>)}
               </select></label>
-              <button type="button" className={css.providerCustomize} disabled={busy} onClick={() => void testConnection({ profileId: profile.profileId, model })}>验证连接</button>
+              <button type="button" ref={profile.profileId === targetId ? connectionButton : undefined} className={css.providerCustomize} disabled={busy} onClick={() => void testConnection({ profileId: profile.profileId, model })}>验证连接</button>
             </div>
             <p className={css.settingHint}>{failedVerification ? `${model} · ${providerConnectionMessage(connectionResult).text}` : verified ? `${model} · 已验证通过` : profile.credentialChecked === false ? `${model} · 尚未验证，可点击验证连接` : !profile.configured ? '未找到可用 Key，请点击编辑补充。' : 'Key 已保存 · 此模型连接尚未验证'}{profile.credentialPersistence === 'session' ? ' · Key 仅本次启动可用' : ''}</p>
           </section>

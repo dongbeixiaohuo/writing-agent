@@ -152,7 +152,7 @@ const api: DesktopHostApi = {
       method: "backupWorkspace",
       args: [],
     });
-    if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code });
+    if (!response.ok) throw new Error(response.error.code);
     return response.result as DesktopWorkspaceBackupResultView;
   },
   async failureAnalysisStatus(): Promise<DesktopFailureAnalysisStatus> {

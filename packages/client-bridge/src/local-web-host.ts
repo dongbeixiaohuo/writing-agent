@@ -13,6 +13,7 @@ import {
   type BridgeSnapshot,
   type ClientBridge,
   type CreateProjectInput,
+  type MessageOwner,
   type RevisionEditRequest,
 } from "./protocol.js";
 
@@ -50,7 +51,7 @@ interface SessionCapability {
 }
 
 interface JsonError {
-  readonly error: { readonly code: string; readonly message: string };
+  readonly error: { readonly code: string; readonly message: string; readonly blockId?: string };
 }
 
 class LocalWebRequestError extends Error {
@@ -151,6 +152,15 @@ function requiredString(
     );
   }
   return candidate;
+}
+
+function messageOwnerOption(value: unknown): MessageOwner | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null ||
+    !['workspaceId', 'projectId', 'sessionId'].every(key => typeof (value as Record<string, unknown>)[key] === 'string')) {
+    throw new LocalWebRequestError(400, 'DRAFT_OWNER_INVALID', 'Invalid draft origin');
+  }
+  return value as MessageOwner;
 }
 
 function requiredInteger(value: Record<string, unknown>, key: string): number {
@@ -750,18 +760,22 @@ export async function startLocalWebHost(
     }
     if (route === "/api/v6/command/start-run") {
       const operationId = requiredString(body, "operationId", 512);
-      const suppliedOwner = body.owner;
-      if (suppliedOwner !== undefined && (typeof suppliedOwner !== 'object' || suppliedOwner === null ||
-        !['workspaceId', 'projectId', 'sessionId'].every(key => typeof (suppliedOwner as Record<string, unknown>)[key] === 'string'))) {
-        throw new LocalWebRequestError(400, 'DRAFT_OWNER_INVALID', 'Invalid draft origin');
-      }
+      const owner = messageOwnerOption(body.owner);
       const result = await bridge.sendMessage(requiredString(body, "text"), {
-        ...(suppliedOwner === undefined ? {} : { owner: suppliedOwner as { workspaceId: string; projectId: string; sessionId: string } }),
+        ...(owner === undefined ? {} : { owner }),
         operationId,
         ...styleSelectionOption(body),
         ...readerGroupOption(body),
       });
       json(response, 200, { result, snapshot: bridge.getSnapshot() });
+      return;
+    }
+    if (route === '/api/v6/message-receipt') {
+      const owner = messageOwnerOption(body.owner);
+      if (!owner) throw new LocalWebRequestError(400, 'DRAFT_OWNER_INVALID', 'Missing draft origin');
+      if (!bridge.findMessageReceipt) throw new LocalWebRequestError(501, 'MESSAGE_RECEIPT_UNAVAILABLE', 'Message receipts unavailable');
+      const result = await bridge.findMessageReceipt(requiredString(body, 'text'), owner, requiredString(body, 'operationId', 512));
+      json(response, 200, { result });
       return;
     }
     if (route === "/api/v6/command/start-conversation" || route === "/api/v6/command/confirm-conversation") {
@@ -995,8 +1009,10 @@ export async function startLocalWebHost(
             : code === 'READER_GROUP_NOT_FOUND' || code === 'READER_GROUP_BUILTIN_READ_ONLY'
               ? new LocalWebRequestError(code === 'READER_GROUP_NOT_FOUND' ? 404 : 409, code, READER_LIBRARY_MESSAGES[code])
               : new LocalWebRequestError(code === 'DRAFT_OWNER_CHANGED' ? 409 : 500, code, 'Local bridge request failed');
+        const blockId = failure.code === 'LOCK_CONFLICT' && typeof error === 'object' && error !== null && 'blockId' in error && typeof error.blockId === 'string'
+          ? error.blockId : undefined;
         const body: JsonError = {
-          error: { code: failure.code, message: failure.message },
+          error: { code: failure.code, message: failure.message, ...(blockId === undefined ? {} : { blockId }) },
         };
         if (!response.headersSent) json(response, failure.status, body);
         else response.destroy();

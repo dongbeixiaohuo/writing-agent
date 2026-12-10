@@ -1,4 +1,4 @@
-import { assertMessageOwner, messageOwner } from './message-owner.js';
+import { assertMessageOwner, assertMessageProject, assertPossibleMessageReplay, messageOwner } from './message-owner.js';
 import { createHash } from 'node:crypto';
 import type {
   ResumeDraftInput,
@@ -16,6 +16,7 @@ import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/src/index.js";
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
+import { conversationRetries } from './conversation-retries.js';
 import { modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
@@ -42,6 +43,8 @@ import {
   type CreateProjectInput,
   type DeliveryExportView,
   type ExportPublicationOptions,
+  type MessageOwner,
+  type MessageReceipt,
   type ProjectSummary,
   type ResumeRunOptions,
   type ResearchLedgerView,
@@ -478,11 +481,11 @@ function titleFromBody(body: string, fallback: string): string {
 function timelineForSession(
   projection: WritingProjectProjection,
   sessionId: string,
-  onlyRunId?: string,
+  retries: ReturnType<typeof conversationRetries>,
 ): readonly TimelineItem[] {
   const runIds = new Set(
     projection.runs
-      .filter((run) => run.sessionId === sessionId && (onlyRunId === undefined || run.id === onlyRunId))
+      .filter((run) => run.sessionId === sessionId)
       .map((run) => run.id),
   );
   const items: TimelineItem[] = [];
@@ -659,6 +662,7 @@ function timelineForSession(
       if (event.type === 'run.started' && event.payload.purpose === 'writing-pack:author-conversation') {
         displayedAuthorTurns.set(event.runId, instruction);
       }
+      if (event.type === 'run.started' && retries.repeatedStarts.has(event.runId)) continue;
       if (event.type === 'run.resumed') {
         const receipt = event.payload.checkpointDecision;
         if (receipt && typeof receipt === 'object' && 'receiptId' in receipt && typeof receipt.receiptId === 'string' &&
@@ -717,7 +721,7 @@ function timelineForSession(
       if (event.type === 'request.outcome_unknown') {
         const phase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
         const cause = modelServiceFailure(nestedErrorCode(event.payload), phase === 'first_response' || phase === 'stream_idle' ? phase : undefined);
-        if (cause) items.push({ id: event.id, kind: 'tool', audience: 'conversation', label: cause.title, state: 'failure',
+        if (cause && !retries.retired.has(event.runId)) items.push({ id: event.id, kind: 'tool', audience: 'conversation', recoveryRunId: event.runId, label: cause.title, state: 'failure',
           detail: `${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
       }
       const row = operationRows.get(event.operationId);
@@ -804,6 +808,7 @@ function timelineForSession(
         continue;
       }
       const reason = textPayload(event.payload, "stopReason");
+      if (reason === 'UNKNOWN_EXTERNAL_OUTCOME' && retries.retired.has(event.runId)) continue;
       const stage = textPayload(event.payload, "stage");
       const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason);
       if (service) {
@@ -871,6 +876,7 @@ function timelineForSession(
         kind: "tool",
         audience: 'conversation',
         label: "需要你的决定",
+        ...(reason === 'UNKNOWN_EXTERNAL_OUTCOME' ? { recoveryRunId: event.runId } : {}),
         detail: "还无法确认上次操作是否完成，请先查看运行记录，再决定是否重试。重试可能重复执行该操作。",
         state: "success",
       });
@@ -885,6 +891,7 @@ function timelineForSession(
     };
     const terminalState = terminal[event.type];
     if (terminalState !== undefined) {
+      if (event.type === 'run.cancelled' && retries.retired.has(event.runId)) continue;
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
       const modelCode = latestModelFailureCodes.get(event.runId);
@@ -1113,6 +1120,18 @@ function commandInput(kind: string, values: readonly string[]): string {
   return JSON.stringify([kind, ...values]);
 }
 
+function savedMessageReceipt(projection: WritingProjectProjection, owner: MessageOwner, body: string, operationId: string): MessageReceipt | null {
+  const event = projection.events.find(event =>
+    (event.type === 'run.started' && event.operationId === operationId) ||
+    (event.type === 'run.resumed' && event.operationId === `${operationId}:answer`));
+  if (!event) return null;
+  const run = projection.runs.find(run => run.id === event.runId);
+  if (!run || (owner.sessionId && run.sessionId !== owner.sessionId) || event.payload.displayInstruction !== body) {
+    throw new Error('IDEMPOTENCY_KEY_REUSED');
+  }
+  return { runId: run.id, sessionId: run.sessionId };
+}
+
 function mutationValue<T>(result: MutationResult<T>): T {
   if (result.ok) return result.result;
   return throwMutation(result);
@@ -1121,9 +1140,10 @@ function mutationValue<T>(result: MutationResult<T>): T {
 function throwMutation<T>(
   result: Extract<MutationResult<T>, { ok: false }>,
 ): never {
-  const error = new Error(result.message) as Error & { code: string };
-  error.code = result.code;
-  throw error;
+  const blockId = result.code === 'LOCK_CONFLICT' && typeof result.details?.blockId === 'string'
+    ? result.details.blockId
+    : undefined;
+  throw Object.assign(new Error(result.message), { code: result.code }, blockId === undefined ? {} : { blockId });
 }
 
 function actorLabel(actor: WritingProjectProjection["bodyVersions"][number]["actor"]): string {
@@ -1956,29 +1976,47 @@ export class ApplicationClientBridge implements ClientBridge {
     return { runId: handle.runId };
   }
 
+  async findMessageReceipt(text: string, owner: MessageOwner, operationId: string): Promise<MessageReceipt | null> {
+    this.#ensureLive();
+    assertMessageProject(this.#snapshot, owner);
+    const projection = this.#service.tryProjectProjection(owner.projectId);
+    if (!projection || this.#service.getProjectReadIssue(owner.projectId)) throw new Error('PROJECT_DATA_UNREADABLE');
+    return savedMessageReceipt(projection, owner, text.trim(), operationId);
+  }
+
   async sendMessage(
     text: string,
     options: BridgeCommandOptions = {},
   ): Promise<{ runId: string }> {
     const owner = options.owner ?? messageOwner(this.#snapshot);
-    assertMessageOwner(this.#snapshot, owner);
+    assertPossibleMessageReplay(this.#snapshot, owner, options.operationId);
     this.#ensureLive();
     const body = text.trim();
     if (body.length === 0) throw new Error("EMPTY_MESSAGE");
     if (body.length > 20_000) throw new Error('MESSAGE_TOO_LONG');
     if (this.#snapshot.selectedProjectId.length === 0) return this.startConversation(body, options);
     const operationId = options.operationId ?? this.#operationIdFactory();
+    if (owner.sessionId !== this.#snapshot.selectedSessionId) {
+      // The first message may have created a session before the sender saw its acknowledgement.
+      const receipt = await this.findMessageReceipt(body, owner, operationId);
+      if (receipt?.sessionId === this.#snapshot.selectedSessionId && owner.projectId === this.#snapshot.selectedProjectId) {
+        return { runId: receipt.runId };
+      }
+      assertMessageOwner(this.#snapshot, owner);
+    }
     return this.#once(
       operationId,
       "run.start",
       commandInput("run.start", [owner.workspaceId, owner.projectId, options.owner === undefined ? 'legacy-session' : owner.sessionId, body, options.styleSelection === undefined ? 'unchanged' : JSON.stringify(options.styleSelection)]),
       async () => {
         assertMessageOwner(this.#snapshot, owner);
-        this.#requireModelConfiguration();
         const generation = this.#snapshot.generation;
         const projectId = owner.projectId;
         if (projectId.length === 0) throw new Error("PROJECT_SELECTION_REQUIRED");
         let projection = this.#service.getProjectProjection(projectId);
+        const receipt = savedMessageReceipt(projection, owner, body, operationId);
+        if (receipt) return { runId: receipt.runId };
+        this.#requireModelConfiguration();
         const active = projection.runs.find((run) => ACTIVE_STATUSES.has(run.status));
         if (active !== undefined) throw new Error("RUN_ALREADY_ACTIVE");
         if (options.styleSelection !== undefined) {
@@ -2042,6 +2080,7 @@ export class ApplicationClientBridge implements ClientBridge {
         void handle.result.finally(() => this.refresh()).catch(() => undefined);
         return { runId: handle.runId };
       },
+      false,
     );
   }
 
@@ -2278,6 +2317,7 @@ export class ApplicationClientBridge implements ClientBridge {
         await this.refresh();
         void handle.result.finally(() => this.refresh()).catch(() => undefined);
       },
+      !operationId.endsWith(':answer'),
     );
   }
 
@@ -2350,14 +2390,15 @@ export class ApplicationClientBridge implements ClientBridge {
       "revision.accept",
       commandInput("revision.accept", [this.#snapshot.selectedProjectId, proposalId]),
       async () => {
-        const result = mutationValue(this.#service.acceptRevisionProposal({
+        const outcome = this.#service.acceptRevisionProposal({
           operationId,
           proposalId,
           projectId: this.#snapshot.selectedProjectId,
           expectedProjectRevision: this.#snapshot.revisionWorkspace.projectRevision,
           actor: { kind: "user", id: "local-ui" },
-        }));
+        });
         await this.refresh();
+        const result = mutationValue(outcome);
         return {
           versionId: result.versionId,
           status: result.status === "no_change" ? "no_change" : "created",
@@ -2378,15 +2419,16 @@ export class ApplicationClientBridge implements ClientBridge {
       "revision.reject",
       commandInput("revision.reject", [this.#snapshot.selectedProjectId, proposalId, reason]),
       async () => {
-        mutationValue(this.#service.rejectRevisionProposal({
+        const outcome = this.#service.rejectRevisionProposal({
           operationId,
           proposalId,
           projectId: this.#snapshot.selectedProjectId,
           expectedProjectRevision: this.#snapshot.revisionWorkspace.projectRevision,
           reason,
           actor: { kind: "user", id: "local-ui" },
-        }));
+        });
         await this.refresh();
+        mutationValue(outcome);
       },
     );
   }
@@ -2623,6 +2665,7 @@ export class ApplicationClientBridge implements ClientBridge {
     kind: string,
     input: string,
     action: () => Promise<T>,
+    keepFailure = true,
   ): Promise<T> {
     const existing = this.#commands.get(operationId);
     if (existing !== undefined) {
@@ -2638,6 +2681,9 @@ export class ApplicationClientBridge implements ClientBridge {
     }
     const result = action();
     this.#commands.set(operationId, { kind, input, result });
+    if (!keepFailure) void result.catch(() => {
+      if (this.#commands.get(operationId)?.result === result) this.#commands.delete(operationId);
+    });
     return result;
   }
 
@@ -2721,6 +2767,7 @@ export class ApplicationClientBridge implements ClientBridge {
     })();
     const selectedSessionId = selectedSession?.id ?? "";
     const selectedRuns = selectedProjection?.runs.filter(run => run.sessionId === selectedSessionId) ?? [];
+    const retries = conversationRetries(selectedProjection?.events ?? [], selectedRuns);
     const activeRun = [...selectedRuns]
       .reverse()
       .find((run) => ACTIVE_STATUSES.has(run.status));
@@ -2748,7 +2795,7 @@ export class ApplicationClientBridge implements ClientBridge {
       projects: [...navigation.values()].map(project => project.summary),
       sessions: [...navigation.values()].flatMap(project => project.sessions),
       timelineBySession: selectedProjection && selectedSessionId
-        ? { [selectedSessionId]: timelineForSession(selectedProjection, selectedSessionId) }
+        ? { [selectedSessionId]: timelineForSession(selectedProjection, selectedSessionId, retries) }
         : {},
       runRecords: selectedRunViews,
       materialProcessWorkspace: {
@@ -2944,13 +2991,15 @@ export class ApplicationClientBridge implements ClientBridge {
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
+          const emptyReplies = retries.emptyReplies.get(run.id) ?? 0;
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
           return [{
             runId: run.id,
             sessionId: run.sessionId,
             status: historicalFailure ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
             stopReason: historicalFailure?.stopReason ?? run.stopReason,
-            ...(interruption === undefined ? {} : { interruption }),
+            ...(interruption === undefined ? {} : { interruption: interruption.source === 'model' && emptyReplies > 0
+              ? { ...interruption, emptyReplies } : interruption }),
             ...checkpoint,
             ...(approval ? { checkpointApproval: approval } : {}),
           }];

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { app, BrowserWindow, ipcMain } = require('electron');
-const { writeFileSync } = require('node:fs');
-const { resolve, join } = require('node:path');
+const { readFileSync, unlinkSync, writeFileSync } = require('node:fs');
+const { dirname, resolve, join } = require('node:path');
 const id = process.env.WRITING_AGENT_DESKTOP_TEST;
 if (!/^batch2-[a-f0-9]+$/.test(id ?? '')) throw Error('Isolated batch2 id required');
 const resultFile = join(app.getPath('temp'), 'writing-agent-desktop-test-' + id, 'result.json');
@@ -11,6 +11,7 @@ let current;
 let protocolVersion;
 let forceRunning = false;
 let releaseAcknowledgement;
+let reportSavedMessage = false;
 function patchSnapshot(snapshot) {
   if (snapshot && snapshot.workspaceId && snapshot.settings) {
     snapshot.settings.credentialReference = 'test-fixture-no-network';
@@ -22,8 +23,15 @@ function patchSnapshot(snapshot) {
 const handle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => handle(channel, async (event, request) => {
   protocolVersion = request?.protocolVersion ?? protocolVersion;
+  if (scenario === 'message-receipt' && reportSavedMessage && request?.method === 'findMessageReceipt' &&
+    request.args[2] === records[2].args[1].operationId) {
+    return { ok: true, result: { runId: 'fixture-saved-run', sessionId: records[2].actualTarget.sessionId } };
+  }
   if ((request?.method === 'sendMessage' || request?.method === 'startConversation') && request.args?.[1]?.operationId !== 'test-stale-owner') {
     records.push({ method: request.method, args: request.args, actualTarget: { projectId: current.selectedProjectId, sessionId: current.selectedSessionId } });
+    if (scenario === 'message-receipt' && records.length === 2) {
+      return { ok: true, result: { runId: 'fixture-ack' } };
+    }
     if (scenario === 'navigation' && request.args[0] === '等待回执的旧指令') {
       return new Promise(resolve => { releaseAcknowledgement = () => resolve({ ok: true, result: { runId: 'fixture-ack' } }); });
     }
@@ -113,6 +121,14 @@ app.once('browser-window-created', (_event, win) => {
         await textClick('对话');
         observed.afterLateAck = await value();
         assert.equal(observed.afterLateAck, '重开编辑器后写的新草稿');
+        await type('等待回执的旧指令');
+        await click('[aria-label="发送"]');
+        await until(() => records.length === 2, 'second send pending');
+        await textClick('运行记录');
+        await textClick('对话');
+        assert.equal(await value(), '等待回执的旧指令');
+        releaseAcknowledgement();
+        await until(async () => await value() === '', 'late success clears already reopened composer');
       } else if (scenario === 'isolation') {
         await type('已有项目专属未发草稿');
         await openNew();
@@ -164,6 +180,43 @@ app.once('browser-window-created', (_event, win) => {
         await click('[aria-label="发送"]');
         await until(() => records.some(record => record.method === 'startConversation'), 'new command while existing run active');
         assert.equal(records.at(-1).args[0], '旧项目运行时的新项目请求');
+      } else if (scenario === 'message-receipt') {
+        const message = '请核对这条原消息的发送编号';
+        await type(message);
+        await js(`(() => { const send = document.querySelector('[aria-label="发送"]'); send.click(); send.click(); })()`);
+        await until(() => js(`document.body.innerText.includes('上次发送结果待确认')`), 'uncertain receipt');
+        assert.equal(records.length, 1);
+        assert.equal(await value(), message);
+        const firstOperationId = records[0].args[1].operationId;
+        assert.match(firstOperationId, /^[0-9a-f-]{36}$/u);
+        await project('另一个项目');
+        assert.equal(await value(), '');
+        win.webContents.reload();
+        await until(() => js(`!!document.querySelector('[aria-label="夜跑随想"]')`), 'reload with pending receipt');
+        await project('夜跑随想');
+        await until(() => js(`document.body.innerText.includes('上次发送结果待确认')`), 'receipt restored');
+        assert.equal(await value(), message);
+        await textClick('核对发送结果');
+        await until(() => js(`document.body.innerText.includes('未找到发送记录')`), 'read-only check');
+        assert.equal(records.length, 1);
+        await type('我后来另写的一句话');
+        await textClick('按原消息重试');
+        await until(() => js(`!!document.querySelector('[aria-label="发送"]') && !document.body.innerText.includes('上次发送结果待确认')`), 'retry acknowledged');
+        assert.equal(records.length, 2);
+        assert.equal(records[1].args[1].operationId, firstOperationId);
+        assert.equal(records[1].args[0], message);
+        assert.equal(await value(), '我后来另写的一句话');
+        await type(message);
+        await click('[aria-label="发送"]');
+        await until(() => js(`document.body.innerText.includes('上次发送结果待确认')`), 'new intentional message with missing acknowledgement');
+        assert.equal(records.length, 3);
+        assert.notEqual(records[2].args[1].operationId, firstOperationId);
+        reportSavedMessage = true;
+        win.webContents.reload();
+        await until(() => js(`!!document.querySelector('[aria-label="夜跑随想"]')`), 'reload with saved host outcome');
+        await project('夜跑随想');
+        await until(async () => await value() === '', 'saved message reconciled by read-only receipt');
+        assert.equal(records.length, 3);
       } else if (scenario === 'paragraph') {
         await click('[aria-label="稿件与版本"]');
         await until(() => js(`!!document.querySelector('[aria-label="关闭稿件面板"]')`), 'panel loaded');
@@ -190,13 +243,38 @@ app.once('browser-window-created', (_event, win) => {
         observed.secondBlockRestored = await js(`document.querySelector('textarea[aria-label^="编辑块"]')?.value`);
         assert.equal(observed.secondBlockRestored, '第二段独立修改');
         await textClick('生成差异预览');
-        await until(() => js(`document.body.innerText.includes('接受并创建新版本')`), 'preview persisted');
+        await until(() => js(`document.querySelector('[aria-label^="修改提案 "]')?.innerText.includes('差异预览')`), 'preview persisted');
         assert.equal(await js(`!!document.querySelector('textarea[aria-label^="编辑块"]')`), false);
-        await textClick('接受并创建新版本');
-        await until(() => js(`document.body.innerText.includes('正文 v2')`), 'accepted body version');
+        await textClick('接受修改');
+        await until(() => js(`document.body.innerText.includes('修改已保存为正文 v2')`), 'accepted body version');
         await textClick('局部修改');
         observed.newVersionFirstBlock = await js(`document.querySelector('textarea[aria-label^="编辑块"]')?.value`);
         assert.equal(observed.newVersionFirstBlock, '我喜欢在夜色中慢慢跑步。');
+        await textClick('生成差异预览');
+        await until(() => js(`document.querySelector('[aria-label^="修改提案 "]')?.innerText.includes('等待接受')`), 'unchanged preview persisted');
+        await textClick('接受修改');
+        await until(() => js(`document.body.innerText.includes('这次建议与原稿相同，继续使用正文 v2')`), 'unchanged revision keeps the version');
+        assert.equal(await js(`document.body.innerText.includes('正文 v3')`), false);
+
+        const workspace = join(dirname(resultFile), 'workspace');
+        const exportDirectory = join(workspace, 'exports');
+        writeFileSync(exportDirectory, 'file blocks the backup destination', { flag: 'wx' });
+        await textClick('导出与备份');
+        await textClick('保存工作备份');
+        const backupAlert = () => js(`document.querySelector('[aria-label="文章导出"] [role="alert"]')?.innerText`);
+        await until(async () => (await backupAlert())?.includes('这次未写出工作备份'), 'working backup write failure');
+        observed.backupFailure = await backupAlert();
+        assert.match(observed.backupFailure, /正文 v2仍在本机.*写入权限.*点「保存工作备份」/u);
+        assert.doesNotMatch(observed.backupFailure, /证据|发布标题|EXPORT_WRITE_FAILED/u);
+        assert.equal(readFileSync(exportDirectory, 'utf8'), 'file blocks the backup destination');
+
+        unlinkSync(exportDirectory);
+        await textClick('保存工作备份');
+        await until(() => js(`document.body.innerText.includes('正文 v2的工作备份已保存至工作区')`), 'working backup retry');
+        const backup = current.deliveryWorkspace.exports.find(record => record.state === 'completed' && record.mode === 'working_copy');
+        assert.ok(backup);
+        assert.match(readFileSync(join(workspace, backup.relativePath), 'utf8'), /第二段独立修改/u);
+        assert.equal(JSON.parse(readFileSync(join(workspace, backup.manifestRelativePath), 'utf8')).bodyVersionId, current.revisionWorkspace.bodyVersionId);
       }
       writeFileSync(resultFile, JSON.stringify({ scenario, passed: true, observed, records }, null, 2));
       app.exit(0);

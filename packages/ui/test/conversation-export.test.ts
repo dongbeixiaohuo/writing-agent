@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createDeterministicMockBridge } from '../../client-bridge/src/mock-bridge.ts';
+import { factCheckStartErrorMessage, workingCopyErrorMessage, workspaceBackupErrorMessage } from '../src/shell/document-action-messages.ts';
 
 test('export errors explain safe desktop codes even when Electron strips custom Error properties', () => {
   const directory = mkdtempSync(join(tmpdir(), 'wa-export-errors-'));
@@ -24,6 +26,24 @@ test('export errors explain safe desktop codes even when Electron strips custom 
       assert.doesNotMatch(message, /权限|空间|private|article\.html/u);
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('work copy and workspace failures explain the save location while recheck failures guide the author to its inputs', () => {
+  const bridge = createDeterministicMockBridge({ latencyMs: 0 });
+  try {
+    const snapshot = bridge.getSnapshot();
+    const unwritable = workingCopyErrorMessage(new Error('EXPORT_WRITE_FAILED'), snapshot);
+    assert.match(unwritable, /未写出工作备份.*正文 v\d+仍在本机.*写入权限.*点「保存工作备份」/u);
+    assert.doesNotMatch(unwritable, /证据|发布标题|EXPORT_WRITE_FAILED/u);
+    assert.match(workingCopyErrorMessage({ code: 'WORKING_COPY_INCOMPLETE' }, snapshot), /文件已写出.*尚未确认完整/u);
+    const unknown = workingCopyErrorMessage(new Error('private-path D:/private/exports'), snapshot);
+    assert.match(unknown, /无法确认工作备份是否写出/u);
+    assert.doesNotMatch(unknown, /private-path/u);
+    assert.match(factCheckStartErrorMessage(new Error('PUBLICATION_SELECTION_REQUIRED'), snapshot), /核查尚未开始.*正文 v\d+仍在本机.*主对话确认.*发布标题/u);
+    assert.match(factCheckStartErrorMessage(new Error('MODEL_CONFIGURATION_REQUIRED'), snapshot), /设置 → 模型.*验证连接/u);
+    assert.match(workspaceBackupErrorMessage(new Error('WORKSPACE_BACKUP_WRITE_FAILED')), /会话和稿件版本仍在.*写入权限.*「选择位置并备份」/u);
+    assert.match(workspaceBackupErrorMessage(new Error('BACKUP_DESTINATION_EXISTS')), /目标文件已存在.*未写入.*换一个文件名/u);
+  } finally { bridge.dispose(); }
 });
 
 test('main conversation links to the current manuscript while export settings live in the workbench', () => {
@@ -150,8 +170,8 @@ test('main conversation links to the current manuscript while export settings li
     assert.match(timeout, /已收到你的回复/u);
     assert.match(timeout, /src="\/agent-avatars\/editor\.png" width="36" height="36"/u);
     assert.match(timeout, /模型回复到一半停了/u);
-    assert.match(timeout, /已保存的稿件和确认仍在/u);
-    assert.match(timeout, /重试会重新请求模型，可能再次计费/u);
+    assert.match(timeout, /已保存的稿件仍可在「稿件与版本」查看/u);
+    assert.match(timeout, /重试会再请求一次模型，服务商可能另行计费/u);
     assert.match(timeout, />重试这一步</u);
     assert.match(timeout, /data-conversation-recovery="true"/u);
     assert.doesNotMatch(timeout, /避免重复写入|aria-label="本阶段成果"|外部请求的结果未知/u);

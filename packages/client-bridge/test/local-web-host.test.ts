@@ -358,6 +358,12 @@ describe("secure local Web host", () => {
       assert.equal(Object.hasOwn(requests.at(-1)!.body, 'styleSelection'), false);
       assert.deepEqual(service.getProjectStyleSelection(projectId), selected);
       await waitForSavedReply(continued.runId);
+      const { workspaceId, selectedSessionId: sessionId } = remote.getSnapshot();
+      const owner = { workspaceId, projectId, sessionId };
+      assert.deepEqual(await remote.findMessageReceipt?.('从日常路线写起', owner, 'keep-style'), { runId: continued.runId, sessionId });
+      assert.equal(await remote.findMessageReceipt?.('从日常路线写起', owner, 'unknown-message'), null);
+      assert.deepEqual(await remote.sendMessage('从日常路线写起', { owner, operationId: 'keep-style' }), continued);
+      assert.equal(service.getProjectProjection(projectId).runs.length, 2);
 
       const cleared = await remote.sendMessage('写我的常走路线', { operationId: 'clear-style', styleSelection: null });
       assert.equal(requests.at(-1)?.body.styleSelection, null);

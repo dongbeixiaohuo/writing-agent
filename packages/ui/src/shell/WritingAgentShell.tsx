@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { draftKey, readDraft, saveDraft, removeProjectDrafts } from './draft-storage.ts'
 import { useConversationCreation } from './conversation-creation.js'
+import { forgetMessage, messageDraftKey, messageRejectedBeforeSend, notifyMessageDelivered, readPendingMessage, reserveMessage, subscribeToMessageDelivery, type PendingMessage } from './message-submission.js'
 import { FailureAnalysisSettings } from './FailureAnalysisSettings.tsx'
 import { DesktopUpdateEntry, DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
 import { RunRecords } from './RunRecords.tsx'
@@ -92,6 +93,7 @@ import { removeDuplicateDirectionOptions } from '../../../writing-core/src/direc
 import { runProgressSummary, runDisplayStatus, runSavedStageLabel } from './run-records.ts'
 import { publicationGateNotice, factVerificationNotice } from './publication-gate.ts'
 import { ConversationExportCard } from './ConversationExportCard.tsx'
+import { workspaceBackupErrorMessage } from './document-action-messages.ts'
 import { ConversationRevisionCard } from './ConversationRevisionCard.tsx'
 import { conversationDateLabel, projectNavigationTarget } from './project-navigation.ts'
 import { ProviderSettings } from './ProviderSettings.tsx'
@@ -404,8 +406,10 @@ function WorkflowProgress({ run }: { run: RunRecordView }) {
 export function CheckpointDecisionCard({
   bridge,
   recovery,
+  saved,
   run,
   onInspect,
+  onVerifyConnection,
   onContinued,
   runActive,
   inlineTitle = false,
@@ -413,14 +417,18 @@ export function CheckpointDecisionCard({
 }: {
   bridge: ClientBridge
   recovery: RecoverableRunSummary
+  saved?: { body: boolean; brief: boolean }
   run: RunRecordView | undefined
   onInspect: () => void
+  onVerifyConnection?: (() => void) | undefined
   onContinued: () => void
   runActive: boolean
   inlineTitle?: boolean
   canApproveCheckpoint: boolean
 }) {
-  const copy = checkpointCopy(recovery, run)
+  const copy = checkpointCopy(recovery, run, saved)
+  const modelInterrupted = recovery.interruption?.source === 'model'
+  const preferVerify = modelInterrupted && !!onVerifyConnection && (recovery.interruption?.emptyReplies ?? 0) >= 3
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const isCheckpoint = recovery.stopReason === 'CO_CREATION_CHECKPOINT' || !!recovery.checkpointApproval
@@ -487,6 +495,7 @@ export function CheckpointDecisionCard({
       <div><span>{agentPersonas[copy.persona]} · {copy.eyebrow}</span><h2>{copy.title}</h2></div>
     </div>}
     <p className={css.checkpointDescription}>{copy.description}</p>
+    {modelInterrupted && <p className={css.settingHint}>{preferVerify ? '建议先验证模型连接。' : ''}重试会再请求一次模型，服务商可能另行计费。</p>}
     {searchRecovery && <p>正在查找：{searchRecovery.query}</p>}
     {needsInput && !!recovery.inputRequest?.questions.length && <ol>{recovery.inputRequest.questions.map((question, index) => <li key={index}>{question}</li>)}</ol>}
     {!inlineTitle && isTitleDiscussion && !!recovery.inputRequest?.candidates?.length && <PublicationChoices candidates={recovery.inputRequest.candidates} />}
@@ -499,10 +508,12 @@ export function CheckpointDecisionCard({
     <div className={css.checkpointActions}>
       <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>
       <div>
-        <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>
+        {modelInterrupted && onVerifyConnection
+          ? <button className={preferVerify ? css.primaryAction : css.secondaryAction} type="button" disabled={busy} onClick={onVerifyConnection}>验证模型连接</button>
+          : (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
           <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch(searchRecovery.kind === 'limit' ? 'extend' : 'retry')}>{searchRecovery.kind === 'limit' ? '追加3次搜索' : '重试本次搜索'}</button></>}
-        {!searchRecovery && !isCheckpoint && !needsInput && <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
+        {!searchRecovery && !isCheckpoint && !needsInput && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
           {busy ? '正在继续…' : copy.primaryAction}
         </button>}
       </div>
@@ -567,9 +578,10 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot)
   const editorRef = useRef<HTMLDivElement>(null)
   const draftOwner = { workspaceId: snapshot.workspaceId, projectId: snapshot.selectedProjectId, sessionId: snapshot.selectedSessionId }
-  const storageKey = newConversation || !snapshot.selectedProjectId
+  const createsConversation = newConversation || !snapshot.selectedProjectId
+  const storageKey = createsConversation
     ? draftKey('new', snapshot.workspaceId)
-    : draftKey('composer', snapshot.workspaceId, snapshot.selectedProjectId, snapshot.selectedSessionId)
+    : messageDraftKey(draftOwner)
   const ownerRef = useRef({ key: storageKey, owner: draftOwner })
   const [draftStatus, setDraftStatus] = useState<string | null>(null)
   const draftRef = useRef(initialDraft)
@@ -581,6 +593,8 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   const [composing, setComposing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [pendingMessage, setPendingMessage] = useState<PendingMessage | null>(null)
+  const [checkingMessage, setCheckingMessage] = useState(false)
   const [styleSelection, setStyleSelection] = useState<StyleSelectionInput | undefined>(undefined)
   const [styleBusy, setStyleBusy] = useState(false)
   const running = !newConversation && snapshot.activeRunId !== null
@@ -588,16 +602,23 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   const waitingForRecovery = !newConversation && recoveryMode === 'decision'
   const modelConfigured = snapshot.settings.credentialReference !== null
   const writable = snapshot.connection !== 'offline' && modelConfigured && (newConversation || !waitingForRecovery)
+  const online = snapshot.connection !== 'offline'
+  const trackMessage = snapshot.mode === 'application' && !createsConversation && !!bridge.findMessageReceipt
+
+  function showDraft(text: string, notice: string | null) {
+    draftRef.current = text
+    if (editorRef.current) editorRef.current.textContent = text
+    setDraftEmpty(text.length === 0)
+    setDraftSendable(text.trim().length > 0)
+    setDraftStatus(notice)
+  }
 
   useLayoutEffect(() => {
     const restored = readDraft(storageKey, initialDraft)
     const text = typeof restored.value === 'string' ? restored.value : initialDraft
     ownerRef.current = { key: storageKey, owner: draftOwner }
-    draftRef.current = text
-    if (editorRef.current) editorRef.current.textContent = text
-    setDraftEmpty(text.length === 0)
-    setDraftSendable(text.trim().length > 0)
-    setDraftStatus(restored.error ?? (text ? '草稿已保存' : null))
+    showDraft(text, restored.error ?? (text ? '草稿已保存' : null))
+    setPendingMessage(null)
     setError(null)
   }, [storageKey])
 
@@ -606,9 +627,117 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
     onHandoffConsumed?.()
   }, [focusRequest])
 
-  const submit = async (): Promise<void> => {
-    if (draftRef.current.trim().length === 0 || running || submittingRef.current || styleBusy || readerLibrary.pending || !writable) return
-    const submittedDraft = draftRef.current
+  useLayoutEffect(() => subscribeToMessageDelivery((pending, draftError) => {
+    if (messageDraftKey(pending.owner) !== storageKey) return
+    updateSentDraft(storageKey, pending.record.text, draftError)
+    setPendingMessage(current => current?.record.operationId === pending.record.operationId ? null : current)
+    setError(null)
+  }), [storageKey])
+
+  function updateSentDraft(key: string, text: string, saveError: string | null) {
+    if (ownerRef.current.key !== key || !editorRef.current?.isConnected) return
+    if (draftRef.current === text) showDraft('', saveError)
+    else setDraftStatus(saveError ?? (draftRef.current ? '草稿已保存' : null))
+  }
+
+  function clearSentDraft(key: string, text: string): string | null {
+    // A reply can arrive after this editor unmounts and its draft is reopened.
+    const saved = readDraft(key, '')
+    return saved.value === text ? saveDraft(key, '') : saved.error
+  }
+
+  function readMessageReceipt({ owner, record }: PendingMessage) {
+    if (!bridge.findMessageReceipt) throw Error('MESSAGE_RECEIPT_UNAVAILABLE')
+    return bridge.findMessageReceipt(record.text.trim(), owner, record.operationId)
+  }
+
+  async function completeMessage(pending: PendingMessage) {
+    let draftError = clearSentDraft(messageDraftKey(pending.owner), pending.record.text)
+    try {
+      if (!draftError) await forgetMessage(pending)
+    } catch {
+      draftError = '消息已发送，发送记录清理失败。'
+    }
+    notifyMessageDelivered(pending, draftError)
+  }
+
+  useEffect(() => {
+    if (!trackMessage) return
+    let active = true
+    const owner = ownerRef.current.owner
+    void (async () => {
+      const pending = await readPendingMessage(owner) ??
+        (owner.sessionId ? await readPendingMessage({ ...owner, sessionId: '' }) : null)
+      if (!active || submittingRef.current || !pending) return
+      const sameDraft = messageDraftKey(pending.owner) === storageKey
+      if (!online) {
+        if (sameDraft) setPendingMessage(pending)
+        return
+      }
+      if (sameDraft) setPendingMessage(pending)
+      if (await readMessageReceipt(pending)) {
+        if (!active) return
+        await completeMessage(pending)
+        return
+      }
+      if (!active || submittingRef.current || !sameDraft) return
+      const saved = readDraft<string | null>(storageKey, null)
+      if (saved.value === null && draftRef.current === '') {
+        showDraft(pending.record.text, saveDraft(storageKey, pending.record.text) ?? '草稿已恢复')
+      }
+    })().catch(() => {
+      if (active && !submittingRef.current) setError('暂时无法核对消息发送结果。')
+    })
+    return () => { active = false }
+  }, [bridge, storageKey, trackMessage, online])
+
+  async function checkPendingMessage() {
+    if (!pendingMessage || submittingRef.current) return
+    const key = ownerRef.current.key
+    submittingRef.current = true
+    setCheckingMessage(true)
+    setError(null)
+    try {
+      if (await readMessageReceipt(pendingMessage)) await completeMessage(pendingMessage)
+      else if (ownerRef.current.key === key) setDraftStatus('未找到发送记录，可按原消息重试。')
+    } catch {
+      if (ownerRef.current.key === key) setError('暂时无法核对消息发送结果，请稍后再试。')
+    } finally {
+      submittingRef.current = false
+      setCheckingMessage(false)
+    }
+  }
+
+  async function sendExistingMessage(text: string, owner: PendingMessage['owner'], retry: PendingMessage | null) {
+    const body = text.trim()
+    if (body.length > 20_000) throw Error('MESSAGE_TOO_LONG')
+    const { pending, replay } = retry ? { pending: retry, replay: true } :
+      await reserveMessage(owner, text).catch(() => { throw Error('MESSAGE_RECEIPT_UNAVAILABLE') })
+    if (pending.record.text !== text) {
+      if (ownerRef.current.key === messageDraftKey(owner)) setPendingMessage(pending)
+      throw Error('MESSAGE_SEND_NEEDS_CHECK')
+    }
+    if (ownerRef.current.key === messageDraftKey(owner)) setPendingMessage(pending)
+    try {
+      if (!replay || !await readMessageReceipt(pending)) {
+        await bridge.sendMessage(body, { owner: pending.owner, operationId: pending.record.operationId })
+      }
+    } catch (reason) {
+      const persisted = await readMessageReceipt(pending).catch(() => undefined)
+      if (!persisted) {
+        if (persisted === null && messageRejectedBeforeSend(reason)) {
+          await forgetMessage(pending)
+          setPendingMessage(current => current?.record.operationId === pending.record.operationId ? null : current)
+        }
+        throw reason
+      }
+    }
+    await completeMessage(pending)
+  }
+
+  const submit = async (retry: PendingMessage | null = null): Promise<void> => {
+    const submittedDraft = retry?.record.text ?? draftRef.current
+    if (submittedDraft.trim().length === 0 || running || submittingRef.current || styleBusy || readerLibrary.pending || !writable) return
     const submittedOwner = ownerRef.current
     const editor = editorRef.current
     const editorWasFocused = document.activeElement === editor
@@ -616,22 +745,18 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
       setError(null)
       submittingRef.current = true
       setSubmitting(true)
-      if (newConversation || snapshot.selectedProjectId.length === 0) await startConversation(submittedDraft, {
-        ...(styleSelection === undefined ? {} : { styleSelection }),
-        ...(bridge.readerLibrary ? { readerGroupId: readerLibrary.selectedId } : {}),
-      })
-      else await bridge.sendMessage(submittedDraft, { owner: submittedOwner.owner })
-      // A response can arrive after this editor unmounts and its draft is
-      // reopened elsewhere. Compare with the latest saved text before clearing.
-      const saved = readDraft(submittedOwner.key, '')
-      const saveError = saved.value === submittedDraft ? saveDraft(submittedOwner.key, '') : saved.error
+      if (createsConversation) {
+        await startConversation(submittedDraft, {
+          ...(styleSelection === undefined ? {} : { styleSelection }),
+          ...(bridge.readerLibrary ? { readerGroupId: readerLibrary.selectedId } : {}),
+        })
+        updateSentDraft(submittedOwner.key, submittedDraft, clearSentDraft(submittedOwner.key, submittedDraft))
+      } else if (trackMessage) await sendExistingMessage(submittedDraft, submittedOwner.owner, retry)
+      else {
+        await bridge.sendMessage(submittedDraft, { owner: submittedOwner.owner })
+        updateSentDraft(submittedOwner.key, submittedDraft, clearSentDraft(submittedOwner.key, submittedDraft))
+      }
       if (ownerRef.current.key !== submittedOwner.key || !editorRef.current?.isConnected) return
-      const pendingDraft = draftRef.current === submittedDraft ? '' : draftRef.current
-      setDraftStatus(saveError ?? (pendingDraft ? '草稿已保存' : null))
-      draftRef.current = pendingDraft
-      setDraftEmpty(pendingDraft.length === 0)
-      setDraftSendable(pendingDraft.trim().length > 0)
-      if (editorRef.current !== null && pendingDraft.length === 0) editorRef.current.textContent = ''
       const activeElement = document.activeElement
       const restoreFocus = editorWasFocused && (
         activeElement === editor || activeElement === document.body || activeElement === null || !activeElement.isConnected
@@ -646,7 +771,13 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
         )) currentEditor.focus()
       })
     } catch (reason) {
-      setError(commandErrorMessage(reason, '写作命令提交失败，请稍后重试。'))
+      if (ownerRef.current.key === submittedOwner.key && editorRef.current?.isConnected) {
+        if (reason instanceof Error && reason.message === 'MESSAGE_RECEIPT_UNAVAILABLE') {
+          setError('本机无法保存发送记录。请检查本机存储后重试。')
+        } else if (reason instanceof Error && reason.message === 'MESSAGE_SEND_NEEDS_CHECK') {
+          setError('请先核对上次发送结果。当前草稿已保留。')
+        } else setError(commandErrorMessage(reason, '暂未确认写作消息是否发送，请稍后重试。'))
+      }
     } finally {
       submittingRef.current = false
       setSubmitting(false)
@@ -707,7 +838,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
                   ? '先为三档选择模型，再开始写作'
                   : !newConversation && waitingForRecovery
                     ? snapshot.recoverableRuns.some(run => run.sessionId === snapshot.selectedSessionId && run.interruption?.source === 'model')
-                      ? '写作暂时暂停，请点击上方的“重试这一步”'
+                      ? '请用上方按钮继续，无需重新输入。'
                       : '写作暂时暂停，请先选择上方的恢复操作'
                   : newConversation || snapshot.brief?.confirmationStatus !== 'confirmed'
                     ? '说说你的想法，或直接粘贴材料，我们一起把文章想清楚…'
@@ -729,7 +860,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
               className={inputCss.primary}
               type="button"
               aria-label={running ? '停止生成' : submitting ? '正在启动写作' : '发送'}
-              disabled={!running && (submitting || styleBusy || readerLibrary.pending || !draftSendable || !writable)}
+              disabled={!running && (submitting || checkingMessage || styleBusy || readerLibrary.pending || !draftSendable || !writable)}
               onClick={() => running ? void stop() : void submit()}
             >
               {running ? <StopIcon /> : <ArrowUpIcon />}
@@ -738,6 +869,20 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
         </div>
       </div>
       {draftStatus && <p role={draftStatus.includes('失败') ? 'alert' : 'status'}>{draftStatus}</p>}
+      {pendingMessage && !submitting && (
+        <div className={css.statusLine}>
+          <details>
+            <summary>上次发送结果待确认</summary>
+            <p>{pendingMessage.record.text}</p>
+          </details>
+          <button type="button" className={css.secondaryAction} disabled={!online || checkingMessage} onClick={() => void checkPendingMessage()}>
+            {checkingMessage ? '正在核对…' : '核对发送结果'}
+          </button>
+          <button type="button" className={css.secondaryAction} disabled={!writable || running || checkingMessage || styleBusy || readerLibrary.pending} onClick={() => void submit(pendingMessage)}>
+            按原消息重试
+          </button>
+        </div>
+      )}
       {(!hero || submitting || error !== null) && (
         <div
           className={css.statusLine}
@@ -963,6 +1108,7 @@ function SettingsDialog({
   hostConfiguration,
   update,
   initialSection,
+  connectionTarget,
   onClose,
 }: {
   bridge: ClientBridge
@@ -970,6 +1116,7 @@ function SettingsDialog({
   hostConfiguration?: DesktopHostConfiguration
   update: ReturnType<typeof useDesktopUpdates>
   initialSection: SettingsSection
+  connectionTarget?: NonNullable<RecoverableRunSummary['interruption']>['connectionTarget']
   onClose: () => void
 }) {
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot)
@@ -1027,7 +1174,7 @@ function SettingsDialog({
       setSettingsError(null)
       setBackupResult(await hostConfiguration.backupWorkspace())
     } catch (reason) {
-      setSettingsError(dataActionErrorMessage(reason, '工作区备份失败，请稍后重试。'))
+      setSettingsError(workspaceBackupErrorMessage(reason))
     } finally {
       setBackupBusy(false)
     }
@@ -1120,7 +1267,7 @@ function SettingsDialog({
                 </select>
               </div>
             </>}
-            <div hidden={section !== 'models'}><ProviderSettings host={hostConfiguration} /></div>
+            <div hidden={section !== 'models'}><ProviderSettings host={hostConfiguration} connectionTarget={connectionTarget} /></div>
             {section === 'search' && <SearchSettings host={hostConfiguration} />}
             {section === 'data' && <>
               <h3 className={css.settingsSectionTitle}>备份与排障</h3>
@@ -1217,6 +1364,7 @@ export function WritingAgentShell({
   const [activePanelView, setActivePanelView] = useState<string | undefined>(undefined)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
+  const [connectionTarget, setConnectionTarget] = useState<NonNullable<RecoverableRunSummary['interruption']>['connectionTarget']>()
   const [briefEditOpen, setBriefEditOpen] = useState(false)
   const [styleLibraryOpen, setStyleLibraryOpen] = useState(false)
   const [styleComposerInsertion, setStyleComposerInsertion] = useState<StyleProfile | undefined>(undefined)
@@ -1309,7 +1457,8 @@ export function WritingAgentShell({
     setShowJumpLatest(!followLatestRef.current)
   }
 
-  const openSettings = (section: SettingsSection): void => {
+  const openSettings = (section: SettingsSection, target?: typeof connectionTarget): void => {
+    setConnectionTarget(target)
     setSettingsSection(section)
     setSettingsOpen(true)
   }
@@ -1449,7 +1598,9 @@ export function WritingAgentShell({
     snapshot.liveReply?.phase, snapshot.activeRunId, snapshot.connection, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
 
   const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false) => <CheckpointDecisionCard
+    saved={{ body: !!snapshot.deliveryWorkspace.bodyVersionId, brief: !!snapshot.brief }}
     key={recovery.runId} bridge={bridge} recovery={recovery} inlineTitle={inlineTitle}
+    onVerifyConnection={hostConfiguration?.testProviderConnection ? () => openSettings('models', recovery.interruption?.connectionTarget) : undefined}
     run={snapshot.runRecords.find(run => run.id === recovery.runId)} runActive={snapshot.activeRunId !== null}
     canApproveCheckpoint={recovery.runId === checkpointApprovalRunId} onContinued={forceFollowLatest}
     onInspect={() => {
@@ -1668,7 +1819,8 @@ export function WritingAgentShell({
           <div ref={conversationScrollRef} className={css.scrollBody} data-conversation-feed="true" onScroll={handleConversationScroll}>
             {snapshot.lastError?.code === 'CONVERSATION_HANDOFF_FAILED' && <p className={css.navigationError} role="alert">{snapshot.lastError.message}</p>}
             {latestRun !== undefined && latestRun.stages.length > 0 && <WorkflowProgress run={latestRun} />}
-            <Timeline items={timeline} brand={brand} translateResearch={bridge.translateResearchLedger ? translateResearch : undefined} titleDecision={anchoredTitle && titleWait && !viewingHistory && snapshot.connection !== 'running'
+            <Timeline items={viewingHistory ? timeline : timeline.filter(item => item.kind !== 'tool' || !item.recoveryRunId ||
+              !selectedRecoveries.some(recovery => recovery.runId === item.recoveryRunId && recovery.interruption))} brand={brand} translateResearch={bridge.translateResearchLedger ? translateResearch : undefined} titleDecision={anchoredTitle && titleWait && !viewingHistory && snapshot.connection !== 'running'
               ? { versionId: batchId, controls: renderDecision(titleWait, true) } : undefined} footer={viewingHistory ? <>
               {historyDraft?.error && <p className={css.navigationError} role="alert">{historyDraft.error}</p>}
               {typeof historyDraft?.value === 'string' && historyDraft.value.length > 0 && <details className={css.manuscriptLink}>
@@ -1743,7 +1895,7 @@ export function WritingAgentShell({
           </div>
         )}
       </aside>
-      {settingsOpen && <div className={appFrameCss.overlayLayer}><SettingsDialog bridge={bridge} brand={brand} update={update} initialSection={settingsSection} {...(hostConfiguration === undefined ? {} : { hostConfiguration })} onClose={() => setSettingsOpen(false)} /></div>}
+      {settingsOpen && <div className={appFrameCss.overlayLayer}><SettingsDialog bridge={bridge} brand={brand} update={update} initialSection={settingsSection} connectionTarget={connectionTarget} {...(hostConfiguration === undefined ? {} : { hostConfiguration })} onClose={() => setSettingsOpen(false)} /></div>}
       {briefEditOpen && snapshot.brief !== null && <div className={appFrameCss.overlayLayer}><BriefEditDialog bridge={bridge} brief={snapshot.brief} {...(hostConfiguration === undefined ? {} : { hostConfiguration })} onClose={() => setBriefEditOpen(false)} /></div>}
       {styleLibraryOpen && supportsStyleLibrary(hostConfiguration) && <StyleLibraryDialog host={hostConfiguration} onClose={() => setStyleLibraryOpen(false)} onSelect={(profile: StyleProfile) => {
         setStyleComposerInsertion(profile)
