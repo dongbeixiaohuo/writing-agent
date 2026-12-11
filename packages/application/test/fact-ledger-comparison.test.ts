@@ -3,9 +3,21 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from '../src/fact-ledger-comparison.js';
+import { selectLedgerCase } from '../src/fact-case-scope.js';
 
 const row = (claim_text: string, source_quote = 'Recorded evidence.', ledgerId = 'E042'): LedgerEntry => ({
   ledgerId, claim_text, source_quote, use_boundary: '查阅原文时注意适用范围。', url: 'https://example.com/source'
+});
+
+test('case matching requires a unique actor/action and the corresponding label in the original', () => {
+  const index = '案例 2：工人换了入口，联络领班；案例 1：工人换了入口，寻找值班电工。';
+  const original = 'Case 1: the workers tried the duty electrician. In Case 2 the workers called the foreman.';
+  const ledger = row(index, original);
+  assert.equal(selectLedgerCase('工人换了入口，转而寻找值班电工。', ledger)?.row.source_quote,
+    'Case 1: the workers tried the duty electrician.');
+  assert.equal(selectLedgerCase('工人换了入口。', ledger), undefined);
+  assert.equal(selectLedgerCase('案例 2 的工人寻找值班电工。', ledger), undefined);
+  assert.equal(selectLedgerCase('工人寻找值班电工。', row(index, original.replace('Case 1', 'Case 3'))), undefined);
 });
 
 test('matches a translated participant count to an explicit experiment sample in the saved source', () => {

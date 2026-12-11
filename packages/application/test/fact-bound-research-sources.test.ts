@@ -20,6 +20,52 @@ const researchRunId = 'research-run';
 const factRunId = 'fact-run';
 const allowedUrl = 'https://example.test/report?edition=2';
 const previousUrl = 'https://example.test/earlier';
+test('preserves an attempt in extraction and verifies against the same case, not a neighbouring outcome', async t => {
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-fact-cases-'));
+  const storage = openWorkspaceStorage({workspacePath});
+  t.after(() => { storage.close(); rmSync(workspacePath, {recursive:true, force:true}); });
+  const actor = {kind:'user', id:'author'} as const;
+  assert.ok(storage.createProject({projectId, operationId:'create', name:'渠道核对', mode:'quick', actor}).ok);
+  const lines = ['员工避开管理层，同事收到了私下报告。', '员工私下向同事反映的问题已经解决。',
+    '员工避开管理层，转而寻找同事，试图私下反映问题。'];
+  const body = storage.commitArtifactVersion({projectId, operationId:'body', expectedProjectRevision:0, kind:'body',
+    logicalKey:'main', baseVersionId:null, content:lines.join('\n\n'), reason:'fixture', actor});
+  assert.ok(body.ok);
+  const sourceA = 'Case A: staff sought colleagues to report the problem privately.';
+  const sourceB = 'Case B: the software team received the ticket and resolved it.';
+  const evidence = storage.commitArtifactVersion({projectId, operationId:'ledger', expectedProjectRevision:body.projectRevision,
+    kind:'evidence', logicalKey:'main', baseVersionId:null, reason:'fixture', actor, content:JSON.stringify({claims:[{
+      evidence_id:'E042', claim_text:'案例 B：软件工程组收到工单并解决；案例 A：员工避开管理层、私下寻找同事反映问题。',
+      source_quote:sourceA+' '+sourceB, use_boundary:'两组人分别行动。', source_url:allowedUrl,
+      claim_type:'case_report', source_title:'案例访谈', source_publisher:'研究组', accessed_at:'2026-12-11',
+      reliability:'medium', verification_status:'search_excerpt' }]})});
+  assert.ok(evidence.ok);
+  class Provider extends ModelProviderBase {
+    constructor(){super('case-review','1',{protocol:'mock',streaming:'supported',tools:'supported',usage:'unknown'});}
+    protected async *providerStream(req:ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = factInputForModel(req.messages[1]!.content);
+      const output = state.factPhase==='extract' ? {claims:lines.map((s,i)=>({paragraphId:'P'+(i+1),
+        claimText:s.replace('试图','已经'), matchedEvidenceIds:['E042']})),noFactualClaimsReason:''} :
+        {judgments:state.claims.map((g:{claimId:string;articleQuote:string;claimText:string;route:string;evidence:{id:string;source_quote:string}[]})=>{
+          assert.equal(g.route,'ledger');
+          assert.deepEqual(g.evidence.map(e=>[e.id,e.source_quote]),[['E042',sourceA]]);
+          assert.equal(g.claimText,g.articleQuote);
+          const attempted=g.articleQuote.includes('试图');
+          return {claimId:g.claimId,status:attempted?'SUPPORTED':'UNSUPPORTED',important:false,
+            summary:attempted?'员工报告了问题。':'这组人只试图反映，后续没有记载。',action:'核对原文',evidenceIds:['E042']};
+        })};
+      yield {type:'text_delta',delta:JSON.stringify(output)}; yield {type:'completed',finishReason:'stop'};
+    }
+  }
+  const app = new WritingApplicationService({storage,provider:new Provider(),factSearchConfiguration:()=>({parallelEnabled:false,tavilyEnabled:false})});
+  const run = await app.runFactCheck({projectId,expectedProjectRevision:evidence.projectRevision,model:'mock',parameters:{}});
+  assert.ok(run.ok,JSON.stringify(storage.listRunEvents(run.runId).filter(e=>e.type==='tool.failed').map(e=>e.payload)));
+  const facts = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
+  assert.deepEqual(facts.map(f=>[f.claimId,f.status]),[['C001','UNSUPPORTED'],['C002','UNSUPPORTED'],['C003','SUPPORTED']]);
+  assert.equal(facts[2]!.matchedEvidenceId,'E042');
+  assert.match(facts[2]!.evidenceSummary,/案例 A.*试图/u);
+  assert.deepEqual(facts[2]!.verificationRecordIds,[]);
+});
 const quote = '调查走访了1200名受访者，其中68%表示未用完全年的假期。';
 const original = '站点导航。'.repeat(200) + quote + '调查说明。'.repeat(150);
 
