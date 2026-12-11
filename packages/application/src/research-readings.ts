@@ -53,6 +53,25 @@ export function writingSourceReading(reading: ResearchReading): ResearchReading 
   return boundary ? { ...source, useBoundary: boundary } : source;
 }
 
+/** Give the planner a short index of selected cases, never another quotable source. */
+export function outlineSourceReadings(readings: readonly ResearchReading[], ledgerContent: string) {
+  const sources = readings.map(writingSourceReading);
+  let ledger: Record<string, unknown> | null;
+  try { ledger = object(JSON.parse(ledgerContent)); } catch { return sources; }
+  if (!Array.isArray(ledger?.claims)) return sources;
+  const cases = ledger.claims.map(object).flatMap(row => row?.claim_type === 'case_report' &&
+    typeof row.source_url === 'string' && typeof row.source_quote === 'string' && row.source_quote.trim().length >= 12 &&
+    typeof row.claim_text === 'string' && row.claim_text.trim() && typeof row.evidence_id === 'string' && row.evidence_id &&
+    !String(row.use_boundary ?? '').trimEnd().endsWith(UNSELECTED_RESEARCH_BOUNDARY)
+    ? [{ url: row.source_url, quote: row.source_quote, lead: { evidenceId: row.evidence_id, note: row.claim_text.trim().slice(0, 220) } }] : []);
+  return sources.map(source => {
+    if (source.candidateOnly) return source;
+    const caseLeads = cases.filter(row => (row.url === source.url || row.url === source.finalUrl) &&
+      source.text.includes(row.quote)).slice(0, 2).map(row => row.lead);
+    return caseLeads.length ? { ...source, caseLeads } : source;
+  });
+}
+
 /** Pack important passages first without increasing the source or text budget. */
 export function fitResearchReadings(readings: readonly ResearchReading[]): ResearchReading[] {
   const selected: ResearchReading[] = [];
