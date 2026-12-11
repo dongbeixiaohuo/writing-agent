@@ -7,11 +7,32 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { readingExcerpt, researchReadings, writingSourceReading } from '../src/research-readings.js';
+import { outlineSourceReadings, readingExcerpt, researchReadings, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
+import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
 
 const url = 'https://example.org/source';
+it('indexes a selected case for the planner only while its cited passage is actually visible', () => {
+  const quote = 'The inspector tried a different entrance.';
+  const reading = { url, finalUrl: url, text: quote, bodyHash: 'receipt', truncated: true, instructionAuthority: 'none' as const };
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: quote, claim_text: '检查员改走另一个入口。' };
+  const ledger = JSON.stringify({ claims: [claim, { ...claim, evidence_id: 'E043', source_url: url + '/elsewhere' },
+    { ...claim, evidence_id: 'E044', source_quote: 'The service was restored.' },
+    { ...claim, evidence_id: 'E045', use_boundary: UNSELECTED_RESEARCH_BOUNDARY }, { ...claim, claim_type: 'other' }] });
+  const packet = outlineSourceReadings([reading], ledger);
+  assert.deepEqual(packet, [{ ...reading, caseLeads: [{ evidenceId: 'E042', note: claim.claim_text }] }]);
+  const book = (passage: string): PrewritingAssessment => ({
+    decision: 'ready', promise: '检查为何中断', readerPayoff: '知道检查员尝试过哪一步', reason: '已有材料',
+    readingRoute: { question: '如何继续检查？', moments: [{ sourceUrl: url, quote: passage, interest: '改用另一入口' }] },
+    premises: [], sections: [], queries: [], questions: [],
+  });
+  assert.doesNotThrow(() => validateReadingRoute(book(quote), packet));
+  assert.throws(() => validateReadingRoute(book(claim.claim_text), packet), /exact passage/);
+  const cut = readingExcerpt(reading, undefined, 6), candidate = { ...reading, candidateOnly: true as const };
+  assert.deepEqual(outlineSourceReadings([cut, candidate], ledger), [cut, candidate]);
+  assert.deepEqual(writingSourceReading(reading), reading);
+});
 it('writes from the saved passage without forwarding the workflow status into the article', () => {
   const boundary = '只调查了当年的在职成人，后续单独完成任务时再次询问。';
   const reading = { url, finalUrl: url, text: 'Office work experiment (N = 269).', bodyHash: 'bound-hash',

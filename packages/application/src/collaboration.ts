@@ -19,7 +19,7 @@ import { EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INST
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide } from './prewriting.js';
-import { fitResearchReadings, readingExcerpt, researchReadings, writingSourceReading } from './research-readings.js';
+import { fitResearchReadings, outlineSourceReadings, readingExcerpt, researchReadings, writingSourceReading } from './research-readings.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
@@ -662,7 +662,7 @@ export function createWritingCollaboration(options: {
           authorReplies,
           authorClarifications,
           artifacts: readerValueRequired ? [] : [{ id: research.id, kind: 'evidence', content: publicationReviewEvidence(research.content) }],
-          sourceReadings: sourceReadings.map(writingSourceReading),
+          sourceReadings: confirmedDirection && readerValueRequired ? outlineSourceReadings(sourceReadings, research.content) : sourceReadings.map(writingSourceReading),
           ...researchWritingContext(research.content),
           recoveryFeedback: inputs.filter(id => id !== research.id).map(id => storage.getArtifactVersion(id)).filter(v => v?.kind === 'review' || v?.reason === 'revision-required').map(v => ({ id: v!.id, content: JSON.parse(v!.content) })),
           materials: authorContext, materialCatalog: factMaterialContext(readableMaterials).materialCatalog,
@@ -765,7 +765,7 @@ export function createWritingCollaboration(options: {
         const selectedStyle = projectStyleSelection(storage, projectId);
         return {
           scopeId: `editorial-quality:${assignment.decisionId}:${body.id}`, actor: 'review_editor', expectedBodyVersionId: body.id,
-          systemPrompt: workPrompt(EDITORIAL_QUALITY_PROMPT) + '\n只输出一个符合 reviewOutputSchema 的 JSON 对象，顶层只有 content 和 findings。content 是给作者的评价，交给主笔的轻重写在 findings。结尾的核心建议要求目标读者具备前文明确缺少的条件时，用 kind=audience_mismatch、severity=required，quote 引用该建议，repairTarget 写清如何用稿内已有内容回答原人群的问题。只影响紧凑度的重复用 kind=minor_repetition、severity=suggestion，同一处的删重并入主要问题。其他文章特色问题用 kind=other，按影响分级。最多两条，逐字引用正文。能原样保留时 findings 留空。',
+          systemPrompt: workPrompt(EDITORIAL_QUALITY_PROMPT) + '\n只输出一个符合 reviewOutputSchema 的 JSON 对象，顶层只有 content 和 findings。content 是给作者的评价，交给主笔的轻重写在 findings。结尾的核心建议要求目标读者具备前文明确缺少的条件时，用 kind=audience_mismatch、severity=required，quote 引用该建议，repairTarget 写清如何用稿内已有内容回答原人群的问题。用文中事例检验中心判断后发现标准不足时，用 kind=other、severity=required，quote 引用那句判断，issue 对照事例说明为何不能这样判。只影响紧凑度的重复用 kind=minor_repetition、severity=suggestion，同一处的删重并入主要问题。其他文章特色问题用 kind=other，按影响分级。最多两条，逐字引用正文。能原样保留时 findings 留空。',
           userMessage: `${styleContext(selectedStyle, 'draft')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_editor', stage: 'review_editor', writingRequirements, confirmedFocus, authorWords, authorReplies, authorClarifications,
             ...sourceFocus, reviewFindingsRequired: true, artifacts: [{ id: body.id, kind: 'body', content: body.content }],

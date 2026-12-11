@@ -492,6 +492,7 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
     const fact = stages.indexOf('fact_extract');
     assert.ok(editor >= 0 && editor < reader && reader < revision && revision < language && language < publish && publish < fact, stages.join(', '));
     const editorPrompt = provider.requests[editor]!.messages[0]!.content;
+    assert.match(editorPrompt, /用正文里的例子试.*满足了这条标准.*仍可能没发生/u);
     assert.match(editorPrompt, /结尾若给建议.*前文最受影响的人.*机会、权限或资源/u);
     assert.match(editorPrompt, /引用结尾原句.*前文细节.*原来那群人的问题/u);
     assert.match(editorPrompt, /kind=audience_mismatch、severity=required/u);
@@ -628,10 +629,12 @@ it('sends the selected role text to each writing stage and preserves its actual 
   assert.equal(catalog.get('workflow.confirmed_reading_selection')?.group, '提纲师段小纲');
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection']) {
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
+    assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
     assert.match(prompt, /隔天还会记住什么/u, id);
+    assert.match(prompt, /修改应回答作者原来问的事/u, id);
     assert.doesNotMatch(prompt, /读完记得住哪一句/u, id);
   }
   assert.deepEqual([...catalog.values()].filter(row => row.group === '标题策划何起名').map(row => row.id), ['expert.title']);
