@@ -40,7 +40,7 @@ import { canonicalJson, contentHash, FactClaimStatusSchema, FactClaimTypeSchema,
 import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext } from './publication-choice.js';
 import { COMPACT_RESEARCH_SCHEMA, mergeResearchSupplement, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
-import { validateFixedFactSubmission } from './fixed-fact-check.js';
+import { deliveredLedgerRow, validateFixedFactSubmission } from './fixed-fact-check.js';
 import { restoreFactJudgment } from './fact-judgment-wire.js';
 import { ledgerEntries, matchesLedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
@@ -52,7 +52,7 @@ import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+import { applyLintEdits, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
@@ -880,7 +880,7 @@ export function recoverFactSubmission(storage: WorkflowStorage & Pick<WorkspaceS
   return factSubmissionForRun(storage, projectId, runId);
 }
 
-function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, runId: string,
+export function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, runId: string,
   binding: FactBinding, preparation: FactPreparation): string[] {
   const events = storage.listRunEvents(runId);
   const run = storage.getRun(runId);
@@ -915,7 +915,8 @@ function deliveredFactArtifacts(storage: WorkflowStorage, projectId: string, run
         const item = delivered.find(candidate => candidate?.claimId === claim.claimId);
         return Boolean(item && article?.includes(claim.articleQuote) && item.articleQuote === claim.articleQuote && item.claimText === claim.claimText &&
           Array.isArray(item.evidence) && claim.matchedEvidenceIds.every(id => {
-            const original = ledger.get(id);
+            const entry = ledger.get(id);
+            const original = entry && deliveredLedgerRow(claim, entry);
             if (item.route) return item.route === 'ledger' && (item.evidence!.some(row => matchesLedgerEntry(row, original)) ||
               (original && !item.evidence!.length && item.omittedLedgerIds?.includes(id)));
             return original && item.evidence!.some(row => row?.ledgerId === id && row.url === original.url && 'start' in row &&
@@ -1615,9 +1616,17 @@ export function createWritingWorkflowTools(options: {
       if (excerpt) return excerpt.apply(args.reviewEdits);
       const scopedSources = usesFinalPublicationReview(storage, runId) && receiptMode === 'current'
         ? revisionEvidenceScope(work.closure.findings) : undefined;
-      return applyReviewEdits(base.content, base.id, args.reviewEdits, work.closure.findings, lintSources(runId, scopedSources), receiptMode === 'legacy-paragraphs');
+      return applyStageReviewEdits(base.content, base.id, args.reviewEdits, work.closure.findings, lintSources(runId, scopedSources), receiptMode === 'legacy-paragraphs');
     }
     return { ...applyParagraphEdits(base.content, base.id, args.paragraphEdits, work.closure.findings), protectedHypotheses: [] };
+  }
+  function revisionReceipt(args: Partial<SubmitWritingStageArgs>, repair: NonNullable<ReturnType<typeof paragraphSubmission>>) {
+    if (args.reviewEdits === undefined) return { paragraphEdits: args.paragraphEdits };
+    if ('effectiveReviewEdits' in repair && repair.skippedReviewSuggestions.length) {
+      return { reviewEdits: repair.effectiveReviewEdits, skippedReviewSuggestions: repair.skippedReviewSuggestions,
+        protectedHypotheses: repair.protectedHypotheses };
+    }
+    return { reviewEdits: args.reviewEdits, protectedHypotheses: repair.protectedHypotheses };
   }
   function pendingRevisionReturn(runId: string): ArtifactVersion | null {
     const owners = revisionReturnOwners(runId);
@@ -1939,7 +1948,8 @@ export function createWritingWorkflowTools(options: {
         const saved = JSON.parse(marker.content);
         return marker.operationId === `${request.operationId}:marker` && saved.artifactVersionId === body.id &&
           canonicalJson(saved.resolutions ?? null) === canonicalJson(resolutions ?? null) &&
-          canonicalJson(saved.reviewEdits ?? null) === canonicalJson(args.reviewEdits ?? null) &&
+          canonicalJson(saved.reviewEdits ?? null) === canonicalJson(paragraphRepair ? revisionReceipt(args, paragraphRepair).reviewEdits ?? null : null) &&
+          canonicalJson(saved.skippedReviewSuggestions ?? []) === canonicalJson(paragraphRepair ? revisionReceipt(args, paragraphRepair).skippedReviewSuggestions ?? [] : []) &&
           canonicalJson(saved.protectedHypotheses ?? []) === canonicalJson(paragraphRepair?.protectedHypotheses ?? []) &&
           (resolutions !== undefined || saved.revisionMode === (paragraphRepair ? 'paragraphs' : 'redevelop')) &&
           canonicalJson(saved.reviewVersionIds) === canonicalJson(closure.reviewVersionIds) ? marker : null;
@@ -1947,8 +1957,7 @@ export function createWritingWorkflowTools(options: {
       markStage(storage, { projectId, runId, operationId: request.operationId }, 'central_revision', body.id, undefined, undefined, body.id,
         { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : 'redevelop' }),
           ...(paragraphRepair ? { baseBodyVersionId: assignment.expectedBodyVersionId,
-            ...(args.reviewEdits === undefined ? { paragraphEdits: args.paragraphEdits } : { reviewEdits: args.reviewEdits,
-              protectedHypotheses: paragraphRepair.protectedHypotheses }) } : {}), reviewVersionIds: closure.reviewVersionIds });
+            ...revisionReceipt(args, paragraphRepair) } : {}), reviewVersionIds: closure.reviewVersionIds });
       return stageMarker(storage, projectId, runId, 'central_revision');
     } catch { return null; }
   }
@@ -2186,7 +2195,10 @@ export function createWritingWorkflowTools(options: {
     const scoped = recovering ? undefined : publicationRecheck(context.runId, base)?.paragraphs;
     const allowedParagraphIds = scoped && new Set(scoped.map(paragraph => paragraph.id));
     const required = findings.filter(finding => finding.severity === 'required');
-    if (findings.length > 3 || findings.some(finding => finding.recovery || !['inference', 'other'].includes(finding.kind))) {
+    // An advisory source note cannot invalidate a separate, correctly anchored logic fix.
+    // Only required logic findings are handed to the writer below.
+    if (findings.length > 3 || findings.some(finding => finding.recovery ||
+      !['inference', 'other'].includes(finding.kind) && !(finding.severity === 'suggestion' && finding.kind === 'attribution'))) {
       throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '只提交正文已明确定位的逻辑硬伤，最多三条。', true);
     }
     if (scoped && findings.some(finding => !scoped.some(paragraph => paragraph.text.includes(finding.quote)))) {
@@ -2577,13 +2589,14 @@ export function createWritingWorkflowTools(options: {
           ...(lint ? lintStageData(lint) : {}),
           ...(args.stage === 'central_revision' && closure ? { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : 'redevelop' }),
           ...(paragraphRepair ? { baseBodyVersionId: context.expectedBodyVersionId,
-            ...(args.reviewEdits === undefined ? { paragraphEdits: args.paragraphEdits } : { reviewEdits: args.reviewEdits,
-              protectedHypotheses: paragraphRepair.protectedHypotheses }) } : {}), reviewVersionIds: closure.reviewVersionIds } : {}),
+            ...revisionReceipt(args, paragraphRepair) } : {}), reviewVersionIds: closure.reviewVersionIds } : {}),
           ...(args.stage === 'research' && options.requireEditorialPlan ? { prewritingRequired: true, readerValueRequired: true } : {}),
           ...(args.stage === 'research' && options.researchConfirmationRequired ? { researchConfirmationRequired: true } : {}) });
       return {
         ...writingStageReceipt(context.runId, args.stage, artifact.id,
           args.stage === 'draft' ? artifact.id : storage.inspectProject(context.projectId)?.latestBodyVersionId ?? null),
+        ...(paragraphRepair && 'skippedReviewSuggestions' in paragraphRepair && paragraphRepair.skippedReviewSuggestions.length
+          ? { skippedReviewSuggestions: paragraphRepair.skippedReviewSuggestions } : {}),
         ...(lint ? { lintAppliedIndexes: lint.appliedIndexes, lintRejectedEdits: lint.rejected,
           ...(lint.editorialCuts.length ? { editorialCuts: lint.editorialCuts } : {}),
           ...(lint.rejected.length ? { message: `终审已保存 ${lint.appliedIndexes.length} 条修改，跳过 ${lint.rejected.length} 条。可在本步输出里查看原因。` } : {}) } : {}),

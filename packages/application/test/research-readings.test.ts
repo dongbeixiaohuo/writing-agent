@@ -31,6 +31,11 @@ it('indexes a selected case for the planner only while its cited passage is actu
   assert.throws(() => validateReadingRoute(book(claim.claim_text), packet), /exact passage/);
   const cut = readingExcerpt(reading, undefined, 6), candidate = { ...reading, candidateOnly: true as const };
   assert.deepEqual(outlineSourceReadings([cut, candidate], ledger), [cut, candidate]);
+  const steps = ledger.replaceAll('case_report', 'action_step');
+  const actions = outlineSourceReadings([reading], steps);
+  assert.deepEqual(actions, [{ ...reading, actionLeads: [{ evidenceId: 'E042', note: claim.claim_text }] }]);
+  assert.deepEqual(outlineSourceReadings([cut, candidate], steps), [cut, candidate]);
+  assert.throws(() => validateReadingRoute(book(claim.claim_text), actions), /exact passage/);
   assert.deepEqual(writingSourceReading(reading), reading);
 });
 it('writes from the saved passage without forwarding the workflow status into the article', () => {
@@ -187,6 +192,32 @@ it('carries the matching saved excerpt after the numbered article could not be r
   assert.deepEqual(get(events.map(row => row.id === 'search' ? { ...row, runId: 'another-run' } : row)), []);
   assert.deepEqual(get(events.map(row => row.id === 'read' ? { ...row, payload: { ...row.payload,
     arguments: { searchCallId: 'another-query', resultNumber: 1, url: original } } } : row)), []);
+});
+
+it('offers the last selected case to the planner and validates its original quote instead of silently dropping it after four sources', () => {
+  const claims = Array.from({ length: 6 }, (_, index) => ({
+    evidence_id: index === 5 ? 'E042' : 'E00' + (index + 1), source_url: url + '/' + index,
+    claim_type: index === 5 ? 'case_report' : 'other', verification_status: 'search_excerpt',
+    source_quote: index === 5 ? '她在会上谈到换了渠道后继续尝试的代价。' : '第' + index + '份研究讨论了当事人受到的影响。',
+    claim_text: index === 5 ? '当事人如何继续尝试' : '处境分析',
+  }));
+  const events: RuntimeEvent[] = [{ projectId: 'p', runId: 'r', occurredAt: '2026-11-14',
+    id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
+    payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources', result: {
+      mode: 'external', evidenceText: JSON.stringify(claims.map(row => ({ url: row.source_url,
+        excerpt: row.source_quote + '与这次行动有关的原文。'.repeat(140) }))),
+    } } } }];
+  const read = () => {
+    const ledger = { ...research, content: JSON.stringify({ claims }) };
+    return outlineSourceReadings(researchReadings({ listRunEvents: () => events }, 'p', ledger), ledger.content);
+  };
+  const result = read();
+  assert.equal(result.length, 6);
+  assert.ok(result.reduce((n, source) => n + source.text.length, 0) <= 20_000);
+  assert.deepEqual(result[5], { ...result[5], caseLeads: [{ evidenceId: 'E042', note: claims[5]!.claim_text }] });
+  assert.ok(result[5]!.text.includes(claims[5]!.source_quote));
+  claims[5]!.source_quote = '没有出现在搜索结果中的其他内容。';
+  assert.equal(read().length, 5);
 });
 
 it('carries an explicitly marked unopened excerpt only when its exact URL and quote are saved', () => {

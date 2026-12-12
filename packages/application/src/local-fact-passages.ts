@@ -4,6 +4,7 @@ import type { FactPreparation } from './fact-context.js';
 import type { FactWindow } from './fact-evidence-windows.js';
 import { savedNumberedSearchResults } from './fact-search.js';
 import type { LedgerEntry } from './fact-ledger-comparison.js';
+import type { PrewritingAssessment } from './prewriting.js';
 
 type Store = Pick<StoragePort, 'getArtifactVersion' | 'getMaterial'> & Pick<SessionStore, 'listRunEvents'>;
 type Claim = FactPreparation['claims'][number];
@@ -292,6 +293,43 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
   }
   return best && includeQualifiedHeading(best.window, best.source, focus);
 }
+export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
+  'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
+
+/** A translated bookmark is a locator only. Replay a unique original in the bound research receipt. */
+export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[],
+  bookmarks: ReadingBookmarks): FactWindow | undefined {
+  if (claim.location !== 'body' || !preferredUrls.length || !bookmarks.length) return;
+  const focus = focusFor(claim, sources, preferredUrls);
+  let result: FactWindow | undefined;
+  for (const mark of bookmarks) {
+    if (!preferredUrls.includes(mark.sourceUrl) || mark.quote.length < 25 || mark.quote.length > 1200 ||
+        !/[a-z]{3}/i.test(mark.quote)) continue;
+    const translated = new Set(words(mark.quoteZh ?? '').map(w => w.term));
+    const shared = new Set([...translated, ...words(mark.supportedClaim ?? '').map(w => w.term)]
+      .filter(term => /\p{Script=Han}/u.test(term) && focus.native.has(term)));
+    // The planner's note may locate a translated paraphrase, never prove it.
+    // Still require overlap with the actual draft and the translated passage.
+    const inDraft = [...shared].filter(term => focus.draft.has(term));
+    if (shared.size < 3 || inDraft.length < 2 || (translated.size && !inDraft.some(term => translated.has(term)))) continue;
+    // A PDF line break may have become a space in the bookmark. Keep the
+    // actual range and whitespace of the original, including when replayed.
+    const literal = mark.quote.trim().split(/\s+/u).map(s => s.replace(/[.*+?()^${}|[\]\\]/g, '\\$&')).join('\\s+');
+    if (!literal) continue;
+    const pattern = new RegExp(literal, 'gu');
+    for (const source of sources) {
+      if (source.localKind !== 'research' || source.url !== mark.sourceUrl || !sourceMatches(focus, source)) continue;
+      pattern.lastIndex = 0;
+      const match = pattern.exec(source.text);
+      if (!match) continue;
+      pattern.lastIndex = match.index + 1;
+      if (match[0].length > 1200 || pattern.test(source.text) || result && result.text !== match[0]) return;
+      result = { ...source, claimId: claim.claimId, start: match.index, text: match[0] };
+    }
+  }
+  return result;
+}
+
 export function matchesLocalPassage(w: FactWindow, sources: readonly Source[]) {
   const source = sources.find(s => s.localKind === w.localKind && s.sourceCallId === w.sourceCallId &&
     s.sourceRunId === w.sourceRunId && s.resultNumber === w.resultNumber && s.url === w.url);

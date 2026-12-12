@@ -116,7 +116,7 @@ export class OpenAIResponsesProvider extends ModelProviderBase {
         if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           if (typeof e.delta !== 'string') throw invalidResponse('Responses 文本增量无效');
           if (e.delta) {
-            deadline.content(); yield { type: 'response_activity', phase: 'content' };
+            if (deadline.content(e.delta)) yield { type: 'response_activity', phase: 'content' };
             if (type === 'response.refusal.delta') refusal = true;
             else { hasText = true; yield { type: 'text_delta', delta: e.delta }; }
           }
@@ -137,7 +137,7 @@ export class OpenAIResponsesProvider extends ModelProviderBase {
           if (type.endsWith('.delta')) {
             if (call.done || typeof e.delta !== 'string') throw invalidResponse('Responses 工具增量顺序无效');
             call.arguments += e.delta;
-            if (e.delta) { deadline.content(); yield { type: 'response_activity', phase: 'content' }; }
+            if (deadline.content(e.delta)) yield { type: 'response_activity', phase: 'content' };
             yield { type: 'tool_call_delta', index, argumentsDelta: e.delta };
           } else {
             if (typeof e.arguments !== 'string' || e.arguments !== call.arguments) throw invalidResponse('Responses 工具完整参数与增量不一致');
@@ -166,9 +166,9 @@ export class OpenAIResponsesProvider extends ModelProviderBase {
         } else if (type === 'response.failed' || type === 'error') {
           const detail = record(e.response) && record(e.response.error) ? e.response.error : record(e.error) ? e.error : e;
           throw new ModelProviderFailure(openAIStreamError(detail, key === undefined ? [] : [key]));
-        } else if (type.startsWith('response.reasoning') && typeof e.delta === 'string' && e.delta.length > 0) {
+        } else if (type.startsWith('response.reasoning') && typeof e.delta === 'string' && deadline.content(e.delta)) {
           // Activity only. Internal reasoning is not article text or a user-visible answer.
-          deadline.content(); yield { type: 'response_activity', phase: 'reasoning' };
+          yield { type: 'response_activity', phase: 'reasoning' };
         } else if (!['response.created', 'response.queued', 'response.in_progress', 'response.output_item.added', 'response.output_item.done',
           'response.content_part.added', 'response.content_part.done', 'response.output_text.done', 'response.output_text.annotation.added', 'response.refusal.done'].includes(type) && !type.startsWith('response.reasoning')) {
           throw invalidResponse('Responses 返回了未支持的事件');

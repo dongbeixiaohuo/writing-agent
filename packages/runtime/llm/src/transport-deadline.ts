@@ -25,12 +25,21 @@ export class TransportDeadline {
 
   private readonly userSignal: AbortSignal | undefined;
 
-  content(): void {
-    if (this.signal.aborted) return;
+  // Keep formatting deltas in the response, but never extend a stalled
+  // request or report progress just for a stream of blanks.
+  content(delta?: string): boolean {
+    if (this.signal.aborted || (delta !== undefined && !/[^\s\u200b]/u.test(delta))) return false;
     const elapsed = Date.now() - this.startedAt;
-    if (this.firstResponseMs === null) this.firstResponseMs = elapsed;
+    if (this.firstResponseMs === null) {
+      this.firstResponseMs = elapsed;
+      this.arm("stream_idle");
+    } else if (this.timer && typeof this.timer === "object" && "refresh" in this.timer) {
+      this.timer.refresh();
+    } else {
+      this.arm("stream_idle");
+    }
     this.lastActivityMs = elapsed;
-    this.arm("stream_idle");
+    return true;
   }
 
   error(providerRequestId?: string): ModelError | undefined {
@@ -67,6 +76,7 @@ export class TransportDeadline {
       ? this.firstResponseTimeoutMs
       : this.streamIdleTimeoutMs;
     this.timer = setTimeout(() => {
+      if (this.signal.aborted) return;
       this.expiredPhase = phase;
       this.controller.abort();
     }, delay);

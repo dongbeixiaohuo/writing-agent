@@ -1,4 +1,4 @@
-import type { WritingApplicationStorage } from './index.js';
+import type { WritingApplicationStorage, WritingProjectProjection } from './index.js';
 import { getConversationIntakeState } from './conversation-intake.js';
 import { isPublicationSelectionWait } from './publication-choice.js';
 import { AUTHOR_CONVERSATION_PURPOSE } from './author-conversation.js';
@@ -24,9 +24,10 @@ export function isWorkflowHandoffSourceCommitted(storage: WritingApplicationStor
 }
 
 /** The saved user decision is the outbox. No gap between saving it and enqueueing a callback. */
-export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, projectId: string): WorkflowHandoff[] {
-  const events = storage.listEvents(projectId);
-  const runs = storage.listRuns(projectId);
+export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, projectId: string, loaded?: WritingProjectProjection): WorkflowHandoff[] {
+  const view = loaded?.project.id === projectId ? loaded : undefined;
+  const events = view?.events ?? storage.listEvents(projectId);
+  const runs = view?.runs ?? storage.listRuns(projectId);
   const startByRunId = new Map(events.filter(event => event.type === 'run.started' && event.runId)
     .map(event => [event.runId!, event] as const));
   const purposeByRunId = new Map([...startByRunId].map(([runId, event]) => [runId, event.payload.purpose]));
@@ -38,11 +39,11 @@ export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, proj
   const titleWaitBySessionId = new Map<string, typeof runs[number]>();
   for (const run of runs) {
     if (run.status === 'waiting_user' &&
-        isPublicationSelectionWait(storage.listRunEvents(run.id).findLast(event => event.type === 'run.waiting_user')?.payload)) {
+        isPublicationSelectionWait(events.findLast(event => event.runId === run.id && event.type === 'run.waiting_user')?.payload)) {
       titleWaitBySessionId.set(run.sessionId, run);
     }
   }
-  const bodies = storage.listArtifactVersions(projectId, 'body', 'main');
+  const bodies = view?.bodyVersions ?? storage.listArtifactVersions(projectId, 'body', 'main');
   const acceptedRevisions = new Map(events.flatMap(event => {
     const { proposalId, baseBodyVersionId, versionId, status } = event.payload;
     return event.type === 'revision.accepted' && event.actor.kind === 'user' && status === 'created' &&
@@ -56,7 +57,7 @@ export function pendingWorkflowHandoffs(storage: WritingApplicationStorage, proj
         storage.listArtifactVersions(projectId, 'report', `handoff-failure:${source.id}`).length) return;
     candidates.push({ id: source.id, operationId, projectId, source, ...fields });
   };
-  const intake = getConversationIntakeState(storage, projectId);
+  const intake = getConversationIntakeState(storage, projectId, undefined, events);
   const intakeSource = intake.stateArtifactVersionId ? storage.getArtifactVersion(intake.stateArtifactVersionId) : null;
   if (intake.phase === 'confirmed' && intake.sessionId && intakeSource) {
     const bodyAtConfirmation = bodies.findLast(body => body.createdEventSeq < intakeSource.createdEventSeq)?.id ?? null;

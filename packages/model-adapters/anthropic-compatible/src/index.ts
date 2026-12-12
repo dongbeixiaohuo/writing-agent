@@ -730,6 +730,12 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
     const lightMiniMax = request.parameters.lightReasoning && /^minimax-m3\.1-flash$/iu.test(request.model) &&
       /^https:\/\/api\.(?:minimax\.(?:cn|io)|minimaxi\.com)\/anthropic(?:\/v1)?$/iu.test(this.baseURL);
     const extraOutput = this.extraBody?.output_config;
+    // The Step-5 Messages route accepts effort, but ignores a thinking toggle.
+    // Only constrain calls explicitly marked as light. Keep profile overrides.
+    if (request.parameters.lightReasoning && this.id === 'cc-deepseek' && request.model === 'stepfun-cn/step-5' &&
+        !['output_config', 'thinking', 'reasoning', 'reasoning_effort', 'enable_thinking'].some(k => Object.hasOwn(this.extraBody ?? {}, k))) {
+      return { ...this.extraBody, ...body, output_config: { effort: 'low' } } as WireRequest;
+    }
     return { ...this.extraBody, ...body,
       ...(lightGlm || lightMiniMax ? { thinking: { type: lightMiniMax ? 'adaptive' : 'enabled' }, output_config: {
         ...(extraOutput && typeof extraOutput === 'object' && !Array.isArray(extraOutput) ? extraOutput : {}),
@@ -883,8 +889,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
               }
               blocks.set(index, { type: "text", argumentsMode: "none", stopped: false });
               if (text.length > 0) {
-                deadline.content();
-                yield { type: "response_activity", phase: "content" };
+                if (deadline.content(text)) yield { type: "response_activity", phase: "content" };
                 yield { type: "text_delta", delta: text };
               }
               break;
@@ -892,8 +897,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
             if (chunk.content_block.type === "thinking") {
               blocks.set(index, { type: "thinking", argumentsMode: "none", stopped: false });
               const thinking = chunk.content_block.thinking;
-              if (typeof thinking === "string" && thinking.length > 0) {
-                deadline.content();
+              if (typeof thinking === "string" && deadline.content(thinking)) {
                 yield { type: "response_activity", phase: "reasoning" };
               }
               break;
@@ -951,8 +955,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
                 throw invalidResponse("text delta 无效", providerRequestId);
               }
               if (chunk.delta.text.length > 0) {
-                deadline.content();
-                yield { type: "response_activity", phase: "content" };
+                if (deadline.content(chunk.delta.text)) yield { type: "response_activity", phase: "content" };
                 yield { type: "text_delta", delta: chunk.delta.text };
               }
               break;
@@ -971,8 +974,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
                 );
               }
               block.argumentsMode = "delta";
-              if (chunk.delta.partial_json.length > 0) {
-                deadline.content();
+              if (deadline.content(chunk.delta.partial_json)) {
                 yield { type: "response_activity", phase: "content" };
               }
               yield {
@@ -986,8 +988,7 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
               if (typeof chunk.delta.thinking !== "string") {
                 throw invalidResponse("thinking delta 无效", providerRequestId);
               }
-              if (chunk.delta.thinking.length > 0) {
-                deadline.content();
+              if (deadline.content(chunk.delta.thinking)) {
                 yield { type: "response_activity", phase: "reasoning" };
               }
               break;

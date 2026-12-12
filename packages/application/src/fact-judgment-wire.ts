@@ -16,6 +16,7 @@ export type Group = {
   searchLimitations: string[];
   omittedLedgerIds?: string[];
   previousBlockerFinding?: string;
+  sameDocument?: { evidenceId: string; priorLedgerId: string; priorQuote: string };
 };
 
 export function isLedger(row: Evidence): row is LedgerEvidence {

@@ -4,7 +4,9 @@ import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
-const MAX_READING_SOURCES = 4;
+const MAX_FULL_READINGS = 4;
+// Keep the planner and draft bookmark resolver in step with the research selector.
+export const MAX_SELECTED_RESEARCH_SOURCES = 6;
 const MAX_READING_CHARACTERS = 20_000;
 // Also identifies the same timeout receipts in existing ledgers.
 export const UNSELECTED_RESEARCH_BOUNDARY = '尚未经资料员选材，只作线索。';
@@ -53,31 +55,34 @@ export function writingSourceReading(reading: ResearchReading): ResearchReading 
   return boundary ? { ...source, useBoundary: boundary } : source;
 }
 
-/** Give the planner a short index of selected cases, never another quotable source. */
+/** Index cases and possible actions separately. A proposed action is not an observed outcome. */
 export function outlineSourceReadings(readings: readonly ResearchReading[], ledgerContent: string) {
   const sources = readings.map(writingSourceReading);
   let ledger: Record<string, unknown> | null;
   try { ledger = object(JSON.parse(ledgerContent)); } catch { return sources; }
   if (!Array.isArray(ledger?.claims)) return sources;
-  const cases = ledger.claims.map(object).flatMap(row => row?.claim_type === 'case_report' &&
+  const leads = ledger.claims.map(object).flatMap(row => (row?.claim_type === 'case_report' || row?.claim_type === 'action_step') &&
     typeof row.source_url === 'string' && typeof row.source_quote === 'string' && row.source_quote.trim().length >= 12 &&
     typeof row.claim_text === 'string' && row.claim_text.trim() && typeof row.evidence_id === 'string' && row.evidence_id &&
     !String(row.use_boundary ?? '').trimEnd().endsWith(UNSELECTED_RESEARCH_BOUNDARY)
-    ? [{ url: row.source_url, quote: row.source_quote, lead: { evidenceId: row.evidence_id, note: row.claim_text.trim().slice(0, 220) } }] : []);
+    ? [{ type: row.claim_type, url: row.source_url, quote: row.source_quote,
+      lead: { evidenceId: row.evidence_id, note: row.claim_text.trim().slice(0, 220) } }] : []);
   return sources.map(source => {
     if (source.candidateOnly) return source;
-    const caseLeads = cases.filter(row => (row.url === source.url || row.url === source.finalUrl) &&
-      source.text.includes(row.quote)).slice(0, 2).map(row => row.lead);
-    return caseLeads.length ? { ...source, caseLeads } : source;
+    const visible = leads.filter(row => (row.url === source.url || row.url === source.finalUrl) && source.text.includes(row.quote));
+    const caseLeads = visible.filter(row => row.type === 'case_report').slice(0, 2).map(row => row.lead);
+    const actionLeads = visible.filter(row => row.type === 'action_step').slice(0, 2 - caseLeads.length).map(row => row.lead);
+    return { ...source, ...(caseLeads.length ? { caseLeads } : {}), ...(actionLeads.length ? { actionLeads } : {}) };
   });
 }
 
-/** Pack important passages first without increasing the source or text budget. */
+/** Keep the full-page cap. The last two places are for verified search receipts only. */
 export function fitResearchReadings(readings: readonly ResearchReading[]): ResearchReading[] {
   const selected: ResearchReading[] = [];
   let remaining = MAX_READING_CHARACTERS;
   for (const reading of readings) {
-    if (!remaining || selected.length === MAX_READING_SOURCES) break;
+    if (!remaining || selected.length === MAX_SELECTED_RESEARCH_SOURCES) break;
+    if (selected.length >= MAX_FULL_READINGS && (reading.sourceType !== 'search_excerpt' || reading.candidateOnly)) continue;
     const text = reading.text.slice(0, remaining);
     selected.push(text === reading.text ? reading : { ...reading, text, truncated: true });
     remaining -= text.length;
@@ -200,7 +205,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     passages.push({ url, finalUrl: result.finalUrl, text, bodyHash: result.bodyHash,
       truncated: result.truncated === true || text.length !== result.text.length, instructionAuthority: 'none' });
     seen.add(sourceKey(url)); remaining -= text.length;
-    if (!remaining || passages.length === MAX_READING_SOURCES) break;
+    if (!remaining || passages.length === MAX_FULL_READINGS) break;
   }
   passages.reverse();
   // For a confirmed direction, authorized snapshots remain usable even if
@@ -211,7 +216,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     const url = material.sourceReference;
     if (material.projectId !== projectId || !url || (!includeAuthorizedSnapshots && !urls.has(sourceKey(url))) || seen.has(sourceKey(url)) ||
         !(material.sourceKind === 'web_snapshot' || material.role === 'source_verified') ||
-        !remaining || passages.length === MAX_READING_SOURCES) continue;
+        !remaining || passages.length === MAX_FULL_READINGS) continue;
     const text = material.content.slice(0, remaining);
     if (!text) continue;
     const reading: ResearchReading = { url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
@@ -262,7 +267,8 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     }
   }
   for (const entry of quotes) {
-    if (!remaining || passages.length === MAX_READING_SOURCES) break;
+    if (!remaining || passages.length === MAX_SELECTED_RESEARCH_SOURCES) break;
+    if (passages.length >= MAX_FULL_READINGS && (!entry.searchExcerpt || entry.boundary.endsWith(UNSELECTED_RESEARCH_BOUNDARY))) continue;
     const excerpt = savedExcerpt(entry, remaining);
     if (!excerpt) continue;
     passages.push(excerpt);

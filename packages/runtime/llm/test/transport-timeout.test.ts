@@ -16,7 +16,7 @@ const request: ModelRequest = {
 
 type Protocol = "openai" | "anthropic";
 
-function provider(protocol: Protocol, baseURL: string, timeoutMs: number) {
+function provider(protocol: Protocol, baseURL: string, timeoutMs: number, streamIdleTimeoutMs = timeoutMs) {
   const options = {
     id: protocol,
     baseURL,
@@ -24,6 +24,7 @@ function provider(protocol: Protocol, baseURL: string, timeoutMs: number) {
     resolveCredential: async () => "not-a-real-key",
     allowInsecureHttp: true,
     timeoutMs,
+    streamIdleTimeoutMs,
     models: { "test-model": { tools: "supported" as const, usage: "reported" as const } },
   };
   return protocol === "openai"
@@ -67,6 +68,7 @@ async function localRun(
   timeoutMs: number,
   handler: (response: ServerResponse) => void,
   signal?: AbortSignal,
+  streamIdleTimeoutMs = timeoutMs,
 ): Promise<ModelEvent[]> {
   const server = createServer((_req, response) => handler(response));
   server.listen(0, "127.0.0.1");
@@ -74,7 +76,7 @@ async function localRun(
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   try {
-    return await collectModelEvents(provider(protocol, `http://127.0.0.1:${address.port}/v1`, timeoutMs).stream({
+    return await collectModelEvents(provider(protocol, `http://127.0.0.1:${address.port}/v1`, timeoutMs, streamIdleTimeoutMs).stream({
       ...request,
       ...(signal === undefined ? {} : { signal }),
     }));
@@ -149,19 +151,51 @@ for (const protocol of ["openai", "anthropic"] as const) {
       }
     });
 
+    for (const started of [false, true]) {
+      it(`does not renew ${started ? "idle" : "first response"} deadlines on blank chunks`, async () => {
+        const events = await localRun(protocol, started ? 1000 : 260, (response) => {
+          headers(response, protocol);
+          start(response, protocol);
+          if (started) content(response, protocol, "首段");
+          const interval = setInterval(() => content(response, protocol, " \n"), 25);
+          const end = setTimeout(() => { clearInterval(interval); finish(response, protocol); }, 1400);
+          response.on("close", () => { clearTimeout(end); clearInterval(interval); });
+        }, undefined, 160);
+        const terminal = events.at(-1);
+        assert.equal(terminal?.type, "error");
+        if (terminal?.type !== "error") return;
+        assert.equal(terminal.error.code, "TIMEOUT");
+        assert.equal(terminal.error.transport?.phase, started ? "stream_idle" : "first_response");
+        assert.equal(events.filter(e => e.type === "response_activity" && e.phase === "content").length, Number(started));
+      });
+    }
+
+    it("preserves legitimate whitespace between tokens", async () => {
+      const events = await localRun(protocol, 800, response => {
+        headers(response, protocol);
+        start(response, protocol);
+        for (const text of ["首段", "\n\n", "AI", " ", "工具"]) content(response, protocol, text);
+        finish(response, protocol);
+      });
+      assert.equal(events.map(e => e.type === "text_delta" ? e.delta : "").join(""), "首段\n\nAI 工具");
+    });
+
     it("times out after content stalls despite heartbeats", async () => {
-      const events = await localRun(protocol, 70, (response) => {
+      // Give the loopback connection time to start on a busy worker. Only the
+      // gap after the first content should exercise the short idle deadline.
+      const events = await localRun(protocol, 1000, (response) => {
         headers(response, protocol);
         start(response, protocol);
         content(response, protocol, "first");
         const interval = setInterval(() => response.write(protocol === "openai" ? ": ping\n\n" : 'event: ping\ndata: {"type":"ping"}\n\n'), 15);
         response.on("close", () => clearInterval(interval));
-      });
+      }, undefined, 70);
       assert.equal(events.filter((event) => event.type === "text_delta").length, 1);
       const terminal = events.at(-1);
       assert.equal(terminal?.type, "error");
       if (terminal?.type !== "error") return;
       assert.equal(terminal.error.transport?.phase, "stream_idle");
+      assert.equal(terminal.error.transport.timeoutMs, 70);
       assert.ok((terminal.error.transport?.lastActivityMs ?? -1) >= 0);
       assert.equal(terminal.error.providerRequestId, "local-request-id");
     });

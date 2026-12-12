@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { contentHash } from '../../writing-core/src/index.js';
-import { searchOriginals } from '../src/fact-evidence-windows.js';
+import { chooseFactGapWindows, searchOriginals } from '../src/fact-evidence-windows.js';
 import { savedNumberedSearchResults } from '../src/fact-search.js';
 import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import type { FactPreparation } from '../src/fact-context.js';
@@ -28,6 +28,22 @@ const scenarios = {
 const dateQuery = 'Mata v. Avianca LoDuca filed Affirmation in Opposition March 1 2023';
 const dateGap = 'Mata v. Avianca 的反对驳回动议文件是否于 2023 年 3 月 1 日提交？';
 const dateQuote = '3月1日提交法庭的文件';
+
+test('a bibliographic gap can use the English cover of the cited PDF, not a different paper from the same school and year', () => {
+  const url = 'https://example.edu/archive/111/paper.pdf?lang=en';
+  const text = 'A study of decisions at work\nExample University\nThis dissertation is submitted for the degree of Doctor of Philosophy, 2024.';
+  const source = { url: url + '#1#30#1', resultNumber: 1, text, sourceCallId: 's', sourceRunId: 'r' };
+  const other = { ...source, resultNumber: 2, url: url.replace('111', '222') };
+  const claim = { claimId: 'C008', claimText: '这篇研究是否出自这所大学的博士论文？', articleQuote: '某大学2024年的一篇博士论文',
+    matchedEvidenceIds: [], location: 'body', checkReason: 'key_fact' } as const;
+  const gap = { ...claim, matchedEvidenceIds: [] };
+  const cited = [url + '#19#30#19'];
+  assert.deepEqual(chooseFactGapWindows(gap, [other, source], cited), [{ ...source, start: 0, text, claimId: 'C008' }]);
+  assert.deepEqual(chooseFactGapWindows(gap, [other], cited), []);
+  assert.deepEqual(chooseFactGapWindows(gap, [source], [url + '&version=2']), []);
+  assert.deepEqual(chooseFactGapWindows(gap, [source]), []);
+  assert.deepEqual(chooseFactGapWindows({ ...gap, claimText: '另一例的行动结果是否送达？' }, [source], cited), []);
+});
 const groupGap = 'MIT 媒体实验室实验的参与者如何分组？';
 const groupQuote = '一组用ChatGPT，一组不用';
 const marchFirst = /\bMar(?:ch)?\.?\s+0?1\b|3\s*月\s*1\s*日/i;

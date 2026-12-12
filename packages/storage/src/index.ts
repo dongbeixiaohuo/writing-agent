@@ -419,6 +419,20 @@ interface EventRow {
   occurred_at: string;
 }
 
+function domainEventFromRow(row: EventRow): DomainEvent {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    projectSeq: row.project_seq,
+    ...(row.run_id === null ? {} : { runId: row.run_id }),
+    type: row.type,
+    actor: ActorSchema.parse(JSON.parse(row.actor_json)),
+    operationId: row.operation_id,
+    payload: JSON.parse(row.payload_json) as Record<string, unknown>,
+    occurredAt: row.occurred_at,
+  };
+}
+
 interface SessionRow {
   id: string;
   project_id: string;
@@ -1663,7 +1677,12 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
   }
 
   settleFactCheckHandoffs(projectId: string): void {
-    const pointers = factCheckHandoffPointers(this.listEvents(projectId));
+    // Only these events can carry a fact-check transfer. Don't deserialize
+    // every model reply and tool receipt again during startup.
+    const rows = this.database.prepare(`SELECT * FROM events
+      WHERE project_id = ? AND type IN ('run.started','fact.handoff_linked') ORDER BY project_seq`)
+      .all(projectId) as unknown as EventRow[];
+    const pointers = factCheckHandoffPointers(rows.map(domainEventFromRow));
     for (const pointer of pointers) {
       const source = this.getRun(pointer.sourceRunId);
       const target = this.getRun(pointer.runId);
@@ -5463,6 +5482,14 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     } finally { source?.close(); }
   }
 
+  // total_changes sees this connection's writes; data_version sees commits
+  // from other connections. This token is only a hint to skip idle polling.
+  getWorkspaceChangeToken(): string {
+    const row = this.database.prepare('SELECT total_changes() AS writes, data_version FROM pragma_data_version')
+      .get() as { writes: number; data_version: number };
+    return `${row.writes}/${row.data_version}`;
+  }
+
   getProjectEventSequence(projectId: string): number {
     const row = this.database.prepare('SELECT MAX(project_seq) AS seq FROM events WHERE project_id = ?').get(projectId) as { seq: number | null };
     return row.seq ?? 0;
@@ -5723,17 +5750,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           ORDER BY project_seq ASC`,
       )
       .all(projectId, afterProjectSeq) as unknown as EventRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      projectId: row.project_id,
-      projectSeq: row.project_seq,
-      ...(row.run_id === null ? {} : { runId: row.run_id }),
-      type: row.type,
-      actor: ActorSchema.parse(JSON.parse(row.actor_json)),
-      operationId: row.operation_id,
-      payload: JSON.parse(row.payload_json) as Record<string, unknown>,
-      occurredAt: row.occurred_at,
-    }));
+    return rows.map(domainEventFromRow);
   }
 
   private getProjectRow(projectId: string): ProjectRow | undefined {

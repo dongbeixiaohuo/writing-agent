@@ -10,6 +10,7 @@ import {
   WritingBriefSchema,
   canonicalJson,
   type ArtifactVersion,
+  type DomainEvent,
   type MutationResult,
   type StoragePort,
   type WritingBrief,
@@ -131,7 +132,7 @@ interface AuthorizationSourceInput {
 }
 
 interface ProposalAuthorizationInput {
-  readonly firsthand?: readonly AuthorizationSourceInput[];
+  readonly firsthand?: readonly AuthorizationSourceInput[] | null;
   readonly style?: (AuthorizationSourceInput & {
     readonly decision: "user_confirmed" | "user_delegated";
     readonly styleReference: string | null;
@@ -205,6 +206,7 @@ const PROPOSAL_PREFERENCES_TOOL_SCHEMA = {
     platform: { type: ["string", "null"] },
     publicationGoal: {
       type: "string",
+      description: "按作者用途选。公众号等面向大众的公开文章可提议 primary，兼顾传播选 secondary，私人记录或明确不做传播设计选 not_applicable。尊重作者取舍，不单独追问。",
       enum: ["primary", "secondary", "not_applicable"],
     },
   },
@@ -237,8 +239,7 @@ const PROPOSAL_AUTHORIZATION_TOOL_SCHEMA = {
   type: "object",
   properties: {
     firsthand: {
-      type: "array",
-      items: AUTHORIZATION_SOURCE_TOOL_SCHEMA,
+      anyOf: [{ type: "null" }, { type: "array", items: AUTHORIZATION_SOURCE_TOOL_SCHEMA }],
     },
     style: {
       anyOf: [
@@ -467,10 +468,11 @@ function assistantHistory(storage: StoragePort, projectId: string, sessionId?: s
   return { turns, latestReply, shownDirections };
 }
 
-function sourceTurns(storage: StoragePort, projectId: string): ConversationSourceTurn[] {
+function sourceTurns(storage: StoragePort, projectId: string, events: readonly DomainEvent[] = storage.listEvents(projectId)): ConversationSourceTurn[] {
   const persistedTurnVersions = new Set(
-    storage.listEvents(projectId)
+    events
       .filter((event) =>
+        event.projectId === projectId &&
         event.type === "material.imported" &&
         event.actor.kind === "user" &&
         event.actor.id === "conversation-user" &&
@@ -551,6 +553,7 @@ export function stableBriefSummary(
     `- ${core[0]}`,
     '', '### 篇幅与写法',
     ...core.slice(1, 6).map(line => `- ${line}`),
+    `- 传播目标：${{ primary: '重视读者愿意记住、分享的内容', secondary: '兼顾分享，优先原有写法', not_applicable: '按原意写，不做传播设计' }[brief.publicationGoal]}`,
     ...(brief.sourceArticleUse ? [brief.sourceArticleUse === 'response'
       ? '- 微信文章用法：围绕原文写回应，介绍所回应的文章，讲清自己的判断。'
       : '- 微信文章用法：从材料里找灵感，围绕选题独立写。用到原文的具体观点或例子时交代出处。'] : []),
@@ -565,6 +568,7 @@ export function getConversationIntakeState(
   storage: StoragePort,
   projectId: string,
   sessionId?: string,
+  events?: readonly DomainEvent[],
 ): ConversationIntakeState {
   const project = storage.inspectProject(projectId);
   if (project === null) {
@@ -627,7 +631,7 @@ export function getConversationIntakeState(
     // collecting topic/audience details. It remains source-bound state rather
     // than being rediscovered from assistant history or material text.
     pendingAuthorization: reportMatchesBrief ? persisted?.pendingAuthorization ?? null : null,
-    sourceTurns: sourceTurns(storage, projectId),
+    sourceTurns: sourceTurns(storage, projectId, events),
     assistantTurns: history.turns,
     sessionId: persisted?.sessionId ?? null,
     stateArtifactVersionId: stateVersion?.id ?? null,
@@ -821,9 +825,15 @@ function isExplicitInteractionSelection(
     }
     return /(?:自主推进|直接推进|直接写|一次(?:写完|完成)|不用(?:逐步|每步|每一步)(?:给我|让我)?确认|无需(?:逐步|每步|每一步)(?:给我|让我)?确认)/iu.test(message);
   }
-  if (/(?:不想|不要|不希望|拒绝|别)[^。！？\n]{0,12}(?:逐步共创|边写边确认|每(?:步|一步)[^。！？\n]{0,8}确认)/iu.test(message)) {
+  if (/(?:不想|不要|不用|不希望|拒绝|取消|别)[^。！？\n]{0,12}(?:共创|边写边确认|每(?:步|一步)[^。！？\n]{0,8}确认)/iu.test(message)) {
     return false;
   }
+  // A mode can be one item in a longer direction reply. Never infer a switch
+  // from a quoted example, a question or a mention of both modes.
+  if (!/(?:自主推进|自主模式|全自动|直接推进|一次写完)/u.test(message) &&
+    message.split(/[。！；;\n]/u).some(sentence =>
+      !/(?:如果|假设|比如|例如|是否|[?？“”「」"'])/u.test(sentence) &&
+      sentence.split(/[，,]/u).some(part => /^(?:我想|我|请|就)?(?:用|选|选用|选择|采用|切换到|改成)?共创模式$/u.test(part.trim())))) return true;
   return /(?:逐步共创|边写边确认|每(?:步|一步)[^。！？\n]{0,12}(?:让我|给我)?确认|先[^。！？\n]{0,12}确认[^。！？\n]{0,12}再)/iu.test(message);
 }
 

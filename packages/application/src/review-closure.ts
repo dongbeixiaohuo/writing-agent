@@ -32,6 +32,8 @@ const findingsSchema = z.array(findingSchema).max(12);
 const coldFindingsSchema = z.array(findingSchema.omit({ recovery: true }).extend({ evidenceIds: z.array(nonBlank).max(0) })).max(12);
 const editorialFinding = coldFindingsSchema.element.extend({
   kind: z.enum([...findingSchema.shape.kind.options, 'audience_mismatch', 'minor_repetition']),
+  // The editor sees the draft alone. Omission has one possible value, never a guessed source.
+  evidenceIds: coldFindingsSchema.element.shape.evidenceIds.optional(),
 });
 const editorialFindings = z.array(editorialFinding).max(2, '挑选最能改善文章的一到两处，再提交审校意见。');
 const persuasionFinding = coldFindingsSchema.element.omit({ paragraphIds: true, repairTarget: true }).extend({
@@ -167,12 +169,31 @@ function parseContract<T>(schema: z.ZodType<T>, value: unknown, code: ContractEr
   return parsed.data;
 }
 
+// Reviewers may drop a paragraph break after a sentence or spaces around Latin text.
+// Bind the exact saved span only if those gaps are the sole, unambiguous difference.
+function bindReviewQuote(content: string, quote: string): string {
+  if (content.includes(quote)) return quote;
+  const gap = /(?<=\p{Script=Han})[ \u3000]+(?=[a-zA-Z0-9])|(?<=[a-zA-Z0-9])[ \u3000]+(?=\p{Script=Han})|(?<=[。！？])(?:\r?\n){1,2}(?=\p{Script=Han})/gu;
+  const key = quote.replace(gap, '');
+  const compact = content.replace(gap, '');
+  let start = compact.indexOf(key);
+  if (start < 0 || compact.indexOf(key, start + 1) >= 0) return quote;
+  let end = start + key.length;
+  for (const match of content.matchAll(gap)) {
+    if (match.index >= end) break;
+    if (match.index <= start) start += match[0].length;
+    end += match[0].length;
+  }
+  return end - start <= 900 ? content.slice(start, end) : quote;
+}
+
 function assertFindingQuotes(findings: readonly ReviewFinding[], content: string, evidenceIds: ReadonlySet<string>,
   code: ContractError, field: string): void {
   for (const [index, finding] of findings.entries()) {
     if (finding.recovery?.route === 'research' && !finding.recovery.queries.length) {
       invalid(code, 'Research recovery needs a focused query.', `${field}.${index}.recovery.queries`);
     }
+    finding.quote = bindReviewQuote(content, finding.quote);
     if (!content.includes(finding.quote)) {
       invalid(code, 'Copy quote verbatim as a contiguous passage from the article bound to this request.', `${field}.${index}.quote`);
     }
@@ -234,7 +255,8 @@ export function validateColdReviewFindings(value: unknown, body: string, reading
 }
 
 export function validateEditorialFindings(value: unknown, body: string): ReviewFinding[] {
-  const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings');
+  const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings')
+    .map(row => ({ ...row, evidenceIds: row.evidenceIds ?? [] }));
   assertFindingQuotes(findings, body, new Set(), 'REVIEW_FINDINGS_INVALID', 'findings');
   for (const [index, finding] of findings.entries()) {
     if (finding.kind === 'audience_mismatch') {
@@ -267,7 +289,9 @@ export function validatePersuasionFindings(value: unknown, body: string, checkSo
   const findings = parseContract(checkSourceFocus ? sourceFocusFindings : persuasionFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings');
   const paragraphs = articleParagraphs(body);
   const covered = new Set<string>();
-  for (const [index, { quote }] of findings.entries()) {
+  for (const [index, finding] of findings.entries()) {
+    const quote = bindReviewQuote(body, finding.quote);
+    finding.quote = quote;
     const start = body.indexOf(quote);
     const paragraphIndex = paragraphs.findIndex(p => p.start <= start && start + quote.length <= p.end);
     const paragraph = paragraphs[paragraphIndex];
@@ -279,7 +303,7 @@ export function validatePersuasionFindings(value: unknown, body: string, checkSo
   }
   // Older review records share a storage schema that requires repairTarget.
   return findings.map(({ originQuote, ...finding }) => {
-    const origin = reviewOriginQuote(body, finding.quote, originQuote);
+    const origin = reviewOriginQuote(body, finding.quote, originQuote ? bindReviewQuote(body, originQuote) : originQuote);
     return { ...finding, ...(origin ? { originQuote: origin } : {}), evidenceIds: [], repairTarget: finding.issue };
   });
 }

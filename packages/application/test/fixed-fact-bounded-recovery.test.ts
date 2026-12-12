@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'title' | 'title-proof' | 'title-bad-proof' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -47,6 +47,7 @@ class FactProvider extends ModelProviderBase {
     const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof';
     if (input.factPhase === 'extract') {
       if (this.scenario === 'title' || titleProof) {
+        assert.match(system, /标题也一样.*作者的主张和可验证的事实.*某种效果，仍须核对/u);
         assert.match(system, /标题和正文有同一事实，只提交一条/u);
         output = { claims: [
           { paragraphId: 'T', bodyParagraphId: 'P2', claimText: headQuotes[0], ...(titleProof ? { matchedEvidenceIds: ['E042'] } : {}) },
@@ -111,9 +112,11 @@ class FactProvider extends ModelProviderBase {
       const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
       output = { judgments: input.claims.map((claim, index) => ({
         claimId: claim.claimId, status, important: this.scenario !== 'title', summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
+        ...(this.scenario === 'title' && index === 0 ? { titleEvidence: null, blockerResolution: null } : {}),
         ...(titleProof && index === 0 ? { status: 'SUPPORTED', evidenceIds: ['E042'],
           titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-proof' ? headQuotes[0] : headQuotes[1] } } : {}),
         ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
+        ...(this.scenario === 'bad-row' && index === 1 ? { evidenceIds: ['C002.5'] } : {}),
       })) };
     }
     yield { type: 'text_delta', delta: JSON.stringify(output) };
@@ -250,6 +253,7 @@ it('judges a shared title and body fact only once and blocks the unsupported tit
   assert.equal(status.status, 'blocked', JSON.stringify({ result, events: f.storage.listRunEvents(run.runId).slice(-4)
     .map(e => [e.type, e.payload.stopReason, (e.payload.result as any)?.error ?? e.payload.error]) }));
   const claims = status.assessment!.payload.claims;
+  assert.equal(provider.requests.length, 2, 'an explicitly absent title citation must not trigger another paid judgment');
   assert.deepEqual(claims.map(claim => [claim.location, claim.risk]), [['title','red'], ['body','yellow'], ['body','yellow']]);
   assert.equal(claims[1]!.claimText, '示例项目由地方档案馆维护');
   assert.equal(claims[0]!.bodyQuote, sharedSentence);
@@ -292,6 +296,29 @@ for (const scenario of ['quote', 'json'] as const) {
     assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 4);
   });
 }
+
+it('keeps the valid row across a restart and asks only for the row with an undelivered source', async t => {
+  const first = new FactProvider('bad-row');
+  const f = fixture(headQuotes.slice(0, 2).join('\n\n'));
+  t.after(() => f.close());
+  const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+  f.storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    if ((input.eventPayload.result as { toolName?: string } | undefined)?.toolName === 'record_fact_judgment') throw new Error(interruption);
+    return result;
+  };
+  const run = f.start(first);
+  await assert.rejects(run.result, new RegExp(interruption));
+  assert.equal(f.storage.getFactCheckStatus(f.projectId).status, 'not_checked');
+  const cold = new FactProvider();
+  await f.restart(run.runId, run.sessionId, cold);
+  assert.deepEqual(cold.requests.map(({ input }) => input.factPhase === 'verify' && input.claims.map(c => c.claimId)), [['C002']]);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(c => [c.claimId, c.status]), [['C001', 'UNSUPPORTED'], ['C002', 'UNSUPPORTED']]);
+  assert.doesNotMatch(JSON.stringify(claims), /C002\.5/);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+  assert.equal(f.storage.getRun(run.runId)?.status, 'completed');
+});
 
 it('submits the valid fourth short-paper judgment after a cold restart without another model dispatch', async t => {
   const first = new FactProvider('fourth');

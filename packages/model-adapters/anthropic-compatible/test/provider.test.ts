@@ -163,6 +163,23 @@ describe("Anthropic-compatible provider", () => {
     });
   });
 
+  it('limits Step-5 effort on the tested route for light calls, preserving the author profile and creative turns', () => {
+    const req: ModelRequest = { requestId: 'titles', model: 'stepfun-cn/step-5',
+      messages: [{ role: 'user', content: 'test' }], parameters: { lightReasoning: true } };
+    const payload = (id = 'cc-deepseek', request = req, extraBody = {}) => {
+      const provider = new AnthropicCompatibleProvider({ id, baseURL: 'https://example.test/v1',
+        credentialRef: 'test/key', resolveCredential: async () => fakeApiKey, models: {}, extraBody });
+      return provider.snapshotRequest(request).normalizedPayload as Record<string, unknown>;
+    };
+    assert.deepEqual(payload().output_config, { effort: 'low' });
+    assert.equal(payload().thinking, undefined);
+    assert.equal(payload('different').output_config, undefined);
+    assert.equal(payload(undefined, { ...req, parameters: {} }).output_config, undefined);
+    assert.equal(payload(undefined, { ...req, model: 'stepfun-cn/other' }).output_config, undefined);
+    assert.deepEqual(payload(undefined, req, { output_config: { effort: 'high' } }).output_config, { effort: 'high' });
+    assert.equal(payload(undefined, req, { thinking: { type: 'enabled' } }).output_config, undefined);
+  });
+
   it('uses light effort for first-party GLM fact extraction only', () => {
     for (const [baseURL, supported] of [['https://open.bigmodel.cn/api/anthropic/v1', true], ['https://example.test/v1', false]] as const) {
       const provider = new AnthropicCompatibleProvider({ id: 'glm', baseURL, credentialRef: 'test/key',

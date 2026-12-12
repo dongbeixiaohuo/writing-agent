@@ -163,6 +163,7 @@ export interface WritingApplicationStorage extends StoragePort, SessionStore {
   exportProjectRecovery?(projectId: string, diagnostic?: ProjectReadIssue | null): string;
   repairProjectFromBackup?(projectId: string, backupPath: string): ProjectBackupRepairResult;
   getProjectEventSequence?(projectId: string): number;
+  getWorkspaceChangeToken?(): string;
   listSessions(projectId: string): SessionRecord[];
   listRuns(projectId: string, sessionId?: string): RunRecord[];
   resolveFactCheckHandoff: WorkspaceStorage['resolveFactCheckHandoff'];
@@ -593,8 +594,10 @@ export class WritingApplicationService {
         if (scan?.model === modelKey && scan.seq === seq) continue;
         if (this.#hasExecutingRun(project.id)) continue;
         this.#handoffScan.set(project.id, { seq, model: modelKey });
-        if (!this.tryProjectProjection(project.id)) continue;
-        const handoff = pendingWorkflowHandoffs(this.#storage, project.id)[0];
+        if (this.#unchangedRead(project.id)?.noPendingHandoff) continue;
+        const read = this.#readProject(project.id);
+        if (!read) continue;
+        const handoff = read.handoffs[0];
         if (this.#projectReadIssues.get(project.id)?.stage === '恢复待处理操作') this.#projectReadIssues.delete(project.id);
         if (!handoff) continue;
         try {
@@ -648,9 +651,10 @@ export class WritingApplicationService {
     return started;
   }
 
-  getHandoffError(projectId: string, sessionId: string) {
-    const events = this.#storage.listEvents(projectId);
-    const runs = this.#storage.listRuns(projectId);
+  getHandoffError(projectId: string, sessionId: string, loaded?: WritingProjectProjection) {
+    const view = loaded?.project.id === projectId ? loaded : undefined;
+    const events = view?.events ?? this.#storage.listEvents(projectId);
+    const runs = view?.runs ?? this.#storage.listRuns(projectId);
     const failures = events.filter(e => e.type === 'artifact.version_committed' && e.payload.reason === 'workflow-handoff-failed')
       .flatMap(e => {
         const versionId = e.payload.versionId;
@@ -678,10 +682,10 @@ export class WritingApplicationService {
     this.#idFactory = options.idFactory;
   }
 
-  getConversationIntake(projectIdInput: string): ConversationIntakeState {
+  getConversationIntake(projectIdInput: string, loaded?: WritingProjectProjection): ConversationIntakeState {
     const projectId = requireProjectId(projectIdInput);
     try {
-      return getConversationIntakeState(this.#storage, projectId);
+      return getConversationIntakeState(this.#storage, projectId, undefined, loaded?.project.id === projectId ? loaded.events : undefined);
     } catch (error) {
       if (error instanceof ConversationIntakeError) {
         throw new ApplicationServiceError(error.code, error.message);
@@ -1127,9 +1131,19 @@ export class WritingApplicationService {
   }
 
   readonly #projectReadIssues = new Map<string, ProjectReadIssue>();
+  // Sidebar, handoff pump and recovery run in succession at startup. Only keep
+  // the outcome of validation, never another copy of the project or its history.
+  readonly #checkedProjects = new Map<string, { token: string; noPendingHandoff: boolean }>();
+
+  #unchangedRead(projectId: string) {
+    const checked = this.#checkedProjects.get(projectId);
+    return checked && !this.#projectReadIssues.has(projectId) && checked.token === this.getWorkspaceChangeToken()
+      ? checked : undefined;
+  }
   readonly #diagnosticWriteFailures = new Map<string, string>();
 
   recordProjectReadFailure(projectId: string, error: unknown, stage: string): void {
+    this.#checkedProjects.delete(projectId);
     if (isWorkspaceReadFailure(error)) throw error;
     const code = error instanceof ApplicationServiceError ? error.code :
       typeof error === 'object' && error !== null && 'code' in error ? String(error.code) :
@@ -1157,17 +1171,23 @@ export class WritingApplicationService {
   }
 
   tryProjectProjection(projectId: string, loaded?: WritingProjectProjection): WritingProjectProjection | null {
+    return this.#readProject(projectId, loaded)?.projection ?? null;
+  }
+
+  #readProject(projectId: string, loaded?: WritingProjectProjection) {
     try {
+      const token = loaded ? undefined : this.getWorkspaceChangeToken();
       const projection = loaded?.project.id === projectId ? loaded : this.getProjectProjection(projectId);
       // Also validate values subsequently used by the UI, before isolating this project.
-      this.getHandoffError(projectId, '');
+      this.getHandoffError(projectId, '', projection);
       this.getProjectStyleSelection(projectId);
-      this.getConversationIntake(projectId);
-      pendingWorkflowHandoffs(this.#storage, projectId);
-      for (const run of projection.runs) this.getCheckpointApproval(projectId, run.id);
+      // Also reads and validates the intake state using these same events.
+      const handoffs = pendingWorkflowHandoffs(this.#storage, projectId, projection);
+      for (const run of projection.runs) if (run.status === 'waiting_user') this.getCheckpointApproval(projectId, run.id);
       const issue = this.#projectReadIssues.get(projectId);
       if (issue?.stage.startsWith('读取')) this.#projectReadIssues.delete(projectId);
-      return projection;
+      if (token !== undefined) this.#checkedProjects.set(projectId, { token, noPendingHandoff: handoffs.length === 0 });
+      return { projection, handoffs };
     } catch (error) {
       this.recordProjectReadFailure(projectId, error, '读取项目');
       return null;
@@ -1376,6 +1396,10 @@ export class WritingApplicationService {
     };
   }
 
+  getWorkspaceChangeToken(): string | undefined {
+    return this.#storage.getWorkspaceChangeToken?.();
+  }
+
   // Cheap freshness probe uses the raw sequence, including projects whose event JSON is unreadable.
   getProjectEventSequence(projectId: string): number {
     return this.#storage.getProjectEventSequence?.(projectId) ?? this.#storage.listEvents(projectId).at(-1)?.projectSeq ?? 0;
@@ -1393,7 +1417,7 @@ export class WritingApplicationService {
       );
     }
     return this.#storage.listProjects().flatMap((project) => {
-      if (!this.tryProjectProjection(project.id)) return [];
+      if (!this.#unchangedRead(project.id) && !this.tryProjectProjection(project.id)) return [];
       try {
         const recovered = this.#storage.recoverProjectRuns(project.id);
         this.#storage.settleFactCheckHandoffs(project.id);
@@ -1614,11 +1638,15 @@ export class WritingApplicationService {
       .filter((value): value is string => value !== null)
       .join("\n\n");
     const collaboration = createWritingCollaboration({ storage: this.#storage, projectId, workflow,
+      compactInstruction,
       factSearchConfiguration: this.#factSearchConfiguration,
       researchSearch,
       supplementSearch,
       researchConfirmationRequired: this.#researchConfirmationRequired,
-      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId, false),
+      // A resumed desktop run also includes its own start event in the
+      // conversation. Apply exactly the same echo check as for the director.
+      authorReviewDiscussion: recentAuthorConversationHistory(this.#storage, projectId, input.sessionId, false)
+        .filter(item => item.role !== 'user' || compactInstruction(item.content) !== null),
       systemPrompt: prompt.systemPrompt, directorMessage: assembledUserMessage,
       expertMessage: [prompt.userMessage, latestInstruction, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join("\n\n"),
       authorInstructions: [latestInstruction && `本次用户指令：${latestInstruction}`, originalInstructionBoundary, inputHistoryBoundary].filter(Boolean).join('\n\n'),

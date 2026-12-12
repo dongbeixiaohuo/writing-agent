@@ -1,6 +1,13 @@
-import type { BodyDocument, FactCheckStatusView, JsonValue } from '../../writing-core/src/index.js';
+import type { BodyDocument, FactCheckStatusView, JsonValue, WritingBrief } from '../../writing-core/src/index.js';
 import type { ModelMessage } from '../../runtime/llm/src/index.js';
 import { compactFactEvidence, factEvidenceCatalog } from './fact-context.js';
+
+/** Same reader and author choices for planning, writing, editing and both title entry points. */
+export function readership(brief: WritingBrief | null | undefined) {
+  if (!brief) return {};
+  const { audience, platform, genre, publicationGoal, authorAuthorization: { voice } } = brief;
+  return { audience, platform, genre, publicationGoal, ...(voice ? { voice } : {}) };
+}
 
 type HistoryItem = { sequence: number; role: string; content: string };
 export interface AuthorContextState {

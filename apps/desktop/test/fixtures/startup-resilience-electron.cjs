@@ -50,24 +50,24 @@ app.once('browser-window-created', (_event, window) => {
       if (action === 'projects') {
         await until(() => hasText('已使用默认主题和字号'), 'visible settings fallback');
         await click('[aria-label="夜跑随想"]');
-        await until(() => hasText('导出此项目原始数据'), 'isolated project');
-        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='导出此项目原始数据').click()");
+        await until(() => hasText('导出此会话原始数据'), 'isolated project');
+        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='导出此会话原始数据').click()");
         await until(() => existsSync(output), 'native save result');
         const raw = readFileSync(output, 'utf8');
         assert.equal(JSON.parse(raw).projectId, 'publication-fixture');
         assert.ok(raw.includes('original-damaged-bytes'));
         assert.ok(!raw.includes('健康项目专属内容'));
         await click('[aria-label="另一个项目"]');
-        await until(async () => !(await hasText('导出此项目原始数据')), 'switch to healthy project');
+        await until(async () => !(await hasText('导出此会话原始数据')), 'switch to healthy project');
         await click('[aria-label="稿件与版本"]');
         await until(() => hasText('健康项目专属内容'), 'healthy manuscript');
         await click('[aria-label="夜跑随想"]');
-        await until(() => hasText('从备份修复此项目'), 'single project repair');
-        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='从备份修复此项目').click()");
+        await until(() => hasText('从备份修复此会话'), 'single project repair');
+        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='从备份修复此会话').click()");
         await until(() => hasText('备份文件未通过检查'), 'actionable invalid-backup error');
-        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='从备份修复此项目').click()");
+        await run("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='从备份修复此会话').click()");
         await until(() => hasText('已从同版本备份修复本项目的记录'), 'successful repair result');
-        await until(async () => !(await hasText('从备份修复此项目')), 'repaired project reopened');
+        await until(async () => !(await hasText('从备份修复此会话')), 'repaired project reopened');
         assert.equal(prompts.length, 0);
       } else if (action === 'apply') {
         await until(() => hasText('原有文章'), 'original workspace before restore');

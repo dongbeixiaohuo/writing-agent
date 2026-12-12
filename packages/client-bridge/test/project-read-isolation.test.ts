@@ -34,6 +34,23 @@ function fixture() {
   return { root, storage, sql, service, close() { sql.close(); storage.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
+test('opening the workspace reads each history once and revalidates after an outside write before recovery', t => {
+  const f = fixture();
+  t.after(() => f.close());
+  const histories = t.mock.method(f.storage, 'listEvents');
+  const recovery = t.mock.method(f.storage, 'recoverProjectRuns');
+  const bridge = createApplicationBridge({ service: f.service, workspaceId: f.root, initialProjectId: 'healthy', model });
+  t.after(() => bridge.dispose());
+  f.service.recoverWorkspace();
+  assert.deepEqual(histories.mock.calls.map(call => call.arguments[0]).sort(), ['broken', 'healthy']);
+  assert.equal(recovery.mock.callCount(), 2);
+  f.sql.prepare("UPDATE writing_brief_versions SET brief_json = ? WHERE project_id = 'broken'").run('{malformed');
+  f.service.recoverWorkspace();
+  assert.equal(recovery.mock.callCount(), 3);
+  assert.equal(recovery.mock.calls.at(-1)!.arguments[0], 'healthy');
+  assert.equal(f.service.getProjectReadIssue('broken')?.stage, '读取写作简报');
+});
+
 for (const field of ['brief', 'body'] as const) test(`genuine two-project ${field} corruption is isolated at startup, selection and refresh`, async () => {
   const f = fixture();
   let bridge: ReturnType<typeof createApplicationBridge> | undefined;

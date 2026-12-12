@@ -144,7 +144,7 @@ export function confirmedWritingFocus(question: string, authorWords: readonly st
     return { question, workplacePay: true,
       boundary: '原问题在老板和员工之间：老板谈成本和奖金，员工问自己的待遇时，同样的在乎钱为什么会被两套标准评价。奖金是切入场景。员工互问工资、密薪制、公开区间和同工同酬只可用来解释这段关系，不能成为文章主问题或结尾解法。' };
   }
-  return { question, boundary: '文章的主问题、主要人物之间的关系和结尾回答均以作者确认的方向和作者原话为准。材料中的邻近议题只能服务于主问题。素材不够时换例子或写短一些。' };
+  return { question, boundary: '守住作者选的主问题、人物关系与明确立场，材料中的邻近议题只能服务于主问题。选题里为了说明问题而举的数字、比较和推测，不自动成为已知事实。根据具体经过作答。' };
 }
 
 function isWorkplacePayMoment(quote: string) {
@@ -227,7 +227,7 @@ export function createSavedOutlineReader(storage: Pick<StoragePort, 'listArtifac
       const payoff = plan.readerPayoff;
       if (content.includes(payoff) || needsOutlineTranslation(payoff)) return content;
       const firstBreak = content.indexOf('\n\n');
-      if (firstBreak >= 0) return content.slice(0, firstBreak) + `\n\n**读者收获**　${payoff}` + content.slice(firstBreak);
+      if (firstBreak >= 0) return content.slice(0, firstBreak) + payoffBlock(payoff) + content.slice(firstBreak);
       return content;
     } catch { /* An unreadable companion report cannot replace the saved text. */ }
     return outline.content;
@@ -255,13 +255,18 @@ export function confirmedOpeningText(outline: string | undefined): string | unde
 
 const openingMarkdown = unified().use(remarkParse);
 
-/** Keep the author's question and evidence, without prescribing the writer's answer. */
-export function draftWritingPlan(plan: PrewritingAssessment) {
+const payoffBlock = (text: string) => `\n\n**读者收获**　${text}`;
+
+/** Only pass a narrative takeaway when the author saw it in the approved outline.
+ * Older hidden takeaways can contradict the chosen ending. */
+export function draftWritingPlan(plan: PrewritingAssessment, approvedOutline?: string) {
   const narrative = plan.narrativePlan;
   if (plan.readingRoute) return { promise: plan.promise,
+    ...(!narrative || approvedOutline?.includes(payoffBlock(plan.readerPayoff) + '\n\n')
+      ? { readerPayoff: plan.readerPayoff } : {}),
     ...(narrative ? { narrativePlan: { ...narrative, ending: { ...narrative.ending,
       ...(narrative.ending.mode ? { guidance: endingGuidance[narrative.ending.mode] } : {}) } } }
-      : { readerPayoff: plan.readerPayoff }),
+      : {}),
     ...(plan.transitionBridge && plan.transitionBridge.moment <= plan.readingRoute.moments.length
       ? { transitionBridge: plan.transitionBridge } : {}),
     ...(plan.practicalFriction && plan.practicalFriction.moment <= plan.readingRoute.moments.length
@@ -416,7 +421,7 @@ export const PREWRITING_INSTRUCTIONS = [
 ].join('\n');
 
 const SCENE_CONTRAST_OUTLINE_INSTRUCTIONS = [
-  '正文要用两个人的行为差异推进时，在 narrativePlan.sceneContrast 写明 sharedTask，再在 detailToConfirm 直接写出两人都要核实的那一条具体判断或承诺。写到读者能说出要查哪件事，例如“这笔押金周五前能退回来吗？”。“这条判断的来源是否可靠”“是否符合交付标准”只是核验标准，不能用来代填。',
+  '仅当两人做同一件事、都要核实同一条具体承诺时才写 narrativePlan.sceneContrast。背景不同的两件事、不同人物的选择或成败对照，直接分节写，省略此字段。确有同一件任务时写明 sharedTask，再在 detailToConfirm 直接写出两人都要核实的那一条具体判断或承诺。写到读者能说出要查哪件事，例如“这笔押金周五前能退回来吗？”。“这条判断的来源是否可靠”“是否符合交付标准”只是核验标准，不能用来代填。',
   'first 和 second 的 firstAction 各自写为了核实这一条，先查哪份记录、找谁或对照什么。blocker 各自写具体卡在哪一步、哪项信息找不到或谁没确认，再交代已有的后续动作。“找替代办法”“盘点能力”“时间不够”都不能代替核实动作或卡点。如果用这幕开篇，openingSituation 也沿用同一设定。',
   '两边的动作和卡点都有材料或作者提供的实际经过才填 framing=documented。有一边靠设想就填 framing=hypothetical，不把推演当事实。只有文章要用这个对照时才填 sceneContrast。',
 ].join('\n');
@@ -432,16 +437,16 @@ export const READING_SELECTION_INSTRUCTIONS = [
 
 export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   '沿作者的问题选材，以已确认的directionToAssess和明确补充的要求为准。从sourceReadings挑至多六处，不把片段分配给预定结论。题目若问「受限制时怎样达到一个目的」，先找有没有人换了做法仍在推进。有就选出这一步的原文，用相应章节的readerGain讲清原路卡在哪、换了哪一步、给下一步留下或关上了什么机会。结尾也要回答这一步对原来的目的有什么用，不能只说当事人心里怎么想。不同人的做法可以对照，不能拼成同一段经历。其他题型按自身追问取舍，没有这类经过不硬配。',
-  'caseLeads是台账的选材线索，判断仍以原文动词为准。书签、章节收获和结尾都要分清：当事人尝试了什么，别人作了什么回应，最终有什么结果。材料停在尝试，就写他换了哪条路、这条路为什么仍值得走；后续没写，既不能断言已经发生，也不能断言没有发生。不用给每处例子配一句免责声明。',
-  '在同样能回答原题的材料中，优先用发布方的原始调查、官方统计或可定位的真实案例。能辨认原调查或当事人的报道可用，保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据；评论中确有出处的引语和意见分开处理。',
+  'caseLeads 提示具体案例，actionLeads 提示可以怎么做。两者只帮你找到原文，建议不能写成已有效。判断仍以原文动词为准。书签、章节收获和结尾都要分清：当事人尝试了什么，别人作了什么回应，最终有什么结果。行动只到尝试，把它写成尝试。有人表态，就写他怎样说，听者接受、事情办成或谁抢先一步都需要相应的经过。选题里的比喻和猜想也要由正文检验。',
+  '通览各条再选。同样切题时，写人的处境优先挑看得见选择和代价的现场或当事人原话，谈规模与变化优先找原始调查和统计。能辨认原调查或当事人的报道可用，保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据；评论中确有出处的引语和意见分开处理。',
   CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT,
-  'confirmedFocus 是这篇要回答的问题。把其中的 question 原样写进 readingRoute.question。用它检查选材、readerPayoff、过渡和结尾：如果一条材料主要解答的是另一个问题，只在能帮助回答原问题时用作例子。readerPayoff说清这篇能让读者多懂什么，不能另开题。transitionBridge仅把作者起点接到一条真正相关的书签（moment 从1起）；接不上时省略。',
+  '把 directionToAssess 原样写进 readingRoute.question。confirmedFocus 说明要保留的关系。把选题里的假定和材料说明的结果分开，证据没回答的效果，作为问题往下追，不当成开头既成的事实。用它检查选材、readerPayoff、过渡和结尾：如果一条材料主要解答的是另一个问题，只在能帮助回答原问题时用作例子。readerPayoff说清这篇能让读者多懂什么，不能另开题。transitionBridge仅把作者起点接到一条真正相关的书签（moment 从1起）；接不上时省略。',
   '在 narrativePlan 安排读者怎样进入并读懂这个问题。authorWords 中有作者自己给出的标题时，把最需要正面回答的情绪词或动词原样放进 core_keyword_from_title；没有明确题眼时省略该字段。questionToAnswer 写成正文要正面回答的具体问题，用确认方向里的机制解释这个处境，不用相邻的议题代替它。',
   '按公众号等平台的阅读节奏安排正文。较长且信息密的观点评论或说明分析，在 narrativePlan.analysisSections 填短标题和各节独有的读者收获，约两千字可用 3–4 节。标题写这一节实际会讲清的事。每节给一个此前没展开的新处境、发现或后果。叙事随笔顺着人物和动作走，按需留空。guideSteps 留给实用指南。遵守作者明确给的排法。',
-  'openingSituation 选最能带出本题问题的入口。用反差开篇时，要交代这个反差为什么值得读下去，例如它改变了当事人的处境、选择或代价。一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。',
+  'openingSituation 选最能带出本题问题的入口。先想读者会在哪个动作上认出自己。写给大众的观点稿，开头先留在这个动作上，把论文留到需要它回答疑问的时候。作者指定或专讲该研究时依题意安排。写人的困境时，开头安排谁正为哪一步犯难、做了又要付什么代价。读者即使不懂这个行业，也能感到这件事和自己有关。把这件事写明白就停，别评说这段有吸引力。一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
   EVIDENCE_SELECTION,
-  '选入多项研究时，interest 分别交代每项材料为原题带来的发现和读者能看清的差别。实验里的实际表现与调查里的自报感受分别讲清。选入一项已经说透的发现后，另一项如果只是换一份材料重复它，可以略去。',
+  'readerGain、readerPayoff 和 ending.focus 只写读者能看出的变化、原因或感受，用一件事讲出这个区别。小标题提出的比较也要站得住。缺少比较依据，写读者面临的两难或可观察的动作。材料的检索、限制与待补处留在书签或 researchGaps。观点文的 readerGain 写读者眼里的变化。上一节讲完，他还有什么想不通，这一节多看懂哪一步？用这条线串起开头和结尾，别把几篇研究各排成一节。',
   'ending.focus 写清怎样接回作者的主问题。结尾涉及人物能做什么时，核对前文给他的选择空间；前文讲的是受限处境，收在这个限制怎样影响结果，或回到有铺垫的动作。只有确实要讲结构性困境时才选 structural_critique。风险由谁承担只在它直接帮助回答原题且有具体材料支持时才写。作者希望读者作决定时才用 actionable_heuristic，给一个有材料支撑的判断标准。也可省略 mode，自然收束。',
   '同一套判断或动作步骤只在最能回答原题的一节完整展开。分情况写时，各段分别写新动作、新限制或后果。正文已交代判断标准，结尾回到它改变的处境，别另开“一个简单的分辨方法”重述一遍。',
   '当已有材料足以写好原题，researchGaps留空。只有缺某个具体场景、动作、回应或后果时，才在researchGaps提出最直接的公开检索词（event事件、rule规则、counterexample反例）。找不到就沿原题写。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
@@ -472,7 +477,7 @@ export const GUIDE_MATERIAL_GUIDANCE =
 
 export const READING_DRAFT_INSTRUCTIONS = [
   '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，按作者在意的轻重安排篇幅。保留作者自己的观察、取舍和节奏。每段往前走一步，可以交代一个新细节、一层关系或一个后果。相同的判断讲清一次，后面用短回指接新内容。',
-  'readingRoute 是材料书签，按正文需要取舍和连接。每项研究只讲它给本文增加的那一步。问句和第一反应可以引出问题，判断要看文中能给出的行动或后果。结尾回到作者提出的问题。',
+  'readingRoute 是材料书签，按正文需要取舍和连接。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 
 export const DRAFT_SCENE_CONTRAST_GUIDANCE = '按 sceneContrast 写同一个任务和两人都要核对的那条判断或承诺。依次写清两人各自先做了什么、在哪一步卡住、已有的后续动作，保留具体差异。framing=hypothetical 时，用自然的假设语境引入；framing=documented 时，按材料或作者提供的实际经过写。';

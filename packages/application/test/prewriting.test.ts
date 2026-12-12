@@ -236,6 +236,11 @@ it('hands off the author’s title question, opening situation and ending withou
   assert.equal(narrativeOf(project({ ...submitted, narrativePlan: { ...narrativePlan, analysisSections: [{ heading: '缺少职责' }] } }))?.analysisSections, undefined);
   assert.match(plan.narrativePlan.ending.guidance ?? '', /不必另给行动建议/u);
   assert.ok(!('readerPayoff' in plan));
+  const takeaway = '读者会看出晚回消息的代价由谁承担。';
+  const visible = expectedOutline.replace(direction, direction + '\n\n**读者收获**　' + takeaway);
+  const accepted = draftWritingPlan({ ...bound, readerPayoff: takeaway }, visible);
+  assert.ok('readerPayoff' in accepted && accepted.readerPayoff === takeaway);
+  assert.ok(!('readerPayoff' in draftWritingPlan(bound, visible)), 'a hidden or replaced takeaway must not reappear');
   assert.equal(narrativeOf(project(submitted, [direction]))?.core_keyword_from_title, undefined);
   assert.equal(narrativeOf(project({ ...submitted, readingRoute: { question: '为什么需要给加班定价？', moments: [] } })), undefined);
   const naturalEnding = { focus: '写到人物的选择为止。' };

@@ -585,6 +585,7 @@ describe("conversation intake", () => {
       const summary = f.service.getConversationIntake('project-1').summary;
       assert.match(summary, /### 写作方向\n/u);
       assert.match(summary, /\n- 读者：/u);
+      assert.match(summary, /\n- 传播目标：/u);
       assert.match(summary, /待你确认/u);
       assert.match(summary, /结尾轻微和解/u);
       assert.doesNotMatch(summary, /genre|narrative_observation|targetCharacters|voice|platform|publicationGoal|not_applicable|null|用户消息 6/u);
@@ -1165,6 +1166,23 @@ describe("conversation intake", () => {
     }
   });
 
+  it("accepts a clear co-creation choice within the full topic reply, even with null firsthand", async () => {
+    const text = "选第 2 个方向，写给带新人和刚入行的人。公众号观点文，约 1500 字，像同行聊天。共创模式，能用公开材料。";
+    const answer = proposalResponse("前辈的时间账");
+    const f = fixture(new IntakeProvider([[{ ...answer, proposal: { ...answer.proposal, authorization: {
+      firsthand: null, interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: text, mode: "co_creation" },
+    } } }]]));
+    try {
+      const result = await f.service.startConversationTurn(runInput(text, "intake-mode-in-selection")).result;
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const state = f.service.getConversationIntake("project-1");
+      assert.equal(state.pendingAuthorization?.interaction?.mode, "co_creation");
+      assert.equal(state.pendingAuthorization?.interaction?.sourceQuote, text);
+      assert.deepEqual(state.pendingAuthorization?.firsthand, []);
+      assert.equal(state.brief?.confirmationStatus, "tentative");
+    } finally { f.close(); }
+  });
+
   it("distinguishes delegated style from a user-selected style and preserves co-creation", async () => {
     const userMessage = "风格你来定，保持作者自己的表达；请逐步共创，每一步都让我确认。";
     const proposal = proposalResponse("夜跑中的自我观察");
@@ -1274,6 +1292,18 @@ describe("conversation intake", () => {
           styleReference: "朴素真诚",
         },
       },
+    ],
+    [
+      "negated co-creation mode", "不要共创模式。",
+      { interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: "不要共创模式。", mode: "co_creation" } },
+    ],
+    [
+      "question about co-creation", "能用共创模式吗？",
+      { interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: "能用共创模式吗？", mode: "co_creation" } },
+    ],
+    [
+      "example of co-creation", "比如，共创模式，还能做什么？",
+      { interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: "比如，共创模式，还能做什么？", mode: "co_creation" } },
     ],
     [
       "negated autonomous mode",

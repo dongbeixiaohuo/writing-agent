@@ -10,11 +10,17 @@
 
 ### Magpie 下 DeepSeek 的验证兼容
 
-- 对 `providerId=magpie` 且明确为 `供应商/deepseek-*` 的 Chat 请求，按每次请求的模型加入 `reasoning_effort: "none"`，由 Magpie 转换成上游的非思考模式。覆盖 `deepseek/deepseek-flash` 和 `bailian-token-plan/deepseek-v4.1-flash-1017`，验证与正式写作使用同一适配路径；不会把参数写入整个多模型供应商配置。显式 `extraBody` 思考配置优先，其他模型及无法识别上游的 `group/*` 别名不做猜测。
+- 对 `providerId=magpie` 且明确为 `供应商/deepseek-*` 的 Chat 请求，按每次请求的模型加入 `reasoning_effort: "none"`，请求关闭额外推理。覆盖 `deepseek/deepseek-flash` 和 `bailian-token-plan/deepseek-v4.1-flash-1017`，验证与正式写作使用同一适配路径；不会把参数写入整个多模型供应商配置。显式 `extraBody` 思考配置优先，其他模型及无法识别上游的 `group/*` 别名不做猜测。
+- 在 `bailian-token-plan/deepseek-v4.1-flash-1017` 上，单传 `reasoning_effort` 仍可能产生大量推理。仅当流程明确设置 `lightReasoning` 或 `disableConfiguredThinking` 时，为该路由加上 `enable_thinking: false`。用户已有任一推理设置时沿用原值。验收要看实际返回用量和输出能否被下一步使用。
 - 原因：DeepSeek 默认思考模式与本应用的 `tool_choice: "required"` 不兼容。依据：[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)、[Magpie Chat 入口中 reasoning_effort / ThinkOff 的处理](https://github.com/yetone/magpie/blob/main/internal/gateway/chat.go)。这不是 Key 或账户余额错误。
 - 连接探测输出上限由 64 提高至 2048 token，为计入输出额度的思考保留余量。一次点击仍仅发送一次受控请求，必须收到完整流和有效探测工具调用；截断、仅返回文字和上游报错均不标记可用。
 - 重新验证立即清除旧成功提示；结果按供应商与模型分别显示。失败不再被摘要模式的“Key 尚未检查”遮盖，失败模型的可用标记仍由 Host 撤销并持久化，不影响同供应商的其他已验证模型。
 - 验证边界：受控 HTTP 服务覆盖请求参数、重启恢复、两种 DeepSeek 路由、截断失败后的标记撤销；真实 Magpie 版本和上游账户仍需用户连接复测。
+
+### 已保存的 Step-5 写作连接
+
+- 当连接使用 Messages 协议、供应商编号为 `cc-deepseek`、实际模型为 `stepfun-cn/step-5` 时，适配器对明确标记 `lightReasoning` 的请求使用 `output_config.effort=low`。仅匹配这一组合，保留用户已有的推理与输出配置。连接设置和已保存的模型选择保持原样。
+- 首次拟题、对话重拟和集中修订中单独退回的格式纠错可以使用轻量请求。初稿与首次集中修订沿用原设置。回归时对比同一输入下的第一段可用内容、完整输出用时和下游保存结果。模型持续处理时，耗时仍取决于所用服务。
 
 以下为既有版本变更记录，其目录数量和选择策略仅适用于相应版本。
 

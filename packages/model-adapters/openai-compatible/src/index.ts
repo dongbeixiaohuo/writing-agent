@@ -645,8 +645,14 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
       /^(?!group\/)[^/]+\/deepseek(?:-|$)/iu.test(request.model);
     const explicitReasoning = ["reasoning_effort", "reasoning", "thinking", "enable_thinking"]
       .some(key => Object.hasOwn(this.extraBody ?? {}, key));
+    // This Bailian route still reported substantial reasoning with effort=none.
+    // Limit the tested switch to lightweight calls, preserving user overrides.
+    const lightBailian = deepseekRoute && !explicitReasoning &&
+      (request.parameters.lightReasoning || request.parameters.disableConfiguredThinking) &&
+      request.model.toLowerCase() === "bailian-token-plan/deepseek-v4.1-flash-1017";
     return {
       ...(deepseekRoute && !explicitReasoning ? { reasoning_effort: "none" } : {}),
+      ...(lightBailian ? { enable_thinking: false } : {}),
       ...this.extraBody,
       ...body,
     };
@@ -755,8 +761,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
               throw invalidResponse("模型文本增量结构无效", providerRequestId);
             }
             if (content.length > 0) {
-              deadline.content();
-              yield { type: "response_activity", phase: "content" };
+              if (deadline.content(content)) yield { type: "response_activity", phase: "content" };
               yield { type: "text_delta", delta: content };
             }
           }
@@ -766,8 +771,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
             if (typeof reasoningContent !== "string") {
               throw invalidResponse("模型推理增量结构无效", providerRequestId);
             }
-            if (reasoningContent.length > 0) {
-              deadline.content();
+            if (deadline.content(reasoningContent)) {
               // Signal liveness only. Never surface private reasoning as text.
               yield { type: "response_activity", phase: "reasoning" };
             }
@@ -806,12 +810,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
               ) {
                 throw invalidResponse("模型工具参数增量无效", providerRequestId);
               }
-              if (
-                (typeof id === "string" && id.length > 0) ||
-                (typeof name === "string" && name.length > 0) ||
-                (typeof argumentsDelta === "string" && argumentsDelta.length > 0)
-              ) {
-                deadline.content();
+              if (deadline.content([id, name, argumentsDelta].join(""))) {
                 yield { type: "response_activity", phase: "content" };
               }
               yield {

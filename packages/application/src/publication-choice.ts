@@ -12,12 +12,14 @@ const titleField = { type: 'string', minLength: 1, maxLength: 200 };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
-    candidates: { type: 'array', description: '按推荐顺序提交，第一条是最贴合正文主线的首推。', minItems: 1, maxItems: 6, items: {
-      type: 'object', properties: { title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
-        distributionCopy: { type: ['string', 'null'], maxLength: 2000 }, rationale: { type: 'string', minLength: 1, maxLength: 2000 } },
+    candidates: { type: 'array', description: '首次提交 1–6 条，第一条是最贴合正文主线的首推。局部替换时省略。', maxItems: 6, items: {
+      type: 'object', properties: {
+        rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '首推由贯穿首尾的具体难题或动作带出。用一句话说明读者会从正文带走什么。' },
+        title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
+        distributionCopy: { type: ['string', 'null'], maxLength: 2000 } },
       required: ['title', 'opening', 'distributionCopy', 'rationale'], additionalProperties: false,
     } },
-    replacements: { type: 'array', minItems: 1, maxItems: 6, items: {
+    replacements: { type: 'array', description: '仅在要求局部替换时填写对应编号和新标题。', maxItems: 6, items: {
       type: 'object', properties: { index: { type: 'integer', minimum: 1, maximum: 6 }, title: titleField },
       required: ['index', 'title'], additionalProperties: false,
     } },
@@ -99,6 +101,35 @@ export function publicationFactGaps(storage: StoragePort, projectId: string, bod
 export function publicationFactGapContext(storage: StoragePort, projectId: string, bodyVersionId: string) {
   const gaps = publicationFactGaps(storage, projectId, bodyVersionId);
   return gaps.length ? `\n以下为当前正文核查已留存的证据缺口，不能作为任何标题候选的卖点。\n${JSON.stringify(gaps)}` : '';
+}
+
+/** Before the first fact report, the question and the working headline can both
+ * contain untested premises. Pass the scope of the current sources, never a page
+ * of search results. Keep a claim and its limitations together or omit both. */
+export function publicationTitleSupport(storage: Pick<StoragePort, 'inspectProject' | 'getArtifactVersion'>,
+  projectId: string, bodyVersionId: string) {
+  const project = storage.inspectProject(projectId);
+  if (project?.latestBodyVersionId !== bodyVersionId || !project.currentEvidenceVersionId) return {};
+  const ledger = storage.getArtifactVersion(project.currentEvidenceVersionId);
+  if (!ledger || ledger.projectId !== projectId || ledger.kind !== 'evidence') return {};
+  let data;
+  try { data = JSON.parse(ledger.content); } catch { return {}; }
+  if (!Array.isArray(data?.claims)) return {};
+  const titleSources: { evidence_id: string; claim_text: string; use_boundary: string }[] = [];
+  let remaining = 1600;
+  for (const row of data.claims) {
+    if (!row || row.claim_type === 'illustrative' || typeof row.evidence_id !== 'string' ||
+        typeof row.claim_text !== 'string' || !row.claim_text.trim() || typeof row.use_boundary !== 'string' ||
+        !row.use_boundary.trim()) continue;
+    const { evidence_id, claim_text, use_boundary } = row;
+    const note = { evidence_id, claim_text, use_boundary };
+    const size = JSON.stringify(note).length;
+    if (size > remaining) continue;
+    titleSources.push(note);
+    remaining -= size;
+    if (titleSources.length === 8) break;
+  }
+  return titleSources.length ? { titleSources } : {};
 }
 
 export function publicationCandidateVersions(storage: StoragePort, projectId: string) {
@@ -195,7 +226,7 @@ function rejectedCandidateBatch(storage: Pick<SessionStore, 'listRunEvents'>, { 
     event.payload.toolName === toolName).map(event => [event.operationId, event.payload.arguments as PublicationCandidateSubmission]));
   const failedBatch = events.slice(lastSaved + 1).findLast(event => {
     const initial = requests.get(event.operationId);
-    if (event.type !== 'tool.failed' || !initial?.candidates || initial.replacements) return false;
+    if (event.type !== 'tool.failed' || !initial?.candidates?.length || initial.replacements?.length) return false;
     const error = (event.payload.result as { error?: ToolExecutionFault } | undefined)?.error;
     return error?.code === 'PUBLICATION_TITLE_HEADING_COLLISION' && error.details?.bodyVersionId === bodyVersionId;
   });
@@ -209,13 +240,26 @@ export function pendingPublicationTitleRepair(storage: StoragePort & Pick<Sessio
   return body?.kind === 'body' ? collidingTitles(body.content, pending) : null;
 }
 
+/** Require the active list in the model schema. Keep the inactive key optional for
+ * gateways that include both lists. Only the bound numbers are applied on repair. */
+export function titleSubmissionFields(repair: readonly { index: number }[] | null) {
+  return { required: [repair?.length ? 'replacements' : 'candidates'] };
+}
+
+export function titleReplacementInstruction(repair: readonly { index: number }[]) {
+  const shape = { replacements: repair.map(({ index }) => ({ index, title: '替换为新的标题' })) };
+  return `只为这些撞到正文小标题的候选重拟标题。保留原编号，按此格式调用工具，省略 candidates。\n${JSON.stringify(shape)}\n${JSON.stringify(repair)}`;
+}
+
 /** Repair only the titles identified in a prior rejected batch for this run and body. */
 export function submitPublicationCandidates(storage: StoragePort & Pick<SessionStore, 'listRunEvents'>,
   input: TitleSubmissionScope & { operationId: string }, submission: PublicationCandidateSubmission): PublicationCandidates {
   const { projectId, operationId, runId, bodyVersionId } = input;
   const pending = rejectedCandidateBatch(storage, input);
   if (!pending) {
-    if (!submission.candidates || submission.replacements) throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '本轮没有等待替换的标题，请先提交候选列表。');
+    // Gateways can include both array keys. Check the active list here, where the
+    // bound run tells us whether this is a new batch or a partial repair.
+    if (!submission.candidates?.length || submission.replacements?.length) throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '本轮没有等待替换的标题，请先提交候选列表。');
     return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, submission.candidates, runId);
   }
   const body = storage.getArtifactVersion(bodyVersionId);
@@ -223,7 +267,7 @@ export function submitPublicationCandidates(storage: StoragePort & Pick<SessionS
     throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', '正文已经改变，请为当前稿件重新拟题。');
   const collisions = collidingTitles(body.content, pending);
   const edits = new Map(submission.replacements?.map(({ index, title }) => [index, title]));
-  if (edits.size !== collisions.length || edits.size !== submission.replacements?.length ||
+  if (!edits.size || edits.size !== collisions.length || edits.size !== submission.replacements?.length ||
       collisions.some(item => !edits.has(item.index))) {
     throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '只替换与正文小标题重复的候选编号，其他候选会保留。', true,
       { collisions, correction: '提交 replacements，再按列出的 index 填写新 title。' });
