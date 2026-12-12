@@ -49,11 +49,6 @@ WA-025 已关闭本地 Web 视觉白名单：相对 WA-023 只批准 WA-024 已�
 - 精确复制的 10 个源文件、SHA-256 和状态：`upstream-sources.json`。
 - 法律声明和实际 browser runtime 闭包：`THIRD_PARTY_NOTICES.md`。
 - 上游/派生截图与 hash：`output/playwright/wa023/`、`SHA256SUMS.txt`。
-- 执行结果：`docs/testing/WA023_RESULTS.md`。
-- WA-011 Bridge/Host/Remote 结果：`docs/testing/WA011_RESULTS.md`。
-- WA-012 修订面板/冲突结果与实际浏览器截图：`docs/testing/WA012_RESULTS.md`、`output/wa012-ui-mock.png`。
-- WA-013 门禁/来源结果与实际浏览器截图：`docs/testing/WA013_RESULTS.md`、`output/wa013-ui-fact-check.png`。
-- WA-014 导出结果与实际浏览器截图：`docs/testing/WA014_RESULTS.md`、`output/wa014-ui-delivery.png`。
-- WA-015 renderer/Host 安全审计：`tests/test_ui_upstream_sources.py`、`tests/check_ui_distribution.mjs`、`docs/testing/WA015_RESULTS.md`。
-- WA-024 扩展/主题/持久设置：`docs/implementation/UI_EXTENSION_GUIDE.md`、`docs/testing/WA024_RESULTS.md`、`tests/wa024_ui_playwright.py`、`output/wa024-ui-extension-demo.png`。
+- 早期 WA-011 至 WA-015、WA-023 和 WA-024 的阶段结果可在[历史验收目录](https://github.com/dongbeixiaohuo/writing-agent/tree/desktop-v1.0.0-rc.158/docs/testing)查阅。
+- 现在的检查入口为 [UI 来源检查](../../tests/test_ui_upstream_sources.py)、[分发检查](../../tests/check_ui_distribution.mjs)和[扩展指南](../implementation/UI_EXTENSION_GUIDE.md)。
 - WA-025 视觉/交互/Bridge 终验：`docs/testing/UI_BASELINE_RESULTS.md`、`tests/ui-baseline/scripts/wa025_ui_playwright.py`、`output/playwright/wa025/WA025_REPORT.json` 与 `SHA256SUMS.txt`。

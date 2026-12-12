@@ -102,4 +102,4 @@ Cordis、Schemastery 等上游 vendored 基础库仍需在实际引入时保留�
 - [x] 明确不依赖 SDK/profile/CLI/外部 DSH server。
 - [x] 未复制源码，不编造 ported/verified 状态。
 
-前端、Host/API、品牌、预览和视觉基线见 `FRONTEND_UPSTREAM_MAP.md` 与 `docs/testing/UI_BASELINE_PLAN.md`。
+前端、Host/API、品牌、预览和视觉基线见 `FRONTEND_UPSTREAM_MAP.md` 与 [UI_BASELINE_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/testing/UI_BASELINE_PLAN.md)。

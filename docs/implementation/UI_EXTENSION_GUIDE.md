@@ -81,10 +81,9 @@ npm run ui:dev:extension-demo
 
 ```powershell
 npm run check:ui
-python "$env:USERPROFILE\.agents\skills\webapp-testing\scripts\with_server.py" --server "npm run ui:dev:extension-demo" --port 4174 -- python tests/wa024_ui_playwright.py
 ```
 
-自动检查覆盖：注册/撤销快照、重复/悬空引用、主题/品牌集中配置、设置跨 bridge 持久化、真实 Web Remote 写回、production/demo 构建隔离、项目切换局部状态清除，以及 Chromium 中默认工作台和演示侧栏的挂载/卸载。
+自动检查覆盖注册与撤销、主题和品牌配置、设置持久化、构建隔离和项目切换。要核对实际界面，启动上一节的演示，在浏览器检查侧栏能否打开和关闭演示面板，再确认正式页面没有这个入口。
 
 ## 7. 非目标
 
