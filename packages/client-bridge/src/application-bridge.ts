@@ -27,6 +27,7 @@ import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
 import { formatIntakeReply } from '../../application/src/conversation-intake.js';
+import { intakeSearchSources } from '../../application/src/intake-search.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
@@ -290,6 +291,7 @@ function toolDisplayLabel(
   if (toolName === "respond_writing_intake") return "整理本轮回复";
   if (toolName === "submit_writing_proposal") return "保存待确认写作方向";
   if (toolName === 'interpret_author_reply') return '理解你的回复';
+  if (toolName === 'search_research_sources') return '查找公开资料';
   if (toolName === 'resume_author_checkpoint') return '继续已确认阶段';
   const authorLabels: Record<string, string> = { delegate_author_expert: '安排专项专家', respond_author: '整理回复', attach_author_material: '保存补充材料',
     read_author_web: '读取你提供的网页', read_legacy_style: '读取风格档案', read_style_methodology: '参考风格分析方法',
@@ -602,6 +604,15 @@ function timelineForSession(
     }
     if (intake && event.type === 'run.completed') continue;
     if (event.type === 'tool.completed') {
+      if (intake && recorded[0]?.payload.purpose === 'writing-pack:intake') {
+        const search = successfulToolResult(event.payload, 'search_research_sources');
+        if (search?.mode === 'external' && typeof search.evidenceText === 'string') {
+          const links = intakeSearchSources(search.evidenceText).map(({ url }) =>
+            `[${new URL(url).hostname}](${url.replaceAll('(', '%28').replaceAll(')', '%29')})`);
+          if (links.length) items.push({ id: `${event.id}:sources`, kind: 'message', role: 'assistant',
+            actorLabel: '资料研究', createdAt, body: '找到的公开来源　' + links.join(' · ') });
+        }
+      }
       const replyResult = intake ? successfulToolResult(event.payload) : null;
       if (replyResult && typeof replyResult.reply === 'string') {
         savedIntakeReplyRunIds.add(event.runId);

@@ -8,6 +8,34 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createToolPermissionGrant } from '../../runtime/tools/src/index.js';
 import { normalizeFactVerification, projectFactToolResult } from '../src/fact-context.js';
 
+test('large Parallel news responses retain complete numbered sources, publication dates and excerpts', async () => {
+  const results = Array.from({ length: 10 }, (_, i) => ({
+    title: '公开报道' + i, url: 'https://example.org/source/' + i, publish_date: '2026-12-08',
+    excerpts: ['第' + i + '则公开报道。' + '有换行\n和引号"。'.repeat(400)],
+  }));
+  const scope = search.createFactSearchTools({
+    purpose: 'research', configuration: () => ({ parallelEnabled: true, tavilyEnabled: false, authorizationMode: 'enabled_services' }),
+    fetch: async (_, init) => {
+      const request = JSON.parse(String(init?.body));
+      if (request.method === 'initialize') return Response.json({ result: { protocolVersion: '2024-11-05' } });
+      if (request.method === 'notifications/initialized') return new Response(null, { status: 204 });
+      return Response.json({ result: { content: [{ type: 'text', text: JSON.stringify({ results }) }] } });
+    },
+  });
+  const answer = await scope.search('公开报道');
+  assert.equal(answer.mode, 'external');
+  assert.ok(answer.evidenceText.length <= 25_000);
+  const sources = search.numberedSearchResults(answer.evidenceText);
+  assert.ok(sources.length >= 5);
+  for (const [i, source] of sources.entries()) {
+    assert.equal(source.resultNumber, i + 1);
+    assert.equal(source.url, results[i]!.url);
+    assert.equal(source.title, results[i]!.title);
+    assert.equal(source.publishedDate, results[i]!.publish_date);
+    assert.ok(source.excerpt.startsWith('第' + i + '则公开报道。'));
+  }
+});
+
 test('DeepSeek cancellation never dispatches fallback, even while its credential resolver is pending', async () => {
   for (const at of ['key', 'transport']) {
     const controller = new AbortController();

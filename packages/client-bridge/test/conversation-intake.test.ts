@@ -49,6 +49,42 @@ async function settled(check: () => boolean): Promise<void> {
 
 const model = { model: 'synthetic', providerLabel: 'test', credentialReference: 'TEST_ONLY', parameters: {} };
 
+test('intake shows the public sources once, before the assistant reply, including after reopening', async t => {
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-intake-sources-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  const provider = new ConversationalProvider();
+  provider.next = { reply: '报道中提到市民自发前来纪念。', summary: '讨论市民纪念活动', questions: [] };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ results: [
+    { title: '<b>网页上的原始标题</b>', url: 'https://example.org/news(12)', content: '纪念活动现场' },
+    { title: '同一条', url: 'https://example.org/news(12)#1', content: '重复' },
+    { title: '非法地址', url: 'javascript:alert(1)', content: '无效' },
+  ] }));
+  const service = new WritingApplicationService({ storage, provider, factSearchConfiguration: () => ({
+    parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'fixture-key',
+  }) });
+  let bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+  try {
+    const run = await bridge.startConversation('写一篇悼念叶青禾的文章');
+    await settled(() => storage.getRun(run.runId)?.status === 'completed');
+    await bridge.refresh();
+    const { selectedSessionId } = bridge.getSnapshot();
+    const check = () => {
+      const messages = bridge.getSnapshot().timelineBySession[selectedSessionId]!
+        .flatMap(item => item.kind === 'message' && item.audience !== 'diagnostic' ? [item] : []);
+      assert.equal(messages.length, 3);
+      assert.equal(messages[1]!.actorLabel, '资料研究');
+      assert.match(messages[1]!.body, /\[example\.org\]\(https:\/\/example\.org\/news%2812%29\)/u);
+      assert.doesNotMatch(messages[1]!.body, /javascript|<b>|#1|已核实/u);
+      assert.equal(messages[2]!.body, provider.next.reply);
+      assert.equal(fetch.mock.callCount(), 1);
+    };
+    check();
+    bridge.dispose();
+    bridge = createApplicationBridge({ service: new WritingApplicationService({ storage }), model, workspaceId: 'test' });
+    check();
+  } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+});
+
 test('saved intake questions show under their own reply after reopening the conversation', async () => {
   const url = 'https://mp.weixin.qq.com/s/Cx4glqRTxpIbUv6MiAA-9w';
   const firstReply = '我建议从创作门槛与分发入口的区别切入。\n\n两个问题想先确认一下，见下方。';
