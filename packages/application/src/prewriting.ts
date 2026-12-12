@@ -136,6 +136,23 @@ export interface ConfirmedWritingFocus {
   question: string;
   boundary: string;
   workplacePay?: true;
+  linkedTerms?: string[];
+}
+
+// Use only a relationship repeated independently by the author and the
+// selected direction. This is a reading aid, never a word quota for prose.
+const focusWords = new Intl.Segmenter('zh', { granularity: 'word' });
+const conjunctions = ['和', '与', '跟', '及', '、', '或', '还是', '以及'];
+function repeatedPair(question: string, authorWords: readonly string[]) {
+  const words = [...focusWords.segment(question)].map(w => w.segment).filter(w => w.trim());
+  for (let i = 1; i + 1 < words.length; i++) {
+    if (!conjunctions.includes(words[i]!)) continue;
+    const a = words[i - 1]!, b = words[i + 1]!;
+    if (a === b || ![a, b].every(w => /^\p{L}{2,12}$/u.test(w))) continue;
+    const original = authorWords.some(text => !text.includes(question) &&
+      conjunctions.some(link => text.includes(a + link + b) || text.includes(b + link + a)));
+    if (original) return [a, b];
+  }
 }
 
 export function confirmedWritingFocus(question: string, authorWords: readonly string[]): ConfirmedWritingFocus {
@@ -144,7 +161,10 @@ export function confirmedWritingFocus(question: string, authorWords: readonly st
     return { question, workplacePay: true,
       boundary: '原问题在老板和员工之间：老板谈成本和奖金，员工问自己的待遇时，同样的在乎钱为什么会被两套标准评价。奖金是切入场景。员工互问工资、密薪制、公开区间和同工同酬只可用来解释这段关系，不能成为文章主问题或结尾解法。' };
   }
-  return { question, boundary: '守住作者选的主问题、人物关系与明确立场，材料中的邻近议题只能服务于主问题。选题里为了说明问题而举的数字、比较和推测，不自动成为已知事实。根据具体经过作答。' };
+  const linkedTerms = repeatedPair(question, authorWords);
+  return { question, ...(linkedTerms ? { linkedTerms } : {}),
+    boundary: (linkedTerms ? '作者原话和选题都把 linkedTerms 放在一起。按原意写清二者在同一件事里各起什么作用、怎样影响作者追问的结果。可以换说法，不能把两者化成一个笼统的道理。' : '') +
+      '守住作者选的主问题、人物关系与明确立场，材料中的邻近议题只能服务于主问题。选题里为了说明问题而举的数字、比较和推测，不自动成为已知事实。根据具体经过作答。' };
 }
 
 function isWorkplacePayMoment(quote: string) {
@@ -348,6 +368,10 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
   }) : undefined;
   const workplaceBridge = focus?.workplacePay ? 1 + moments.findIndex(item => /与主管沟通年度绩效和奖金/u.test(item.quote)) : 0;
   const narrativePlan = acceptsAuthorQuestion ? result.narrativePlan : undefined;
+  // A narrower paraphrase can otherwise displace the approved question in
+  // both the displayed outline and the writer's condensed reading plan.
+  const keepQuestion = narrativePlan && direction.length <= 300 &&
+    focus?.linkedTerms?.some(term => !narrativePlan.questionToAnswer.includes(term));
   const titleKeyword = narrativePlan?.core_keyword_from_title;
   const authorTitle = authorWords?.map(word =>
     /^《([^《》\r\n]+)》$/u.exec(word.trim())?.[1] ?? /^(?:文章|工作)?标题[：:][ \t]*(\S[^\r\n]*)/mu.exec(word)?.[1],
@@ -360,6 +384,7 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
     readingRoute: { question: direction, ...(acceptsAuthorQuestion && result.readingRoute?.questionZh
       ? { questionZh: result.readingRoute.questionZh } : {}), moments }, premises: [], sections: [], queries: [], questions: [],
     ...(narrativePlan ? { narrativePlan: { ...narrativePlan,
+      ...(keepQuestion ? { questionToAnswer: direction } : {}),
       core_keyword_from_title: titleKeyword && authorTitle?.includes(titleKeyword) ? titleKeyword : undefined } } : {}),
     ...(workplaceBridge ? { transitionBridge: { moment: workplaceBridge,
       connection: '员工跟主管谈自己的绩效和奖金，接着收到的是别把奖金告诉同事的叮嘱。用这个片段看分配问题怎样被转成关系问题。' } } :
@@ -436,12 +461,12 @@ export const READING_SELECTION_INSTRUCTIONS = [
 ].join('\n');
 
 export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
-  '沿作者的问题选材，以已确认的directionToAssess和明确补充的要求为准。从sourceReadings挑至多六处，不把片段分配给预定结论。题目若问「受限制时怎样达到一个目的」，先找有没有人换了做法仍在推进。有就选出这一步的原文，用相应章节的readerGain讲清原路卡在哪、换了哪一步、给下一步留下或关上了什么机会。结尾也要回答这一步对原来的目的有什么用，不能只说当事人心里怎么想。不同人的做法可以对照，不能拼成同一段经历。其他题型按自身追问取舍，没有这类经过不硬配。',
+  '沿作者的问题选材，以已确认的directionToAssess和明确补充的要求为准。从sourceReadings挑至多六处，不把片段分配给预定结论。题目若问受限制时怎样达到目的，优先找换了做法仍在推进的人。把这一步的原文选进书签，用同一段经过串起他改了什么、守住了什么、原来的事因此走到了哪一步。只有失败或相似压力的例子只能解释一处，别拿它领着整篇走。缺合适实例就从目标读者面临的具体选择入手，推演不同做法会怎样影响下一步，不编结果。其他题型按自身追问取舍。',
   'caseLeads 提示具体案例，actionLeads 提示可以怎么做。两者只帮你找到原文，建议不能写成已有效。判断仍以原文动词为准。书签、章节收获和结尾都要分清：当事人尝试了什么，别人作了什么回应，最终有什么结果。行动只到尝试，把它写成尝试。有人表态，就写他怎样说，听者接受、事情办成或谁抢先一步都需要相应的经过。选题里的比喻和猜想也要由正文检验。',
-  '通览各条再选。同样切题时，写人的处境优先挑看得见选择和代价的现场或当事人原话，谈规模与变化优先找原始调查和统计。能辨认原调查或当事人的报道可用，保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据；评论中确有出处的引语和意见分开处理。',
+  '通览各条再选。同样切题时，写人的处境优先挑看得见选择和代价的现场或当事人原话，谈规模与变化优先找原始调查和统计。同一篇访谈或研究里，按人名或编号分清谁经历了什么、说了什么。书签引句连同发言者标记一起取，换人时在提纲里说清另一个人，不能拼成同一段经历。能辨认原调查或当事人的报道可用，保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据。',
   CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT,
   '把 directionToAssess 原样写进 readingRoute.question。confirmedFocus 说明要保留的关系。把选题里的假定和材料说明的结果分开，证据没回答的效果，作为问题往下追，不当成开头既成的事实。用它检查选材、readerPayoff、过渡和结尾：如果一条材料主要解答的是另一个问题，只在能帮助回答原问题时用作例子。readerPayoff说清这篇能让读者多懂什么，不能另开题。transitionBridge仅把作者起点接到一条真正相关的书签（moment 从1起）；接不上时省略。',
-  '在 narrativePlan 安排读者怎样进入并读懂这个问题。authorWords 中有作者自己给出的标题时，把最需要正面回答的情绪词或动词原样放进 core_keyword_from_title；没有明确题眼时省略该字段。questionToAnswer 写成正文要正面回答的具体问题，用确认方向里的机制解释这个处境，不用相邻的议题代替它。',
+  '在 narrativePlan 安排读者怎样进入并读懂这个问题。authorWords 中有作者自己给出的标题时，把最需要正面回答的情绪词或动词原样放进 core_keyword_from_title；没有明确题眼时省略该字段。questionToAnswer 写成正文要正面回答的具体问题。有 linkedTerms 时，在同一个选择里分清两者分别怎样起作用，让 readerGain 和 ending.focus 讲清这对原目的有什么用。不要用相关话题替代原题。',
   '按公众号等平台的阅读节奏安排正文。较长且信息密的观点评论或说明分析，在 narrativePlan.analysisSections 填短标题和各节独有的读者收获，约两千字可用 3–4 节。标题写这一节实际会讲清的事。每节给一个此前没展开的新处境、发现或后果。叙事随笔顺着人物和动作走，按需留空。guideSteps 留给实用指南。遵守作者明确给的排法。',
   'openingSituation 选最能带出本题问题的入口。先想读者会在哪个动作上认出自己。写给大众的观点稿，开头先留在这个动作上，把论文留到需要它回答疑问的时候。作者指定或专讲该研究时依题意安排。写人的困境时，开头安排谁正为哪一步犯难、做了又要付什么代价。读者即使不懂这个行业，也能感到这件事和自己有关。把这件事写明白就停，别评说这段有吸引力。一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
@@ -476,7 +501,7 @@ export const GUIDE_MATERIAL_GUIDANCE =
   '按 guideSteps 的顺序安排各步，moments 是该步主讲材料。一个定义或规则在对应步骤讲透一次，后续用短回指或用它说明新情况。按已有出处写入口及所需信息，材料没给出的按钮和处理结果不补造。结尾按提纲收住。';
 
 export const READING_DRAFT_INSTRUCTIONS = [
-  '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，按作者在意的轻重安排篇幅。保留作者自己的观察、取舍和节奏。每段往前走一步，可以交代一个新细节、一层关系或一个后果。相同的判断讲清一次，后面用短回指接新内容。',
+  '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，个案只能说明一面时，沿作者的原问题往下写。问人在限制下怎样达到目的时，让读者看见同一个人换了做法，眼前的事才可能怎么往前走，实际进展和推演分清。保留作者自己的观察、取舍和节奏。每段往前走一步，可以交代一个新细节、一层关系或一个后果。相同的判断讲清一次，后面用短回指接新内容。',
   'readingRoute 是材料书签，按正文需要取舍和连接。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 

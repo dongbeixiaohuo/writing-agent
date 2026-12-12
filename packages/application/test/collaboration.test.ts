@@ -240,6 +240,48 @@ for (const parallelEnabled of [false, true]) it(`full workflow keeps research an
   } finally { f.close(); }
 });
 
+it('saves the research ledger after the final allowed search using only the actually delivered intake turns', async () => {
+  const topic = '社区图书馆缺钱时，怎样保住夜班工人的借阅时间？';
+  const provider = new LightResearchProvider(state => state.researchPhase === 'plan'
+    ? researchJson({ queries: ['图书馆 延长 周末 夜班 案例'] })
+    : researchJson({ selections: [{ id: 'Q1R1', point: '周末延长服务时间。', boundary: '仅限这家图书馆。' }], gaps: [] }));
+  const f = setup(provider, 'co_creation', 0, 'deep', undefined, 'pasted_text', 'conversation', true);
+  const original = globalThis.fetch;
+  let searches = 0;
+  globalThis.fetch = async () => {
+    searches++;
+    return Response.json({ results: [{ title: '延长服务', url: 'https://example.org/library', content: '图书馆周末开放时间延长两小时，方便夜班工人借阅图书。' }] });
+  };
+  try {
+    const actor = { kind: 'user', id: 'conversation-user' } as const;
+    const note = '请看一下成本。';
+    const materialIds = ['intake-user-one', 'intake-user-two'];
+    const revision = () => f.storage.inspectProject('p')!.revision;
+    for (const [index, id] of materialIds.entries()) {
+      assert.ok(f.storage.importMaterial({ projectId: 'p', operationId: id, expectedProjectRevision: revision(), actor, materialId: id,
+        displayName: id, sourceKind: 'pasted_text', sourceReference: null, role: 'illustrative', trustLabel: 'user_provided_untrusted',
+        permissionScope: 'project_only', content: index ? note : topic }).ok);
+    }
+    const base = f.storage.getWritingBriefVersion(f.input.expectedBriefVersionId)!;
+    assert.ok(f.storage.saveWritingBrief({ projectId: 'p', operationId: 'selected', actor, expectedProjectRevision: revision(),
+      baseVersionId: base.id, brief: { ...base.brief, topic, materialIds } }).ok);
+    const app = new WritingApplicationService({ storage: f.storage, provider,
+      researchConfirmationRequired: true, factSearchConfiguration: () => tavilyResearch(1) });
+    const run = await app.runDraft({ ...f.input, expectedProjectRevision: revision(),
+      expectedBriefVersionId: f.storage.inspectProject('p')!.currentBriefVersionId! });
+    assert.equal(searches, 1);
+    assert.deepEqual(researchPhases(provider), ['plan', 'select']);
+    assert.equal(collaborationState(provider.researchRequests[0]!)!.task, topic + '\n' + note);
+    const events = f.storage.listRunEvents(run.runId);
+    assert.equal(events.findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'research', JSON.stringify(run));
+    const materials = f.storage.listMaterials('p');
+    assert.deepEqual(deliveredInlineMaterialIds(f.storage, run.runId, materials), materialIds);
+    assert.deepEqual(deliveredInlineMaterialIds(f.storage, run.runId, materials.slice(0, 1)), []);
+    assert.deepEqual(deliveredInlineMaterialIds(f.storage, run.runId, materials.map(m => ({...m, content: m.content + '新内容'}))), []);
+    assert.ok(f.storage.inspectProject('p')!.currentEvidenceVersionId);
+  } finally { globalThis.fetch = original; f.close(); }
+});
+
 it('optional front research batches configured Tavily queries before selecting material without forcing a final search', { timeout: 10000 }, async () => {
   const queries = ['主题关键公开背景一', '主题关键公开背景二'];
   const englishTitle = 'AI is changing the nature of economic goods';
@@ -595,7 +637,11 @@ it('passes only the replacement opening approved at the current outline checkpoi
       const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
       assert.equal(state.confirmedOpening, actor === 'review_editor' ? undefined : approvedOpening);
       assert.doesNotMatch(request.messages[1]!.content, /从第一次报价说起|SECRET_OPINION_review_editor/u);
-      if (actor === 'draft') assert.equal(state.writingPlan.narrativePlan.openingSituation, undefined);
+      if (actor === 'draft') {
+        assert.equal(state.writingPlan.narrativePlan.openingSituation, undefined);
+        assert.equal(request.parameters.lightReasoning, true);
+        assert.equal(request.parameters.disableConfiguredThinking, undefined);
+      }
       if (actor === 'review_publish') {
         assert.match(request.messages[0]!.content, /用户自定义发布审校角色/u);
         assert.match(request.messages[0]!.content, /思想实验可以直接保留/u);
@@ -1228,6 +1274,8 @@ it('projects evidence and original sources for non-blind downstream experts, wit
     assert.equal(evidence.content.claims[0].source_quote, research.claims[0]!.source_quote);
     const editor = provider.requests.find(r => collaborationState(r)?.actor === 'review_editor')!;
     assert.equal(editor.tools, undefined);
+    assert.equal(editor.parameters.lightReasoning, true);
+    assert.equal(editor.parameters.disableConfiguredThinking, true);
     assert.deepEqual(collaborationState(editor)?.artifacts?.map(a => a.kind), ['body']);
   } finally { f.close(); }
 });
@@ -3898,7 +3946,10 @@ it("uses real director decisions and independent same-draft reviews before compl
       else if (role === 'language_review') assert.match(request.messages[0]!.content, /旧稿的修订回执.*对照上轮指出的原句/u);
       else if (role === 'fact_extract') assert.match(request.messages[0]!.content, /最多选8条会影响读者理解的可查事实/u);
       else if (role === 'fact_check') assert.match(request.messages[0]!.content, /每条只读本条 evidence\.ref/u);
-      else if (role === 'outline') assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
+      else if (role === 'outline') {
+        assert.match(request.messages[0]!.content, /作者的问题.*sourceReadings.*不把片段分配给预定结论/su);
+        assert.match(request.messages[0]!.content, /把这一步的原文选进书签.*按人名或编号分清谁经历了什么/su);
+      }
       else if (role === 'draft') {
         assert.ok((collaborationState(request) as any)?.writingPlan);
         assert.ok(!request.messages[0]!.content.includes(buildExpertInstructions(role)), 'writer uses its focused handoff, not stacked generic review instructions');

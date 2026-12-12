@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { bilingualLedgerAnchor, bookmarkedFactPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage } from '../src/local-fact-passages.js';
+import { attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
+import { quotedReadingClaims } from '../src/fixed-fact-check.js';
 
 type Claim = Parameters<typeof localFactPassage>[0];
 type Source = Parameters<typeof localFactPassage>[1][number];
@@ -46,6 +47,53 @@ const claim = (claimText: string, suggestedQuery = '', articleQuote = claimText)
 });
 const source = (url: string, text: string, sourceLabel?: string, localKind: Source['localKind'] = 'research'): Source => ({
   url, text, ...(sourceLabel ? { sourceLabel } : {}), ...(localKind ? { localKind } : {}), sourceCallId: url, resultNumber: 1, sourceRunId: 'source-test',
+});
+
+it('resolves a pronoun only alongside its unique manuscript sentence in the same paragraph', () => {
+  const q = '她说：“那年水很大。”';
+  const lead = '作坊被淹了。厂长站在大门口。';
+  assert.equal(attributionContext('不相关的一句。' + lead + q, q), lead);
+  assert.equal(attributionContext(lead + '\n\n' + q, q), undefined);
+  assert.equal(attributionContext(lead + q + '另一处。' + q, q), undefined);
+  assert.equal(attributionContext(lead + q, '厂长站在大门口。'), undefined);
+});
+
+it('keeps the speaker and the adjacent account when a translated bookmark starts mid-answer', () => {
+  const url = 'https://example.org/cooperative';
+  const quote = 'The missing permits stopped construction for two months.';
+  const first = 'P3: "The flood closed our workshop."';
+  const last = 'P19: "We had a different problem. ' + quote + '"';
+  const row = source(url, 'Preface. '.repeat(110) + '\n' + first + '\n' + last + '\nP25: "A separate conversation."');
+  const quoteZh = '缺少许可证导致工程停工两个月。';
+  const point = claim('受访者说，' + quoteZh, '', '她说：“' + quoteZh + '”');
+  const w = bookmarkedFactPassage(point, [row], [url], [{sourceUrl: url, quote, quoteZh}])!;
+  assert.equal(w.text, first + '\n' + last);
+  assert.ok(w.start > 900 && w.text.length <= 1200 && matchesLocalPassage(w, [row]));
+  assert.equal(matchesLocalPassage({...w, text: w.text.replace('P19', 'P3')}, [row]), false);
+  assert.deepEqual(quoteAttribution(w.text, 'The flood closed our workshop.', quote), { contextSpeaker: 'P3', quoteSpeaker: 'P19' });
+  assert.deepEqual(quoteAttribution(w.text, 'We had a different problem.', quote), { contextSpeaker: 'P19', quoteSpeaker: 'P19' });
+  const ledger = [{ ledgerId: 'E042', url, source_quote: first, use_boundary: '', claim_text: '工坊的处境' }];
+  const [attributed] = quotedReadingClaims('厂长说作坊淹了。' + point.articleQuote, [{sourceUrl: url, quote, quoteZh}], ledger);
+  assert.equal(attributed?.articleQuote, point.articleQuote);
+  assert.deepEqual(attributed?.matchedEvidenceIds, ['E042']);
+  assert.deepEqual(quotedReadingClaims(point.articleQuote, [{sourceUrl: url + '/other', quote, quoteZh}], ledger), []);
+  assert.deepEqual(quotedReadingClaims(quoteZh, [{sourceUrl: url, quote, quoteZh}], ledger), []);
+});
+
+it('does not assign a repeated answer or the interviewer’s unlabelled note to either speaker', () => {
+  const text = '受访者甲：“今年雨水很多。机器不会动了。”\n两人曾在同一家工厂工作。\n受访者乙：“今年雨水很多。后来我们转厂了。”';
+  assert.deepEqual(quoteAttribution(text, '今年雨水很多', '后来我们转厂了'), { contextSpeaker: undefined, quoteSpeaker: '受访者乙' });
+  assert.deepEqual(quoteAttribution(text, '同一家工厂工作', '机器不会动了'), { contextSpeaker: undefined, quoteSpeaker: '受访者甲' });
+  assert.deepEqual(quoteAttribution(text, '后来我们转厂了', '后来我们转厂了'), {});
+});
+
+it('keeps Chinese interview labels on a directly located quote without copying a long transcript', () => {
+  const quote = '实习生借来设备以后，才把第一批样品交给合作社。';
+  const row = source('https://example.org/interview', '受访者甲：“' + '旧事。'.repeat(460) +
+    '”\n受访者乙：“厂里有人愿意帮忙。' + quote + '”\n受访者丙：“后来我没有再去过。”');
+  const w = localFactPassage(claim(quote), [row])!;
+  assert.match(w.text, /^受访者乙：/u);
+  assert.ok(w.text.includes(quote) && w.text.length <= 1200 && matchesLocalPassage(w, [row]));
 });
 
 it('uses the material named by the writer and ignores matching text attributed to another piece', () => {

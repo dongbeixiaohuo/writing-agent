@@ -1,4 +1,5 @@
 import { agentPersonas } from '../../writing-core/src/agent-personas.js';
+import { inlineResearchTask } from './material-context.js';
 import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 import { createHash } from "node:crypto";
 
@@ -654,6 +655,15 @@ export function confirmedWritingDirection(storage: StoragePort, projectId: strin
   const intake = getConversationIntakeState(storage, projectId);
   if (intake.proposalVersionId === version.id && intake.ideation?.directions.includes(topic)) return topic;
   return originals.findLast(text => topic.includes(text)) ?? originals.join('\n');
+}
+
+/** Short intake-only briefs can go straight to research. Never credit a partial
+ * handoff, or substitute a picked option for an attachment the director must read. */
+export function confirmedResearchTask(storage: StoragePort, projectId: string, version: WritingBriefVersion | null) {
+  if (version?.actor.id !== 'conversation-user' || version.brief.sourceArticleUse ||
+      version.brief.confirmationStatus !== 'confirmed' || version.brief.authorAuthorization.directionDecision !== 'user_confirmed') return;
+  const materials = storage.listMaterials(projectId).filter(m => version.brief.materialIds.includes(m.id));
+  return materials.length === version.brief.materialIds.length ? inlineResearchTask(materials) : undefined;
 }
 
 export function saveConversationUserTurn(input: {

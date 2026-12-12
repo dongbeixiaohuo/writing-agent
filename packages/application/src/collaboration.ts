@@ -42,7 +42,7 @@ import { usesPublicSources, withResearchSupplement } from './research-supplement
 import { researchWritingContext } from './research-evidence.js';
 import { createFactSearchTools, type FactSearchConfiguration } from './fact-search.js';
 import { checkpointIntentReceipt } from './conversation-intent.js';
-import { confirmedWritingDirection } from './conversation-intake.js';
+import { confirmedResearchTask, confirmedWritingDirection } from './conversation-intake.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from './material-context.js';
 import { deduplicateReviewDiscussion, factStatusContext, projectInlineRead, readership, stageArtifactContext } from './agent-context.js';
 import { factMaterialContext, createFactContextTools, type FactBinding } from './fact-context.js';
@@ -508,7 +508,11 @@ export function createWritingCollaboration(options: {
     const sourceArticleUse = writingBrief?.sourceArticleUse;
     const confirmedDirection = confirmedWritingDirection(storage, projectId, draftBriefVersion);
     const finalPublication = usesFinalPublicationReview(storage, runId);
-    const confirmedResearchStart = finalPublication && sourceArticleUse === 'inspiration' && !!confirmedDirection &&
+    // The author has already picked the question. A second, model-written
+    // assignment can turn it into a different research task before the first search.
+    const researchTask = finalPublication && current.nextStage === 'research' && researchSearch.automatic()
+      ? confirmedResearchTask(storage, projectId, draftBriefVersion) : undefined;
+    const confirmedResearchStart = finalPublication && (sourceArticleUse === 'inspiration' || researchTask) && !!confirmedDirection &&
       current.nextStage === 'research' && !current.latest && !resumed && current.expectedBodyVersionId === null &&
       !current.editorialRecovery && !current.prewritingReturn;
     const previousStage = assignmentFor(current.latest)?.stage;
@@ -624,7 +628,9 @@ export function createWritingCollaboration(options: {
         reserveIndependentSearch: independentAnalysis && researchSearch.automatic(),
         expectedBodyVersionId: current.expectedBodyVersionId, ready: current.ready, unreadArtifacts: workflow.unreadReadinessArtifactIds(runId),
         topic: writingRequirements?.topic || assignment.reason,
-        task: [supplement?.authorRequest, ...(writingRequirements?.constraints ?? []), ...authorClarifications.map(c => c.authorAnswer),
+        ...(confirmedFocus?.linkedTerms ? { linkedTerms: confirmedFocus.linkedTerms } : {}),
+        task: researchTask && !supplement && !resumed ? researchTask :
+          [supplement?.authorRequest, ...(writingRequirements?.constraints ?? []), ...authorClarifications.map(c => c.authorAnswer),
           independentAnalysis ? (supplement?.reason || '沿已确认的完整选题，找能够检验中心判断的独立来源。') : assignment.reason]
           .filter(Boolean).join('\n').slice(0, 1400),
         directionFixed: Boolean(confirmedDirection), materials: authorizedMaterials, search: researchSearch,
@@ -741,6 +747,9 @@ export function createWritingCollaboration(options: {
       const sceneContrast = 'narrativePlan' in writingPlan && writingPlan.narrativePlan?.sceneContrast;
       return {
         scopeId: `reading-draft:${assignment.decisionId}`, actor: 'draft', expectedBodyVersionId: current.expectedBodyVersionId,
+        // With the reading route approved and all inputs in hand, draft from
+        // that plan. Leave open-ended and paged research at the usual effort.
+        ...(plan.readingRoute && !paged ? { lightReasoning: true } : {}),
         systemPrompt: workPrompt(READING_DRAFT_PROMPT) + (sceneContrast ? `\n${DRAFT_SCENE_CONTRAST_GUIDANCE}` : '') +
           `\n${READING_DRAFT_CONTRACT}` + DRAFT_OPENING_CONTRACT + (selectedStyle ? `\n${STYLE_APPLICATION_POLICY}` : '') +
           sourceArticleUseInstructions(sourceArticleUse, 'draft') + sectionLayoutPrompt(draftLayout!),
@@ -1403,7 +1412,8 @@ export function createWritingCollaboration(options: {
     if (recovery) return recovery;
     const current = state(runId);
     const scoped = buildRequestPolicy(runId, current, interruption);
-    const policy = { ...scoped, pauseOnModelFailure: [...MODEL_SERVICE_PAUSE_CODES, ...(scoped.pauseOnModelFailure ?? [])] };
+    const policy = { ...scoped, pauseOnModelFailure: [...MODEL_SERVICE_PAUSE_CODES, ...(scoped.pauseOnModelFailure ?? [])],
+      ...(scoped.actor === 'review_editor' ? { lightReasoning: true, disableConfiguredThinking: true } : {}) };
     if (policy.actor === 'outline') return { ...policy, lightReasoning: true, pauseOnModelFailure: [...policy.pauseOnModelFailure, 'MODEL_OUTPUT_TRUNCATED'] };
     if (policy.actor === 'title') return { ...policy, lightReasoning: true };
     if (policy.actor === 'draft') return withRetryFeedback({ ...policy, pauseOnModelFailure: [...policy.pauseOnModelFailure, 'MODEL_OUTPUT_TRUNCATED'],

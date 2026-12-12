@@ -78,9 +78,30 @@ export function numberedSearchResults(evidenceText: string): NumberedSource[] {
       const excerpt = Array.isArray(item.excerpts) ? item.excerpts.filter((value: unknown): value is string => typeof value === 'string').join('\n') :
         [item.excerpt, item.content].find(value => typeof value === 'string' && value.trim()) ?? '';
       return [{ resultNumber: index + 1, url: url.href, title: String(item.title ?? ''),
-        excerpt, publishedDate: String(item.publishedDate ?? item.published_date ?? '') }];
+        excerpt, publishedDate: String(item.publishedDate ?? item.published_date ?? item.publish_date ?? '') }];
     } catch { return []; }
   });
+}
+
+// Cutting a serialized results array in the middle silently reduces every hit to
+// a bare URL. Bound excerpts instead, retaining original row numbers and URLs.
+function boundedSearchEvidence(text: string): string {
+  const limit = 25_000;
+  if (text.length <= limit) return text;
+  const rows = numberedSearchResults(text);
+  if (!rows.some(row => row.title || row.excerpt)) return text.slice(0, limit);
+  const parts: string[] = [];
+  let remaining = limit - 2;
+  for (const row of rows) {
+    const item = JSON.stringify({ url: row.url, title: row.title.slice(0, 500),
+      publishedDate: row.publishedDate.slice(0, 100), excerpt: row.excerpt.slice(0, 1800) });
+    const skipped = row.resultNumber - 1 - parts.length;
+    remaining -= skipped * 5 + item.length + (parts.length ? 1 : 0);
+    if (remaining < 0) break;
+    for (let i = 0; i < skipped; i++) parts.push('null');
+    parts.push(item);
+  }
+  return '[' + parts.join(',') + ']';
 }
 
 function savedExternalSearchReceipts(events: ReturnType<SessionStore['listRunEvents']>) {
@@ -422,8 +443,8 @@ export function createFactSearchTools(options: {
     const response = await read(await request(endpoint, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
       name: 'web_search', arguments: { objective: `核实以下公开事实，优先原始权威来源，返回来源和相关原文：${query}`, search_queries: [query], session_id: sessionId } } }, signal, headers, sent), 2);
     if (response.error || response.result?.isError || !Array.isArray(response.result?.content)) throw new Error('SEARCH_PROVIDER_ERROR');
-    const text = response.result.content.filter((item: any) => item.type === 'text' && typeof item.text === 'string')
-      .map((item: any) => item.text).join('\n').slice(0, 25_000) as string;
+    const text = boundedSearchEvidence(response.result.content.filter((item: any) => item.type === 'text' && typeof item.text === 'string')
+      .map((item: any) => item.text).join('\n'));
     if (!numberedSearchResults(text).length) throw new Error('SEARCH_NO_RESULTS');
     return text;
   }
@@ -452,9 +473,9 @@ export function createFactSearchTools(options: {
       include_answer: false, include_raw_content: false, auto_parameters: false }, signal, { Authorization: `Bearer ${key}` }, sent));
     if (!Array.isArray(data.results)) throw new Error('SEARCH_PROVIDER_ERROR');
     if (!data.results.length) throw new Error('SEARCH_NO_RESULTS');
-    return JSON.stringify(data.results.slice(0, 5).map((item: any) => ({ title: String(item.title ?? '').slice(0, 500),
+    return boundedSearchEvidence(JSON.stringify(data.results.slice(0, 5).map((item: any) => ({ title: String(item.title ?? '').slice(0, 500),
       url: String(item.url ?? '').slice(0, 2048), publishedDate: String(item.published_date ?? ''),
-      excerpt: String(item.content ?? '').slice(0, 4000) }))).split(key).join('[REDACTED]').slice(0, 25_000);
+      excerpt: String(item.content ?? '').slice(0, 4000) }))).split(key).join('[REDACTED]'));
   }
   async function deepseek(query: string, signal: AbortSignal, config: FactSearchConfiguration, sent: () => void) {
     if (Array.from(query).length > 128) throw new Error('SEARCH_QUERY_TOO_LONG');

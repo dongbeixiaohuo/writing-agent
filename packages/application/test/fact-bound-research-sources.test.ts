@@ -21,6 +21,50 @@ const researchRunId = 'research-run';
 const factRunId = 'fact-run';
 const allowedUrl = 'https://example.test/report?edition=2';
 const previousUrl = 'https://example.test/earlier';
+test('checks the speaker of a quotation against the preceding event before accepting a positive verdict', async t => {
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-speakers-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  t.after(() => { storage.close(); rmSync(workspacePath, { recursive: true, force: true }); });
+  const actor = { kind: 'user', id: 'author' } as const;
+  const events = ['厂里的仓库遭了水灾', '镇上的公路正在维修', '邻镇的桥梁还未通车'];
+  const quotes = ['今年秋天只能用船送货。', '新货要在下周才到。', '仓管员会提前通知客户。'];
+  const bodyText = events.map((event, i) => event + '。她说：“' + quotes[i] + '”').join('\n\n');
+  assert.ok(storage.createProject({ projectId, operationId: 'project', name: '运输访谈', mode: 'quick', actor }).ok);
+  const body = storage.commitArtifactVersion({ projectId, operationId: 'body', expectedProjectRevision: 0, kind: 'body',
+    logicalKey: 'main', baseVersionId: null, content: bodyText, reason: 'fixture', actor });
+  assert.ok(body.ok);
+  const source = '受访者甲：“厂里的仓库遭了水灾。仓管员会提前通知客户。”\n受访者乙：“镇上的公路正在维修。今年秋天只能用船送货。新货要在下周才到。”';
+  const ledger = storage.commitArtifactVersion({ projectId, operationId: 'ledger', expectedProjectRevision: body.projectRevision,
+    kind: 'evidence', logicalKey: 'main', baseVersionId: null, reason: 'fixture', actor, content: JSON.stringify({ claims: [{
+      evidence_id: 'E042', claim_text: quotes.join(''), source_quote: source, use_boundary: '两人分别受访。',
+      source_url: allowedUrl, claim_type: 'case_report', source_title: '运输访谈', source_publisher: '研究组',
+      accessed_at: '2026-12-11', reliability: 'medium', verification_status: 'search_excerpt' }] }) });
+  assert.ok(ledger.ok);
+  class Provider extends ModelProviderBase {
+    constructor() { super('transport', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(req: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = factInputForModel(req.messages[1]!.content);
+      const output = state.factPhase === 'extract'
+        ? { claims: quotes.map((s, i) => ({ paragraphId: 'P' + (i + 1) + '.2', claimText: s, matchedEvidenceIds: ['E042'] })), noFactualClaimsReason: '' }
+        : { judgments: state.claims.map((g: { claimId: string; attributionContext?: string }, i: number) => {
+          assert.equal(g.attributionContext, events[i] + '。');
+          return { claimId: g.claimId, status: 'SUPPORTED', important: false, summary: '都能在同一份原文里找到。', action: '保留',
+            evidenceIds: ['E042'], attribution: { contextQuote: events[i], reportedQuote: quotes[i] } };
+        }) };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const app = new WritingApplicationService({ storage, provider: new Provider(), factSearchConfiguration: () => ({ parallelEnabled: false, tavilyEnabled: false }) });
+  const run = await app.runFactCheck({ projectId, expectedProjectRevision: ledger.projectRevision, model: 'mock', parameters: {} });
+  assert.ok(run.ok, JSON.stringify(storage.listRunEvents(run.runId).filter(e => e.type === 'tool.failed').map(e => e.payload)));
+  const facts = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
+  assert.deepEqual(facts.map(c => c.status), ['UNSUPPORTED', 'SUPPORTED', 'UNSUPPORTED']);
+  assert.match(facts[0]!.evidenceSummary, /受访者甲.*受访者乙/u);
+  assert.match(facts[2]!.evidenceSummary, /未能确认/u);
+  assert.equal(facts[1]!.matchedEvidenceId, 'E042');
+});
+
 test('preserves an attempt in extraction and verifies against the same case, not a neighbouring outcome', async t => {
   const workspacePath = mkdtempSync(join(tmpdir(), 'wa-fact-cases-'));
   const storage = openWorkspaceStorage({workspacePath});

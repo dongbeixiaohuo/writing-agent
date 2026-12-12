@@ -12,7 +12,7 @@ import { chooseFactWindows, chooseFactGapWindows, previousFactSource, samePdfDoc
 import { isLedger, projectFactJudgment, restoreFactJudgment, type Evidence, type Group, type SearchEvidence } from './fact-judgment-wire.js';
 import { ledgerEntries, ledgerIndex, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from './fact-ledger-comparison.js';
 import { selectLedgerCase } from './fact-case-scope.js';
-import { bilingualLedgerAnchor, bookmarkedFactPassage, boundLocalFactSources, ledgerScopeAnchor, localFactPassage, matchesLocalPassage, type ReadingBookmarks } from './local-fact-passages.js';
+import { attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, boundLocalFactSources, interviewTurns, ledgerScopeAnchor, localFactPassage, matchesLocalPassage, quoteAttribution, type ReadingBookmarks } from './local-fact-passages.js';
 import { fixedFactSearchReceipts, independentQueryKey, type createFactSearchTools } from './fact-search.js';
 import { defaultFactTitleContent } from './publication-choice.js';
 import { SELECTED_RESEARCH_EXCERPT_LIMIT } from './research-readings.js';
@@ -33,6 +33,7 @@ const verdictSchema = z.object({
   // A model can express "no proof" as null. The support/resolution gates
   // still require a cited, matching passage before accepting either claim.
   titleEvidence: z.object({ evidenceId: z.string(), sourceQuote: z.string().trim().min(1).max(1200) }).nullish(),
+  attribution: z.object({ contextQuote: z.string().nullish(), reportedQuote: z.string().nullish() }).nullish(),
   blockerResolution: z.object({
     evidenceId: z.string(),
     sourceQuote: z.string().trim().min(1).max(1200),
@@ -46,6 +47,7 @@ type Evaluated = {
   cited: Evidence[];
   limitations: string[];
   ledgerPart?: Evaluated;
+  attributionConflict?: true;
 };
 const extractionFields = {
   claimText: z.string().trim().min(1).max(600),
@@ -119,7 +121,7 @@ const LEGACY_PART_CONTRACT = '\n当前输入是完整稿件的一段，按 part 
 const PART_CONTRACT = '\n段号以本次输入为准。只提取本批正文和实际提供的标题、配文，按重要程度从高到低。程序会从全稿候选中选最多八条。';
 function extractionPrompts(legacy: boolean, source?: RolePromptOverrides, projectId?: string, titleAware = !legacy) {
   const role = rolePrompt(source, legacy ? LEGACY_EXTRACTION_PROMPT : EXTRACTION_PROMPT, projectId) +
-    '\n原句里的意图、尝试和实际结果要分开。待核断言和搜索词保留“试图、尝试”等限定，别把想做写成做了；同一研究里的不同人或案例分别定位。';
+    '\n原句里的意图、尝试和实际结果要分开。待核断言和搜索词保留“试图、尝试”等限定，别把想做写成做了。优先提取有归属的直接引语，保留说话人和场合。同一研究里的不同人或案例分别定位。';
   const compact = role + (legacy ? LEGACY_COMPACT_EXTRACTION_CONTRACT : titleAware ? TITLE_LOCATORS + TITLE_EXTRACTION : COMPACT_EXTRACTION_CONTRACT);
   const full = legacy ? role + LEGACY_EXTRACTION_CONTRACT : compact + (titleAware ? TITLE_LOCATOR_DETAIL : EXTRACTION_DETAIL);
   // Keep existing compact runs' part offsets when adding locator guidance.
@@ -167,13 +169,13 @@ function extractionInput(b: FactBinding, part?: FactPart, legacy = false) {
     ledgerIndex: [] as ReturnType<typeof ledgerIndex>,
   };
 }
-function extractionParts(b: FactBinding, legacy: boolean, prompts: ReturnType<typeof extractionPrompts>): FactPart[] | null {
+function extractionParts(b: FactBinding, legacy: boolean, prompts: ReturnType<typeof extractionPrompts>, saved: FactPart[] = []): FactPart[] | null {
   const fits = (prompt: string, input: ExtractionInput) =>
     prompt.length + prompts.reserved + JSON.stringify(input).length + MAX_FACT_FEEDBACK <= MAX_FACT_INPUT;
-  if (prompts.full.length + prompts.reserved + JSON.stringify(extractionInput(b, undefined, legacy)).length <= MAX_FACT_INPUT) return [];
+  if (!saved.length && prompts.full.length + prompts.reserved + JSON.stringify(extractionInput(b, undefined, legacy)).length <= MAX_FACT_INPUT) return [];
   const body = b.body.content;
-  const parts: FactPart[] = [];
-  for (let start = 0; start < body.length;) {
+  const parts: FactPart[] = [...saved];
+  for (let start = parts.at(-1)?.end ?? 0; start < body.length;) {
     const part = { index: parts.length, start, end: start };
     let high = Math.min(body.length, start + MAX_FACT_INPUT);
     while (part.end < high) {
@@ -200,8 +202,8 @@ function extractionParts(b: FactBinding, legacy: boolean, prompts: ReturnType<ty
   return parts;
 }
 
-function requiredExtractionParts(b: FactBinding, legacy: boolean, prompts: ReturnType<typeof extractionPrompts>): FactPart[] {
-  return extractionParts(b, legacy, prompts) ??
+function requiredExtractionParts(b: FactBinding, legacy: boolean, prompts: ReturnType<typeof extractionPrompts>, saved: FactPart[]): FactPart[] {
+  return extractionParts(b, legacy, prompts, saved) ??
     fault('FACT_INPUT_TOO_LONG', '标题或配文超过单次两万字符的核查额度，无法连同正文开始完整核查。请缩短标题或配文后再试。');
 }
 
@@ -370,6 +372,24 @@ function prepareWithLocalSources(claim: ResolvedExtraction['claims'][number], in
   return {...prepared, ledgerMatches: matches, matchedEvidenceIds: matches.map(m => m.ledgerId),
     ...(candidates.length ? {candidateEvidenceIds: candidates.map(row => row.ledgerId)} : {})};
 }
+// A directly quoted, approved reading can be omitted by the extractor as
+// "opinion". The opinion needn't be true, but the attribution must be checked.
+export function quotedReadingClaims(body: string, bookmarks: ReadingBookmarks, ledger: readonly LedgerEntry[]) {
+  const quotes: ResolvedExtraction['claims'] = [];
+  for (const mark of bookmarks) {
+    const words = (mark.quoteZh || mark.quote).trim();
+    if (words.length < 12 || !body.includes(words) || body.indexOf(words) !== body.lastIndexOf(words)) continue;
+    const ids = ledger.filter(row => row.url === mark.sourceUrl).map(row => row.ledgerId);
+    if (!ids.length || ids.length > 8) continue;
+    const sentence = articleSentences(body).find(s => s.segment.includes(words))?.segment.trim();
+    if (!sentence || sentence.length > 600 || !/(?:说|回忆|表示|告诉|回答|写道|提到|坦言|感叹)[，,:：\s]*[“「"]/u.test(sentence)) continue;
+    if (quotes.some(q => q.articleQuote === sentence)) continue;
+    quotes.push({ articleQuote: sentence, location: 'body', claimText: sentence,
+      matchedEvidenceIds: ids, suggestedQuery: mark.quote.slice(0, 128) });
+  }
+  return quotes;
+}
+
 function selectFromParts(parts: readonly ResolvedExtraction[], remaining: number, blockers: readonly FactBlocker[]) {
   if (remaining <= 0) return [];
   const named = parts.map((part, index) => ({
@@ -592,6 +612,11 @@ function validateWindow(w: FactWindow, originals: ReturnType<typeof searchOrigin
   const original = originals.find(o => o.sourceCallId === w.sourceCallId && o.resultNumber === w.resultNumber && o.url === w.url && o.sourceRunId === w.sourceRunId);
   return !!original && Number.isSafeInteger(w.start) && w.start >= 0 && w.text.length > 0 && original.text.slice(w.start, w.start + w.text.length) === w.text;
 }
+function speakerCheck(group: Group) {
+  if (!group.attributionContext || !/[“「"]/u.test(group.articleQuote)) return;
+  return group.evidence.find(row => new Set(interviewTurns(isLedger(row) ? row.source_quote : row.text).map(t => t.speaker)).size > 1);
+}
+
 function pairVerdicts(groups: readonly Group[], raw: unknown): Evaluated[] {
   const verdicts = z.array(verdictSchema).parse(raw);
   if (groups.length !== verdicts.length || new Set(verdicts.map(v => v.claimId)).size !== groups.length) {
@@ -616,6 +641,21 @@ function pairVerdicts(groups: readonly Group[], raw: unknown): Evaluated[] {
     const ledgerComparison = group.route === 'ledger' && group.evidence.length > 0;
     if (ledgerComparison) {
       if (!cited.length) fault('FACT_EVIDENCE_REQUIRED', '台账判断须引用本条用于比对的证据编号。', evidenceDetails);
+    }
+    const transcript = speakerCheck(group);
+    if (transcript) {
+      const { contextSpeaker, quoteSpeaker } = quoteAttribution(isLedger(transcript) ? transcript.source_quote : transcript.text,
+        verdict.attribution?.contextQuote, verdict.attribution?.reportedQuote);
+      const distinct = contextSpeaker && quoteSpeaker && contextSpeaker !== quoteSpeaker;
+      const proven = contextSpeaker && contextSpeaker === quoteSpeaker && cited.includes(transcript);
+      if (distinct || (verdict.status === 'SUPPORTED' && !proven)) return {
+        group, cited, limitations: group.searchLimitations,
+        ...(distinct ? { attributionConflict: true as const } : {}),
+        verdict: { claimId: verdict.claimId, status: 'UNSUPPORTED', important: true, evidenceIds: verdict.evidenceIds,
+          summary: distinct ? '前文的处境对应 ' + contextSpeaker + '，引语出自 ' + quoteSpeaker + '，不能归给同一个人。'
+            : '原文有多位发言者，未能确认这句话出自前文所指的那个人。',
+          action: '分开交代两处的说话人，或只保留能确认归属的内容。' },
+      };
     }
     if (group.titleClaim && verdict.status === 'SUPPORTED') {
       const proof = verdict.titleEvidence;
@@ -933,12 +973,27 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
   function plannedParts(b: FactBinding, key: string, runId: string) {
     if (plan?.key !== key || plan.runId !== runId) {
       // Resume a run with the same extraction format and part boundaries it started with.
-      const first = storage.listRunEvents(runId).find(event => event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === key);
+      const events = storage.listRunEvents(runId);
+      const first = events.find(event => event.type === 'request.dispatch_attempted' && event.payload.fixedFactBinding === key);
       const snapshot = typeof first?.payload.snapshotId === 'string' ? storage.getRequestSnapshot(first.payload.snapshotId) : null;
       const sent = factRequestInput(snapshot?.request.messages[1]?.content);
       const legacy = sent?.factPhase === 'extract' && typeof sent.body === 'string';
       const titleAware = !legacy && (!sent || snapshot?.request.messages[0]?.content.includes(TITLE_EXTRACTION) === true);
-      plan = { key, runId, legacy, titleAware, parts: requiredExtractionParts(b, legacy, extractionPrompts(legacy, storage, projectId, titleAware)) };
+      // Prompt length and the paragraph protocol may change between versions.
+      // Resume after the contiguous committed prefix. extractionReceipts still
+      // verifies each range and the exact text against the actual dispatch.
+      const prefix: FactPart[] = [];
+      for (const event of events) {
+        const receipt = event.payload.result as { ok?: boolean; toolName?: string; result?: { part?: FactPart; bindingHash: string } } | undefined;
+        if (event.type !== 'tool.completed' || receipt?.toolName !== partTool || !receipt.ok || receipt.result?.bindingHash !== key) continue;
+        const part = receipt.result.part;
+        if (!part || part.index !== prefix.length || part.start !== (prefix.at(-1)?.end ?? 0) ||
+            !Number.isSafeInteger(part.end) || part.end <= part.start || part.end > b.body.content.length) {
+          fault('FACT_EXTRACTION_REQUIRED', '分段核查回执没有连续覆盖当前正文。');
+        }
+        prefix.push(part);
+      }
+      plan = { key, runId, legacy, titleAware, parts: requiredExtractionParts(b, legacy, extractionPrompts(legacy, storage, projectId, titleAware), prefix) };
     }
     return plan.parts;
   }
@@ -998,7 +1053,18 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
     });
     const remaining = Math.max(0, MAX_FACTS_PER_REPORT - blockers.length);
     const prioritizedTitles = titles.filter(claim => !blockers.some(blocker => matchesFactBlocker(blocker, claim))).slice(0, remaining);
-    const candidates = [...carried, ...prioritizedTitles, ...selectFromParts(other, remaining - prioritizedTitles.length, blockers)];
+    const slots = remaining - prioritizedTitles.length;
+    const selected = selectFromParts(other, slots, blockers);
+    const candidates = [...carried, ...prioritizedTitles, ...selected];
+    if (slots > selected.length && approvedBookmarks) {
+      const quotes = quotedReadingClaims(b.body.content, approvedBookmarks(ctx.runId, b.evidence.id) ?? [], ledger);
+      for (const quote of quotes) {
+        if (candidates.length >= MAX_FACTS_PER_REPORT) break;
+        if (!candidates.some(c => [c.articleQuote, c.bodyQuote].some(s => s && (s.includes(quote.articleQuote) || quote.articleQuote.includes(s))))) {
+          candidates.push(quote);
+        }
+      }
+    }
     const localSources = boundLocalFactSources(storage, projectId, b.evidence.id);
     const claims = candidates.map((claim, i) => ({ ...prepareWithLocalSources(claim, i, ledger, localSources),
       ...(claim.location === 'title' && plan?.titleAware ? { requireTitleSupport: true as const } : {}) }));
@@ -1013,7 +1079,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       } : {}),
       preparationId: ctx.operationId,
       claims,
-      noFactualClaimsReason
+      noFactualClaimsReason: claims.length ? '' : noFactualClaimsReason
     });
   });
   tool('import_fact_source_rows', {
@@ -1222,9 +1288,12 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       const previous = first?.items.get(preparedClaim.claimId);
       const gap = gaps.find(c => c.claimId === preparedClaim.claimId);
       const c = gap ?? preparedClaim;
+      const context = attributionContext(b.body.content,
+        preparedClaim.location === 'body' ? preparedClaim.articleQuote : preparedClaim.bodyQuote ?? '');
       const identity = {
         claimId: c.claimId,
         articleQuote: c.articleQuote,
+        ...(context ? { attributionContext: context } : {}),
         claimText: c.claimText,
         ...(!gap && c.bodyQuote ? { bodyQuote: c.bodyQuote } : {}),
         ...(c.requireTitleSupport ? { titleClaim: true as const } : {}),
@@ -1338,6 +1407,9 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         continue;
       }
       const old = first?.items.get(group.claimId);
+      // Another web result cannot establish that two speakers in the bound
+      // transcript were the same person.
+      if (old?.attributionConflict) continue;
       const preparedQuery = p.claims.find(c => c.claimId === group.claimId)?.suggestedQuery;
       const query = old ? old.verdict.status === 'UNSUPPORTED' && ((group.route === 'gap'
         ? gaps.find(gap => gap.claimId === group.claimId)?.suggestedQuery
@@ -1413,6 +1485,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       // Preserve one source per fact where possible. An oversized ledger entry is indivisible:
       // a shortened use_boundary can reverse the meaning of its quote.
       const prompt = rolePrompt(storage, JUDGMENT_PROMPT, projectId) + VERIFY_CONTRACT + (checking.some(group => group.previousBlockerFinding) ? blockerPrompt : '') +
+        (checking.some(speakerCheck) ? '\nattributionContext 是代词指向的稿件前文。多人访谈中的此类引语，先独立查找前文开头事件（发生了什么），再查引语（说了什么），两者可能来自不同人。该条判断必须另填 attribution={"contextQuote":"准确对应前文具体事件的连续原文短句","reportedQuote":"准确对应引语的另一处连续原文短句"}。逐字复制原语言，不含编号或外引号，找不到填 null。不能用相似处境代替具体事件。分属不同人却用代词接成一人，判 UNSUPPORTED 并写清两人归属。' : '') +
         (checking.some(group => group.sameDocument) ? '\nsameDocument 表示本条新证据与前一次引用的原句来自同一份 PDF 的不同片段。仅用本轮 evidence 核对缺口，priorQuote 用于辨认案例，不作新证据。' : '') +
         (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。' : '') +
         validationFeedback(storage, events, key, 'record_fact_judgment', input);
