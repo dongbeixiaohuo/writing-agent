@@ -59,7 +59,7 @@ PRAGMA trusted_schema = OFF;
 
 ## 证据
 
-- `docs/architecture/BASELINE_AUDIT.md` 记录旧桌面数据库为 `foreign_keys=0`、`journal_mode=delete`，且文件与数据库双写无共同事务。
+- [BASELINE_AUDIT](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/architecture/BASELINE_AUDIT.md) 记录旧桌面数据库为 `foreign_keys=0`、`journal_mode=delete`，且文件与数据库双写无共同事务。
 - 需求包 `RUNTIME_CONTRACTS.md` 要求每 workspace 一个 SQLite、不可变事件/内容、operation 幂等、CAS 和派生导出。
 - 固定 DSH 源码的 `packages/storage/storage-sqlite` 使用 `node:sqlite`，说明该 API 与所选上游技术栈可共同构建；本项目不直接复制其领域 schema。
 - Node 24 官方文档将 `node:sqlite` 标为 Stability 1.2，并提供同步 `DatabaseSync` 与 `backup()`。

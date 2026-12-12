@@ -1,6 +1,6 @@
 # Claude Code Skill / 插件使用指南
 
-这是 Claude Code 入口，不是桌面客户端安装说明。桌面用户见[桌面快速开始](QUICKSTART_1_0.md)。Skill 与桌面仍在同一仓库维护，当前 Skill 版本线为 v0.11.x。
+如果你平常就在终端里用 Claude Code，可以把写作流程装成插件。想用桌面应用，请看[桌面快速开始](QUICKSTART_1_0.md)。两者的设置和稿件分开保存，具体见[能力对照](DESKTOP_SKILL_COMPARISON.md)。
 
 ## 环境
 
@@ -47,4 +47,14 @@ claude
 1. `claude-runtime/` 是 Skill 运行时唯一源，`.claude/` 与 `plugins/writing-agent/` 是同步交付入口；贡献修改后执行 `npm run sync:claude-runtime` 和 `npm run check:claude-runtime`，只提交预期变更。
 2. Skill 的 `articles/` 工作区与桌面的 SQLite 工作区不是同一个存储；请按[迁移指南](implementation/LEGACY_MIGRATION_GUIDE.md)处理，不直接覆盖或混用。
 
-[完整历史教程](launch/LEGACY_README_V0_11.md)保留过去的详细安装与排障过程，其中模型名称、价格和旧桌面状态是历史记录，不代表当前保证。[工作流契约](WORKFLOW_CONTRACT.md)说明当前 Skill 约束。
+## 试写一篇
+
+在稿件目录打开 Claude Code，先说一句具体的困惑。
+
+> 为什么工作群里一句“明早再看”，能让所有人今晚就回“收到”？我想写给普通上班族看。先聊角度，等我选好再列提纲。
+
+选定方向后，可以继续说「请从刷牙时看见群消息写起，少讲几句职场焦虑的道理」。接着写旧稿时说明项目和想改的地方。稿件目录里可以依次查看选题、素材、提纲、正文和审校结果。
+
+[选题示例](../demo/工资的一半，是你受的气折算的/01_theme.md) · [提纲](../demo/工资的一半，是你受的气折算的/03_outline.md) · [初稿](../demo/工资的一半，是你受的气折算的/draft_v1.md) · [语言调整后](../demo/工资的一半，是你受的气折算的/draft_v1_humanized.md)
+
+遇到阶段或文件问题时，可以看[工作流速查](WORKFLOW_QUICK_REFERENCE.md)、[输入输出约定](WORKFLOW_CONTRACT.md)和[项目目录说明](PROJECT_STRUCTURE.md)。

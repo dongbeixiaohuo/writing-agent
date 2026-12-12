@@ -48,7 +48,7 @@ legacy 的 `[标题]_clean.txt`、直接 HTML 和旧桌面 `final_export.md` 仍
 
 ## 证据
 
-- `docs/architecture/BASELINE_AUDIT.md` 已记录两套真实旧桌面 schema、目录格式、文件/数据库双写顺序和明文 `secrets.json` 风险。
+- [BASELINE_AUDIT](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/architecture/BASELINE_AUDIT.md) 已记录两套真实旧桌面 schema、目录格式、文件/数据库双写顺序和明文 `secrets.json` 风险。
 - `tests/fixtures/legacy/` 保存不含私人正文和 Key 的 legacy manifest、SQLite schema 与 fact-check-v2 损坏夹具。
 - 当前 legacy 的 publication gate 绑定正文、标题、账本、claims 和报告 hash，任一变化都会使旧 `passed` 失效。
 - 需求包 `RUNTIME_CONTRACTS.md` 明确 `working_copy` 与 `publication` 两种 ExportRecord mode，以及 migration dry-run/execute 命令。

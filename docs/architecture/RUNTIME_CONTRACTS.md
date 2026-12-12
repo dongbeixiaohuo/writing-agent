@@ -375,7 +375,7 @@ interface ModuleContext {
 
 ## 15. DSH 前端移植的客户端契约（CR-001）
 
-完整方案见 [FRONTEND_REUSE_PLAN](../implementation/FRONTEND_REUSE_PLAN.md)。这是新产品在原仓库中维护的客户端，不是 DSH 宿主插件。
+客户端的来源和复用边界见 [ADR-0005](adr/0005-dsh-frontend-source-reuse.md)。
 
 1. **唯一权威来源：**项目、正文版本、Decision、核查门禁仍归 Application Service/Storage。Client model 只镜像和投影已提交数据；React 组件不持有另一套持久业务状态。
 2. **身份映射：**分别保持 workspaceId、projectId、sessionId、runId、artifactVersionId、projectSeq、client generation。初版可每篇默认一个会话，但数据模型不强制一对一。切换项目必须退订旧流并废弃旧页面请求。

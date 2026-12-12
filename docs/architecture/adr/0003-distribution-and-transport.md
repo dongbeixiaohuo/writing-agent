@@ -45,7 +45,7 @@ Windows 是 1.0 首个桌面发行目标。WA-017 以本仓库 GitHub Releases �
 ## 证据
 
 - `docs/architecture/FRONTEND_UPSTREAM_MAP.md` 已固定 DSH Electron 壳的 OID、可保留和必须排除范围。
-- 需求包 `FRONTEND_REUSE_PLAN.md` 要求同源前端、默认评估 Electron 最小壳、受限 IPC 和 Windows 自包含包。
+- 需求包 [FRONTEND_REUSE_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/implementation/FRONTEND_REUSE_PLAN.md) 要求同源前端、默认评估 Electron 最小壳、受限 IPC 和 Windows 自包含包。
 - `RUNTIME_CONTRACTS.md` 要求桌面使用受限 IPC/自有协议、CLI 直调 Application Service、UI 不直接写数据库/文件。
 - 旧 `writing-agent-app` 的 Tauri 启动链与 1.0 工作流和数据契约不兼容，只保留迁移参考。
 - 当前仓库通过 GitHub Releases 分发历史预览；根包为 private，尚无可验证的 1.0 npm CLI。

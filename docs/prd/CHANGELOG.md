@@ -1,10 +1,14 @@
 # PRD 修订记录
 
+## 2026-12-12 · 公开文档整理
+
+[文档中心](../README.md)按使用、开发和发布分开导航。早期交接、单次验收和任务表保存在[整理前的 Git 快照](https://github.com/dongbeixiaohuo/writing-agent/tree/desktop-v1.0.0-rc.158/docs)，原有产品需求和验收编号保留。运行 `npm run check:docs` 检查公开链接及编号，单独执行 `python -B tests/check_document_pack.py --write-report` 可生成本机报告 `output/quality/DOCUMENT_CHECKS.json`。
+
 ## 2026-10-05 · 文档合并与维护边界
 
 唯一完整产品维护源为 [Writing Agent 1.0 PRD](WRITING_AGENT_1_0_PRD.md)。CR-001 修订 UI 来源；[CR-002](../implementation/CR002_INTERACTIVE_COLLABORATION.md)增补导演协作和交互验收；[CR-003](../implementation/CR003_CONVERSATION_FIRST_HARNESS.md)及其带日期补充覆盖入口、编排和共创体验的指定范围。后续修订只覆盖明确冲突之处，其余需求、来源与验收继续有效。
 
-旧合订稿、开工说明、任务状态和早期发布计划归入 [2026-09-16 文档包历史归档](../archive/2026-09-16-prd-v1.1-dsh-ui/README.md)。归档状态只适用于原日期和版本；当前实现与测试事实以 [实施进度](../architecture/IMPLEMENTATION_PROGRESS.md)和关联证据为准，不覆盖产品要求。当前一致性检查为 `python -B tests/check_document_pack.py`，结果可写入 `docs/testing/DOCUMENT_CHECKS.json`。
+旧合订稿、开工说明、任务状态和早期发布计划按原日期归档。
 
 ## 2026-09-19 · CR-002：导演协作与缺口交互验收纠偏
 

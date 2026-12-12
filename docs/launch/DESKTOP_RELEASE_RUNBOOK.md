@@ -1,11 +1,11 @@
 # 桌面版发布操作手册（维护者）
 
-本文件是操作说明。2026-09-30 维护者已授权完成公开 RC 收尾与发布，并接受未签名 RC；按 [Release Gate](../testing/RELEASE_GATE.md)验证最终候选后发布 Pre-release，不按稳定版宣传，不改变全仓库 latest。
+默认从已合并的 PR 取回通过安装和升级检查的同一份 Windows x64 安装包。文档整理或普通代码合并不触发公开发布。发布授权只适用于指定版本。
 
-## 1. 源码范围：先审查，后精确提交
+## 1. 审查要提交的内容
 
 1. 核对 `git status --short`、`git diff --stat` 和每个新增文件。产品修复、所需源码/测试、发布文档可进入审查；用户文章、Key、数据库、业务报告、临时脚本及安装包不入源码。
-2. 对这次 rc.54–57，特别核对 `conversation-intent.ts`、`fact-search.ts`、桌面与 UI 的 `search-settings.ts` 和相关测试是否都纳入，不能只提交引用它们的文件。
+2. 修改版本号时，同步核对桌面应用、安装器、发布说明及其校验测试。
 3. 精确 `git add -- <逐个已审查路径>`，再看 `git diff --cached --stat` 和 `git diff --cached --check`。不要 `git add .`。
 4. 提交前审查新增历史教程与测试脚本是否包含个人路径、私人内容、内网地址或凭据。自动模式扫描只是辅助，不能代替人工审查；已有 Git 历史也需考虑。
 5. 提交到已确认的工作分支，通过 PR 合并到 main；不要绕过分支保护、强推或移动旧 Tag。
@@ -14,7 +14,7 @@
 
 - 桌面版本来自 `apps/desktop/package.json`，按桌面版本生成安装包；对应包身份测试同步更新。
 - 根 `package.json` / Skill 版本不跟着桌面 RC 任意改动。
-- 桌面 Tag 使用 `desktop-v` 加桌面版本，例如 **命名示例** `desktop-v1.0.0-rc.58`，不是已存在的下载地址。
+- 桌面 Tag 使用 `desktop-v` 加桌面版本号。
 - README 和快速开始使用固定的 GitHub Releases 入口。每版安装包和校验文件放在对应 Release 的附件中。
 - 保留历史 Skill 和旧 Tauri Release；新桌面不使用含混的仓库 `latest` 链接，除非已明确全仓库 latest 策略。
 
@@ -24,7 +24,7 @@
 
 合并后在 Actions 从 `main` 运行 **Publish tested Desktop RC**，输入已合并 PR 的编号。默认关闭 `publish`，用于只读演练。工作流核对 PR、必需检查、合并前后的源码文件树以及安装包与测试回执的 SHA-256。演练通过后，在获授权发布时启用 `publish`，由工作流复用该安装包、发布到对应的 GitHub Pre-release，再免登录下载核对 SHA-256。
 
-业务变更仍按 [Release Gate](../testing/RELEASE_GATE.md) 验收真实交互。产物过期、源码文件树不一致或正式签名时，用 **Desktop RC candidate** 在确认的 `main` SHA 重建并验证后发布。签名工作流和本地交付见下文。
+变更涉及的真实交互见[发布检查](../testing/RELEASE_GATE.md)。产物过期、源码文件树不一致或需要正式签名时，用 **Desktop RC candidate** 在确认的 `main` SHA 重建并重新验证。签名流程和本地交付见下文。
 
 **不要在日常安装环境执行 `test_desktop_installer.ps1` 或升级测试。** 这些脚本会安装/卸载，应在干净 Windows VM/Runner 使用；拒绝检测到真实安装是保护，不要移除保护来强行测试。
 
@@ -93,7 +93,7 @@ if ($signature.Status -eq 'Valid') {
 
 1. 从最终验收 commit 创建不可随意移动的桌面 Tag。
 2. GitHub → Releases → Draft a new release，选择对应 Tag，标题标注“Writing Agent 桌面版 + 版本 + Windows x64”。
-3. 根据 [Release 草稿](DESKTOP_RELEASE_DRAFT.md)填写内容；发布正文中的文档链接改为锁定 Tag 下的 GitHub 完整链接，不把仓库相对路径原样粘到 Release。公开测试版勾选 Pre-release，不设置为仓库 latest。
+3. 说明本次用户可见变化、已知限制、安装或升级步骤与验证情况。文档链接指向相应 Tag 下的完整地址。公开测试版勾选 Pre-release，不设置为仓库 latest。
 4. 上传本版本 `.exe`、`.exe.blockmap` 与 `SHA256SUMS.txt`。支持应用内安装的版本同时上传同一次签名构建生成的 `latest.yml`。核对文件名、大小、签名和哈希，再公开 Release。
 5. 草稿状态下完成维护者签收。批准后 Publish release，再以未登录视角核对资产可访问，重新下载验证哈希。
 6. 核对公开预发布版出现在 GitHub Releases 列表，README 和快速开始从固定入口进入同一个列表。
