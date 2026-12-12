@@ -9,6 +9,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class AgentContractTests(unittest.TestCase):
+    def test_example_permissions_reference_installed_skills(self) -> None:
+        config = PROJECT_ROOT / ".claude/settings.example.json"
+        allow = json.loads(config.read_text(encoding="utf-8"))["permissions"]["allow"]
+        skills = [rule for rule in allow if rule.startswith("Skill(")]
+        self.assertTrue(skills)
+        for rule in skills:
+            name = rule.removeprefix("Skill(").removesuffix(")").removesuffix(":*")
+            self.assertTrue((PROJECT_ROOT / ".claude/skills" / name / "SKILL.md").is_file(), rule)
+
     def test_root_router_matches_narrow_skill_trigger_scope(self) -> None:
         routing = (PROJECT_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 

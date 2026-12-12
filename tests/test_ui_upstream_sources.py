@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REGISTRY = ROOT / "upstream-sources.json"
+REGISTRY = ROOT / "docs" / "architecture" / "upstream-sources.json"
 
 
 class UiUpstreamSourceTests(unittest.TestCase):

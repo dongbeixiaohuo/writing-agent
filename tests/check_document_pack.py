@@ -19,6 +19,7 @@ RELEASES = 'https://github.com/dongbeixiaohuo/writing-agent/releases'
 ENTRY_POINTS = (
     'README.md', 'docs/README.md', 'docs/QUICKSTART_1_0.md', 'docs/CLAUDE_CODE_GUIDE.md',
     'CONTRIBUTING.md', 'tests/README.md', 'packages/writing-pack/STAGE_MAPPING.md',
+    'apps/cli/examples/README.md', 'tests/evaluations/README.md',
 )
 
 

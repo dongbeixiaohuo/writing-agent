@@ -16,9 +16,10 @@
 ## 参与开发
 
 - 先看[贡献指南](../CONTRIBUTING.md)和[测试入口](../tests/README.md)。写作角色如何交接，见[写作流程](../packages/writing-pack/STAGE_MAPPING.md)和[读者试读](implementation/READER_SIMULATION.md)。
+- 在本机试跑一遍流程，见[命令行示例](../apps/cli/examples/README.md)。对照不同版本的成稿，见[写作质量盲评](../tests/evaluations/README.md)。
 - [运行时](architecture/RUNTIME_CONTRACTS.md)、[稿件修订](architecture/REVISION_CONTRACT.md)、[事实核查](architecture/FACT_CHECK_CONTRACT.md)、[导出](architecture/EXPORT_CONTRACT.md)说明不同模块各自负责什么。
 - 接入模型或修改界面时可查[供应商预设](implementation/PROVIDER_PRESETS.md)、[模型协议](architecture/MODEL_PROTOCOL_MATRIX.md)、[安全与诊断](architecture/SECURITY_AND_DIAGNOSTICS.md)、[客户端协议](architecture/CLIENT_BRIDGE_PROTOCOL.md)和[界面扩展](implementation/UI_EXTENSION_GUIDE.md)。
-- [需求与验收编号](prd/WRITING_AGENT_1_0_PRD.md)、[架构决策](architecture/adr/)和[上游来源记录](../upstream-sources.json)供核对设计依据。历次决策与验收记录按各自标注的日期和版本阅读。
+- [需求与验收编号](prd/WRITING_AGENT_1_0_PRD.md)、[架构决策](architecture/adr/)和[上游来源记录](architecture/upstream-sources.json)供核对设计依据。历次决策与验收记录按各自标注的日期和版本阅读。
 - 发布前看[人工试用清单](testing/FINAL_USER_UAT_CHECKLIST.md)、[发布检查](testing/RELEASE_GATE.md)和[桌面发布手册](launch/DESKTOP_RELEASE_RUNBOOK.md)。
 
 ## 其他入口

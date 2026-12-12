@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This file records third-party source that is actually included in Writing Agent 1.0 deliverables. It must be updated together with `upstream-sources.json` whenever source is copied, patched, bundled, or removed.
+This file records third-party source that is actually included in Writing Agent 1.0 deliverables. It must be updated together with `docs/architecture/upstream-sources.json` whenever source is copied, patched, bundled, or removed.
 
 ## Distributed DSH-derived source
 
@@ -12,7 +12,7 @@ Writing Agent now distributes a selected UI source slice from:
 - License: MIT
 - Copyright: Copyright (c) 2026 DeepSeek
 
-The copied files are the theme token/styles (`base.css`, `design-platform.css`, `scrollbar.css`, `corner-shape.css`), AppFrame column geometry, Sidebar and InputBar styles, the Button primitive, and the desktop single-instance lifecycle helper listed with exact paths and SHA-256 values in `upstream-sources.json`. The desktop helper is an exact copy of `apps/desktop/src/single-instance.ts` at the fixed upstream commit; all runtime startup, preload/IPC, protocol, data paths, packaging, updater and product identity code is Writing Agent-owned. No DeepSeek logo, official brand module, font, icon pack, telemetry, account, update, plugin, terminal or remote-host code is included.
+The copied files are the theme token/styles (`base.css`, `design-platform.css`, `scrollbar.css`, `corner-shape.css`), AppFrame column geometry, Sidebar and InputBar styles, the Button primitive, and the desktop single-instance lifecycle helper listed with exact paths and SHA-256 values in `docs/architecture/upstream-sources.json`. The desktop helper is an exact copy of `apps/desktop/src/single-instance.ts` at the fixed upstream commit; all runtime startup, preload/IPC, protocol, data paths, packaging, updater and product identity code is Writing Agent-owned. No DeepSeek logo, official brand module, font, icon pack, telemetry, account, update, plugin, terminal or remote-host code is included.
 
 The selected browser runtime closure is React 18.3.1, React DOM 18.3.1 and clsx 2.1.1 as locked by this repository. Vite and its React plugin are build-only dependencies. The copied slice has no additional bundled font, image, WASM or worker asset.
 

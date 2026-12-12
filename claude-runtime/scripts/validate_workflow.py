@@ -29,7 +29,7 @@ ACTIVE_EXTRA_FILES = [
 
 DOC_FILES = [
     Path("README.md"),
-    Path("articles/README.md"),
+    Path("docs/claude-code/workspace/README.md"),
     Path("docs/WORKFLOW_QUICK_REFERENCE.md"),
     Path("docs/PROJECT_STRUCTURE.md"),
 ]

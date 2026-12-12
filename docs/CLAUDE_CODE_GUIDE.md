@@ -45,7 +45,9 @@ claude
 ## 两个边界
 
 1. `claude-runtime/` 是 Skill 运行时唯一源，`.claude/` 与 `plugins/writing-agent/` 是同步交付入口；贡献修改后执行 `npm run sync:claude-runtime` 和 `npm run check:claude-runtime`，只提交预期变更。
-2. Skill 的 `articles/` 工作区与桌面的 SQLite 工作区不是同一个存储；请按[迁移指南](implementation/LEGACY_MIGRATION_GUIDE.md)处理，不直接覆盖或混用。
+2. Claude Code 把项目保存在本地 `articles/`，桌面版使用 SQLite。两边的稿件分开保存。要把旧稿带进桌面版，请按[迁移指南](implementation/LEGACY_MIGRATION_GUIDE.md)操作。
+
+想找一篇稿子的最新正文，先看[稿件目录说明](claude-code/workspace/README.md)。[案例库](claude-code/workspace/_case_library/README.md)和[选题库](claude-code/workspace/_topic_pool/README.md)也放在本地工作区，按需创建。
 
 ## 试写一篇
 
@@ -55,6 +57,8 @@ claude
 
 选定方向后，可以继续说「请从刷牙时看见群消息写起，少讲几句职场焦虑的道理」。接着写旧稿时说明项目和想改的地方。稿件目录里可以依次查看选题、素材、提纲、正文和审校结果。
 
-[选题示例](../demo/工资的一半，是你受的气折算的/01_theme.md) · [提纲](../demo/工资的一半，是你受的气折算的/03_outline.md) · [初稿](../demo/工资的一半，是你受的气折算的/draft_v1.md) · [语言调整后](../demo/工资的一半，是你受的气折算的/draft_v1_humanized.md)
+## 看一篇稿子怎样写成
+
+以《工资的一半，是你受的气折算的》为例，可以按顺序看[选题](claude-code/example/01_theme.md)、[提纲](claude-code/example/03_outline.md)、[初稿](claude-code/example/draft_v1.md)和[语言调整后](claude-code/example/draft_v1_humanized.md)的版本。需要查阅当时的素材、审稿意见和核查记录，可打开 [RC159 保留的完整示例](https://github.com/dongbeixiaohuo/writing-agent/tree/desktop-v1.0.0-rc.159/demo)。
 
 遇到阶段或文件问题时，可以看[工作流速查](WORKFLOW_QUICK_REFERENCE.md)、[输入输出约定](WORKFLOW_CONTRACT.md)和[项目目录说明](PROJECT_STRUCTURE.md)。

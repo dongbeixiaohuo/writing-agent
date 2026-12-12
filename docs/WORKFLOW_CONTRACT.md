@@ -67,4 +67,4 @@ python scripts/auto_clean_hook.py --project "[项目名]"
 
 复盘明确区分 `user_edit / agent_suggestion / reader_feedback / publication_metric`；模型建议的重复不是用户偏好。真实发布数据通过 `record_publish_metrics.py` 追加到 `publication_metrics.jsonl`，保留观察窗口、流量来源和发布版本，未知保持 null，不写入 manifest。
 
-[质量盲评工具](../evaluations/README.md) 使用 12 个固定简报和材料，对两套实际成稿随机换为 A/B 并收集人工评分。结构测试保证流程约束，盲评才用于判断文章是否更好；未收集评分时不得宣称质量提升已经验证。
+[质量盲评工具](../tests/evaluations/README.md) 使用 12 个固定简报和材料，对两套实际成稿随机换为 A/B 并收集人工评分。结构测试保证流程约束，盲评才用于判断文章是否更好；未收集评分时不得宣称质量提升已经验证。

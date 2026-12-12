@@ -33,7 +33,7 @@
 专项命令：
 
 ```powershell
-npx tsc --noEmit -p tsconfig.runtime.json
+npx tsc --noEmit -p packages/tsconfig.runtime.json
 npm run test:migration
 python -B -m unittest tests.test_legacy_migration_boundary
 ```

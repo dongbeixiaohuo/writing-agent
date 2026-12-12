@@ -6,11 +6,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "evaluations" / "writing_blind_review.py"
+MODULE_PATH = ROOT / "tests" / "evaluations" / "writing_blind_review.py"
 SPEC = importlib.util.spec_from_file_location("writing_blind_review", MODULE_PATH)
 review = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(review)
-CASES = ROOT / "evaluations" / "cases" / "writing_quality_cases.json"
+CASES = ROOT / "tests" / "evaluations" / "cases" / "writing_quality_cases.json"
 
 
 class WritingEvaluationTests(unittest.TestCase):

@@ -297,7 +297,7 @@ test("desktop shell allows only the fixed update entry and preserves renderer na
 });
 
 test("single-instance helper stays an exact tracked copy of the fixed DSH upstream", () => {
-  const registry = JSON.parse(readFileSync(resolve("upstream-sources.json"), "utf8")) as {
+  const registry = JSON.parse(readFileSync(resolve("docs/architecture/upstream-sources.json"), "utf8")) as {
     upstreams: Array<{
       id: string;
       commit: string;

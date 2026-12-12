@@ -113,7 +113,7 @@ python -X utf8 tests/ui-baseline/scripts/wa025_ui_playwright.py --serve-static -
 $env:WRITING_AGENT_API_KEY = '<temporary value>'
 npm run runtime:cli -- credential set --id openai-primary --from-env WRITING_AGENT_API_KEY
 Remove-Item Env:WRITING_AGENT_API_KEY
-npm run web:local -- --workspace '<workspace>' --provider-config 'examples/writing-pack/real/openai-compatible.provider.example.json'
+npm run web:local -- --workspace '<workspace>' --provider-config 'apps/cli/examples/real/openai-compatible.provider.example.json'
 ```
 
 凭据导入前由操作者在当前进程环境临时设置 `WRITING_AGENT_API_KEY`，成功后应立即移除。启动器只输出随机 loopback origin 与恢复 run 摘要。Desktop 的首次 provider 设置由 preload 暴露的独立、固定 host API 处理：主进程校验 HTTPS/config 后把 Key 交给 Credential Broker，返回 renderer 的只有配置状态和 credential metadata。

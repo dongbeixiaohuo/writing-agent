@@ -342,7 +342,7 @@ CLI 目标语义：`web` 启动工作台；`run` 发起写作；`inspect` 看状
 
 ## 13. 源码移植清单与许可证
 
-建议建立 `docs/architecture/UPSTREAM_MAP.md` 与机器清单 `upstream-sources.json`。每条包含：上游 repo、commit、路径、license、source hash、目标路径、移植方式、相关测试、本地改动及维护者。初始清单可只有已计划项，但必须标记 planned/ported/verified，不能把待移植当完成。
+初始审计见[来源与取舍](UPSTREAM_MAP.md)，当前状态见[上游来源清单](upstream-sources.json)。每条记录上游仓库、固定提交、路径、许可、来源哈希、目标路径、移植方式、相关测试、本地改动及维护者。按实际进度区分计划、移植和验证。
 
 `THIRD_PARTY_NOTICES.md` 与适用许可证随发行包一起生成/校验。不是只写 inspired by；也不要求无意义地改名所有函数以掩盖来源。上游源码注释中的版权保留，商标/图片/第三方依赖另外检查。[S10]
 
