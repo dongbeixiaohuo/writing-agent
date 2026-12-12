@@ -52,12 +52,19 @@ class ValidateWorkflowTests(unittest.TestCase):
         write(self.root / ".claude/skills/workflow-producer/SKILL.md", "# workflow\n03_outline.md\n05_concrete_library.md\n")
         write(self.root / "claude-runtime/skills/workflow-producer/SKILL.md", "# workflow\n03_outline.md\n05_concrete_library.md\n")
         write(self.root / "README.md", "# readme\n")
-        write(self.root / "articles/README.md", "# articles\n")
+        write(self.root / "docs/claude-code/workspace/README.md", "# articles\n")
         write(self.root / "docs/WORKFLOW_QUICK_REFERENCE.md", "# quick reference\n")
         write(self.root / "docs/PROJECT_STRUCTURE.md", "# project structure\n")
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
+
+    def test_validates_public_workspace_guide_without_local_articles(self) -> None:
+        guide = self.root / "docs/claude-code/workspace/README.md"
+        write(guide, "读取 02_cases.md\n")
+        report = validate_repo(self.root, "docs")
+        self.assertTrue(any(issue.path == str(guide) and "02_cases.md" in issue.message
+                            for issue in report["errors"]))
 
     def test_rejects_legacy_artifacts_in_active_agents(self) -> None:
         write(

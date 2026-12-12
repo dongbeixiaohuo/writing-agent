@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to 写稿Agent will be documented in this file.
+桌面版的最新改动和安装包见 [GitHub Releases](https://github.com/dongbeixiaohuo/writing-agent/releases)。本文件保留早期开发和 Claude Code 工作流的版本记录。
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

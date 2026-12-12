@@ -23,11 +23,11 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.tsx",
-    "../../../packages/client-bridge/src/**/*.ts",
-    "../../../packages/ui/src/**/*.ts",
-    "../../../packages/ui/src/**/*.tsx",
-    "../../../packages/writing-ui/src/**/*.ts",
-    "../../../packages/writing-ui/src/**/*.tsx",
-    "../../../packages/writing-ui/examples/**/*.tsx"
+    "../../packages/client-bridge/src/**/*.ts",
+    "../../packages/ui/src/**/*.ts",
+    "../../packages/ui/src/**/*.tsx",
+    "../../packages/writing-ui/src/**/*.ts",
+    "../../packages/writing-ui/src/**/*.tsx",
+    "../../packages/writing-ui/examples/**/*.tsx"
   ]
 }

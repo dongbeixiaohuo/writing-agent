@@ -46,7 +46,7 @@ WA-025 已关闭本地 Web 视觉白名单：相对 WA-023 只批准 WA-024 已�
 
 ## 源码与证据
 
-- 精确复制的 10 个源文件、SHA-256 和状态：`upstream-sources.json`。
+- 精确复制的 10 个源文件、SHA-256 和状态：`docs/architecture/upstream-sources.json`。
 - 法律声明和实际 browser runtime 闭包：`THIRD_PARTY_NOTICES.md`。
 - 上游/派生截图与 hash：`output/playwright/wa023/`、`SHA256SUMS.txt`。
 - 早期 WA-011 至 WA-015、WA-023 和 WA-024 的阶段结果可在[历史验收目录](https://github.com/dongbeixiaohuo/writing-agent/tree/desktop-v1.0.0-rc.158/docs/testing)查阅。

@@ -16,7 +16,7 @@ DSH 前端源码是 Writing Agent 1.0 唯一的新 UI 基线。WA-023 直接移�
 1. 先实现六个确定性场景：空 workspace、项目/会话导航、普通对话与输入、工具执行中、设置/模型配置、侧栏文档预览。
 2. 每个场景从 `client/web` 入口向内解析 imports，按实际需要复制源文件及必要依赖；不能只复制可见 React 组件，也不复制完整 `dsh-web-app` bundle。
 3. 在 `packages/ui/shell|primitives|theme` 内为每个上游 package 保留独立 `upstream/<package-name>` 边界；自有 composition、adapter、品牌和写作面板放在 upstream 目录之外。不得将多个来源文件无记录地改写成一个“类似组件”。
-4. 每个 copied file 在 `upstream-sources.json` 登记 source path、commit、source hash、target path、状态、许可和相关测试；只有实际复制后才从 `audited_planned` 改为 `ported_unverified/ported_verified`。
+4. 每个 copied file 在 `docs/architecture/upstream-sources.json` 登记 source path、commit、source hash、target path、状态、许可和相关测试；只有实际复制后才从 `audited_planned` 改为 `ported_unverified/ported_verified`。
 5. 上游有用的 Cordis/Slot、typed Remote、client store 和 renderer 生命周期可以作为普通源码/库闭包保留并固定版本；运行 DSH profile/plugin/CLI、读取 `$DSH_HOME` 或连接 DSH Host 不允许。
 
 初始源码范围是 `FRONTEND_UPSTREAM_MAP.md` 已审计的 foundation、layout/sidebar、conversation/chat/session/tool、workspace/settings/model selection、只读安全预览及必要 connection/store/API/type 闭包。`ui-brand-official`、账户/套餐、反馈、遥测、terminal、coding agent、在线插件和官方更新均排除。
@@ -46,7 +46,7 @@ WA-023 与 WA-005 起并行工作，在 WA-011 汇合：前者建立 source-fait
 - `docs/architecture/FRONTEND_UPSTREAM_MAP.md` 已列出固定 tree OID、入口、依赖、目标、差异和最低测试。
 - [UI_BASELINE_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/testing/UI_BASELINE_PLAN.md) 定义六个页面场景、视口、主题、行为与视觉证据要求。
 - 递归依赖审计证明完整 `dsh-web-app` 会拉入 terminal、plugin inventory、subagent、schedule、feedback、provider 和 shell；只复制组件又会缺 Host/API/type 闭包。
-- `upstream-sources.json`、`THIRD_PARTY_NOTICES.md` 和固定只读 checkout 建立来源与许可基线，当前所有 UI 条目仍是 `audited_planned`。
+- `docs/architecture/upstream-sources.json`、`THIRD_PARTY_NOTICES.md` 和固定只读 checkout 建立来源与许可基线，当前所有 UI 条目仍是 `audited_planned`。
 - 需求变更 CR-001 明确旧 App.tsx/CSS/Tauri 不可复用，DSH 页面源码须先保真后扩展。
 
 ## 备选方案与拒绝理由

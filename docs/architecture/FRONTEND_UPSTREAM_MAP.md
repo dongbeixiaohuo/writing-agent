@@ -12,7 +12,7 @@
 
 源码审计确认，DSH UI 是插件/Slot 组合，不是独立组件库：`client/web` 启动页面，`modules` 装载浏览器模块，`ui-renderer`/`ui-slots` 组合 React 树，typed Remote/API 与 Host 提供 session、workspace、settings 和文件读取。只复制可见组件会留下隐式 DSH Host 依赖，或者迫使本项目重写每个页面的数据层，均不符合要求。
 
-`frontend-foundation` 与 `frontend-shell-and-writing-surfaces` 已在 `upstream-sources.json` 标为 `ported_verified`；其他 runtime、Host 和 desktop 范围仍为 `audited_planned` 或 `excluded`，不得从本次 UI 基线推导为已移植。
+`frontend-foundation` 与 `frontend-shell-and-writing-surfaces` 已在 `docs/architecture/upstream-sources.json` 标为 `ported_verified`；其他 runtime、Host 和 desktop 范围仍为 `audited_planned` 或 `excluded`，不得从本次 UI 基线推导为已移植。
 
 ### 1.1 WA-023 实际复制切片
 
@@ -24,7 +24,7 @@
 | `ui-conversation/.../InputBar.module.css` | `packages/ui/src/upstream/conversation/` | 字节精确，发送/停止/中文输入壳实测 |
 | `ui-primitives/src/Button.tsx`、`Button.module.css` | `packages/ui/src/upstream/primitives/` | 字节精确，实际进入 mock bundle |
 
-完整 SHA-256、原/目标路径与 MIT notice 分别见 `upstream-sources.json` 和 `THIRD_PARTY_NOTICES.md`。自有 `WritingAgentShell`、图标、品牌、Mock 数据及 adapter CSS 是派生层，不冒充上游原文件。
+完整 SHA-256、原/目标路径与 MIT notice 分别见 `docs/architecture/upstream-sources.json` 和 `THIRD_PARTY_NOTICES.md`。自有 `WritingAgentShell`、图标、品牌、Mock 数据及 adapter CSS 是派生层，不冒充上游原文件。
 
 ## 2. 来源模块明细
 
@@ -111,7 +111,7 @@ DSH 的 HTML viewer 使用 Blob iframe 和精确 `sandbox="allow-scripts"`（无
 - 排除：官方更新源、COS 上传、在线插件管理、与 CLI 共享 `$DSH_HOME`。
 - 验证：`contextIsolation=true`、renderer 禁 Node、IPC allowlist、自定义协议路径校验、导航/外链策略、匹配平台的 native 依赖。
 
-WA-017 已采用 Electron 44 最小壳，并且只精确复制上游的 `single-instance.ts` 生命周期助手；对应 hash 和固定 commit 已进入 `upstream-sources.json`。其余 preload/IPC、自定义协议、数据目录、runtime host、打包与产品身份均为 Writing Agent 自有实现。替代容器仍需单独 ADR 和维护者批准；不能静默回到旧 Tauri 或产生第二套新前端。
+WA-017 已采用 Electron 44 最小壳，并且只精确复制上游的 `single-instance.ts` 生命周期助手；对应 hash 和固定 commit 已进入 `docs/architecture/upstream-sources.json`。其余 preload/IPC、自定义协议、数据目录、runtime host、打包与产品身份均为 Writing Agent 自有实现。替代容器仍需单独 ADR 和维护者批准；不能静默回到旧 Tauri 或产生第二套新前端。
 
 ## 6. 目标映射与改动入口
 
@@ -130,7 +130,7 @@ WA-017 已采用 Electron 44 最小壳，并且只精确复制上游的 `single-
 
 WA-023 已新增并执行以下自动检查：
 
-1. 每个 copied file 在 `upstream-sources.json` 有原路径、固定 commit、SHA-256、目标路径和状态。
+1. 每个 copied file 在 `docs/architecture/upstream-sources.json` 有原路径、固定 commit、SHA-256、目标路径和状态。
 2. 禁止新应用 import `writing-agent-app/src/**`、旧 CSS 或 Tauri 启动代码。
 3. 禁止发行闭包执行 `dsh`、读取 `$DSH_HOME`、连接外部 DSH server 或运行时加载上游页面。
 4. 扫描用户可见 DeepSeek 品牌和官方更新/反馈/遥测端点；法律/来源文本列入允许清单。
@@ -148,4 +148,4 @@ WA-023 已新增并执行以下自动检查：
 - [x] 明确 document preview 是只读，不冒充稿件编辑。
 - [x] WA-002 完成时未复制源码；WA-023 复制后已同步 registry、notice、hash、自动测试和真实截图，不把 Mock 冒充真实 runtime。
 
-> OID 在正文中为便于阅读有缩写；完整值以 `upstream-sources.json` 为准。
+> OID 在正文中为便于阅读有缩写；完整值以 `docs/architecture/upstream-sources.json` 为准。

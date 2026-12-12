@@ -1,6 +1,7 @@
 # DSH 上游运行时来源与取舍
 
-状态：`AUDITED_PLANNED`  
+M0 审计时的状态为 `AUDITED_PLANNED`。当前采用的文件、来源和校验值见[上游来源清单](upstream-sources.json)。
+
 对应任务：WA-002  
 上游仓库：`https://github.com/deepseek-ai/deepseek-harness`  
 固定 commit：`0d1f50007f9bca3f52b06e1c3074fa14d5fb0720`  
@@ -15,11 +16,11 @@
 - `REFERENCE_ONLY`：只用于理解契约，不进入发行闭包。
 - `EXCLUDED`：明确不进入产品。
 
-本文件记录 M0 源码审计。当前提交没有把 DSH 源码复制到产品，因此不得将任何条目标记为 ported。
+以下记录保留 M0 审计时的判断。当时还没有将 DSH 源码复制到产品。
 
 ## 2. 固定来源与可复核性
 
-审计使用 detached、只读工作副本，HEAD 精确等于固定 commit，且工作树干净。机器清单位于仓库根目录 `upstream-sources.json`；其中的 `git_tree_oid` 是该 commit 下对应目录的 Git tree object id，用于后续发现来源漂移。首次复制文件时还必须登记逐文件 SHA-256，不能只沿用目录 OID。
+审计使用 detached、只读工作副本，HEAD 精确等于固定 commit，且工作树干净。`docs/architecture/upstream-sources.json` 中的 `git_tree_oid` 是该 commit 下对应目录的 Git tree object id，用于后续发现来源漂移。首次复制文件时还必须登记逐文件 SHA-256，不能只沿用目录 OID。
 
 上游要求 Node `^22.19.0 || >=24.0.0`、pnpm `11.7.0`。本机 Node `v24.18.0`、pnpm `11.7.0` 满足源码审计和后续构建条件。
 
@@ -90,7 +91,7 @@ Cordis、Schemastery 等上游 vendored 基础库仍需在实际引入时保留�
 ## 7. 许可和更新流程
 
 - 上游仓库在固定 commit 下为 MIT；实际复制的文件必须保留版权/许可头和来源登记。
-- 当前 `THIRD_PARTY_NOTICES.md` 的“已分发 DSH 源码”部分为空，因为 M0 尚未复制上游代码。
+- M0 尚未复制上游代码。后续分发的文件与许可见[第三方声明](../../THIRD_PARTY_NOTICES.md)。
 - 首次 port 时必须同步更新 `upstream-sources.json`、逐文件 hash、notice 和锁文件许可扫描。
 - 后续更新只通过专门 PR：比较固定 commit、挑选有关修复、复核许可/依赖、运行行为/安全/UI 测试，再由维护者决定合入。
 

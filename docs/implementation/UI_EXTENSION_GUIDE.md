@@ -17,7 +17,7 @@
 | Slot/面板契约 | `packages/ui/src/extensions/contracts.ts` | Provider、SQLite、事实判断 |
 | 写作面板及注册表 | `packages/writing-ui/` | 基础 shell 的业务状态机、动态远端加载 |
 
-`packages/ui/src/upstream/` 的精确上游副本没有因 WA-024 改写；原 CSS 标识、许可和 hash 映射继续由 `upstream-sources.json` 管理。本地派生层集中在 `brand/`、`theme/`、`extensions/`、shell composition 与 `packages/writing-ui/`。
+`packages/ui/src/upstream/` 的精确上游副本没有因 WA-024 改写；原 CSS 标识、许可和 hash 映射继续由 `docs/architecture/upstream-sources.json` 管理。本地派生层集中在 `brand/`、`theme/`、`extensions/`、shell composition 与 `packages/writing-ui/`。
 
 ## 2. Composition 结构
 

@@ -1,6 +1,6 @@
 # articles 目录说明
 
-每篇文章一个项目目录，当前正文以 `run_manifest.json -> latest_body_file` 为准。历史目录保持原状；新项目使用 [collab-v2 契约](../docs/WORKFLOW_CONTRACT.md)。
+Claude Code 在本地 `articles/<项目名>/` 保存稿件，每篇一目录。打开 `run_manifest.json`，查看 `latest_body_file` 指向的正文。旧稿保留原有结构，新项目按 [collab-v2 契约](../../WORKFLOW_CONTRACT.md)组织。这个文档目录只放说明。
 
 | 文件 | 作用 |
 |---|---|

@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REGISTRY = ROOT / "upstream-sources.json"
+REGISTRY = ROOT / "docs" / "architecture" / "upstream-sources.json"
 NOTICE = ROOT / "THIRD_PARTY_NOTICES.md"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")

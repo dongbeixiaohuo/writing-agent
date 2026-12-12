@@ -91,7 +91,7 @@
 - 当时将 90 条资料按“协议 + 主地址”合并为 87 个接口，保留原 15 项后共 102 项。此规则错误地合并了腾讯不同档位，rc.40 已移除，**不能继续用于新增预设**。
 - 旧 Chat/Anthropic 预设、ID 和持久配置完全保留；新增 MiniMax、DeepSeek、Kimi、千问等 Responses 变体，不静默迁移任何存量 Key、地址或模型。每个预设可见实际 API 格式与请求地址。（其中 DeepSeek 变体经真实账号证伪，rc.43 已改回 Chat。）
 - 模型 ID 只作离线提示，不自动填入、保存或当作账号已开通目录。主地址以源文件为准，不复制候选地址并自动重试，以免把 Key 发往未选择的端点。
-- 源数据为 `packages/client-bridge/src/cc-switch-codex-presets.ts`；归并和产品文案为 `provider-presets.ts`。MIT 版权说明随安装包分发，来源与哈希登记于 `upstream-sources.json`。
+- 源数据为 `packages/client-bridge/src/cc-switch-codex-presets.ts`；归并和产品文案为 `provider-presets.ts`。MIT 版权说明随安装包分发，来源与哈希登记于 `docs/architecture/upstream-sources.json`。
 
 ### rc.14 原有预设依据（保留，不代表本轮重新在线核验）
 

@@ -1,4 +1,5 @@
 """Public documentation must work without the maintainer's local files."""
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,17 @@ from tests.check_document_pack import ENTRY_POINTS, check_links, maintained_mark
 
 
 class PublicDocumentationTests(unittest.TestCase):
+    def test_private_drafts_are_ignored_but_public_examples_are_not(self):
+        root = Path(__file__).resolve().parents[1]
+        private = ['articles/my-post/draft_v1.md', 'demo/old-post/draft_v1.md',
+                   'docs/claude-code/workspace/my-post/README.md',
+                   'docs/claude-code/example/draft_v2.md']
+        public = ['docs/claude-code/workspace/README.md', 'docs/claude-code/example/draft_v1.md']
+        result = subprocess.check_output(
+            ['git', 'check-ignore', '--no-index', '--', *private, *public], cwd=root, text=True,
+        )
+        self.assertEqual(set(result.splitlines()), set(private))
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)

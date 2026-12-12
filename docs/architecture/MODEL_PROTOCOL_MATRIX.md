@@ -40,7 +40,7 @@ schema v2 的共同字段为：
 - Anthropic SDK 风格地址若为 host 根路径或以 `/anthropic` 结尾，配置解析会自动补成 `/v1`；例如 `https://api.minimaxi.com/anthropic` 规范为 `https://api.minimaxi.com/anthropic/v1`，adapter 再追加 `/messages`。已经显式带版本路径的地址保持不变。
 - base URL 禁止内嵌用户名、密码、query 或 fragment；HTTP 仅限显式 `allowInsecureHttp` 的本机 fixture/开发场景。
 
-配置示例位于 `examples/writing-pack/real/`。`apps/cli` 与 `apps/web/server` 使用同一 parser、CredentialBroker 和 adapter factory，不再分别维护协议分支。
+配置示例位于 `apps/cli/examples/real/`。`apps/cli` 与 `apps/web/server` 使用同一 parser、CredentialBroker 和 adapter factory，不再分别维护协议分支。
 
 ## 3. 显式连接探测
 

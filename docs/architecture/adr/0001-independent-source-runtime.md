@@ -53,7 +53,7 @@ apps/desktop ─ transport ─┼─> Application Service
 - `docs/architecture/UPSTREAM_MAP.md` 记录 DSH runtime 仅作源码参考，不采用其 SDK/CLI/profile。
 - 需求包 `docs/implementation/RUNTIME_CONTRACTS.md` 明确 Application Service 是唯一修改和事务边界。
 - 根 `package.json` 当前为 `private: true`，并只声明 legacy 的 Node 要求和命令。
-- 固定 DSH 来源及许可已登记在 `upstream-sources.json` 与 `THIRD_PARTY_NOTICES.md`。
+- 固定 DSH 来源及许可已登记在 `docs/architecture/upstream-sources.json` 与 `THIRD_PARTY_NOTICES.md`。
 
 ## 备选方案与拒绝理由
 

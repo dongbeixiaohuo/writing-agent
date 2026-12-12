@@ -2,12 +2,16 @@
 
 ## 顶层目录
 
-仓库目前有两条明确分离的产品线：Claude Code Skill `0.11.x` 工作流，以及 1.0 独立桌面运行时。不要把 `.claude/` 工作流镜像与新桌面 runtime 混成同一启动链。普通用户入口见 [README](../README.md)，功能对应见[能力与差异](DESKTOP_SKILL_COMPARISON.md)。
+桌面版从 `apps/desktop` 启动，通过 `apps/web` 展示界面，写作流程和数据存储在 `packages/`。安装包放在本地 `output/desktop/`，对外通过 [GitHub Releases](https://github.com/dongbeixiaohuo/writing-agent/releases) 分发。
 
-Skill 的唯一源为 `claude-runtime/`，同步到 `.claude/`、兼容脚本与 `plugins/writing-agent/`；桌面使用 `apps/desktop`、`apps/web` 和 `packages/*`。旧 `writing-agent-app/` 已不在当前跟踪范围，源码在历史 Tag 中保留。安装包只保存在本地 `output/desktop` 并作为 Release 附件发布，不提交到 Git 源码历史。
+[Claude Code 工作流](CLAUDE_CODE_GUIDE.md)独立运行。在 `claude-runtime/` 修改源文件，再同步到 `.claude/`、兼容脚本和 `plugins/writing-agent/`。下面列出主要目录，两个入口的功能对照见[能力与差异](DESKTOP_SKILL_COMPARISON.md)。
 
 ```text
-写稿Agent/
+writing-agent/
+├── .github/                    # 自动检查、安装验证与发布
+├── .claude-plugin/             # Claude Code 插件市场清单
+├── claude-runtime/             # Claude Code 工作流维护源
+├── plugins/writing-agent/      # 插件安装入口
 ├── .claude/
 │   ├── agents/                 # 21 个活跃 subagent 定义
 │   ├── skills/                 # 顶层 skill，目前保留 3 个
@@ -15,13 +19,15 @@ Skill 的唯一源为 `claude-runtime/`，同步到 `.claude/`、兼容脚本与
 │   ├── workflows/              # 机器可读工作流契约
 │   ├── settings.json
 │   └── settings.example.json
-├── articles/                   # 每篇文章一个项目目录
 ├── apps/
 │   ├── cli/                    # 1.0 runtime/迁移 CLI
+│   │   └── examples/           # 离线试跑材料与模型配置示例
 │   ├── web/                    # DSH 派生同源 Web composition/Local Host
 │   └── desktop/                # Electron 44 最小壳与 NSIS 配置
 ├── packages/
+│   ├── tsconfig.runtime.json   # 运行时、CLI 与 Web 服务端的类型检查
 │   ├── application/            # 1.0 唯一业务写边界
+│   ├── writing-pack/           # 写作角色和阶段定义
 │   ├── writing-core/           # 领域、版本、门禁、导出合同
 │   ├── storage/                # SQLite schema、事务、恢复
 │   ├── runtime/                # LLM、agent loop、工具、凭据、诊断
@@ -29,13 +35,12 @@ Skill 的唯一源为 `claude-runtime/`，同步到 `.claude/`、兼容脚本与
 │   ├── client-bridge/          # Web/Desktop/Mock 版本化桥接
 │   ├── ui/、writing-ui/        # DSH 派生壳和写作 Slot
 │   └── legacy-migration/       # 旧 manifest/SQLite 只读迁移
-├── docs/                       # 使用说明、结构文档、计划文档
+├── docs/                       # 使用指南和开发文档
+│   ├── architecture/           # 架构约定和上游来源清单
+│   └── claude-code/            # 稿件目录说明和公开示例
 ├── scripts/                    # hook、清洗、校验、run manifest 等脚本
-├── tests/                      # Python 回归测试
-├── evaluations/                # 固定简报、A/B 与三组三盲评工具
-├── README.md
-├── package.json
-└── CHANGELOG.md
+└── tests/                      # 跨模块回归、界面、分发和文档检查
+    └── evaluations/            # 固定简报和两版、三版盲评工具
 ```
 
 ## `.claude/agents/`
@@ -93,9 +98,9 @@ Skill 的唯一源为 `claude-runtime/`，同步到 `.claude/`、兼容脚本与
 - legacy alias
 - 最终复制出口 `_clean.txt`
 
-## `articles/`
+## 本地稿件目录 `articles/`
 
-每个项目目录应遵守 `collab-v2` 契约。典型结构：
+Claude Code 在工作区里为每篇文章单独建目录。Git 忽略本地 `articles/`，仓库保留[目录说明](claude-code/workspace/README.md)和[示例](CLAUDE_CODE_GUIDE.md#看一篇稿子怎样写成)。典型结构如下。
 
 ```text
 articles/[项目名]/
@@ -155,7 +160,7 @@ articles/[项目名]/
 
 ## `tests/`
 
-当前测试以 Python `unittest` 为主，覆盖：
+完整命令见[测试入口](../tests/README.md)。用[命令行示例](../apps/cli/examples/README.md)可以离线试跑写作流程。以下是 Claude Code 的 Python 回归测试覆盖范围。
 
 - 工作流契约校验器
 - `run_manifest.json` 更新逻辑

@@ -1,5 +1,7 @@
 # 用户生成的文章和素材（不提交到 GitHub）
 articles/
+# 旧版完整示例留在本地，公开示例见 docs/claude-code/example/。
+/demo/
 /00_memory_packet.md
 开发过程文档/
 temp/
@@ -44,6 +46,16 @@ __pycache__/
 !/docs/README.md
 !/docs/QUICKSTART_1_0.md
 !/docs/CLAUDE_CODE_GUIDE.md
+!/docs/claude-code/
+/docs/claude-code/**
+!/docs/claude-code/**/
+!/docs/claude-code/workspace/README.md
+!/docs/claude-code/workspace/_case_library/README.md
+!/docs/claude-code/workspace/_topic_pool/README.md
+!/docs/claude-code/example/01_theme.md
+!/docs/claude-code/example/03_outline.md
+!/docs/claude-code/example/draft_v1.md
+!/docs/claude-code/example/draft_v1_humanized.md
 !/docs/DESKTOP_SKILL_COMPARISON.md
 !/docs/PROJECT_STRUCTURE.md
 !/docs/WORKFLOW_CONTRACT.md

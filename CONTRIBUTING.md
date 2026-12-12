@@ -27,7 +27,7 @@ npm run ui:dev:mock
 | 稿件、核查、模型调用和存储 | [packages/writing-core](packages/writing-core/) · [packages/runtime](packages/runtime/) · [packages/storage](packages/storage/) |
 | 旧项目迁移 | [packages/legacy-migration](packages/legacy-migration/) · [迁移指南](docs/implementation/LEGACY_MIGRATION_GUIDE.md) |
 
-旧项目迁移只读原库，不能把历史核查结果直接提升为新版通过。如果移植或修改上游代码，请同步更新 [来源清单](upstream-sources.json)、[第三方声明](THIRD_PARTY_NOTICES.md)、来源哈希与相应测试。保留 Writing Agent 自己的品牌、更新、账号和安全边界。
+旧项目迁移只读原库，不能把历史核查结果直接提升为新版通过。如果移植或修改上游代码，请同步更新 [来源清单](docs/architecture/upstream-sources.json)、[第三方声明](THIRD_PARTY_NOTICES.md)、来源哈希与相应测试。保留 Writing Agent 自己的品牌、更新、账号和安全边界。
 
 ### 修改 Claude Code 插件
 

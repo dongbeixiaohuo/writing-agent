@@ -7,19 +7,19 @@
 单对比较可传 Markdown 正文，或传含 `run_manifest.json` 与 `latest_body_file` 的项目目录：
 
 ```powershell
-py evaluations/writing_blind_review.py prepare --baseline <旧版正文或项目目录> --candidate <新版正文或项目目录> --out temp/blind-packet --key-out temp/blind-key.json --seed 20260907
+py tests/evaluations/writing_blind_review.py prepare --baseline <旧版正文或项目目录> --candidate <新版正文或项目目录> --out temp/blind-packet --key-out temp/blind-key.json --seed 20260907
 ```
 
 整套评测要求两侧目录中每例都有 `<case-id>.md`，也可有同名项目目录及其 manifest。工具先验证全部 12 个输入；任一缺失则不会创建盲评包或 key：
 
 ```powershell
-py evaluations/writing_blind_review.py prepare-suite --baseline-dir <旧版目录> --candidate-dir <新版目录> --cases evaluations/cases/writing_quality_cases.json --out temp/blind-suite --key-out temp/blind-suite-key.json --seed 20260907 --model <可选名称> --prompt-version <可选版本>
+py tests/evaluations/writing_blind_review.py prepare-suite --baseline-dir <旧版目录> --candidate-dir <新版目录> --cases tests/evaluations/cases/writing_quality_cases.json --out temp/blind-suite --key-out temp/blind-suite-key.json --seed 20260907 --model <可选名称> --prompt-version <可选版本>
 ```
 
 1.0 三组评测命令如下。三个目录必须使用同一份简报和材料；模型、采样参数和上下文预算也应保持一致，只改变被评估的流程或提示词：
 
 ```powershell
-py evaluations/writing_blind_review.py prepare-three-way-suite --legacy-dir <旧版目录> --candidate-dir <新版目录> --simple-dir <简单基线目录> --cases evaluations/cases/writing_quality_cases.json --out temp/blind-three-way --key-out temp/blind-three-way-key.json --seed 20260907 --model <实际模型> --prompt-version "legacy=<版本>,candidate=<版本>,simple=<版本>"
+py tests/evaluations/writing_blind_review.py prepare-three-way-suite --legacy-dir <旧版目录> --candidate-dir <新版目录> --simple-dir <简单基线目录> --cases tests/evaluations/cases/writing_quality_cases.json --out temp/blind-three-way --key-out temp/blind-three-way-key.json --seed 20260907 --model <实际模型> --prompt-version "legacy=<版本>,candidate=<版本>,simple=<版本>"
 ```
 
 三组会逐例随机映射为 A/B/C；盲评包包含 36 篇正文、统一简报、评分表和 rubric，保密 key 仍必须放在包外。
@@ -33,13 +33,13 @@ py evaluations/writing_blind_review.py prepare-three-way-suite --legacy-dir <旧
 ## 汇总
 
 ```powershell
-py evaluations/writing_blind_review.py summarize --scores temp/blind-suite/scores.csv --key temp/blind-suite-key.json --out temp/blind-suite-summary.json
+py tests/evaluations/writing_blind_review.py summarize --scores temp/blind-suite/scores.csv --key temp/blind-suite-key.json --out temp/blind-suite-summary.json
 ```
 
 三组结果使用独立汇总命令：
 
 ```powershell
-py evaluations/writing_blind_review.py summarize-three-way --scores temp/blind-three-way/scores.csv --key temp/blind-three-way-key.json --out temp/blind-three-way-summary.json
+py tests/evaluations/writing_blind_review.py summarize-three-way --scores temp/blind-three-way/scores.csv --key temp/blind-three-way-key.json --out temp/blind-three-way-summary.json
 ```
 
 汇总拒绝未知、缺失、重复案例，非法分数和非法 key 映射；缺失评分不会按 0 处理。结果不得覆盖 scores 或 key 输入，输出映射回两版后的维度差异、偏好计数和事实错误否决计数。它只报告人工盲评描述统计，不宣称显著性、因果或真实发布效果。

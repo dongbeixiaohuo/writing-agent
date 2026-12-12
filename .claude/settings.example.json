@@ -1,12 +1,12 @@
 {
   "permissions": {
     "allow": [
-      "Skill(工作流导演)",
-      "Skill(工作流导演:*)",
-      "Skill(风格建模)",
-      "Skill(风格建模:*)",
-      "Skill(公众号文章获取)",
-      "Skill(公众号文章获取:*)",
+      "Skill(workflow-producer)",
+      "Skill(workflow-producer:*)",
+      "Skill(style-modeler)",
+      "Skill(style-modeler:*)",
+      "Skill(web-article-extractor)",
+      "Skill(web-article-extractor:*)",
       "Bash(python:*)",
       "Bash(node:*)"
     ]
