@@ -9,6 +9,7 @@ export type Group = {
   route: 'ledger' | 'external' | 'gap';
   claimId: string;
   articleQuote: string;
+  attributionContext?: string;
   bodyQuote?: string;
   titleClaim?: true;
   claimText: string;

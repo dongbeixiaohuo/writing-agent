@@ -46,7 +46,7 @@ import { ledgerEntries, matchesLedgerEntry } from './fact-ledger-comparison.js';
 import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
-import { confirmedWritingDirection } from './conversation-intake.js';
+import { confirmedResearchTask, confirmedWritingDirection } from './conversation-intake.js';
 import { researchReadings, writingSourceBoundary, writingSourceReading } from './research-readings.js';
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
@@ -2036,6 +2036,11 @@ export function createWritingWorkflowTools(options: {
     const completed = new Set(completedMaterialIds?.(runId) ?? []);
     const project = storage.inspectProject(projectId);
     const brief = project?.currentBriefVersionId ? storage.getWritingBriefVersion(project.currentBriefVersionId) : null;
+    // These instructions travel in full in the planner's task, not as evidence.
+    if (brief && usesFinalPublicationReview(storage, runId) && nextStageForRun(runId) === 'research' &&
+        options.independentResearchAvailable?.(runId) && confirmedResearchTask(storage, projectId, brief)) {
+      for (const id of brief.brief.materialIds) completed.add(id);
+    }
     if (usesFinalPublicationReview(storage, runId) && brief?.brief.sourceArticleUse === 'inspiration' &&
         confirmedWritingDirection(storage, projectId, brief)) {
       const bound = storage.listMaterials(projectId).filter(m => requiredMaterialIds.includes(m.id) && m.content.trim());

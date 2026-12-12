@@ -54,6 +54,7 @@ import {
   hasPendingFixedFactAssignment,
   pendingStageCheckpoint,
   recoverFactSubmission,
+  stageArtifact,
   stageMarker,
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
@@ -1979,7 +1980,14 @@ export class WritingApplicationService {
       return { body, evidence, titleVersionId: current.currentTitleVersionId, finalTitle: publication?.finalTitle, distributionCopy: publication?.distributionCopy ?? undefined,
         generatedTitleContent: title?.reason === 'workflow:fact-check-title' ? title.content : undefined };
     };
-    const fixed = createFixedFactCheck(this.#storage, projectId, factBinding, factSearch, false);
+    const fixed = createFixedFactCheck(this.#storage, projectId, factBinding, factSearch, false, (_runId, evidenceId) => {
+      // A standalone recheck has its own run. Only consult the approved outline
+      // of the run that actually committed this exact research version.
+      const actor = evidence.actor;
+      if (actor.kind !== 'agent' || actor.id !== 'writing-pack/researcher' ||
+          stageArtifact(this.#storage, projectId, actor.runId, 'research')?.id !== evidenceId) return;
+      return workflow.prewritingApproval(actor.runId)?.readingRoute?.moments;
+    });
     const tools = ToolRegistry.create([...fixed.definitions, ...factSearch.definitions, ...workflow.definitions]);
     const runtime = new AgentRuntime({
       provider,

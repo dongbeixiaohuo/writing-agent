@@ -13,6 +13,18 @@ type FocusClaim = Pick<Claim, 'claimText' | 'articleQuote' | 'suggestedQuery'>;
 type FocusSource = Pick<Source, 'url' | 'sourceLabel' | 'localKind' | 'text'>;
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
 const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+// Keep the exact correction anchor separate from the antecedent of a reported statement.
+export function attributionContext(body: string, quote: string) {
+  if (!/^(?:他|她|对方|这位|这名|该名|这人|此人|这家|该公司|后者|前者|当事人|其中一人|(?:he|she|they)\b)/iu.test(quote)) return;
+  const index = body.indexOf(quote);
+  if (index <= 0 || index !== body.lastIndexOf(quote)) return;
+  const before = body.slice(0, index).split(/\r?\n[ \t]*\r?\n/u).at(-1)?.trim();
+  if (!before) return;
+  const context = [...sentences.segment(before)].slice(-2).map(s => s.segment).join('');
+  return context.length <= 300 ? context : undefined;
+}
+
 const stop = new Set('about across after also among and are article as at authors based between both by can does each even first for from had has have how into its may more most new not of on one only or other our out over paper rather research said say study than that the their there these they this those through two under use was were what when which while will with without work working would 以及 一个 他们 作者 关于 其中 研究 这项 文章 提出 认为 表示 发现 进行 相关 如何 之间'.split(' '));
 
 function words(text: string) {
@@ -81,6 +93,51 @@ function focusFor(claim: FocusClaim, sources: readonly FocusSource[], preferredU
 }
 type Focus = ReturnType<typeof focusFor>;
 type Word = ReturnType<typeof words>[number];
+
+// Search receipts can contain several numbered speakers, with a translated
+// bookmark starting in the middle of a reply. Keep the literal surrounding
+// turns, including their labels, without manufacturing a composite quotation.
+const speakerStart = /(?:^|(?<=[\r\n。！？"”」]))[ \t]*(?:(?:受访者|访谈对象|参与者|被访者|participant|respondent|interviewee|speaker)[ \t#-]*(?:[a-z]{0,4}\d{1,5}|[a-z甲乙丙丁戊己庚辛壬癸一二三四五六七八九十])|[a-z]{1,4}[-_]?\d{1,5}(?=[ \t]*[:：][ \t]*["“「‘]))[ \t]*[:：]/giu;
+export function interviewTurns(text: string) {
+  const tags = [...text.matchAll(speakerStart)];
+  return tags.map((tag, i) => {
+    const start = tag.index + tag[0].length;
+    const rest = text.slice(start, tags[i + 1]?.index).trim();
+    // Unlabelled analysis between two quotes isn't part of either answer.
+    const end = ({ '"': '"', '“': '”', '「': '」', '‘': '’' } as Record<string, string>)[rest.charAt(0)];
+    const close = end ? rest.indexOf(end, 1) : -1;
+    return { speaker: tag[0].slice(0, -1).trim(), text: close < 0 ? rest : rest.slice(1, close) };
+  });
+}
+
+/** Use literal source spans, never a model-supplied participant number. */
+export function quoteAttribution(text: string, contextQuote?: string | null, reportedQuote?: string | null) {
+  const turns = interviewTurns(text);
+  function speakerOf(span?: string | null) {
+    if (!span || span.trim().length < 4) return;
+    const speakers = new Set(turns.filter(t => t.text.includes(span.trim())).map(t => t.speaker));
+    return speakers.size === 1 ? [...speakers][0] : undefined;
+  }
+  if (contextQuote && reportedQuote && (contextQuote.includes(reportedQuote) || reportedQuote.includes(contextQuote))) return {};
+  return { contextSpeaker: speakerOf(contextQuote), quoteSpeaker: speakerOf(reportedQuote) };
+}
+
+function withSpeakerLabels(w: FactWindow, source: Source): FactWindow {
+  const end = w.start + w.text.length;
+  const turns = [...source.text.matchAll(speakerStart)];
+  const speaker = turns.findLastIndex(turn => turn.index <= w.start);
+  if (speaker < 0 || end - turns[speaker]!.index > 1200) return w;
+  // Include nearby contrasting accounts, but never truncate the selected
+  // sentence to fit them. Keep the receipt offsets valid for submission.
+  let start = turns[speaker]!.index;
+  for (let i = speaker - 1; i >= Math.max(0, speaker - 2); i--) {
+    if (end - turns[i]!.index > 1200) break;
+    start = turns[i]!.index;
+  }
+  const close = source.text.slice(end, end + 1);
+  const finish = end - start < 1200 && /["”」’]/u.test(close) ? end + 1 : end;
+  return { ...w, start, text: source.text.slice(start, finish) };
+}
 
 function sourceMatches(focus: Focus, source: FocusSource) {
   if (focus.publisher && organizationDomain(source.url) !== focus.publisher) return false;
@@ -291,7 +348,7 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
       }
     }
   }
-  return best && includeQualifiedHeading(best.window, best.source, focus);
+  return best && withSpeakerLabels(includeQualifiedHeading(best.window, best.source, focus), best.source);
 }
 export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
   'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
@@ -323,8 +380,10 @@ export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], 
       const match = pattern.exec(source.text);
       if (!match) continue;
       pattern.lastIndex = match.index + 1;
-      if (match[0].length > 1200 || pattern.test(source.text) || result && result.text !== match[0]) return;
-      result = { ...source, claimId: claim.claimId, start: match.index, text: match[0] };
+      if (match[0].length > 1200 || pattern.test(source.text)) return;
+      const window = withSpeakerLabels({ ...source, claimId: claim.claimId, start: match.index, text: match[0] }, source);
+      if (result && result.text !== window.text) return;
+      result = window;
     }
   }
   return result;

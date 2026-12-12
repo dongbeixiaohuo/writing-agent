@@ -5,9 +5,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
+import { confirmedWritingFocus, createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
-import { confirmedWritingDirection } from '../src/conversation-intake.js';
+import { confirmedResearchTask, confirmedWritingDirection } from '../src/conversation-intake.js';
+import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { stageArtifactContext } from '../src/agent-context.js';
@@ -72,6 +73,60 @@ it('keeps an independent opening that cites the original as an example and rejec
   assert.throws(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], true), /原文书签列表/u);
   assert.doesNotThrow(() => assertSourceArticleOutline(withoutRoute, 'inspiration', [source], false));
   validateReadingRoute(independent, [{ url: source.url, text: '这是没有用在独立文章里的原文。' }], true);
+});
+
+it('keeps a repeated relationship in the approved question without treating every list or paraphrase as a new requirement', () => {
+  const direction = '门诊分流如何兼顾效率与公平？';
+  const authorWords = ['我想写医院里的公平和效率。'];
+  const focus = confirmedWritingFocus(direction, authorWords);
+  assert.deepEqual(focus.linkedTerms, ['效率', '公平']);
+  assert.equal(confirmedWritingFocus(direction, [direction]).linkedTerms, undefined);
+  assert.equal(confirmedWritingFocus('请按时间和地点叙述。', authorWords).linkedTerms, undefined);
+  const plan = (questionToAnswer: string) => parsePrewriting({
+    decision: 'ready', promise: direction, readerPayoff: '辨认分流的影响。', reason: '已确认', queries: [], questions: [],
+    readingRoute: { question: direction, moments: [] },
+    narrativePlan: { questionToAnswer, openingSituation: '候诊室里有人被叫到前面。', ending: { focus: '回到叫号。' } },
+  }, '{}', '', true, { direction, sources: [], focus, authorWords });
+  const narrowed = plan('怎样减少排队时间？');
+  const approved = prewritingContent(narrowed, '');
+  assert.ok(approved.includes(direction) && !approved.includes('怎样减少排队时间'));
+  const draft = draftWritingPlan(narrowed, approved);
+  assert.ok('narrativePlan' in draft && draft.narrativePlan?.questionToAnswer === direction);
+  const specific = '急诊按病情叫号，效率和公平怎样兼顾？';
+  assert.equal(plan(specific).narrativePlan?.questionToAnswer, specific);
+});
+
+it('hands short confirmed instructions to research in full without crediting attachments or long notes', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'confirmed-research-'));
+  const storage = openWorkspaceStorage({ workspacePath: directory });
+  t.after(() => { storage.close(); rmSync(directory, { recursive: true, force: true }); });
+  const actor = { kind: 'user', id: 'conversation-user' } as const;
+  assert.ok(storage.createProject({ projectId: 'p', operationId: 'project', name: '社区图书馆', mode: 'deep', actor }).ok);
+  const revision = () => storage.inspectProject('p')!.revision;
+  const text = '图书馆经费减少，能否换种办法保证周末开放？';
+  const note = '看看夜班工人的借阅时间。';
+  for (const [id, content] of [['intake-user-a', text], ['intake-user-b', note], ['intake-user-long', text.repeat(130)], ['attachment', '开放时间表']] as const) {
+    assert.ok(storage.importMaterial({ projectId: 'p', operationId: id, expectedProjectRevision: revision(), actor, materialId: id,
+      displayName: id, sourceKind: 'pasted_text', sourceReference: null, role: 'illustrative', trustLabel: 'external_untrusted',
+      permissionScope: 'project_only', content }).ok);
+  }
+  const materialIds = ['intake-user-a', 'intake-user-b'];
+  assert.ok(storage.saveWritingBrief({ projectId: 'p', operationId: 'brief', expectedProjectRevision: revision(), baseVersionId: null, actor, brief: {
+    schemaVersion: 1, topic: text, genre: 'argument_commentary', audience: '公众', platform: null, publicationGoal: 'not_applicable',
+    lengthTarget: { targetCharacters: 1600 }, constraints: [], materialIds, interactionMode: 'co_creation', confirmationStatus: 'confirmed',
+    authorAuthorization: { voice: null, styleReference: null, styleDecision: 'unspecified', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+  } }).ok);
+  const version = storage.getWritingBriefVersion(storage.inspectProject('p')!.currentBriefVersionId!)!;
+  assert.equal(confirmedResearchTask(storage, 'p', version), text + '\n' + note);
+  for (const id of ['attachment', 'intake-user-long', 'intake-user-unknown']) {
+    assert.equal(confirmedResearchTask(storage, 'p', { ...version, brief: { ...version.brief, materialIds: [...materialIds, id] } }), undefined);
+  }
+  storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+  storage.startRun({ projectId: 'p', sessionId: 's', runId: 'r', purpose: 'test', planVersion: FINAL_PUBLICATION_PLAN });
+  const required = (online: boolean) => createWritingWorkflowTools({ storage, projectId: 'p', mode: 'deep',
+    requiredMaterialIds: materialIds, independentResearchAvailable: () => online }).unreadReadinessMaterialIds('r');
+  assert.deepEqual(required(true), []);
+  assert.deepEqual(required(false), materialIds);
 });
 
 it('hands off the chosen topic and persists at most one independent evidence supplement', () => {

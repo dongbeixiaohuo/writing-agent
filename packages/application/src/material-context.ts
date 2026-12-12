@@ -3,6 +3,15 @@ import { ledgerEntries } from './fact-ledger-comparison.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { sourceReferenceMetadata } from '../../writing-core/src/source-reference.js';
 
+/** Intake turns are instructions, not evidence. Only a complete, short set
+ * can travel as the research task. Longer and mixed inputs keep the read path. */
+export function inlineResearchTask(materials: readonly MaterialRecord[]) {
+  if (!materials.length || materials.some(m => !m.id.startsWith('intake-user-') ||
+      m.sourceKind !== 'pasted_text' || !m.content.trim())) return;
+  const task = materials.map(m => m.content).join('\n');
+  return task.length <= 1400 ? task : undefined;
+}
+
 /** Small, already-authorized local inputs need no model/tool round trip.
  * Oversized inputs are not silently truncated or credited as fully supplied. */
 export function inlineMaterialContext(materials: readonly MaterialRecord[]) {
@@ -67,6 +76,13 @@ export function deliveredInlineMaterialIds(storage: Pick<SessionStore, 'listRunE
       if (offset < 0) continue;
       let state;
       try { state = JSON.parse(message.content.slice(offset + marker.length)); } catch { continue; }
+      // A spent search budget does not revoke instructions already delivered
+      // in this run. The caller supplies only the bound, current versions.
+      if (dispatch.payload.actor === 'research' && state?.actor === 'research' && state.researchPhase === 'plan' &&
+          typeof state.task === 'string' && state.task === inlineResearchTask(materials) &&
+          materials.every(m => m.projectId === snapshot.projectId)) {
+        for (const m of materials) supplied.add(m.id);
+      }
       if (!Array.isArray(state?.materials)) continue;
       for (const item of state.materials) {
         const material = materials.find(m => m.id === item?.materialId);
