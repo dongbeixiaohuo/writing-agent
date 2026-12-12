@@ -1,11 +1,13 @@
-# 临时文件
-articles/temp_count.txt
-
 # 用户生成的文章和素材（不提交到 GitHub）
 articles/
-docs/
+/00_memory_packet.md
 开发过程文档/
 temp/
+/.tmp/
+/cleanup-before-rc[0-9]*.ps1
+/cleanup-rc[0-9]*-artifacts.ps1
+/RC[0-9]*_独立代码审查报告.md
+/RC[0-9]*_独立审查报告.md
 
 # 用户自定义的风格（可选：如果不想分享）
 # .claude/styles/*.md
@@ -28,7 +30,6 @@ node_modules/
 apps/web/dist/
 apps/desktop/dist/
 output/
-docs/
 .env
 .claude/settings.local.json
 # 老版本桌面客户端（0.1.0 Tauri 预览版）已退出主线，本地保留但不再跟踪
@@ -38,32 +39,74 @@ writing-agent-app/
 __pycache__/
 *.pyc
 
-# 当前工作流的维护说明进入版本管理，其余个人资料继续忽略
-!docs/
-docs/*
-!docs/WORKFLOW_CONTRACT.md
-!docs/WORKFLOW_QUICK_REFERENCE.md
-!docs/PROJECT_STRUCTURE.md
-!docs/QUICKSTART_1_0.md
-!docs/README.md
-!docs/CLAUDE_CODE_GUIDE.md
-!docs/DESKTOP_SKILL_COMPARISON.md
-!docs/prd/
-!docs/prd/**
-!docs/archive/
-docs/archive/*
-!docs/archive/2026-09-16-prd-v1.1-dsh-ui/
-!docs/archive/2026-09-16-prd-v1.1-dsh-ui/**
-!docs/architecture/
-!docs/architecture/**
-!docs/implementation/
-!docs/implementation/**
-!docs/plans/
-docs/plans/*
-!docs/plans/2026-04-06-workflow-contract-repair.md
-!docs/plans/2026-09-19-interactive-collaboration.md
-!docs/plans/2026-09-20-conversation-first.md
-!docs/launch/
-!docs/launch/**
-!docs/testing/
-!docs/testing/**
+# 文档目录也接收个人样文，只公开维护中的指南、技术约定和产品截图。
+/docs/*
+!/docs/README.md
+!/docs/QUICKSTART_1_0.md
+!/docs/CLAUDE_CODE_GUIDE.md
+!/docs/DESKTOP_SKILL_COMPARISON.md
+!/docs/PROJECT_STRUCTURE.md
+!/docs/WORKFLOW_CONTRACT.md
+!/docs/WORKFLOW_QUICK_REFERENCE.md
+!/docs/images/
+/docs/images/*
+!/docs/images/desktop-preview.png
+!/docs/images/reader-reactions.png
+!/docs/images/reader-prompts.png
+!/docs/images/style-library.png
+!/docs/prd/
+!/docs/architecture/
+/docs/architecture/BASELINE_AUDIT.md
+/docs/architecture/IMPLEMENTATION_PROGRESS.md
+!/docs/implementation/
+/docs/implementation/*
+!/docs/implementation/CR002_INTERACTIVE_COLLABORATION.md
+!/docs/implementation/CR003_CONVERSATION_FIRST_HARNESS.md
+!/docs/implementation/LEGACY_MIGRATION_GUIDE.md
+!/docs/implementation/PROVIDER_PRESETS.md
+!/docs/implementation/READER_SIMULATION.md
+!/docs/implementation/UI_EXTENSION_GUIDE.md
+!/docs/launch/
+/docs/launch/*
+!/docs/launch/DESKTOP_RELEASE_RUNBOOK.md
+!/docs/testing/
+/docs/testing/*
+!/docs/testing/CLIPBOARD_DIAGNOSTICS.md
+!/docs/testing/FINAL_USER_UAT_CHECKLIST.md
+!/docs/testing/MIGRATION_RESULTS.md
+!/docs/testing/RELEASE_GATE.md
+!/docs/testing/UI_BASELINE_RESULTS.md
+!/docs/testing/UI_CHANGE_ALLOWLIST.md
+
+# 旧安装包、旧向导和需要作者私人数据库的复现实验仅留本地。
+# 新的临时回放放在 output/，通用测试及其固定样例仍交给 Git。
+/tests/wa024_ui_playwright.py
+/tests/ux/rc[0-9]*.py
+/tests/ux/rc[0-9]*.ts
+/tests/ux/cr00[23]_*
+/tests/ux/composer_latency_native.py
+/tests/ux/desktop_interaction_rc2_*.py
+/tests/ux/desktop_ux_*.py
+/tests/ux/desktop_deep_fix_and_recheck.py
+/tests/ux/desktop_final_deep_uat.py
+/tests/ux/desktop_guided_project_uat.py
+/tests/ux/desktop_layout_export_uat.py
+/tests/ux/desktop_project_lifecycle_uat.py
+/tests/ux/desktop_settings_uat.py
+/tests/ux/desktop_conversation_follow_repro.mjs
+/tests/ux/desktop_failure_detail_check.mjs
+/tests/ux/desktop_minimax_m3_validation_repro.mjs
+/tests/ux/desktop_provider_validation_ui_check.mjs
+/tests/ux/main_conversation_priority_regression.py
+/tests/ux/legacy_parity_real_model.ts
+/tests/ux/intake-transition-replay.ts
+/tests/ux/verify-intake-transition-recording.ts
+/tests/ux/analysis-quality-replay.mjs
+/tests/ux/fact-check-current-article-replay.ts
+/tests/ux/human-value-source-article-replay.ts
+/tests/ux/light-research-replay.mjs
+/tests/ux/oversized-ledger-resume.mjs
+/tests/ux/research-rework-replay.mjs
+/tests/ux/source-editor-handoff-replay.mjs
+!/tests/ux/*.test.ts
+!/tests/ux/test_*.py

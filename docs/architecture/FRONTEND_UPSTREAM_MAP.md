@@ -137,7 +137,7 @@ WA-023 已新增并执行以下自动检查：
 5. 测试 HTML 不执行脚本、文档预览只读、renderer 无 Node 权限。
 6. 在固定内容下执行视觉/交互基线，差异只能来自品牌、安全裁剪或已审核写作扩展。
 
-检查入口为 `npm run check:ui`；测试矩阵、白名单和结果分别见 `docs/testing/UI_BASELINE_PLAN.md`、`UI_CHANGE_ALLOWLIST.md`、`WA023_RESULTS.md`、`WA011_RESULTS.md` 和 `WA012_RESULTS.md`。WA-011 已按 ADR-0003 将 production composition 接到自有 Bridge；WA-012 将协议升至 v3，并以同一进程内 Application adapter 与 Local Web Host/Remote 接入受版本保护的稿件编辑。正式运行不启动外部 DSH server；具体安全、恢复与修订契约见 `CLIENT_BRIDGE_PROTOCOL.md`、`REVISION_CONTRACT.md`。
+检查入口为 `npm run check:ui`；保留的[差异清单](../testing/UI_CHANGE_ALLOWLIST.md)和[基线验收](../testing/UI_BASELINE_RESULTS.md)记录最初的比对范围。WA-011 已按 ADR-0003 将 production composition 接到自有 Bridge；WA-012 将协议升至 v3，并以同一进程内 Application adapter 与 Local Web Host/Remote 接入受版本保护的稿件编辑。正式运行不启动外部 DSH server；具体安全、恢复与修订契约见 `CLIENT_BRIDGE_PROTOCOL.md`、`REVISION_CONTRACT.md`。
 
 ## 8. WA-002 前端部分完成判据
 

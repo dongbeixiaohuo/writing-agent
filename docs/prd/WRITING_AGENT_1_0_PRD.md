@@ -18,11 +18,11 @@
 
 **本次变更 CR-001：用户明确否决利旧 `writing-agent-app` 0.1.0 的 UI 路线。新版必须直接移植并维护 DSH 的前端页面、布局、主题、组件与交互基础，而不是重新设计一套相似页面。旧桌面版只作为历史版本、数据迁移来源与旧行为参考，不再作为新版 UI、应用壳或启动链基线。**
 
-产品版本仍为 1.0，文档修订版本为 1.1。该决定覆盖初稿中“复用旧 React/Tauri 页面”“接回已有 Tauri 壳”“DSH UI 仅可选借鉴”等表述。前端方向已确定，不得未经维护者批准退回旧 UI；桌面容器的具体工程方案不与 UI 来源混为一谈。完整实施边界见 [DSH 前端复用方案](../implementation/FRONTEND_REUSE_PLAN.md)，修订摘要见 [变更记录](CHANGELOG.md)。
+产品版本仍为 1.0，文档修订版本为 1.1。该决定覆盖初稿中“复用旧 React/Tauri 页面”“接回已有 Tauri 壳”“DSH UI 仅可选借鉴”等表述。前端方向已确定，不得未经维护者批准退回旧 UI；桌面容器的具体工程方案不与 UI 来源混为一谈。完整实施边界见 [DSH 前端复用方案](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/implementation/FRONTEND_REUSE_PLAN.md)，修订摘要见 [变更记录](CHANGELOG.md)。
 
 本文中“必须”是验收约束；“默认”是无需反复澄清即可推进的建议；“可选”不计入首版承诺。数字门槛是本项目的建议验收目标，不是现有实测或行业标准。
 
-配套文档：[运行时契约](../architecture/RUNTIME_CONTRACTS.md)、[CR-002](../implementation/CR002_INTERACTIVE_COLLABORATION.md)、[CR-003](../implementation/CR003_CONVERSATION_FIRST_HARNESS.md)、[来源基线](../architecture/SOURCE_BASELINE.md)、[当前实施进度](../architecture/IMPLEMENTATION_PROGRESS.md)、[发布手册](../launch/DESKTOP_RELEASE_RUNBOOK.md)。早期 [Agent 交接](../archive/2026-09-16-prd-v1.1-dsh-ui/AGENT_HANDOFF.md)、[任务快照](../archive/2026-09-16-prd-v1.1-dsh-ui/BACKLOG.json)与[传播计划](../archive/2026-09-16-prd-v1.1-dsh-ui/GITHUB_AND_LAUNCH_PLAN.md)仅供追溯。后文 `[Sxx]` 均指来源基线中的条目。
+配套文档包括[运行时契约](../architecture/RUNTIME_CONTRACTS.md)、[CR-002](../implementation/CR002_INTERACTIVE_COLLABORATION.md)、[CR-003](../implementation/CR003_CONVERSATION_FIRST_HARNESS.md)、[来源基线](../architecture/SOURCE_BASELINE.md)和[发布手册](../launch/DESKTOP_RELEASE_RUNBOOK.md)。早期[实施进度](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/architecture/IMPLEMENTATION_PROGRESS.md)仅供追溯。后文 `[Sxx]` 指来源基线中的条目。
 
 ---
 
@@ -316,7 +316,7 @@ DSH UI 移植是首要工程工作，不等待后端全部完成才开始。M1 �
 
 **UI-07 历史兼容：**旧 0.1.0 保留历史与数据迁移路径，但新前端/安装包不 import、启动或打包旧 App.tsx、旧全局样式或 Tauri 启动链。旧兼容测试不等于新产品依赖。
 
-**UI-08 可验证交付：**需交付源码来源映射、许可清单、原版与派生截图、改动清单、桥接契约测试、主题/面板扩展测试及独立启动结果。未运行的检查不得标通过。详见 [FRONTEND_REUSE_PLAN](../implementation/FRONTEND_REUSE_PLAN.md)。
+**UI-08 可验证交付：**需交付源码来源映射、许可清单、原版与派生截图、改动清单、桥接契约测试、主题/面板扩展测试及独立启动结果。未运行的检查不得标通过。详见 [FRONTEND_REUSE_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/implementation/FRONTEND_REUSE_PLAN.md)。
 
 ---
 
@@ -418,7 +418,7 @@ writing-agent/
 | M4 验证与重发 | 质量盲评、真实上手、文档、原仓库主线切换 | 硬门禁全部满足，维护者审核结果，旧入口与回退文档存在 | 1.0 正式发布 |
 | M5 后续候选 | 作者记忆、细粒度复用、专业资料模式、SDK | 由真实需求和数据决定，不计入 1.0 | 独立后续 RFC |
 
-实施分为两条并行线：M0 完成 WA-001–004 后，运行时线推进 WA-005–010，UI 线立即推进 WA-023；两线在 WA-011 接通。随后完成 WA-012–015、WA-024–025 的写作/界面契约，M3 进行 WA-016–018，最后 WA-019–022。精确依赖以 BACKLOG.json 为准，不把数字大小误当执行顺序。安全、UI 来源和视觉基线测试前置。
+实施分为两条并行线：M0 完成 WA-001–004 后，运行时线推进 WA-005–010，UI 线立即推进 WA-023；两线在 WA-011 接通。随后完成 WA-012–015、WA-024–025 的写作/界面契约，M3 进行 WA-016–018，最后 WA-019–022。当时的依赖关系见[初始任务表](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/archive/2026-09-16-prd-v1.1-dsh-ui/BACKLOG.json)，不把数字大小误当执行顺序。安全、UI 来源和视觉基线测试前置。
 
 如果 M1 的 DSH 模块依赖闭包过重，应调整移植粒度并记录 ADR，可保留部分普通框架库；不能以此改回外部 DSH 宿主，也不能直接无分析全量搬仓。
 
@@ -495,7 +495,7 @@ writing-agent/
 
 ## 13. GitHub 与产品传播原则
 
-当前发布实施方案见 [桌面发布手册](../launch/DESKTOP_RELEASE_RUNBOOK.md)，早期传播计划见 [历史 GITHUB_AND_LAUNCH_PLAN](../archive/2026-09-16-prd-v1.1-dsh-ui/GITHUB_AND_LAUNCH_PLAN.md)。此节的有效要求继续作为产品约束。
+当前发布实施方案见 [桌面发布手册](../launch/DESKTOP_RELEASE_RUNBOOK.md)，早期传播计划见 [历史 GITHUB_AND_LAUNCH_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/archive/2026-09-16-prd-v1.1-dsh-ui/GITHUB_AND_LAUNCH_PLAN.md)。此节的有效要求继续作为产品约束。
 
 保留同一个仓库 identity 和历史；`main` 在新版本验证前保留稳定可用入口；`next/runtime` 承载集成，各功能从它开短期分支。旧版 release/tag 和迁移前备份不可被覆盖；如需保留维护分支，明确有限维护范围。
 

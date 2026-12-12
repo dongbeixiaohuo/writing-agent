@@ -109,4 +109,4 @@ npm run check:ui
 - 真实商业模型/真实 Key/外部检索：`NOT_RUN_NO_AUTHORIZATION`；本轮不评价模型质量。
 - 远端 CI、commit、push、PR、Release 与人工签收：未执行。
 
-后续状态（2026-09-18）：WA-017 同源 Electron 壳、安装包及本机安装/启动/卸载已完成，详见 `WA017_RESULTS.md`。本文件的 Web 视觉结论仍不替代 WA-018 的独立干净机与人工全旅程。
+后续状态（2026-09-18）：WA-017 同源 Electron 壳、安装包及本机安装/启动/卸载已完成，详见 [WA017_RESULTS](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/testing/WA017_RESULTS.md)。本文件的 Web 视觉结论仍不替代 WA-018 的独立干净机与人工全旅程。

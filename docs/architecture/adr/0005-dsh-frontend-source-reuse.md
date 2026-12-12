@@ -44,7 +44,7 @@ WA-023 与 WA-005 起并行工作，在 WA-011 汇合：前者建立 source-fait
 ## 证据
 
 - `docs/architecture/FRONTEND_UPSTREAM_MAP.md` 已列出固定 tree OID、入口、依赖、目标、差异和最低测试。
-- `docs/testing/UI_BASELINE_PLAN.md` 定义六个页面场景、视口、主题、行为与视觉证据要求。
+- [UI_BASELINE_PLAN](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/testing/UI_BASELINE_PLAN.md) 定义六个页面场景、视口、主题、行为与视觉证据要求。
 - 递归依赖审计证明完整 `dsh-web-app` 会拉入 terminal、plugin inventory、subagent、schedule、feedback、provider 和 shell；只复制组件又会缺 Host/API/type 闭包。
 - `upstream-sources.json`、`THIRD_PARTY_NOTICES.md` 和固定只读 checkout 建立来源与许可基线，当前所有 UI 条目仍是 `audited_planned`。
 - 需求变更 CR-001 明确旧 App.tsx/CSS/Tauri 不可复用，DSH 页面源码须先保真后扩展。

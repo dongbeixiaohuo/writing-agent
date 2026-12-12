@@ -49,7 +49,7 @@ apps/desktop ─ transport ─┼─> Application Service
 
 ## 证据
 
-- `docs/architecture/BASELINE_AUDIT.md` 证明 legacy 与旧桌面是两条不兼容执行链，旧桌面缺少持久事件、CAS、幂等和恢复协议。
+- [BASELINE_AUDIT](https://github.com/dongbeixiaohuo/writing-agent/blob/desktop-v1.0.0-rc.158/docs/architecture/BASELINE_AUDIT.md) 证明 legacy 与旧桌面是两条不兼容执行链，旧桌面缺少持久事件、CAS、幂等和恢复协议。
 - `docs/architecture/UPSTREAM_MAP.md` 记录 DSH runtime 仅作源码参考，不采用其 SDK/CLI/profile。
 - 需求包 `docs/implementation/RUNTIME_CONTRACTS.md` 明确 Application Service 是唯一修改和事务边界。
 - 根 `package.json` 当前为 `private: true`，并只声明 legacy 的 Node 要求和命令。
