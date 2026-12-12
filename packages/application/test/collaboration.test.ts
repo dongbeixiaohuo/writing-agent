@@ -630,10 +630,12 @@ it('sends the selected role text to each writing stage and preserves its actual 
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection']) {
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
+    assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
     assert.match(prompt, /隔天还会记住什么/u, id);
+    assert.match(prompt, /讲给谁听.*还愿意读这位作者.*别预测流量.*not_applicable/u, id);
     assert.match(prompt, /修改应回答作者原来问的事/u, id);
     assert.doesNotMatch(prompt, /读完记得住哪一句/u, id);
   }
@@ -2416,13 +2418,21 @@ it('omits only an exact generated brief echo and keeps additional author instruc
     const provider = new CollaborationProvider(); const f = setup(provider, 'co_creation');
     try {
       const summary = getConversationIntakeState(f.storage, 'p').summary;
-      await f.app.runDraft({ ...f.input, userInstruction: `按刚才确认的方向继续：${summary}${suffix}` });
+      const instruction = `按刚才确认的方向继续：${summary}${suffix}`;
+      const run = await f.app.runDraft({ ...f.input, userInstruction: instruction });
       const request = provider.requests.find(r => collaborationState(r)?.actor === 'research')!;
       const text = request.messages.find(m => m.role === 'user')!.content;
       if (suffix) assert.ok(text.includes(summary + suffix), 'never trim substantive user edits by a prefix match');
       else assert.ok(!text.includes(summary), 'brief is already supplied in the canonical prompt');
       assert.match(text, /主题：安静/);
       assert.match(text, /约 800 字符/);
+      await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: run.runId, sessionId: run.sessionId,
+        operationId: 'after-brief', decision: 'resume', userInstruction: '继续',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
+      const outline = provider.requests.find(r => collaborationState(r)?.actor === 'outline')!;
+      const authorInput = JSON.parse(outline.messages[1]!.content.split('COLLABORATION_STATE=').at(-1)!);
+      assert.equal(authorInput.authorReplies.includes(instruction), Boolean(suffix),
+        'starting from a saved checkpoint must not reintroduce an automatic brief as an author reply');
     } finally { f.close(); }
   }
 });
@@ -3780,9 +3790,11 @@ it('uses an isolated title expert when the final body has no explicit title inst
         assert.ok(request.tools?.some(tool => tool.name === 'submit_publication_candidates'));
         assert.equal(request.tools?.some(tool => tool.name === 'submit_writing_stage'), false);
         const collision = request.messages.find(message => message.role === 'tool' && message.content.includes('PUBLICATION_TITLE_HEADING_COLLISION'));
+        const schema = request.tools!.find(tool => tool.name === 'submit_publication_candidates')!.inputSchema;
+        assert.deepEqual(schema.required, [collision ? 'replacements' : 'candidates']);
         if (collision) {
           assert.deepEqual(JSON.parse(collision.content).error.details.collisions.map((item: { index: number }) => item.index), [1]);
-          assert.match(request.messages[1]!.content, /只为这些撞到正文小标题的候选重拟标题/u);
+          assert.match(request.messages[1]!.content, /只为这些撞到正文小标题的候选重拟标题[\s\S]*"replacements":\[\{"index":1,"title":/u);
           yield { type: 'tool_call_delta', index: 0, id: 'title-repair', name: 'submit_publication_candidates',
             argumentsDelta: JSON.stringify({ candidates: [
               { title: '把安静留在窗边', opening: null, distributionCopy: null, rationale: '模型多带的候选' },
@@ -3793,7 +3805,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
         yield { type: 'tool_call_delta', index: 0, id: 'title-candidates', name: 'submit_publication_candidates', argumentsDelta: JSON.stringify({ candidates: [
           { title: '窗边的光', opening: null, distributionCopy: null, rationale: '忠实概括正文的观察' },
           { title: '安静不是空白', opening: null, distributionCopy: null, rationale: '强调正文的核心判断' },
-        ] }) };
+        ], replacements: [] }) };
         yield { type: 'completed', finishReason: 'tool_calls' };
         return;
       }
@@ -3826,7 +3838,15 @@ it('uses an isolated title expert when the final body has no explicit title inst
     const titleRequest = provider.requests.find(request => collaborationState(request)?.actor === 'title');
     assert.ok(titleRequest);
     assert.ok(titleRequest.messages[0]!.content.includes(buildExpertInstructions('title')));
-    assert.match(titleRequest.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
+    const titleState = JSON.parse(titleRequest.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+    assert.equal(titleState.writingRequirements.publicationGoal, 'not_applicable');
+    assert.equal(titleState.writingRequirements.voice, '克制');
+    assert.equal(titleState.confirmedFocus, undefined, 'preliminary claims do not give the title a second source of facts');
+    assert.equal(titleRequest.parameters.lightReasoning, true);
+    assert.equal(provider.requests.filter(request => collaborationState(request)?.actor === 'title').length, 2,
+      'the empty list must not trigger a retry before the one genuine heading collision');
+    assert.match(titleRequest.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较.*去掉配文单读首推/u);
+    assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }
 });

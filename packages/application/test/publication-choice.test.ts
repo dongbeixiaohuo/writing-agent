@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { Ajv } from 'ajv';
+import { publicationCandidateSubmissionSchema, publicationTitleSupport } from '../src/publication-choice.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +16,34 @@ it('accepts unambiguous everyday title choices without turning objections or que
   for (const message of ['标题和配文都选第2个', '就用第 ２ 个标题和配文吧', '配文与标题一起用第二条']) assert.equal(publicationCopySelectionIndex(message, saved), 2, message);
   for (const message of ['选第2个标题', '标题和配文都选第2个？', '标题和配文都选第2个，配文先别用',
     '引用原话：标题和配文都选第2个', '标题和配文都选第6个']) assert.equal(publicationCopySelectionIndex(message, saved), null, message);
+});
+
+it('title preparation keeps limitations attached to complete claims from this project and body only', () => {
+  const path = mkdtempSync(join(tmpdir(), 'wa-title-limits-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    storage.createProject({ projectId: 'p', operationId: 'p', name: '文章', mode: 'quick', actor });
+    const save = (kind: 'body' | 'evidence', content: string) => {
+      const project = storage.inspectProject('p')!;
+      assert.ok(storage.commitArtifactVersion({ projectId: 'p', operationId: kind + '-' + project.revision,
+        expectedProjectRevision: project.revision, kind, logicalKey: 'main',
+        baseVersionId: kind === 'body' ? project.latestBodyVersionId : project.currentEvidenceVersionId, content, reason: 'test', actor }).ok);
+    };
+    save('body', '# 工作标题\n\n第一次尝试。');
+    const id = storage.inspectProject('p')!.latestBodyVersionId!;
+    const row = { evidence_id: 'E042', claim_text: '实验组第一次得分较高。', use_boundary: '没有用时比较。' };
+    save('evidence', JSON.stringify({ claims: [
+      { ...row, evidence_id: 'E001', use_boundary: '条件'.repeat(1000) },
+      { ...row, evidence_id: 'E002', claim_type: 'illustrative' },
+      { ...row, source_quote: '原始网页', source_url: 'https://example.org' },
+    ], notes: '工作备注' }));
+    assert.deepEqual(publicationTitleSupport(storage, 'p', id), { titleSources: [row] });
+    save('body', '# 工作标题\n\n第二稿。');
+    assert.deepEqual(publicationTitleSupport(storage, 'p', id), {});
+    save('evidence', '旧版纯文字台账');
+    assert.deepEqual(publicationTitleSupport(storage, 'p', storage.inspectProject('p')!.latestBodyVersionId!), {});
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
 it('keeps candidates separate, binds title choice to exact version, and leaves distribution copy optional', () => {
@@ -111,6 +141,18 @@ it('does not lock or accept a legacy opening-paragraph candidate as a current pu
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+it('accepts unused empty title lists at the transport boundary without accepting malformed elements', () => {
+  const accepts = new Ajv().compile(publicationCandidateSubmissionSchema);
+  const candidates = [{ title: '窗边的光', opening: null, distributionCopy: null, rationale: '文章里的场景。' }];
+  const replacements = [{ index: 1, title: '把安静留在窗边' }];
+  assert.ok(accepts({ candidates, replacements: [] }));
+  assert.ok(accepts({ replacements, candidates: [] }));
+  for (const invalid of [{ candidates, replacements: null },
+    { candidates, replacements: [{ index: 0, title: '越界' }] }, { candidates: [{}], replacements }]) {
+    assert.equal(accepts(invalid), false);
+  }
+});
+
 it('repairs only the ordinal that collides with a body subheading, without changing confirmed titles', () => {
   const path = mkdtempSync(join(tmpdir(), 'publication-heading-collision-'));
   const storage = openWorkspaceStorage({ workspacePath: path });
@@ -129,8 +171,12 @@ it('repairs only the ordinal that collides with a body subheading, without chang
       submitPublicationCandidates(storage, { ...base, operationId, bodyVersionId, toolName }, args);
     const candidates = ['工作标题', '围绕读者的困境？'].map((title, index) =>
       ({ title, opening: null, distributionCopy: '配文' + index, rationale: '候选' + index }));
-    storage.recordRunEvent({ ...base, operationId: 'initial', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
-    assert.throws(() => submit('initial', { candidates }), (error: unknown) => {
+    for (const empty of [{}, { candidates: [], replacements: [] }, { candidates, replacements: [{ index: 1, title: '意外的替换' }] }]) {
+      assert.throws(() => submit('empty', empty), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
+    }
+    const initial = { candidates, replacements: [] };
+    storage.recordRunEvent({ ...base, operationId: 'initial', type: 'tool.requested', payload: { toolName, arguments: initial } });
+    assert.throws(() => submit('initial', initial), (error: unknown) => {
       const failure = error as { code: string; details: Record<string, any> };
       assert.equal(failure.code, 'PUBLICATION_TITLE_HEADING_COLLISION');
       assert.deepEqual(failure.details.collisions.map((c: { index: number }) => c.index), [2]);
@@ -139,6 +185,7 @@ it('repairs only the ordinal that collides with a body subheading, without chang
       return true;
     });
     assert.equal(getPublicationCandidates(storage, 'p'), null);
+    assert.throws(() => submit('empty-repair', { candidates: [], replacements: [] }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
     assert.throws(() => submit('rewrite', { candidates }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
     assert.throws(() => submit('wrong', { replacements: [{ index: 1, title: '不许改的第一条' }] }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
     assert.throws(() => submit('collision', { replacements: [{ index: 2, title: '围绕读者的困境' }] }), { code: 'PUBLICATION_TITLE_HEADING_COLLISION' });

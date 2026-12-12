@@ -1338,6 +1338,7 @@ export class ApplicationClientBridge implements ClientBridge {
   #snapshot: BridgeSnapshot;
   #pollTimer: ReturnType<typeof setInterval> | null = null;
   #navigationByProject = new Map<string, ProjectNavigation>();
+  #lastWorkspaceToken: string | undefined;
   #lastLiveRefreshAt = 0;
   #disposed = false;
   #handoffError: { projectId: string; error: NonNullable<BridgeSnapshot['lastError']> } | null = null;
@@ -1486,18 +1487,24 @@ export class ApplicationClientBridge implements ClientBridge {
   async #refreshWhenDirty(): Promise<void> {
     if (this.#disposed) return;
     try {
-      const projects = this.#service.listProjects();
-      const dirty =
-        projects.length !== this.#navigationByProject.size ||
-        projects.some((project) => {
-          const known = this.#navigationByProject.get(project.id);
-          return known === undefined || known.summary.revision !== project.revision ||
-            this.#service.hasProjectEventsAfter(project.id, known.eventSequence);
-        });
-      if (dirty || this.#snapshot.connection === "offline") {
+      if (this.#snapshot.connection === "offline") {
         await this.refresh();
         return;
       }
+      const token = this.#service.getWorkspaceChangeToken();
+      if (token === undefined || token !== this.#lastWorkspaceToken) {
+        const projects = this.#service.listProjects();
+        if (projects.length !== this.#navigationByProject.size || projects.some(project => {
+          const known = this.#navigationByProject.get(project.id);
+          return !known || known.summary.revision !== project.revision ||
+            this.#service.hasProjectEventsAfter(project.id, known.eventSequence);
+        })) {
+          await this.refresh();
+          return;
+        }
+        this.#lastWorkspaceToken = token;
+      }
+      // The model preview can change without a write to SQLite.
       const snapshot = this.#snapshot;
       const runId = snapshot.activeRunId;
       const now = Date.now();
@@ -2709,6 +2716,9 @@ export class ApplicationClientBridge implements ClientBridge {
     lastError: BridgeSnapshot["lastError"],
     loadedProjection?: WritingProjectProjection,
   ): BridgeSnapshot {
+    // Sample before reading so a concurrent commit can't be mistaken for one
+    // already represented by the snapshot.
+    const workspaceToken = this.#service.getWorkspaceChangeToken();
     const projects = this.#service.listProjects();
     const hasRequestedProject = projects.some(project => project.id === requestedProjectId);
     let selectedProjection: WritingProjectProjection | undefined;
@@ -2750,6 +2760,7 @@ export class ApplicationClientBridge implements ClientBridge {
       });
     }
     this.#navigationByProject = navigation;
+    this.#lastWorkspaceToken = workspaceToken;
     // A selected unreadable project must stay selected: never route its commands to a healthy sibling.
     const selectedProjectId = hasRequestedProject ? requestedProjectId : selectedProjection?.project.id ?? projects[0]?.id ?? '';
     const selectedIssue = this.#service.getProjectReadIssue(selectedProjectId);
@@ -2804,7 +2815,7 @@ export class ApplicationClientBridge implements ClientBridge {
     const latestWritingRunId = [...selectedRunViews]
       .reverse()
       .find((run) => run.displayInstruction !== "重新核查当前稿件")?.id ?? null;
-    const savedHandoffError = selectedProjection ? this.#service.getHandoffError(selectedProjectId, selectedSessionId) : null;
+    const savedHandoffError = selectedProjection ? this.#service.getHandoffError(selectedProjectId, selectedSessionId, selectedProjection) : null;
 
     return {
       revision,
@@ -2968,7 +2979,7 @@ export class ApplicationClientBridge implements ClientBridge {
         return selection === undefined ? {} : { projectStyle: selection ? { id: selection.id, version: selection.version, name: selection.name } : null };
       })()),
       conversationIntake: selectedProjection === undefined ? null : (() => {
-        const state = this.#service.getConversationIntake(selectedProjectId);
+        const state = this.#service.getConversationIntake(selectedProjectId, selectedProjection);
         return { phase: state.phase, summary: state.summary, proposalVersionId: state.proposalVersionId };
       })(),
       brief:

@@ -1,9 +1,46 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { bilingualLedgerAnchor, localFactPassage, matchesLocalFactFocus, matchesLocalPassage } from '../src/local-fact-passages.js';
+import { bilingualLedgerAnchor, bookmarkedFactPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage } from '../src/local-fact-passages.js';
 
 type Claim = Parameters<typeof localFactPassage>[0];
 type Source = Parameters<typeof localFactPassage>[1][number];
+
+it('finds the original of a translated bookmark past the ledger cut, never treating the translation or a sibling passage as evidence', () => {
+  const url = 'https://example.org/interviews';
+  const quote = 'Identifying and responding to misconduct can expose lawyers to psychological and economic risks.';
+  const row = source(url, 'Background. '.repeat(95) + quote);
+  const passage = { sourceUrl: url, quote, quoteZh: '律师识别不当行为并作出回应，可能承受心理和经济风险。' };
+  const point = claim('律师在识别和回应不当行为时，可能承受心理和经济风险。');
+  assert.equal(localFactPassage(point, [row], [url]), undefined);
+  const lookup = (bookmarks = [passage], entries = [row], item = point) =>
+    bookmarkedFactPassage(item, entries, [url], bookmarks);
+  const result = lookup()!;
+  assert.ok(result.start > 900);
+  assert.equal(result.text, quote);
+  assert.ok(matchesLocalPassage(result, [row]));
+  assert.equal(lookup([{ ...passage, quote: 'An invented translation with a better conclusion.' }]), undefined);
+  assert.equal(lookup([{ ...passage, sourceUrl: url + '/other' }]), undefined);
+  assert.equal(lookup([passage], [{ ...row, url: url + '/other' }]), undefined);
+  assert.equal(lookup([passage], [row], claim('律师在该单位的实际收入翻了一番。')), undefined);
+  assert.equal(lookup([passage], [row], { ...point, articleQuote: '原文只讨论公司内部规定。' }), undefined);
+  assert.equal(lookup([passage], [row], { ...point, location: 'title' }), undefined);
+  assert.equal(lookup([passage], [{ ...row, text: row.text + ' ' + quote }]), undefined);
+  assert.equal(bookmarkedFactPassage(point, [row], [], [passage]), undefined);
+});
+it('locates PDF line breaks while preserving literal punctuation and original offsets', () => {
+  const url = 'https://example.org/onboarding.pdf';
+  const raw = 'Provide a channel (e.g. chat) for newcomers.\r\n  Train mentors in code review.';
+  const row = source(url, 'Header\n' + raw);
+  const mark = { sourceUrl: url, quote: raw.replace(/\s+/gu, ' '), quoteZh: '新人可以使用沟通渠道。', supportedClaim: '新人入职时给导师培训，提供提问渠道。' };
+  const point = claim('新人入职时给导师培训，提供提问渠道。');
+  const window = bookmarkedFactPassage(point, [row], [url], [mark]);
+  assert.equal(window?.text, raw);
+  assert.equal(window?.start, 'Header\n'.length);
+  assert.equal(bookmarkedFactPassage(point, [row], [url], [{ ...mark, quote: mark.quote.replace('e.g.', 'e g ') }]), undefined);
+  assert.equal(bookmarkedFactPassage(point, [row], [url], [{ ...mark, quoteZh: '高铁票价降低。' }]), undefined);
+  assert.equal(bookmarkedFactPassage(point, [{ ...row, text: raw + '\n' + mark.quote }], [url], [mark]), undefined);
+});
+
 const claim = (claimText: string, suggestedQuery = '', articleQuote = claimText): Claim => ({
   claimId: 'C001', claimText, articleQuote, suggestedQuery, location: 'body', matchedEvidenceIds: [], checkReason: 'key_fact',
 });

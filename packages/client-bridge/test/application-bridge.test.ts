@@ -593,7 +593,7 @@ describe("Application Service client bridge", () => {
       bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true });
     }
   });
-  it('skips the periodic snapshot rebuild while no project has new events, and rebuilds after one', async () => {
+  it('skips the periodic snapshot rebuild while no project has new events, and rebuilds after one', async t => {
     const workspacePath = mkdtempSync(join(tmpdir(), 'wa-bridge-poll-gate-'));
     const storage = openWorkspaceStorage({ workspacePath });
     const provider = new BridgeWritingProvider();
@@ -604,6 +604,7 @@ describe("Application Service client bridge", () => {
       const unsubscribe = bridge.subscribe(() => {});
       await bridge.selectProject('project-gate');
       const first = bridge.getSnapshot().revision;
+      const probes = t.mock.method(storage, 'getProjectEventSequence');
       // With no new events, idle poll ticks must not rebuild projections at all.
       const original = service.getProjectProjection.bind(service);
       let rebuilds = 0;
@@ -613,6 +614,7 @@ describe("Application Service client bridge", () => {
       };
       await new Promise(resolve => setTimeout(resolve, 60));
       assert.equal(rebuilds, 0, 'idle ticks must probe event sequences, not rebuild');
+      assert.equal(probes.mock.callCount(), 0, 'idle ticks should not query each project');
       assert.equal(bridge.getSnapshot().revision, first);
       // A new event anywhere makes the next tick rebuild and publish.
       const imported = service.importMaterial({
@@ -631,6 +633,13 @@ describe("Application Service client bridge", () => {
       });
       assert.equal(imported.ok, true, JSON.stringify(imported));
       await waitUntil(() => rebuilds > 0 && bridge.getSnapshot().revision > first);
+      // An update from another connection does not change this connection's total_changes().
+      const other = openWorkspaceStorage({ workspacePath });
+      try {
+        seedProject(new WritingApplicationService({ storage: other }), 'another-project', 'background');
+        await waitUntil(() => bridge.getSnapshot().projects.some(p => p.id === 'another-project'));
+        assert.equal(bridge.getSnapshot().selectedProjectId, 'project-gate');
+      } finally { other.close(); }
       unsubscribe();
     } finally {
       bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true });
@@ -648,8 +657,10 @@ describe("Application Service client bridge", () => {
     const bridge = bridgeFor(service);
     try {
       const projection = t.mock.method(service, 'getProjectProjection');
+      const histories = t.mock.method(storage, 'listEvents');
       await bridge.selectSession('second', 'second-session');
       assert.deepEqual(projection.mock.calls.map(call => call.arguments[0]), ['second']);
+      assert.deepEqual(histories.mock.calls.map(call => call.arguments[0]), ['second']);
       const snapshot = bridge.getSnapshot();
       assert.deepEqual(Object.keys(snapshot.timelineBySession), ['second-session']);
       assert.ok(snapshot.sessions.some(session => session.id === 'background-session'));

@@ -210,6 +210,79 @@ test('matching ledger source is reused and verification receives only the claim 
   assert.deepEqual(saved.verificationRecordIds, []);
 });
 
+function bindResearch(storage: TestStorage, evidenceVersionId: string, local: string) {
+  const version = storage.getArtifactVersion.bind(storage);
+  storage.getArtifactVersion = id => {
+    const row = version(id);
+    return row && id === evidenceVersionId ? { ...row, actor: { kind: 'agent', id: 'writing-pack/researcher', runId: 'research' } } : row;
+  };
+  const events = storage.listRunEvents.bind(storage);
+  storage.listRunEvents = runId => runId !== 'research' ? events(runId) : [{
+    id: 'saved', projectId, projectSeq: 1, runId, operationId: 'search', type: 'tool.completed', occurredAt: '',
+    payload: { result: { ok: true, callId: 'local-only', toolName: 'search_research_sources',
+      result: { mode: 'external', evidenceText: JSON.stringify([{ url: 'https://example.org/registration', excerpt: local }]) } } },
+  }];
+}
+
+test('a previous external blocker gets one fresh search despite a local hit, with no automatic clearance', async t => {
+  const { storage, input, evidenceVersionId } = fixture(t);
+  const prior = '示例项目原始发布公告说明，示例项目在2024年发布。';
+  bindResearch(storage, evidenceVersionId, prior);
+  const sent: string[] = [];
+  fetchStub(t, async (_, init) => {
+    sent.push(JSON.parse(String(init!.body)).query);
+    return Response.json({ results: [source()] });
+  });
+  const provider = new FixedFactProvider({ judge: ({ claims: [claim] }, round) => {
+    const [item] = claim!.evidence;
+    return [verdict(claim!, round === 1 ? 'CONTRADICTED' : 'SUPPORTED', [item!.id])];
+  } });
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily });
+  assert.ok((await app.runFactCheck(input())).ok);
+  assert.equal(provider.verification[0]!.claims[0]!.evidence[0]?.text, prior);
+  assert.deepEqual(sent, []);
+  assert.ok((await app.runFactCheck(input())).ok);
+  assert.deepEqual(sent, [query]);
+  assert.equal(provider.verification[1]!.claims[0]!.evidence[0]?.text, articleQuote);
+  // A fresh match without a specific explanation cannot resolve the previous finding.
+  assert.equal(storage.getFactCheckStatus(projectId).assessment!.payload.claims[0]!.priorBlocker?.status, 'unresolved');
+});
+
+test('a mixed local batch delivers the fallback search once and accepts the last funded judgment after a row repair', async t => {
+  const local = '登记处公布了2022年的申请数据。';
+  const { storage, input, evidenceVersionId } = fixture(t, [local, articleQuote].join('\n\n'), { claims: [{
+    evidence_id: 'E042', claim_type: 'date', claim_text: local, source_quote: local, source_title: '登记年报',
+    source_url: 'https://example.org/registration', source_publisher: '登记处', accessed_at: '2026-11-28',
+    verification_status: 'search_excerpt', reliability: 'high', use_boundary: '只记录受理申请的年份。',
+  }] });
+  bindResearch(storage, evidenceVersionId, local);
+  const sent: string[] = [];
+  fetchStub(t, async (_, init) => {
+    sent.push(JSON.parse(String(init!.body)).query);
+    return Response.json({ results: [source()] });
+  });
+  const provider = new FixedFactProvider({ claims: [
+    { ...publicClaim, articleQuote: local, claimText: local, matchedEvidenceIds: ['E042'] }, publicClaim,
+  ], judge: ({ claims }, round) => {
+    if (round === 1) {
+      assert.equal(claims[1]!.evidence.length, 0);
+      return [verdict(claims[0]!, 'SUPPORTED', ['E042']), verdict(claims[1]!, 'SUPPORTED', ['E042'])];
+    }
+    assert.deepEqual(claims.map(c => c.claimId), ['C002']);
+    if (round === 2) return [verdict(claims[0]!)]; // no supplemental word, use the extraction's original query
+    assert.equal(claims[0]!.evidence[0]!.text, articleQuote);
+    return [verdict(claims[0]!, 'SUPPORTED', [claims[0]!.evidence[0]!.id])];
+  } });
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily });
+  const result = await app.runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.deepEqual(sent, [query]);
+  assert.equal(provider.requests.length, 4);
+  assert.deepEqual(failures(storage, result.runId), []);
+  assert.deepEqual(storage.getFactCheckStatus(projectId).assessment!.payload.claims.map(c => c.status), ['SUPPORTED', 'SUPPORTED']);
+  assert.equal(toolRequests(storage, result.runId).filter(name => name === 'submit_fact_check').length, 1);
+});
+
 test('an oversized use boundary is reported without claiming a comparison or sending its fact to search', async t => {
   const { storage, input } = fixture(t, articleQuote, { claims: [
     { evidence_id: 'E042', claim_type: 'date', claim_text: publicClaim.claimText, source_quote: articleQuote,
@@ -229,6 +302,38 @@ test('an oversized use boundary is reported without claiming a comparison or sen
   assert.equal(saved.ledgerComparison, undefined);
   assert.deepEqual(saved.verificationRecordIds, []);
   assert.match(saved.evidenceSummary, /E042.*超出输入上限/);
+});
+
+test('a gap judgment can identify the cited PDF while using only the newly retrieved cover as proof', async t => {
+  const pdf = 'https://example.test/research.pdf?lang=en';
+  const gap = '示例大学的博士论文';
+  const quote = gap + '记载，' + articleQuote;
+  const { storage, input } = fixture(t, quote, { claims: [
+    { evidence_id: 'E042', claim_type: 'date', claim_text: articleQuote, source_quote: articleQuote,
+      source_title: '项目史', source_publisher: '档案室', accessed_at: '2026-11-28', reliability: 'high',
+      verification_status: '待核实', use_boundary: '只记载发布时间。', source_url: pdf + '#page=6' },
+  ] });
+  fetchStub(t, async () => Response.json({ results: [
+    { url: pdf + '#page=1', title: 'Project history', content: 'Example University. Dissertation submitted for the degree of Doctor of Philosophy.' },
+  ] }));
+  const provider = new FixedFactProvider({ claims: [
+    { ...publicClaim, articleQuote: quote, claimText: quote, matchedEvidenceIds: ['E042'] },
+  ], judge: ({ claims }, round) => {
+    const current = claims[0]!;
+    if (round === 1) return [{ ...verdict(current, 'UNSUPPORTED', ['E042']), partial: true,
+      summary: '台账只记载发布年份。', gapQuote: gap, uncoveredPoint: '是否为示例大学的博士论文',
+      supplementQuery: 'Example University dissertation project history' }];
+    assert.equal(current.articleQuote, gap);
+    assert.match(current.evidence[0]!.text, /Doctor of Philosophy/u);
+    assert.deepEqual(current.evidence.map(e => e.id), ['C001.1']);
+    return [verdict(current, 'SUPPORTED', ['C001.1'])];
+  } });
+  const result = await new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily }).runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.equal(provider.verification.length, 2);
+  const wire = JSON.parse(provider.requests.at(-1)!.messages[1]!.content);
+  assert.deepEqual(wire.claims[0].sameDocument, { evidenceId: 'C001.1', priorLedgerId: 'E042', priorQuote: articleQuote });
+  assert.equal(storage.getFactCheckStatus(projectId).assessment!.payload.claims[0]!.externalGap?.status, 'SUPPORTED');
 });
 
 test('an excerpt obtained for a sibling in the first round can settle a ledger gap without sending another word', async t => {

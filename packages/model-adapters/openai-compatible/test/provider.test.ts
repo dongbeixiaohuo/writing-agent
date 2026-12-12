@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { describe, it } from "node:test";
 
 import { collectModelEvents, type ModelRequest } from "../../../runtime/llm/src/index.js";
-import { OpenAICompatibleProvider } from "../src/index.js";
+import { OpenAICompatibleProvider, type OpenAICompatibleProviderOptions } from "../src/index.js";
 
 const fakeApiKey = "test-key-not-a-real-secret";
 
@@ -126,6 +126,30 @@ describe("OpenAI-compatible provider", () => {
     }
     for (const model of ["minimax/MiniMax-M3.1-Flash", "group/writing", "group/deepseek", "other/not-deepseek", "deepseek/not-deepseek"]) {
       assert.equal(payload(model).reasoning_effort, undefined, model);
+    }
+  });
+
+  it("limits the verified Bailian thinking switch to lightweight Magpie calls without explicit overrides", () => {
+    const model = "bailian-token-plan/deepseek-v4.1-flash-1017";
+    const options = { id: "magpie", baseURL: "http://127.0.0.1:3425/v1", allowInsecureHttp: true,
+      credentialRef: "test/magpie", resolveCredential: async () => fakeApiKey, models: {} };
+    const payload = (parameters: ModelRequest["parameters"] = { lightReasoning: true }, selected = model,
+      config: OpenAICompatibleProviderOptions = options) =>
+      new OpenAICompatibleProvider(config).snapshotRequest({
+        requestId: "light", model: selected, messages: [{ role: "user", content: "拟提纲" }], parameters,
+      }).normalizedPayload as Record<string, unknown>;
+    assert.equal(payload().enable_thinking, false);
+    assert.equal(payload().reasoning_effort, "none");
+    assert.equal(payload({ disableConfiguredThinking: true }).enable_thinking, false);
+    assert.equal(payload({}).enable_thinking, undefined);
+    for (const selected of ["group/writing", "deepseek/deepseek-flash", "bailian-token-plan/deepseek-v4"]) {
+      assert.equal(payload(undefined, selected).enable_thinking, undefined);
+    }
+    assert.equal(payload(undefined, model, { ...options, id: "custom" }).enable_thinking, undefined);
+    for (const extraBody of [{ thinking: { type: "enabled" } }, { reasoning_effort: "low" }, { enable_thinking: true }]) {
+      const actual = payload(undefined, model, { ...options, extraBody });
+      assert.equal(actual.enable_thinking, extraBody.enable_thinking);
+      assert.equal(actual.reasoning_effort, extraBody.reasoning_effort);
     }
   });
 

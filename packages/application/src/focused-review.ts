@@ -37,15 +37,15 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
   '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
-  '同一问题涉及的其他段落用 relatedEdits 一起处理。研究口径写进首次介绍研究的句子，后面只保留新判断所需的部分。每段只改一次，保留各节顺序和正常衔接。',
+  '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。研究口径放在首次介绍研究的句子里。每段只改一次，保留各节顺序和正常衔接。',
   '## 选择改法',
   '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
 
 export const FOCUSED_REVISION_CONTRACT = [
   '只输出 JSON {"reviewEdits":{"baseBodyVersionId":"本次正文版本号","edits":[]}}。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
-  'sentence、section_heading 填 replacement。paragraph 填 replacement（删整段用空串），跨段引文须填 paragraphId；一段同时解决其他意见时加 alsoResolves。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
-  '同一意见确需连带修改时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]；drop_claim 的 relatedEdits 不带 replacement。选择对应改法的字段，确实没有修改时 edits 留空。',
+  'sentence 只填 findingId、kind 和一句 replacement，由程序定位，不回传 originQuote。审校只圈了半句时用 paragraph，交修改后的完整段落，跨段引文写 paragraphId，删整段用空串。alsoResolves 只列同段一起解决且未单列的意见编号。section_heading 填 replacement。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
+  '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
 ].join('\n');
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
@@ -62,6 +62,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),
     ...(repeatedContrasts ? ['repeatedContrasts 是全文里相似对照句的例子。对照 body 找出重复的节奏，保留确有作用的区别和条件，把机械复述改成直接叙述。例子只用于定位，不是必须删改的清单。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
+    ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 提醒你看一眼取材备注。把“没写后续”化进原有动词，或停在已知动作。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
@@ -210,18 +211,22 @@ const revisedParagraph = shortText(20_000).regex(/^[^\r\n]+$/u);
 const relatedAnchor = z.strictObject({ paragraphId: shortText(40), quote: span, reason: shortText(400) });
 const paragraphReplacement = z.union([z.literal(''), revisedParagraph]);
 const headingText = shortText(200).regex(/^(?![\t ]*#)(?!.*[\t ]+#+[\t ]*$)[^\r\n]+$/u);
-const headingEdit = z.strictObject({ findingId, kind: z.literal('section_heading'), replacement: headingText.describe('只填新小标题文字，不含 Markdown 标记。') });
-const retainFinding = z.strictObject({ findingId, kind: z.literal('retain'), reason: shortText(500).describe('写明现稿可以保留的具体理由。') });
+const boundParagraphId = shortText(40).optional().describe('可省略，填写时须与该意见定位出的段落一致。');
+const headingEdit = z.strictObject({ findingId, kind: z.literal('section_heading'), paragraphId: boundParagraphId,
+  replacement: shortText(200).regex(/^[^\r\n]+$/u).describe('只填新小标题文字，不含 Markdown 标记。') });
+const retainFinding = z.strictObject({ findingId, kind: z.literal('retain'), paragraphId: boundParagraphId,
+  reason: shortText(500).describe('写明现稿可以保留的具体理由。') });
 const relatedParagraphEdit = relatedAnchor.extend({
   quote: shortText(20_000).describe('逐字引用本段正文。删除整段时须引用完整段落。'),
-  replacement: paragraphReplacement.describe('相关整段修订填整段；删整段时填空字符串。主修改是 sentence 时，可引用唯一完整原句并只填改好的这一句。reason 留作审校记录。'),
+  replacement: paragraphReplacement.describe('整段修改引用完整段落，单句修改引用能唯一定位的完整原句。只填对应的新段或新句；删除所引范围填空串。reason 留作审校记录。'),
 });
 const paragraphEdit = z.strictObject({ findingId, kind: z.literal('paragraph'),
   paragraphId: shortText(40).optional().describe('目标正文段编号。审稿引文跨段时必填，取自本条意见的 targetParagraphIds。'),
   alsoResolves: z.array(findingId).max(MAX_REVIEW_EDITS).optional().describe('这一整段修改一并处理的其他审稿意见编号。'),
   replacement: paragraphReplacement.describe('改好的完整正文段落，确定该段可删时填空字符串。保留作者必要的判断和读者做法，审校理由及仅用于检验的例外留在评审记录。'),
   relatedEdits: z.array(relatedParagraphEdit).max(100).describe('同一意见在其它段的必要局部修订，允许跨节引用独立段落。完整限定留在最需要它的一段。没有关联修改时为空数组。').optional() });
-const sentenceEdit = paragraphEdit.omit({ paragraphId: true, alsoResolves: true }).extend({ kind: z.literal('sentence'),
+const sentenceEdit = paragraphEdit.omit({ alsoResolves: true }).extend({ kind: z.literal('sentence'),
+  paragraphId: boundParagraphId, quote: span.optional().describe('可省略，填写时必须和绑定的原句一致。'),
   replacement: span.describe('只填收窄后的正文原句。替换 originQuote，省略 originQuote 时替换完整原句 quote。同段其余内容由程序保留。') });
 const dropClaim = z.strictObject({ findingId, kind: z.literal('drop_claim'),
   quote: span.describe('只删审稿引文中一条完整原句时，逐字填这句。省略时删除整条审稿引文。').optional(),
@@ -300,6 +305,20 @@ export function reviewHeadingTarget(body: string, quote: string, paragraphs: Ret
     ? { paragraphId: paragraph.id, start: paragraph.start, line } : undefined;
 }
 
+// A single finding can flag a sentence and explicitly name its own section heading.
+// A neighbouring heading, a paraphrase or a stale paragraph number gives no such authority.
+function companionHeading(body: string, finding: FindingAnchor, paragraphs: ReturnType<typeof articleParagraphs>) {
+  if (!finding.repairTarget?.includes('标题')) return undefined;
+  const at = body.indexOf(finding.quote);
+  if (at < 0 || body.indexOf(finding.quote, at + 1) !== -1) return undefined;
+  const heading = paragraphs.findLast(p => p.start < at && /^#{1,6}[\t ]/u.test(p.text));
+  const line = heading?.text.split(/\r?\n/u, 1)[0];
+  const name = line && sectionHeadingLine.exec(line)?.[2];
+  if (!line || !name || !['“”', '「」', '『』', '""'].some(pair =>
+    finding.repairTarget!.includes(pair[0]! + name + pair[1]!))) return undefined;
+  return reviewHeadingTarget(body, line, paragraphs);
+}
+
 export function reviewOriginQuote(body: string, quote: string, originQuote: string | null | undefined) {
   const excerpt = originQuote?.trim();
   if (!excerpt || !span.safeParse(excerpt).success || !withinSentence(excerpt)) return undefined;
@@ -352,6 +371,23 @@ export interface LintSource {
 
 type FindingAnchor = { id: string; quote: string; originQuote?: string; bodyVersionId?: string; severity?: 'required' | 'suggestion';
   kind?: string; issue?: string; repairTarget?: string };
+
+// For repetitions the reviewer can anchor the preserved echo but explicitly
+// request deletion of the earlier sentence. Require both sentences in this
+// draft, the exact alternative in both fields and an unambiguous instruction.
+function namedRepeatToDrop(body: string, finding: FindingAnchor, sentence?: string) {
+  if (!sentence || finding.kind !== 'minor_repetition' || finding.severity !== 'suggestion' || finding.originQuote ||
+      !finding.quote || body.split(finding.quote).length !== 2 || body.split(sentence).length !== 2) return false;
+  const phrase = sentence.replace(/[。！？!?]$/u, '');
+  if (phrase.length < 6 || !finding.issue?.includes(phrase) || finding.quote.includes(phrase)) return false;
+  const instruction = finding.repairTarget?.split(/[。；\n]/u)[0]?.trim() ?? '';
+  const at = instruction.indexOf(phrase);
+  const command = instruction.slice(0, at);
+  return at > 0 && /[。！？!?]$/u.test(sentence) &&
+    /^(?:建议)?删(?:掉|除|去)[^，,。；]*[“「"]$/u.test(command) &&
+    !/保留|照留|留下|留住|不删|不要|改为|改成|替换|不能|别删/u.test(command) &&
+    /^[”」"](?:$|[，,])/u.test(instruction.slice(at + phrase.length));
+}
 
 export interface ReviewExcerptSelection {
   readonly baseBodyHash: string;
@@ -423,6 +459,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   };
   const droppedIn = new Set<string>();
   const covered = new Set<string>();
+  const pairedHeadings = new Set<string>();
   const retained: FindingAnchor[] = [];
   const dropSentence = (paragraph: (typeof paragraphs)[number], quote: string) => {
     const start = paragraph.text.indexOf(quote);
@@ -442,28 +479,64 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     droppedIn.add(paragraph.id);
     return { start: paragraph.start + start, end: paragraph.start + end, replacement: '' };
   };
+  // A separate explicit edit always has to pass its own anchor and overlap checks.
+  // Do not also count it as resolved by another paragraph in the same submission.
+  const explicitEdits = new Set(parsed.data.edits.filter(e => e.kind === 'sentence' || e.kind === 'paragraph').map(e => e.findingId));
   const changesForEdit = (change: typeof parsed.data.edits[number], editIndex: number) => {
     const field = `reviewEdits.edits[${editIndex}]`;
     const finding = findings.find(finding => finding.id === change.findingId);
     if (!finding) return fail(`${field}.findingId 未匹配到本轮意见：${change.findingId}。`);
-    if (!reconcileRecorded && covered.has(finding.id)) return fail('同一意见只能交代一次。');
-    covered.add(finding.id);
+    if (change.kind === 'section_heading') {
+      const direct = reviewHeadingTarget(content, finding.quote, paragraphs);
+      const target = direct ?? companionHeading(content, finding, paragraphs);
+      if (!target || (change.paragraphId && target.paragraphId !== change.paragraphId)) {
+        return fail('请用本条意见明确引用的小标题。正文意见只有点名本节小标题时才能一并修改。');
+      }
+      if (!direct && !parsed.data.edits.some(item => item.findingId === finding.id &&
+        (item.kind === 'sentence' || item.kind === 'paragraph'))) return fail('改本节小标题时须同时处理这条意见指向的正文。');
+      const seen = direct ? covered : pairedHeadings;
+      if (!reconcileRecorded && seen.has(finding.id)) return fail('同一意见的小标题只修改一次。');
+      seen.add(finding.id);
+      const marker = sectionHeadingLine.exec(target.line)![1]!.trim();
+      const supplied = sectionHeadingLine.exec(change.replacement);
+      const text = supplied?.[1]!.trim() === marker ? supplied[2]! : change.replacement;
+      if (!headingText.safeParse(text).success) return fail('只替换小标题文字，保留原有标题层级。');
+      return [{ start: target.start, end: target.start + target.line.length,
+        replacement: replaceHeadingText(target.line, text, true, fail) }];
+    }
+    // An optional note can name two different passages. A reason to keep its
+    // primary quote never grants general permission to edit another paragraph.
+    const editedQuote = change.kind === 'sentence' || change.kind === 'drop_claim' ? change.quote : undefined;
+    const primaryTargets = reviewTargetParagraphs(content, finding.quote, paragraphs);
+    const companion = change.kind === 'sentence' && finding.severity === 'suggestion' &&
+      !finding.originQuote && !change.relatedEdits?.length && change.paragraphId && editedQuote &&
+      primaryTargets.length === 1 && primaryTargets[0]!.id !== change.paragraphId && content.split(finding.quote).length === 2 &&
+      parsed.data.edits.filter(e => e.findingId === finding.id).length === 2 &&
+      parsed.data.edits.some(e => e.findingId === finding.id && e.kind === 'retain') &&
+      Array.from((finding.issue ?? '').matchAll(/[“「"]([^”」"\n]{6,})[”」"]/gu), m => m[1]!)
+        .some(anchor => editedQuote.includes(anchor) && content.split(anchor).length === 2);
+    if (!companion) {
+      if (!reconcileRecorded && covered.has(finding.id)) return fail('同一意见只能交代一次。');
+      covered.add(finding.id);
+    }
     if (change.kind === 'retain') {
+      if (change.paragraphId && !primaryTargets.some(p => p.id === change.paragraphId)
+        && reviewHeadingTarget(content, finding.quote, paragraphs)?.paragraphId !== change.paragraphId) {
+        return fail('保留原文时可省略段落编号，填写时须与这条意见的原句一致。');
+      }
       retained.push(finding);
       return [];
     }
     const origin = reviewOriginQuote(content, finding.quote, finding.originQuote);
-    const grouped = change.kind === 'paragraph' && !!change.alsoResolves?.length;
-    if (origin && change.kind !== 'sentence' && !(grouped && !change.replacement.includes(origin))) {
+    const grouped = change.kind === 'paragraph'
+      ? change.alsoResolves?.filter(id => id === finding.id || !explicitEdits.has(id)) ?? [] : [];
+    if (origin && change.kind !== 'sentence' && !(change.kind === 'paragraph' && grouped.length && !change.replacement.includes(origin))) {
       return fail(`${field}.kind（${finding.id}）已绑定 originQuote，请用 sentence 在原句收窄；相关段落填在这条的 relatedEdits 中。`);
     }
-    const quote = origin ?? finding.quote;
+    const alternateDrop = change.kind === 'drop_claim' && !change.relatedEdits?.length && change.paragraphId &&
+      !origin && namedRepeatToDrop(content, finding, change.quote);
+    const quote = (companion || alternateDrop) && editedQuote ? editedQuote : origin ?? finding.quote;
     const heading = reviewHeadingTarget(content, quote, paragraphs);
-    if (change.kind === 'section_heading') {
-      if (!heading) return fail('section_heading 只能用于引用了唯一正文小标题的意见。');
-      return [{ start: heading.start, end: heading.start + heading.line.length,
-        replacement: replaceHeadingText(heading.line, change.replacement, true, fail) }];
-    }
     if (heading) return fail(`这条意见指向 ${heading.paragraphId} 的小标题，请用 section_heading 并填写新标题文字。`);
     const start = quote ? content.indexOf(quote) : -1;
     const end = start + (quote?.length ?? 0);
@@ -486,6 +559,8 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       anchorEnd = anchorStart + dropQuote.length;
     }
     const single = content.indexOf(quote, start + 1) < 0 ? targets.find(p => p.start <= anchorStart && p.end >= anchorEnd) : undefined;
+    if (change.kind === 'sentence' && ((change.paragraphId && change.paragraphId !== single?.id) ||
+      (change.quote && change.quote !== quote))) return fail('原句或段落编号与审校意见不匹配。请核对意见中的 originQuote 或 quote。');
     const selectedId = change.kind === 'paragraph' ? change.paragraphId : undefined;
     const paragraph = selectedId ? targets.find(p => p.id === selectedId) : single;
     if (!paragraph) {
@@ -493,7 +568,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     }
     const index = paragraphs.indexOf(paragraph);
     if (change.kind === 'paragraph') {
-      for (const id of change.alsoResolves ?? []) {
+      for (const id of grouped) {
         const other = findings.find(f => f.id === id);
         const boundQuote = other && (reviewOriginQuote(content, other.quote, other.originQuote) ?? other.quote);
         if (!boundQuote || covered.has(id) || !reviewTargetParagraphs(content, boundQuote, paragraphs).includes(paragraph) ||
@@ -503,7 +578,11 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
         covered.add(id);
       }
     }
-    if (!origin && change.kind === 'sentence' && !completeSentence(paragraph.text, quote, start - paragraph.start)) {
+    // A reviewer may have quoted the second part of a semicolon pair.
+    // Only allow a precise substitution, never deletion of a clause.
+    const pairedClause = companion && /[；;]\s*$/u.test(content.slice(paragraph.start, start)) && withinSentence(quote) &&
+      /[。！？!?][”’」』）)"']*$/u.test(quote);
+    if (!origin && !pairedClause && change.kind === 'sentence' && !completeSentence(paragraph.text, quote, start - paragraph.start)) {
       return fail(`${field}.kind（${finding.id}）的 quote 不是完整原句。请用 paragraph 修改原句所在段。`);
     }
     if (change.kind === 'drop_claim') {
@@ -548,14 +627,12 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     const linked = change.kind === 'paragraph' || change.kind === 'sentence' ? (change.relatedEdits ?? []).map(edit => {
       const { target, targetIndex } = relatedTarget(edit);
       const text = edit.replacement.trim();
+      if (!text && edit.quote !== target.text) return dropSentence(target, edit.quote);
       if (!text && target.listItem) return fail('列表项须保留本项内容和原有编号。');
-      if (!text && edit.quote !== target.text) {
-        return fail(`删除 ${edit.paragraphId} 时须逐字引用完整段落。`);
-      }
       if (isArticleHeading({ ...target, text }, targetIndex) || text === target.text.trim() || text.includes(edit.quote)) {
         return fail(`请在 ${edit.paragraphId} 的完整修订段中改掉重复推断。relatedEdits 的 replacement 不能照留 quote 再追加解释；无需修改时移除这项关联编辑。`);
       }
-      if (!reconcileRecorded && text && change.kind === 'sentence' && withinSentence(text)) {
+      if (!reconcileRecorded && text && withinSentence(text)) {
         const start = target.text.indexOf(edit.quote);
         if (completeSentence(target.text, edit.quote, start)) {
           if (target.text.indexOf(edit.quote, start + 1) !== -1) return fail(`${edit.paragraphId} 的关联原句重复，无法唯一定位。`);
@@ -568,6 +645,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       : { start: paragraph.start, end: paragraph.end, replacement }, ...linked];
   };
   const errors: string[] = [];
+  const invalidIndexes: number[] = [];
   const changes = parsed.data.edits.flatMap((change, index) => {
     try {
       const replacements = changesForEdit(change, index);
@@ -577,23 +655,28 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
           if (label) return fail(`新增了审校标签「${label}」。删去无依据的断言，或直接写出使例子成立的具体条件。`);
         }
       }
-      return replacements;
+      return replacements.map(span => ({ ...span, editIndex: index }));
     } catch (error) {
       if (!(error instanceof ToolExecutionFault) || error.code !== 'REVIEW_EDITS_INVALID') throw error;
+      invalidIndexes.push(index);
       errors.push(`reviewEdits.edits[${index}]（${change.findingId}）：${error.message}`);
       return [];
     }
   });
-  if (errors.length) return fail(errors.slice(0, 6).join('\n'));
+  if (errors.length) throw new ToolExecutionFault('REVIEW_EDITS_INVALID', errors.slice(0, 6).join('\n'), true, { invalidIndexes });
   if (!reconcileRecorded) {
     const missing = findings.filter(f => f.severity === 'required' && !covered.has(f.id));
     if (missing.length) return fail(`下列必须处理的意见尚无结果：${missing.map(f => f.id).join('、')}。请提交修改；同段合并写 alsoResolves，决定保留原文写 retain 和具体理由。`);
   }
   const ordered = [...changes].sort((a, b) => a.start - b.start);
-  const clash = ordered.find((change, i) => i > 0 && change.start < ordered[i - 1]!.end);
-  if (clash) {
+  const conflict = ordered.findIndex((change, i) => i > 0 && change.start < ordered[i - 1]!.end);
+  if (conflict > 0) {
+    const clash = ordered[conflict]!;
     const p = paragraphs.find(p => p.start <= clash.start && p.end > clash.start);
-    return fail(`两条局部修改不能覆盖同一处原文（${p?.id ?? '同一段'}）。该段只交一份修改，涉及多条段落意见时用 alsoResolves 关联其他 findingId。`);
+    const indexes = [...new Set([ordered[conflict - 1]!.editIndex, clash.editIndex])];
+    throw new ToolExecutionFault('REVIEW_EDITS_INVALID',
+      `两条局部修改不能覆盖同一处原文（${p?.id ?? '同一段'}）。该段只交一份修改，涉及多条段落意见时用 alsoResolves 关联其他 findingId。`,
+      true, { invalidIndexes: indexes, overlap: true });
   }
   const revised = replaceSpans(content, changes, fail, reconcileRecorded ? [] : paragraphs);
   if (!reconcileRecorded) {
@@ -620,6 +703,39 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     if (repeat) return fail(`修订让 ${repeat.earlier.paragraphId} 和 ${repeat.later.paragraphId} 新增了相同的句子。完整的句子留在最需要它的一段，另一段保留自己的判断或做法。`);
   }
   return { content: revised, protectedHypotheses };
+}
+
+/** An unsafe optional rewrite must not make a valid required fix run through the model again.
+ * Drop the entire suggestion (including companion edits), then validate the remaining patch
+ * from scratch against the same body and every mandatory finding. Keep raw input in the event. */
+export function applyStageReviewEdits(content: string, bodyVersionId: string, input: JsonValue,
+  findings: readonly FindingAnchor[], sources: readonly LintSource[], legacy = false) {
+  const apply = (patch: JsonValue) => applyReviewEdits(content, bodyVersionId, patch, findings, sources, legacy);
+  try {
+    return { ...apply(input), effectiveReviewEdits: input, skippedReviewSuggestions: [] as string[] };
+  } catch (error) {
+    if (legacy || !(error instanceof ToolExecutionFault) || error.code !== 'REVIEW_EDITS_INVALID' ||
+        !Array.isArray(error.details.invalidIndexes) || !input || typeof input !== 'object' || Array.isArray(input) ||
+        !('edits' in input) || !Array.isArray(input.edits)) throw error;
+    const parsed = reviewEdits.safeParse(input);
+    if (!parsed.success) throw error;
+    const edits = parsed.data.edits;
+    const ids = error.details.invalidIndexes.map(index => typeof index === 'number' ? edits[index]?.findingId : undefined);
+    const optional = new Set(findings.filter(f => f.severity === 'suggestion').map(f => f.id));
+    const skipped = new Set(ids.filter((id): id is string => !!id && optional.has(id)));
+    if (!skipped.size || (!error.details.overlap && ids.some(id => !id || !skipped.has(id)))) throw error;
+    const required = new Set(findings.filter(f => f.severity === 'required').map(f => f.id));
+    if (!edits.some(edit => edit.kind !== 'retain' && required.has(edit.findingId))) throw error;
+    const effectiveReviewEdits = { ...input, edits: input.edits.filter((_, i) => !skipped.has(edits[i]!.findingId)) };
+    // If this still fails, report the original indexes so partial retries never target a shifted edit.
+    try {
+      const result = apply(effectiveReviewEdits);
+      if (result.content !== content) return { ...result, effectiveReviewEdits, skippedReviewSuggestions: [...skipped] };
+    } catch (retry) {
+      if (!(retry instanceof ToolExecutionFault) || retry.code !== 'REVIEW_EDITS_INVALID') throw retry;
+    }
+    throw error;
+  }
 }
 
 function replaceSpans(content: string, changes: { start: number; end: number; replacement: string }[],

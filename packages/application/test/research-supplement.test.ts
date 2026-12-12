@@ -46,6 +46,7 @@ for (const outcome of ['found', 'missing', 'reprint', 'not_authorized', 'irrelev
     assert.equal(replay.sourceReads, outcome === 'missing' || outcome === 'not_authorized' ? 0 : 1);
     const state = JSON.parse(replay.draftRequest.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
     assert.deepEqual(state.authorWords, [direction]);
+    assert.ok(!state.authorReplies.includes(direction), 'do not repeat a saved author message in the discussion');
     assert.equal(state.writingRequirements.topic, direction);
     assert.equal(state.writingPlan.readerPayoff, fixture.assessment.readerPayoff);
     assert.deepEqual(state.writingPlan.transitionBridge, fixture.assessment.transitionBridge);
@@ -53,6 +54,28 @@ for (const outcome of ['found', 'missing', 'reprint', 'not_authorized', 'irrelev
       outcome === 'found' ? [publicUrl, supplementalUrl] : [publicUrl]);
     assert.doesNotMatch(replay.draftRequest.messages[1]!.content, /researchGap|公司怎样转移员工关于奖金的问题/u);
   });
+
+test('carries the chosen readership into real outline and draft requests independently of the platform', async () => {
+  for (const goal of ['primary', 'secondary', 'not_applicable'] as const) {
+    const voice = '温和，句子有长有短';
+    const followUp = '最新补充，结尾保留原话。';
+    const replay = await replayReadingHandoff({ ...fixture, authorReplies: [direction, followUp], brief: { ...fixture.brief, publicationGoal: goal,
+      platform: '微信公众号', authorAuthorization: { ...fixture.brief.authorAuthorization, voice } } }, 'not_authorized');
+    assert.equal(replay.outlineRequests, 1);
+    for (const request of [replay.outlineRequest!, replay.draftRequest]) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      assert.equal(state.writingRequirements.publicationGoal, goal);
+      assert.equal(state.writingRequirements.voice, voice);
+      assert.equal(state.writingRequirements.platform, '微信公众号');
+      assert.equal(state.writingRequirements.audience, '职场读者');
+      assert.ok(state.authorReplies.includes(followUp));
+      assert.deepEqual(state.authorWords, [direction]);
+      assert.ok(!state.authorReplies.includes(direction));
+      assert.equal(state.directionToAssess ?? state.writingRequirements.topic, direction);
+    }
+    assert.match(replay.draftRequest.messages[0]!.content, /接着写那件事下一步的麻烦.*别让每一节都从介绍一项研究开始.*不给人物编心理.*不擅加求转发/u);
+  }
+});
 
 test('rebinds optional writing connections after pruning invalid bookmarks and omits unsupported connections', () => {
   const good = fixture.assessment.readingRoute!.moments[0]!;

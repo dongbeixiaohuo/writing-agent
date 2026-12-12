@@ -294,6 +294,8 @@ export function createFactSearchTools(options: {
   }
   const sessionId = randomUUID();
   const enabled = () => enabledSearchProviders(options.configuration()).length > 0;
+  const queryLimit = (providers = enabledSearchProviders(options.configuration())) =>
+    providers.length === 1 && providers[0] === 'deepseek' ? 128 : 500;
   const automatic = () => enabled() && options.configuration().authorizationMode === 'enabled_services';
   const configuredTarget = () => {
     const config = options.configuration();
@@ -512,7 +514,7 @@ export function createFactSearchTools(options: {
         used: b.used, limit: b.target, attemptsUsed: b.attemptsUsed, attemptsLimit: b.target, reason } };
     };
     if (!normalized || Array.from(normalized).length > 500) return { ...base, mode: 'unavailable', quotaCharged: false, notice: '只搜索简短的公开事实问题，最多 500 字，不发送完整稿件。' };
-    if (providers.length === 1 && providers[0] === 'deepseek' && Array.from(normalized).length > 128)
+    if (Array.from(normalized).length > queryLimit(providers))
       return { ...base, mode: 'unavailable', quotaCharged: false, failureCode: 'SEARCH_QUERY_TOO_LONG',
         notice: 'DeepSeek 搜索词最多 128 个 Unicode 字符；请保留关键事实精简查询。本次未发送请求，不会静默截断或消耗检索额度。' };
     const automatic = config.authorizationMode === 'enabled_services';
@@ -742,6 +744,6 @@ export function createFactSearchTools(options: {
     }
     try { return discovered.get(runId)?.has(new URL(url).href) ?? false; } catch { return false; }
   };
-  return { enabled, automatic, configuredTarget, instructions, search, budget, progress, pause, isDiscoveredSource,
+  return { enabled, automatic, configuredTarget, queryLimit, instructions, search, budget, progress, pause, isDiscoveredSource,
     fixedQueryReceipts: (runId: string) => fixedFactSearchReceipts(scopedEvents(runId)), definitions: [definition as unknown as ToolDefinition<never, JsonValue>] };
 }

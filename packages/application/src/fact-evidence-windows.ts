@@ -19,9 +19,27 @@ export type FactWindow = {
 };
 type Original = Omit<FactWindow, 'claimId' | 'start'>;
 
+// A fragment can select a page. The path and query must still identify the
+// exact same document, not just another paper at the same institution.
+export function samePdfDocument(first: string, second: string) {
+  const document = first.split('#', 1)[0]!;
+  return /^https?:\/\/[^?#]+\.pdf(?:\?|$)/iu.test(document) && document === second.split('#', 1)[0];
+}
+
 // A cached result about the same case does not establish that it discusses the missing date.
 // Center the excerpt on the actual date, including English dates in a Chinese manuscript.
-export function chooseFactGapWindows(claim: Claim, rows: readonly Original[]): FactWindow[] {
+export function chooseFactGapWindows(claim: Claim, rows: readonly Original[], citedUrls: readonly string[] = []): FactWindow[] {
+  // A translated citation can have no words in common with its title page.
+  if (citedUrls.length && /论文|文献类型|学位|期刊|出版信息|题名|提交年份|dissertation|thesis/iu.test(claim.claimText)) {
+    const headers = rows.flatMap(row => {
+      if (!citedUrls.some(url => samePdfDocument(url, row.url))) return [];
+      const at = row.text.search(/\b(?:thesis|dissertation|submitted for the degree|doctor of philosophy|published (?:in|by))\b|(?:博士|硕士)学位论文|出版日期/iu);
+      if (at < 0) return [];
+      const start = Math.max(0, at - 280);
+      return [{ ...row, claimId: claim.claimId, start, text: row.text.slice(start, start + 600) }];
+    });
+    if (headers.length) return headers.slice(0, 4);
+  }
   const date = claim.articleQuote.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/u);
   if (!date) {
     // A topic occurring throughout a manuscript is a weak cache key for a new question.

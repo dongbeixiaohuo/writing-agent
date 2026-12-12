@@ -786,10 +786,15 @@ it('routes a saved title intent directly to the specialist and presents the save
   const candidates = ['窗边留一刻', '安静能留多久？', '把早晨还给自己']
     .map(title => ({ title, opening: null, distributionCopy: null, rationale: '保留作者声音' }));
   const provider = new AuthorProvider([
-    { name: 'propose_publication_choices', args: { candidates: candidates.map((item, index) => index ? item : { ...item, distributionCopy: '早晨。\n去窗边。' }) } },
+    { name: 'propose_publication_choices', args: { replacements: [], candidates: candidates.map((item, index) => index ? item : { ...item, distributionCopy: '早晨。\n去窗边。' }) } },
   ]);
   const f = setup(provider, ['generate_titles', null]);
   try {
+    const saved = f.storage.commitArtifactVersion({ projectId: 'p', operationId: 'retitle-ledger',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision, kind: 'evidence', logicalKey: 'main', baseVersionId: null,
+      content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_text: '参与者体验更好。', use_boundary: '没测量耗时。',
+        source_quote: '完整摘录不会传给标题专家。' }] }), reason: 'fixture', actor: { kind: 'user', id: 'u' } });
+    assert.ok(saved.ok);
     savePublicationCandidates(f.storage, 'p', 'old-title-list', f.storage.inspectProject('p')!.latestBodyVersionId!,
       [{ title: '旧的候选', opening: null, distributionCopy: '上一轮导语', rationale: '上一轮冗长的命名分析' }]);
     assert.equal(typeof f.service.startAuthorTurn, 'function');
@@ -800,10 +805,16 @@ it('routes a saved title intent directly to the specialist and presents the save
     const expert = provider.requests[0]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
-    assert.match(expert.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
+    assert.match(expert.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较.*去掉配文单读首推/u);
+    assert.match(expert.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.match(expert.messages[1]!.content, /给三个不同标题/u);
+    assert.deepEqual(expert.tools!.find(t => t.name === 'propose_publication_choices')!.inputSchema.required, ['candidates']);
+    assert.equal(expert.parameters.lightReasoning, true);
+    assert.match(expert.messages[1]!.content, /"publicationGoal":"not_applicable"/u);
     assert.match(expert.messages[1]!.content, /旧的候选/u);
-    assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析|上一轮导语/u);
+    assert.deepEqual(JSON.parse(expert.messages[1]!.content).titleSources,
+      [{ evidence_id: 'E042', claim_text: '参与者体验更好。', use_boundary: '没测量耗时。' }]);
+    assert.doesNotMatch(expert.messages[1]!.content, /上一轮冗长的命名分析|上一轮导语|完整摘录不会传给标题专家/u);
     const batch = getPublicationCandidates(f.storage, 'p')!;
     assert.deepEqual(batch.candidates.map(candidate => candidate.title), candidates.map(candidate => candidate.title));
     assert.equal(batch.candidates[0]!.distributionCopy, '早晨。 去窗边。');

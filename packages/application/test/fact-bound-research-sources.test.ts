@@ -10,10 +10,11 @@ import type { ToolExecutionContext } from '../../runtime/tools/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import type { ArtifactVersion, FactClaim } from '../../writing-core/src/index.js';
 import {
-  boundResearchFactSources, createFactContextTools, factRecordCatalog, factSourcePassages, normalizeFactVerification,
+  boundResearchFactSources, createFactContextTools, factPreparation, factRecordCatalog, factSourcePassages, normalizeFactVerification,
   type FactPreparation,
 } from '../src/fact-context.js';
 import { WritingApplicationService } from '../src/index.js';
+import { deliveredFactArtifacts } from '../src/workflow-tools.js';
 
 const projectId = 'project';
 const researchRunId = 'research-run';
@@ -65,6 +66,18 @@ test('preserves an attempt in extraction and verifies against the same case, not
   assert.equal(facts[2]!.matchedEvidenceId,'E042');
   assert.match(facts[2]!.evidenceSummary,/案例 A.*试图/u);
   assert.deepEqual(facts[2]!.verificationRecordIds,[]);
+  // The collaboration readiness gate must accept exactly the same scoped case
+  // that the standalone fact check sent, even when the ledger holds two cases.
+  const project = storage.inspectProject(projectId)!;
+  const binding = { body: storage.getArtifactVersion(project.latestBodyVersionId!)!,
+    evidence: storage.getArtifactVersion(project.currentEvidenceVersionId!)!, titleVersionId: null };
+  const prepared = factPreparation(storage, run.runId, binding)!;
+  assert.equal(prepared.claims[2]!.ledgerMatches?.[0]?.caseKey, 'A');
+  assert.deepEqual(deliveredFactArtifacts(storage, projectId, run.runId, binding, prepared),
+    [binding.body.id, binding.evidence.id]);
+  const crossed = structuredClone(prepared);
+  crossed.claims[2]!.ledgerMatches![0]!.caseKey = 'B';
+  assert.deepEqual(deliveredFactArtifacts(storage, projectId, run.runId, binding, crossed), []);
 });
 const quote = '调查走访了1200名受访者，其中68%表示未用完全年的假期。';
 const original = '站点导航。'.repeat(200) + quote + '调查说明。'.repeat(150);

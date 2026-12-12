@@ -4,7 +4,7 @@ import { Ajv } from 'ajv';
 import {
   JSON_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, validateReviewFindings, validateColdReviewFindings,
-  validateEditorialFindings, recoverEditorialJson, EDITORIAL_FINDINGS_JSON_SCHEMA, type ReviewFinding,
+  validateEditorialFindings, validatePublicationFindings, recoverEditorialJson, EDITORIAL_FINDINGS_JSON_SCHEMA, type ReviewFinding,
 } from '../src/review-closure.js';
 
 const oldAttribution = '用了 AI 的员工普遍更难被主管信任。';
@@ -16,6 +16,34 @@ const newInference = '这份调查只记录同一时期的 AI 使用和信任水
 const draft = `# 工作中的信任\n\n${oldAttribution}\n\n${oldInference}\n\n${processNote}\n\n${authorView}`;
 const revision = `# 工作中的信任\n\n${newAttribution}\n\n${newInference}\n\n${authorView}`;
 const evidenceIds = new Set(['E001', 'E002']);
+test('editorial anchors restore unique typography from the bound draft without changing facts or crossing paragraphs', () => {
+  const quote = '案例A那个人是在收敛，还是已经变形？';
+  const original = '案例 A 那个人是在收敛，还是已经变形？';
+  const item = { quote, kind: 'other', severity: 'suggestion', issue: '末段撤回了判断。', repairTarget: '写清做了什么。' };
+  const [saved] = validateEditorialFindings([item], '开头有 AI 工具。\n\n' + original + '后文。');
+  assert.equal(saved?.quote, original);
+  assert.equal(item.quote, quote);
+  assert.equal(validateEditorialFindings([{ ...item, quote: original }], quote)[0]?.quote, quote);
+  const split = '他给这件事定了性。\n\n一旦这样解释，问题就变了。';
+  assert.equal(validatePublicationFindings([{ ...item, quote: split.replace('\n\n', ''), evidenceIds: [] }],
+    '# 发言\n\n' + split, new Set())[0]?.quote, split);
+  for (const [source, anchor] of [
+    [original + '\n\n' + original, quote], [original.replace('A', 'B'), quote],
+    [original.replace(' A ', '\n\nA '), quote], ['覆盖 12 例', '覆盖 1 2 例'], ['in put', 'input'],
+  ] as const) assert.throws(() => validateEditorialFindings([{ ...item, quote: anchor }], source), /verbatim/u);
+});
+
+test('an editorial cold read has no sources to cite, so an omitted empty list needs no second model call', () => {
+  const finding = { kind: 'minor_repetition', quote: oldInference, issue: '重复前一段。', severity: 'suggestion', repairTarget: '删去重述。' };
+  const accepts = new Ajv().compile(EDITORIAL_FINDINGS_JSON_SCHEMA);
+  assert.ok(accepts([finding]));
+  assert.deepEqual(validateEditorialFindings([finding], draft), [{ ...finding, evidenceIds: [] }]);
+  for (const bad of [{ ...finding, evidenceIds: ['E042'] }, { ...finding, evidenceIds: null }, { ...finding, issue: '' }]) {
+    assert.equal(accepts([bad]), false);
+    assert.throws(() => validateEditorialFindings([bad], draft));
+  }
+  assert.throws(() => validateReviewFindings([finding], draft, evidenceIds));
+});
 const findings: ReviewFinding[] = [
   { quote: oldAttribution, kind: 'attribution', severity: 'required', issue: '把采信自报工时扩大成对员工的总体信任。', repairTarget: '说清实验判断对象。', evidenceIds: ['E001'] },
   { quote: oldInference, kind: 'inference', severity: 'required', issue: '同期调查不能验证随时间变化。', repairTarget: '删除趋势断言，保留同一时期的观察。', evidenceIds: ['E002'] },

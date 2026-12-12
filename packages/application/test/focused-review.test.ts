@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { articleProseFindings } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
@@ -10,6 +10,14 @@ import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 
 const topic = '奖金到底怎么算';
+test('research process notes reach the existing language pass without a new gate or rewriting quoted sources', () => {
+  const body = '# 变通的代价\n\n案例材料只写到员工试图找同事。\n\n材料没写后续。\n\n这个反差值得读下去。\n\n而现有材料里没有交代后续。\n\n现有材料不足以判断是否解决。';
+  const { systemPrompt, userMessage } = finalLintMessages(body, 'draft', false);
+  const input = JSON.parse(userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(input.proseFindings.map((f: {rule: string; count: number}) => [f.rule, f.count]), [['sourcing_aside', 5]]);
+  assert.match(systemPrompt, /停在已知动作/u);
+  assert.deepEqual(articleProseFindings('# 材料没写\n\n员工说“材料没写后续”。\n\n申请材料没有写负责人，窗口要求补上。\n\n> 材料只写到此处。'), []);
+});
 const url = 'https://report.example.org/pay';
 const sourceText = '公司向员工公布固定工资的区间，岗位奖金另算。';
 
@@ -227,7 +235,9 @@ for (const situation of ['clean', 'wording', 'core', 'opening-outcome', 'archive
         if (needsRevision && publicationCalls === 1) {
           const issue = openingOutcome ? '开头只有主管发言，正文没有交代员工已经接受这个判断。' : '前半句说公告没写算法，后半句却说看公告就能算。';
           const repairTarget = openingOutcome ? '只交代主管在群里实际说了什么。' : '把公告写到的内容和奖金算法分开。';
-          return { content: issue, findings: [{ quote: sentence, kind: 'inference', severity: 'required', issue, repairTarget, evidenceIds: [] }],
+          return { content: issue, findings: [{ quote: sentence, kind: 'inference', severity: 'required', issue, repairTarget, evidenceIds: [] },
+            ...(openingOutcome ? [{ quote: sentence, kind: 'attribution', severity: 'suggestion', issue: '群消息的出处可更清楚。',
+              repairTarget: '考虑标明是谁转述。', evidenceIds: [] }] : [])],
           lintEdits: patch([], state.baseBodyVersionId) };
         }
         const edits = situation === 'wording' || situation === 'archived-spacing'
@@ -239,7 +249,8 @@ for (const situation of ['clean', 'wording', 'core', 'opening-outcome', 'archive
       answer(request, stage) {
         const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
         if (stage === 'review_editor') {
-          assert.match(request.messages[0]!.content, /角度有没有自己的发现.*热文的潜力/u);
+          assert.match(request.messages[0]!.content, /角度有没有自己的发现.*primary.*热文的潜力.*not_applicable 跳过传播评价/su);
+          assert.equal(state.writingRequirements.publicationGoal, fixture.brief.publicationGoal);
           assert.match(request.messages[0]!.content, /后文真正重复的原句作为修改锚点.*前文的位置.*删掉或合并哪段.*已有细节继续讲/u);
           assert.match(request.messages[0]!.content, /直接删掉同段夹带的旧推理，保留新分析/u);
           return { content: '可以保留等奖金单再算账的落点。', findings: [] };
@@ -273,7 +284,7 @@ for (const situation of ['clean', 'wording', 'core', 'opening-outcome', 'archive
   });
 }
 
-for (const failedAt of ['schema', 'sentence anchor', 'multiple items'] as const) test(`rejected edits retry only their findings and retain valid edits (${failedAt})`, async () => {
+for (const failedAt of ['schema', 'sentence anchor', 'multiple items', 'duplicate'] as const) test(`rejected edits retry only their findings and retain valid edits (${failedAt})`, async () => {
   const untouched = '公司去年搬进了新的办公室。';
   const notice = '公告发布日期未变。';
   const revisedNotice = '通知的发布日期未变。';
@@ -294,11 +305,20 @@ for (const failedAt of ['schema', 'sentence anchor', 'multiple items'] as const)
       attempts++;
       if (attempts === 1) {
         const [first, other] = state.revisionFeedback.findings;
+        assert.notEqual(request.parameters.lightReasoning, true);
         assert.equal(first.repairTarget, '收窄能从区间推出的判断。');
         return { reviewEdits: patch([{ findingId: first.id, kind: 'sentence', replacement: '工资区间只能用于了解固定工资。',
-          ...(failedAt === 'sentence anchor' ? {} : { unexpected: true }) },
+          ...(failedAt === 'sentence anchor' || failedAt === 'duplicate' ? {} : { unexpected: true }) },
+          ...(failedAt === 'duplicate' ? [{ findingId: first.id, kind: 'retain', reason: '重复的意见仍引用原文。' }] : []),
           { findingId: other.id, kind: 'sentence', replacement: multiple ? revisedNotice : second,
-            ...(multiple ? { quote: notice } : {}) }], state.baseBodyVersionId) };
+            ...(multiple ? { unexpected: true } : { quote: attribution }) }], state.baseBodyVersionId) };
+      }
+      assert.equal(request.parameters.lightReasoning, true);
+      if (failedAt === 'duplicate') {
+        assert.deepEqual(state.rejectedEdits.map((item: { index: number }) => item.index), [0, 1]);
+        assert.deepEqual(state.revisionFeedback.findings.map((item: { quote: string }) => item.quote), [claim]);
+        assert.doesNotMatch(request.messages[1]!.content, /写清区间所指|材料写的是固定工资区间/u);
+        return { edits: [state.rejectedEdits[0].edit] };
       }
       if (multiple) {
         assert.deepEqual(state.rejectedEdits.map((item: { index: number }) => item.index), [0, 1]);
@@ -319,6 +339,64 @@ for (const failedAt of ['schema', 'sentence anchor', 'multiple items'] as const)
   assert.equal(attempts, 2);
   assert.equal(replay.finalBody, draft.replace(claim, '工资区间只能用于了解固定工资。').replace(attribution, multiple ? attribution : second)
     .replace(notice, multiple ? revisedNotice : notice));
+});
+
+test('a conflicting suggestion cannot displace a required edit, a second valid suggestion or a heading', () => {
+  const heading = '## 现场还有什么变化';
+  const article = [title, opening, claim, heading, attribution].join('\n\n');
+  const fixed = '固定工资的区间算不出奖金。';
+  const fixedOpening = '大家接到的答复只有四个字，等候通知。';
+  const findings = [
+    { id: 'A', quote: claim, severity: 'required' as const },
+    { id: 'B', quote: attribution, severity: 'suggestion' as const },
+    { id: 'C', quote: opening, severity: 'suggestion' as const },
+  ];
+  const required = { findingId: 'A', kind: 'sentence', replacement: fixed };
+  const valid = { findingId: 'C', kind: 'sentence', replacement: fixedOpening };
+  const id = (text: string) => articleParagraphs(article).find(p => p.text === text)!.id;
+  for (const quote of [heading, claim]) {
+    const advisory = { findingId: 'B', kind: 'paragraph', paragraphId: id(attribution), replacement: '',
+      relatedEdits: [{ paragraphId: id(quote), quote, replacement: quote === heading ? '' : '只能看出工资水平。', reason: '合并重复解释。' }] };
+    const input = { baseBodyVersionId: 'body', edits: [advisory, required, valid] };
+    const result = applyStageReviewEdits(article, 'body', input, findings, []);
+    assert.deepEqual(result.skippedReviewSuggestions, ['B']);
+    assert.deepEqual(result.effectiveReviewEdits, patch([required, valid]));
+    assert.equal(result.content, article.replace(claim, fixed).replace(opening, fixedOpening));
+    assert.equal(input.edits.length, 3);
+    assert.throws(() => applyStageReviewEdits(article, 'body', input,
+      findings.map(f => ({ ...f, severity: 'required' })), []), /关联修改|覆盖同一处/u);
+    assert.throws(() => applyStageReviewEdits(article, 'body', input,
+      [...findings, { id: 'missing', quote: attribution, severity: 'required' }], []));
+    assert.throws(() => applyStageReviewEdits(article, 'different', input, findings, []), /当前绑定/u);
+  }
+});
+
+test('one revision request saves the required fix and identifies the rejected optional group in its receipt', async () => {
+  const draft = [title, opening, claim, attribution].join('\n\n');
+  const replacement = '固定工资的区间算不出奖金。';
+  let attempts = 0;
+  let skipped = '';
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: draft, finalPublication: true,
+    answer(request, stage) {
+      if (stage === 'review_editor') return { content: '先说清楚数字，后面一句可以简短些。', findings: [
+        { ...finding, kind: 'other', repairTarget: '收窄推断。' },
+        { ...finding, severity: 'suggestion', kind: 'other', quote: attribution, issue: '后面这句重复解释。', repairTarget: '尝试合并。' },
+      ] };
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'language_review') return { lintEdits: patch([], state.baseBodyVersionId) };
+      attempts++;
+      const [first, second] = state.revisionFeedback.findings;
+      skipped = second.id;
+      return { reviewEdits: patch([{ findingId: first.id, kind: 'sentence', replacement },
+        { findingId: second.id, kind: 'paragraph', paragraphId: second.targetParagraphIds[0], replacement: '',
+          relatedEdits: [{ paragraphId: first.targetParagraphIds[0], quote: claim,
+            replacement: '这句话已经说完了。', reason: '合并说法。' }] }], state.baseBodyVersionId) };
+    },
+  });
+  assert.equal(attempts, 1);
+  assert.equal(replay.finalBody, draft.replace(claim, replacement));
+  const saved = replay.runEvents.find(e => e.type === 'tool.completed' && JSON.stringify(e.payload).includes('skippedReviewSuggestions'));
+  assert.ok(saved && JSON.stringify(saved.payload).includes(skipped));
 });
 
 test('the caveat budget spans sections and counts three markers even within one sentence', () => {
@@ -599,6 +677,31 @@ test('publication findings stay actionable for duplicated quotations, numbered h
   const retain = { kind: 'retain', findingId: 'F2', reason: '本次未确定金额，正文已经写明。' };
   assert.throws(() => apply([primary, heading, retain]), /retain.*移除/);
   assert.ok(apply([{ ...primary, replacement: '早班只收到了奖金计算规则。金额没定。' }, heading, retain]).includes('金额没定。'));
+});
+
+test('verified sentence anchors and an explicitly named companion heading can be saved together', () => {
+  const article = '# 新人\n\n## 谁带徒弟\n\n新人的工位还空着。\n\n## 1｜谁能签字\n\n他还没机会练手。别急着签字。';
+  const findings = [
+    { id: 'F1', quote: '别急着签字。', repairTarget: '写清楚练手机会，小标题“1｜谁能签字”随之调整。', severity: 'required' as const },
+    { id: 'F2', quote: '新人的工位还空着。' },
+  ];
+  const sentence = { kind: 'sentence', findingId: 'F1', paragraphId: 'p5', quote: '别急着签字。', replacement: '谁肯让他先试一单？' };
+  const heading = { kind: 'section_heading', findingId: 'F1', paragraphId: 'p4', replacement: '## 谁给第一单' };
+  const retain = { kind: 'retain', findingId: 'F2', paragraphId: 'p3', reason: '工位是本节的线索。' };
+  const apply = (edits: unknown[], target = findings) => applyReviewEdits(article, 'body', patch(edits), target, []).content;
+  const expected = article.replace('别急着签字。', sentence.replacement).replace('谁能签字', '谁给第一单');
+  assert.equal(apply([sentence, heading, retain]), expected);
+  assert.equal(apply([heading, sentence]), expected);
+  assert.equal(apply([sentence, retain]), article.replace('别急着签字。', sentence.replacement));
+  for (const edits of [
+    [heading], [sentence, sentence], [sentence, heading, heading], [sentence, { ...heading, paragraphId: 'p2' }],
+    [sentence, { ...heading, replacement: '# 替换主标题' }], [sentence, { ...heading, replacement: '### 跨层级' }],
+    [{ ...sentence, paragraphId: 'p3' }], [{ ...sentence, quote: '他还没机会练手。' }],
+    [sentence, { ...retain, paragraphId: 'p5' }],
+  ]) assert.throws(() => apply(edits), { code: 'REVIEW_EDITS_INVALID' });
+  for (const repairTarget of ['只修结尾。', '把小标题“谁带徒弟”也改了。']) {
+    assert.throws(() => apply([sentence, heading], [{ ...findings[0]!, repairTarget }]), { code: 'REVIEW_EDITS_INVALID' });
+  }
 });
 
 test('the persuasion reviewer is limited to at most two concrete, uniquely anchored argument issues', () => {
@@ -1350,6 +1453,76 @@ test('one responsibility finding leaves the legal scope and the employee’s act
   assert.equal(replay.bodyVersions.at(-1)?.content, replay.finalBody);
   assert.ok(replay.finalBody?.includes(payoff));
   assert.deepEqual(replay.publicQueries, []);
+});
+
+test('separate fixes take priority over a redundant alsoResolves link, without accepting an unverified edit', () => {
+  const first = '修改后再检查。';
+  const second = '做完了就算学会了。';
+  const body = [title, first, second].join('\n\n');
+  const findings = [first, second].map((quote, i) => ({ id: 'F' + i, severity: 'required' as const, quote }));
+  const main = { kind: 'paragraph', paragraphId: 'p2', findingId: 'F0', replacement: '修改时写下依据。', alsoResolves: ['F1'] };
+  const extra = { kind: 'sentence', paragraphId: 'p3', findingId: 'F1', replacement: '下次遇到同类问题，再让新人独自试一次。' };
+  const save = (edits: unknown[]) => applyReviewEdits(body, 'body', patch(edits), findings, []).content;
+  for (const edits of [[main, extra], [extra, main]]) {
+    assert.equal(save(edits), body.replace(first, main.replacement).replace(second, extra.replacement));
+  }
+  assert.throws(() => save([main]), /alsoResolves/u);
+  assert.throws(() => save([main, { ...extra, paragraphId: 'p2' }]), /段落编号/u);
+  assert.throws(() => save([{ ...main, alsoResolves: ['F0'] }, extra]), /alsoResolves/u);
+});
+
+test('a reviewer can point at a closing echo and explicitly request deletion of just the earlier repeat', () => {
+  const earlier = '前辈下次还要再讲一遍';
+  const keep = '每周又要解释同一件事。';
+  const article = [title, '留下一句理由。' + earlier + '。', keep].join('\n\n');
+  const finding = { id: 'echo', quote: keep, severity: 'suggestion' as const, kind: 'minor_repetition',
+    issue: '和前面的“' + earlier + '”说的是同一件事。', repairTarget: '删掉“改稿”一节末尾的“' + earlier + '”，让追问接到收尾。' };
+  const drop = { kind: 'drop_claim', paragraphId: 'p2', findingId: finding.id, quote: earlier + '。' };
+  const revise = (f: Parameters<typeof applyReviewEdits>[3][number], body = article, edit = drop) =>
+    applyReviewEdits(body, 'body', patch([edit]), [f], []).content;
+  assert.equal(revise(finding), article.replace(drop.quote, ''));
+  for (const repairTarget of ['不要删掉“', '删掉结尾保留“', '考虑“']) {
+    assert.throws(() => revise({ ...finding, repairTarget: repairTarget + earlier + '”。' }));
+  }
+  assert.throws(() => revise({ ...finding, severity: 'required' }));
+  assert.throws(() => revise({ ...finding, issue: '有重复。' }));
+  assert.throws(() => revise({ ...finding, quote: '旧稿的末句。' }));
+  assert.throws(() => revise(finding, article + '\n\n' + drop.quote));
+  assert.throws(() => revise(finding, article, { ...drop, paragraphId: 'p3' }));
+});
+
+test('a linked sentence can be removed or revised without losing either adjacent sentence', () => {
+  const line = '下次先翻自己的记录，再问人。';
+  const first = '先记下当时受什么限制。';
+  const last = '下周要换接口。';
+  const article = [title, first + line + last, '反馈有用就行。'].join('\n\n');
+  const findings = [{ id: 'f1', severity: 'required' as const, quote: '反馈有用就行。' }];
+  const revise = (quote: string, replacement = '', body = article) => applyReviewEdits(body, 'body',
+    patch([{ findingId: 'f1', kind: 'paragraph', replacement: '留下能查到的理由。', relatedEdits: [
+      { paragraphId: 'p2', quote, replacement, reason: '回查留在结尾。' }] }]), findings, []).content;
+  assert.equal(revise(line), [title, first + last, '留下能查到的理由。'].join('\n\n'));
+  assert.ok(revise(line, '先查旧记录。').includes(first + '先查旧记录。' + last));
+  assert.throws(() => revise('再问人。'), /唯一定位/);
+  assert.throws(() => revise(line, '', article.replace(line, line + line)), /唯一定位/);
+});
+
+test('an optional comment can keep its anchor and fix a separately quoted clause only at its unique location', () => {
+  const keep = '研究记录了新人的感受。';
+  const clause = '但一周后优势变小了，而同伴带来的情绪效果更积极。';
+  const excerpt = '同伴带来的情绪效果更积极';
+  const article = [title, keep, '第一次更快；' + clause + '这组任务很短。'].join('\n\n');
+  const finding = { id: 'f2', quote: keep, issue: '“' + excerpt + '”与本节无关。', severity: 'suggestion' as const };
+  const retain = { findingId: 'f2', kind: 'retain', paragraphId: 'p2', reason: '保留首段来源。' };
+  const edit = { findingId: 'f2', kind: 'sentence', paragraphId: 'p3', quote: clause, replacement: '但一周后优势变小了。' };
+  const original = patch([retain, edit]);
+  assert.equal(applyReviewEdits(article, 'body', original, [finding], []).content, article.replace(clause, edit.replacement));
+  for (const invalid of [{ ...finding, issue: '改一下第三段。' }, { ...finding, severity: 'required' as const }]) {
+    assert.throws(() => applyReviewEdits(article, 'body', original, [invalid], []), /同一意见/);
+  }
+  assert.throws(() => applyReviewEdits(article + '\n\n' + excerpt, 'body', original, [finding], []), /同一意见/);
+  assert.throws(() => applyReviewEdits(article.replace(keep, '新版开头。'), 'body',
+    patch([{ ...retain, paragraphId: undefined }, edit]), [finding], []), /同一意见/);
+  assert.throws(() => applyReviewEdits(article, 'body', patch([retain, edit, edit]), [finding], []), /同一意见/);
 });
 
 test('a focused revision corrects a new full-sentence repeat without rejecting a distinct application', () => {

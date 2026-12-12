@@ -6,6 +6,8 @@ import { isPlainArticleTitle } from './paragraph-revision.js';
 const markdown = unified().use(remarkParse);
 const sourceForm = /报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|(?:报道|报告|论文)的?摘录(?:称|说|指出|显示|提到|写道)|(?:这份|检索|搜索)摘录(?:中|里)?\s*(?:没有|没|未)(?:展开|说明|给出|交代)(?:这项|该项)?(?:研究设计|研究方法|样本|统计口径)|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
 const researchWording = /(?:研究|论文)的摘要(?:显示|称|指出|写道)/gu;
+// Advisory only. Reporting that a specific document omitted a fact can itself be news.
+const sourcingAside = /(?:^|[，,。！？；：\s])(?:但|而|只是)?(?:现有|所给|手头的?|案例|这份)?材料(?:里|中)?(?:也)?(?:不足以(?:说明|判断|证明|推断)|没(?:有)?(?:写|交代|展开|说明)|只(?:写)?到|只能回答)|(?:这个|这种)反差值得(?:跟|读|追)下去/u;
 const researchAccessForm = /(?:我|笔者|本文)(?:并?未|没(?:有)?)(?:独立|逐条)?(?:核对|核实|查阅|读过|看过)(?:过)?(?:原文|全文|完整报告)|(?:本次|本轮)(?:仅|只)(?:读到|看到|查到)(?:了)?(?:摘要|摘录|检索片段)|[（(]\s*(?:目前|本次|本轮)?(?:只|仅)?(?:公开的?是|公开了?|查到|能看到)\s*(?:的)?(?:摘要|摘录)\s*[）)]/gu;
 const searchPlatform = 'ScienceDirect|IEEE\\s+Xplore|PubMed|Google\\s+Scholar|知网';
 const searchPlatformAsVenue = new RegExp(
@@ -17,7 +19,7 @@ const caveatBudget = 2;
 const endingCharacters = 200;
 
 export type ProseFinding = {
-  rule: 'source_form' | 'research_wording' | 'caveat_budget' | 'repeated_caveat' | 'ending_causes';
+  rule: 'source_form' | 'research_wording' | 'sourcing_aside' | 'caveat_budget' | 'repeated_caveat' | 'ending_causes';
   count: number;
   examples: string[];
 };
@@ -94,6 +96,7 @@ export function articleProseFindings(body: string): ProseFinding[] {
   const tailStart = prose.length - tail.length;
   const sources: string[] = [];
   const research: string[] = [];
+  const asides: string[] = [];
   const caveats: string[] = [];
   const endings: string[] = [];
   let caveatHits = 0;
@@ -106,6 +109,7 @@ export function articleProseFindings(body: string): ProseFinding[] {
       for (const form of sentence.matchAll(pattern)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
     }
     if ([...sentence.matchAll(researchWording)].length) research.push(original);
+    if (sourcingAside.test(sentence)) asides.push(original);
     // A reported study's own market conditions belong with the finding.
     const reported = /(?:作者|论文|调查|报告|研究).{0,16}(?:结论|指出|发现|显示|估计|记录)/u.test(sentence);
     const hits = [...sentence.matchAll(explicitCaveat)].length + (reported ? 0 : [...sentence.matchAll(marketCaveat)].length);
@@ -122,6 +126,7 @@ export function articleProseFindings(body: string): ProseFinding[] {
   }
   add('source_form', sources);
   add('research_wording', research);
+  add('sourcing_aside', asides);
   if (caveatHits > caveatBudget) add('caveat_budget', caveats, caveatHits);
   else if (caveats.length === 2 && caveats[0] === caveats[1]) add('repeated_caveat', caveats);
   add('ending_causes', endings);
