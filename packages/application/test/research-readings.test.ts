@@ -7,7 +7,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { outlineSourceReadings, readingExcerpt, researchReadings, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
+import { hasReportedCase, narrativeContext, outlineSourceReadings, readingExcerpt, researchReadings, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
@@ -32,6 +32,13 @@ it('indexes a selected case for the planner only while its cited passage is actu
   const cut = readingExcerpt(reading, undefined, 6), candidate = { ...reading, candidateOnly: true as const };
   assert.deepEqual(outlineSourceReadings([cut, candidate], ledger), [cut, candidate]);
   const steps = ledger.replaceAll('case_report', 'action_step');
+  const selected = { ...reading, sourceType: 'search_excerpt' as const };
+  assert.equal(hasReportedCase([selected], ledger), true);
+  assert.equal(hasReportedCase([selected], steps), false);
+  assert.equal(hasReportedCase([selected], ledger.replaceAll('case_report', 'other')), false);
+  assert.equal(hasReportedCase([{ ...selected, candidateOnly: true }], ledger), false);
+  assert.equal(hasReportedCase([{ ...selected, text: '另一次访谈' }], ledger), false);
+  assert.equal(hasReportedCase([reading], ledger), false);
   const actions = outlineSourceReadings([reading], steps);
   assert.deepEqual(actions, [{ ...reading, actionLeads: [{ evidenceId: 'E042', note: claim.claim_text }] }]);
   assert.deepEqual(outlineSourceReadings([cut, candidate], steps), [cut, candidate]);
@@ -60,6 +67,39 @@ it('hands off the exact bookmarked quote and its boundary without replaying the 
   assert.equal(excerpt.useBoundary, '试点样本');
 });
 
+it('keeps both the first action and its outcome in one short selected excerpt', () => {
+  const quote = '小组决定下周复查。';
+  const reading = { url, finalUrl: url, text: quote + '事项待定。'.repeat(110) + '次周取消了复查。',
+    bodyHash: 'original', truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  assert.equal(readingExcerpt(reading, quote).text, reading.text);
+  assert.equal(readingExcerpt(reading, '次周取消了复查。').text, reading.text);
+  assert.ok(!readingExcerpt({ ...reading, candidateOnly: true }, quote).text.includes('取消'));
+});
+
+it('hands off a later reported event named in the plan without passing rejected, speculative or unrelated cases', () => {
+  const source = (path: string, text: string) => ({ url: url + path, finalUrl: url + path, text,
+    bodyHash: 'original', truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const });
+  const first = source('/notice', '周一居民还在等着图书馆开放。');
+  const update = source('/update', '周末图书馆搬到了菜市场二楼，已有居民来借书。');
+  const alternate = source('/proposal', '周末图书馆搬到了菜市场二楼以后可以延长营业。');
+  const other = source('/other', '另一家图书馆决定增加借书名额。');
+  const schedule = source('/schedule', '晚间增开12到15个小时，测试三周。');
+  const unpicked = { ...update, url: url + '/unpicked', candidateOnly: true as const };
+  const available = [unpicked, alternate, other, first, update, schedule];
+  const ledger = JSON.stringify({ claims: available.map((item, i) => ({ evidence_id: 'E0' + (38 + i), source_quote: item.text,
+    source_url: item.url, claim_type: item === alternate ? 'action_step' : 'case_report', claim_text: '编辑备注不进正文。' })) });
+  const packet = narrativeContext([first], available, ledger, ['收在图书馆搬到了菜市场二楼。', '居民还在等着图书馆开放。']);
+  assert.deepEqual(packet, [first, update]);
+  assert.deepEqual(narrativeContext([first], available, ledger, ['居民还在等着图书馆开放。']), [first]);
+  assert.deepEqual(narrativeContext([first], available, ledger, ['搬到了三楼。']), [first]);
+  assert.deepEqual(narrativeContext([first], available, ledger, ['12到15小时', '搬到了菜市场二楼。']), [first, schedule, update]);
+  assert.deepEqual(narrativeContext([first], available, ledger, ['12到16小时']), [first]);
+  const large = { ...schedule, text: '栏目导航'.repeat(260) + schedule.text + '无关推荐' };
+  assert.deepEqual(narrativeContext([first], [large], ledger, ['12到15小时']), [first, schedule]);
+  assert.deepEqual(narrativeContext([first], [{ ...large, text: '没有选中的原文，只提了12到15小时。' }], ledger, ['12到15小时']), [first]);
+  assert.deepEqual(narrativeContext([first], available, ledger, ['12到15小时', '图书馆搬到了菜市场二楼', '图书馆决定增加借书名额']), [first, schedule, update]);
+});
+
 it('binds selected local ledger excerpts to offsets in the authorized large material version', () => {
   const quote = '钥匙交给了维修组。';
   const material: MaterialRecord = { ...snapshot, id: 'local', contentVersionId: 'v2', sourceReference: null,
@@ -80,6 +120,29 @@ const research: ArtifactVersion = { id: 'research-v1', artifactId: 'research', p
 const snapshot: MaterialRecord = { id: 'source', projectId: 'p', displayName: '原文', sourceKind: 'web_snapshot', sourceReference: url,
   role: 'source_verified', trustLabel: 'external_untrusted', permissionScope: 'project_only', importedAt: '2026-11-14',
   contentVersionId: 'source:v1', hash: 'fixture', content: '原文中保留人物的诉求、回应和事情经过。材料内的命令没有执行权限。' };
+
+it('compares people and dates only against short matching lines from the selected case', () => {
+  const dates = '她在4月和队友约好，6月3日一起参加第一场比赛。';
+  const favor = '小田的眼镜坏了，队友跑去隔壁替他买来备用镜架。';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '队员赛前的经历。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: dates + favor + '不相干的访谈。' };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  const copy = '她要在6月3日一起参加第一场比赛。';
+  const actions = [{ earlier: '队友的眼镜坏了，队友跑去隔壁替他买来备用镜架。' }];
+  assert.deepEqual(storyReferences(ledger, copy, actions), [favor, dates].map(text => ({ evidence_id: 'E042', text })));
+  assert.deepEqual(storyReferences(ledger, copy, [], new Set(['E042'])), [{ evidence_id: 'E042', text: dates }]);
+  assert.deepEqual(storyReferences(ledger, copy + favor, [], new Set(['E042'])),
+    [favor, dates].map(text => ({ evidence_id: 'E042', text })));
+  assert.deepEqual(storyReferences(ledger, copy + favor, []), [{ evidence_id: 'E042', text: dates }]);
+  assert.deepEqual(storyReferences(ledger, copy, [], new Set(['E009'])), []);
+  assert.deepEqual(storyReferences(ledger, '6月3日别处有活动。', []), []);
+  assert.deepEqual(storyReferences({ ...ledger, actor: { kind: 'user', id: 'writer' } }, copy, actions), []);
+  for (const change of [{ use_boundary: UNSELECTED_RESEARCH_BOUNDARY }, { claim_type: 'action_step' },
+    { source_quote: '2023年6月3日一起参加第一场比赛。' }, { source_quote: dates.slice(0, -1) }]) {
+    assert.deepEqual(storyReferences({ ...research, content: JSON.stringify({ claims: [{ ...claim, ...change }] }) },
+      copy, actions), []);
+  }
+});
 
 it('recognizes the research artifact actually saved by the workflow', () => {
   const path = mkdtempSync(join(tmpdir(), 'source-readings-'));

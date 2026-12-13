@@ -3,9 +3,35 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
-import { articleProseFindings } from '../src/article-prose-lint.js';
+import { articleProseFindings, narrativeActionCues, narrativeVoiceCues } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
+
+test('story reading cues point to the narrator’s words, not quotations, without assigning a finding', () => {
+  const thought = '推开旧厂房的门，她记得的，还是第一天的汽笛。';
+  const guess = '他大概觉得，最后一班车还会再来。';
+  const body = ['# 她记得的那个车间', '“她记得我。”', '> 他一定想过回家。', '我想起第一次见他。',
+    '队友回忆，她当时以为要下雨。', '如果他觉得天冷，可以回来。', thought, guess, guess].join('\n\n');
+  assert.deepEqual(narrativeVoiceCues(body), [thought, guess]);
+  assert.deepEqual(narrativeVoiceCues('她也许还等着队友。\n\n她等的就是那封信。\n\n他在大门口等着。\n\n领队说，她也许还等着队友。'),
+    ['她也许还等着队友。', '她等的就是那封信。']);
+  assert.equal(articleProseFindings('报道里没有写他们私下怎样商量。')[0]?.rule, 'sourcing_aside');
+  assert.deepEqual(articleProseFindings(body), []);
+  const cues = narrativeVoiceCues([1, 2, 3, 4].map(i => `她只记得第${i}次出发，${'很冷'.repeat(85)}。`).join('\n'));
+  assert.equal(cues.length, 3);
+  assert.match(cues[0]!, /第2次/u);
+  assert.ok(cues.every(cue => cue.length <= 96));
+});
+
+test('publication pairs repeated actions without deciding who did them or treating quoted examples as narration', () => {
+  const earlier = '阿卓给站长送了一把雨伞。';
+  const later = '站长值夜、巡线、替阿卓送雨伞。';
+  const story = [earlier, '收工了。', later, '“他收到雨伞。”', '> 他又收到雨伞。'].join('\n\n');
+  assert.deepEqual(narrativeActionCues(story), [{ earlier, later: '替阿卓送雨伞' }]);
+  assert.deepEqual(narrativeActionCues('有人交还画稿。\n\n她给师傅煮面。'), []);
+  assert.deepEqual(narrativeActionCues(earlier.repeat(20)), []);
+  assert.ok(narrativeActionCues([1, 2, 3, 4, 5].map(i => `他送来第${i}把雨伞。`).join('\n')).length <= 3);
+});
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 
@@ -832,6 +858,64 @@ test('trims an unattributed research aside only when the article already states 
   assert.equal(repeatedResult.content, repeated);
   assert.equal(repeatedResult.editorialCuts.length, 101);
   assert.ok(repeatedResult.editorialCuts.every(cut => !cut.applied), 'a repeated anchor is ambiguous and must survive');
+});
+
+test('a repeated quotation is compared in the existing language pass without automatically removing a refrain', () => {
+  const quote = '“你先走，今天这趟车我来开。”';
+  const article = [title, '师傅当时说过' + quote, '## ' + quote, '> ' + quote, '多年后，他记起那句' + quote].join('\n\n');
+  const request = finalLintMessages(article, 'body', false);
+  const state = (r: typeof request) => JSON.parse(r.userMessage.split('COLLABORATION_STATE=').at(-1)!);
+  assert.deepEqual(state(request).repeatedQuotes, [{ quote, earlier: 'p2', later: 'p5' }]);
+  assert.match(request.systemPrompt, /保留呼应.*不要改写引号里的话/u);
+  assert.equal(state(finalLintMessages(article, 'body', true)).repeatedQuotes, undefined);
+  assert.equal(state(finalLintMessages(article, 'body', false, [], undefined, undefined,
+    [{ id: 'p5', text: '多年后，他记起那句' + quote }])).repeatedQuotes, undefined);
+  assert.equal(applyLintEdits(article, 'body', patch([]), []).content, article);
+});
+
+test('language review narrows exact adjacent deletions to one paragraph and replays the saved edit', () => {
+  const left = '这些话还需要再说一遍。';
+  const kept = '工友给她留了饭。';
+  const question = '下一站去哪儿？';
+  const aside = '报道里没有写他心里怎么想。能确认的是，';
+  const action = '他先去了码头。';
+  const extra = '船还没靠岸。';
+  const options = { recoverAdjacentContext: true };
+  for (const gap of ['\n\n', '\r\n\r\n']) {
+    const article = [title, left, kept, question, aside + action + extra].join(gap);
+    const edits = patch([
+      { kind: 'wording', quote: left + gap + kept, replacement: kept, reason: '去掉多余的过渡。' },
+      { kind: 'wording', quote: question + gap + aside + action, replacement: question + action, reason: '只留动作。' },
+    ]);
+    const result = applyLintEdits(article, 'body', edits, [], [], options);
+    assert.deepEqual(result.appliedIndexes, [1, 2]);
+    assert.equal(result.content, [title, kept, question, action + extra].join(gap));
+    assert.deepEqual(result.edits.edits.map(e => e.kind === 'context' && e.paragraphId), ['p2', 'p5']);
+    assert.equal(applyLintEdits(article, 'body', result.edits, []).content, result.content);
+    assert.equal(applyLintEdits(article, 'body', edits, []).content, article, 'old receipt remains reproducible');
+    assert.deepEqual(applyLintEdits(article, 'body', edits, [], [], { ...options,
+      allowedParagraphIds: new Set(['p2', 'p3', 'p4']) }).appliedIndexes, [1]);
+    assert.deepEqual(applyLintEdits(article, 'body', edits, [], [left], options).appliedIndexes, [2]);
+  }
+});
+
+test('language review never infers a rewrite across paragraphs or removes a figure, quote or protected block', () => {
+  const left = '还需要再补充一句。';
+  const right = '终于开门了。';
+  const check = (quote: string, replacement: string, body = title + '\n\n' + quote) => {
+    const result = applyLintEdits(body, 'body', patch([{ kind: 'wording', quote, replacement, reason: '简化。' }]),
+      [], [], { recoverAdjacentContext: true });
+    assert.deepEqual(result.appliedIndexes, []);
+    assert.equal(result.content, body);
+  };
+  const pair = left + '\n\n' + right;
+  check(pair, '后来门开了。');
+  check(pair, left + '当晚开门了。');
+  check(pair, right, [title, pair, pair].join('\n\n'));
+  for (const line of ['## 先看这一节。', '1. 先登记。', '> 保留原话。', '他有3个包。', '她说“别开门”。', '一个条件。\n\n第二个条件。']) {
+    check(line + '\n\n' + right, right);
+  }
+  check(left + '\n\n如果明天不下雨，才会开门。', left + '开门。');
 });
 
 test('lint accepts a uniquely quoted full paragraph longer than one line without expanding the edit', () => {

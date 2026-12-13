@@ -1514,6 +1514,11 @@ export function createWritingWorkflowTools(options: {
       },
     });
   };
+  const currentLintSubmission = (runId: string, base: ArtifactVersion, edits: unknown) => {
+    const scoped = !articleSourceFormFindings(base.content).length && publicationRecheck(runId, base)?.paragraphs;
+    return checkLintSubmission(runId, base, edits, { recoverAdjacentContext: true,
+      ...(scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {}) });
+  };
   const lintStageData = (lint: ReturnType<typeof applyLintEdits>) => ({
     lintEdits: lint.edits, ...(lint.rejected.length ? { lintRejectedEdits: lint.rejected } : {}),
     ...(lint.editorialCuts.length ? { editorialCuts: lint.editorialCuts } : {}),
@@ -1842,7 +1847,8 @@ export function createWritingWorkflowTools(options: {
           (!recorded || (canonicalJson(recorded.lintEdits) === canonicalJson(lint.edits) &&
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
-        let lint = checkLintSubmission(runId, base, args.lintEdits);
+        let lint = currentLintSubmission(runId, base, args.lintEdits);
+        if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits);
         const historical = { legacyContextEdits: true, preserveFigures: false };
         if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits, historical);
         for (const preserveBoundaries of [true, false]) {
@@ -2358,9 +2364,7 @@ export function createWritingWorkflowTools(options: {
         if (args.audit !== undefined || args.comparison !== undefined) {
           throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿检查只提交局部修改。', true);
         }
-        const scoped = !articleSourceFormFindings(base.content).length && publicationRecheck(context.runId, base)?.paragraphs;
-        lint = checkLintSubmission(context.runId, base, args.lintEdits,
-          scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {});
+        lint = currentLintSubmission(context.runId, base, args.lintEdits);
       } else if (args.lintEdits !== undefined) {
         throw new ToolExecutionFault('FINAL_LINT_INVALID', '只有终稿检查可以提交这组局部修改。', true);
       }

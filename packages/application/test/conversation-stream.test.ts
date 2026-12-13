@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConversationStreamPreview, topLevelString } from '../src/conversation-stream.js';
 
-test('parallel reader progress has one stable activity, counts three requests once, and never exposes child JSON', () => {
+test('parallel reader progress counts only new page requests, independently of the number of readers', () => {
   const view = new ConversationStreamPreview();
   const base = {projectId:'p', sessionId:'s', runId:'r', requestId:'parallel:batch', actor:'review_reader'};
   view.observe({...base, lifecycle:'started', event:null, parallelTextProgress:{requests:3, completed:0, failed:0, total:3}});
@@ -12,8 +12,11 @@ test('parallel reader progress has one stable activity, counts three requests on
   assert.equal(view.getActivity('p','s','r')!.requestOrdinal, 3);
   assert.match(view.getActivity('p','s','r')!.workPreview!.text, /已完成 1 \/ 3；未返回 1；仍在阅读 1/);
   assert.equal(view.get('p','s','r'), null);
-  view.observe({...base, lifecycle:'finished', event:null, parallelTextProgress:{requests:3, completed:2, failed:1, total:3}});
-  assert.equal(view.getActivity('p','s','r')!.requestOrdinal, 3);
+  view.observe({...base, event:null, parallelTextProgress:{requests:4, completed:1, failed:1, total:3}});
+  assert.equal(view.getActivity('p','s','r')!.requestOrdinal, 4);
+  assert.match(view.getActivity('p','s','r')!.workPreview!.text, /仍在阅读 1/);
+  view.observe({...base, lifecycle:'finished', event:null, parallelTextProgress:{requests:4, completed:2, failed:1, total:3}});
+  assert.equal(view.getActivity('p','s','r')!.requestOrdinal, 4);
   view.observe({...base, requestId:'', event:null});
   assert.equal(view.getActivity('p','s','r'), null);
 });

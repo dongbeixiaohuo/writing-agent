@@ -192,6 +192,11 @@ export interface AgentRequestPolicy {
    * cross-child history or automatic retries. Results use the normal save tool. */
   readonly parallelTextTasks?: {
     readonly tasks: readonly { readonly id: string; readonly actor: string; readonly messages: readonly ModelMessage[]; readonly promptUses?: JsonValue }[];
+    /** Explicit actions only. Closing can ask once for a response without revealing the next message. */
+    readonly followUp?: {
+      readonly reply: string; readonly userMessages: readonly string[];
+      readonly close?: { readonly reply: string; readonly userMessage: string };
+    };
     readonly timeoutMs: number;
     readonly maxOutputTokens?: number;
     readonly validate: (text: string) => boolean;
@@ -199,7 +204,8 @@ export interface AgentRequestPolicy {
   };
 }
 
-export type ParallelTextResult = { readonly id: string; readonly actor: string; readonly requestId: string; readonly snapshotId: string } &
+type ParallelTurn = { readonly turn: number; readonly closing?: boolean };
+export type ParallelTextResult = Partial<ParallelTurn> & { readonly id: string; readonly actor: string; readonly requestId: string; readonly snapshotId: string } &
   ({ readonly ok: true; readonly text: string } | { readonly ok: false; readonly code: string });
 
 export interface AgentRunInput {
@@ -937,7 +943,10 @@ export class AgentRuntime {
     { readonly ok: true; readonly attempt: CollectedModelAttempt; readonly requestId: string; readonly snapshotId: string } |
     { readonly ok: false; readonly result: AgentRunResult }> {
     const batch = policy.parallelTextTasks!;
+    const followUp = batch.followUp;
     if (batch.tasks.length < 1 || batch.tasks.length > 3 || new Set(batch.tasks.map(t => t.id)).size !== batch.tasks.length ||
+        (followUp && (!followUp.reply.trim() || followUp.userMessages.length > 3 ||
+          (followUp.close && (!followUp.close.reply.trim() || followUp.reply === followUp.close.reply)))) ||
         !Number.isFinite(batch.timeoutMs) || batch.timeoutMs < 1 || batch.timeoutMs > 180000 || !policy.textOutputTool) {
       return { ok:false, result:this.#failRun(active, 'PARALLEL_TEXT_POLICY_INVALID', 'Invalid bounded text task policy', false) };
     }
@@ -955,18 +964,28 @@ export class AgentRuntime {
     const batchId = contentHash(canonicalJson({ scope:policy.scopeId, model:input.model, bindings:batch.tasks.map(task => {
       const binding = bindings.get(task.id)!;
       return { id:task.id, actor:task.actor, provider:binding.provider.id, model:binding.model };
-    }), tasks:batch.tasks,
+    }), tasks:batch.tasks, ...(followUp ? { followUp } : {}),
       parameters:input.parameters, maxOutputTokens:batch.maxOutputTokens ?? null }));
     const events = this.#sessions.listRunEvents(runId);
     const resumeSeq = events.findLast(e => e.type === 'run.resumed')?.projectSeq ?? 0;
     const cached = new Map<string, ParallelTextResult>();
+    const pendingTurns = new Map<string, ParallelTurn>();
+    // Rebuild the same private context from a durable control reply on resume.
+    const nextTurn = (text: string, {turn, closing}: ParallelTurn): ParallelTurn | undefined => {
+      if (!followUp || closing || turn > followUp.userMessages.length) return;
+      if (text.trim() === followUp.reply) return {turn:turn + 1};
+      if (text.trim() === followUp.close?.reply) return {turn, closing:true};
+    };
     for (const task of batch.tasks) {
       const event = events.findLast(e => e.payload.parallelBatchId === batchId && e.payload.parallelTaskId === task.id &&
         (e.type === 'request.completed' || e.type === 'request.failed' && e.projectSeq > resumeSeq));
       if (!event) continue;
-      const identity = { id:task.id, actor:task.actor, requestId:String(event.payload.requestId), snapshotId:String(event.payload.snapshotId) };
-      if (event.type === 'request.completed' && typeof event.payload.responseText === 'string' && batch.validate(event.payload.responseText)) {
-        cached.set(task.id, { ...identity, ok:true, text:event.payload.responseText });
+      const step = { turn:Number(event.payload.parallelTurn ?? 1), closing:event.payload.parallelClosing === true };
+      const identity = { id:task.id, actor:task.actor, requestId:String(event.payload.requestId), snapshotId:String(event.payload.snapshotId), ...step };
+      if (event.type === 'request.completed' && typeof event.payload.responseText === 'string') {
+        const next = nextTurn(event.payload.responseText, step);
+        if (next) pendingTurns.set(task.id, next);
+        else if (batch.validate(event.payload.responseText)) cached.set(task.id, { ...identity, ok:true, text:event.payload.responseText });
       } else if (event.type === 'request.failed') cached.set(task.id, { ...identity, ok:false,
         code:String((event.payload.error as { code?:string } | undefined)?.code ?? 'PARALLEL_TEXT_INVALID') });
     }
@@ -980,41 +999,54 @@ export class AgentRuntime {
         payload:{ parallelBatchId:batchId, neededModelRequests:needed.length, neededToolCalls:1 } });
       return { ok:false, result:this.#budgetResult(active) };
     }
-    // Assemble/persist every snapshot before launching; assembly failures cannot
-    // leave a sibling making a paid request with no parent reconciliation.
+    const prepare = (task: typeof batch.tasks[number], step: ParallelTurn) => {
+      const requestId = this.#idFactory(), snapshotId = this.#idFactory(), operationId = this.#idFactory();
+      const binding = bindings.get(task.id)!;
+      const messages = structuredClone([...task.messages]);
+      if (followUp) {
+        for (const content of followUp.userMessages.slice(0, step.turn - 1)) {
+          messages.push({ role:'assistant', content:followUp.reply }, { role:'user', content });
+        }
+        if (step.closing && followUp.close) {
+          messages.push({ role:'assistant', content:followUp.close.reply }, { role:'user', content:followUp.close.userMessage });
+        }
+      }
+      const request: ModelRequest = { requestId, model:binding.model, messages, parameters:{ ...input.parameters,
+        toolChoice:'none', ...(batch.maxOutputTokens === undefined ? {} : { maxOutputTokens:Math.min(input.parameters.maxOutputTokens ?? batch.maxOutputTokens, batch.maxOutputTokens) }) } };
+      const providerSnapshot = binding.provider.snapshotRequest(request);
+      this.#sessions.saveRequestSnapshot({ snapshotId, projectId, sessionId, runId, request,
+        ...(binding.connectionProfile ? { connectionProfile: binding.connectionProfile } : {}),
+        provider:{ id:binding.provider.id, adapterVersion:binding.provider.adapterVersion, ...providerSnapshot }, toolSchemas:[],
+        assemblyVersion:REQUEST_ASSEMBLY_VERSION, contentReferences:contentReferences(request.messages) });
+      return { task, step, request, requestId, snapshotId, operationId, provider:binding.provider, providerSnapshot };
+    };
+    // Persist every initial snapshot before launching. Follow-ups are prepared
+    // only after this child has explicitly requested the next message.
     let plans;
     try {
-      plans = needed.map(task => {
-        const requestId = this.#idFactory(), snapshotId = this.#idFactory(), operationId = this.#idFactory();
-        const binding = bindings.get(task.id)!;
-        const request: ModelRequest = { requestId, model:binding.model, messages:structuredClone(task.messages), parameters:{ ...input.parameters,
-          toolChoice:'none', ...(batch.maxOutputTokens === undefined ? {} : { maxOutputTokens:Math.min(input.parameters.maxOutputTokens ?? batch.maxOutputTokens, batch.maxOutputTokens) }) } };
-        const providerSnapshot = binding.provider.snapshotRequest(request);
-        this.#sessions.saveRequestSnapshot({ snapshotId, projectId, sessionId, runId, request,
-          ...(binding.connectionProfile ? { connectionProfile: binding.connectionProfile } : {}),
-          provider:{ id:binding.provider.id, adapterVersion:binding.provider.adapterVersion, ...providerSnapshot }, toolSchemas:[],
-          assemblyVersion:REQUEST_ASSEMBLY_VERSION, contentReferences:contentReferences(request.messages) });
-        return { task, request, requestId, snapshotId, operationId, provider:binding.provider, providerSnapshot };
-      });
+      plans = needed.map(task => prepare(task, pendingTurns.get(task.id) ?? {turn:1}));
     } catch {
       return { ok:false, result:this.#failRun(active, 'REQUEST_ASSEMBLY_FAILED', 'Parallel text request could not be assembled', false) };
     }
     let completed = [...cached.values()].filter(r => r.ok).length;
     let failed = cached.size - completed;
+    let requests = needed.length;
     const progress = (lifecycle?: 'started' | 'finished') => {
       if (active.controller.signal.aborted || this.#sessions.getRun(runId)?.status !== 'running') return;
       try { this.#onModelStream?.({ projectId, sessionId, runId, requestId:`parallel:${batchId}`, ...(policy.actor ? { actor:policy.actor } : {}),
         ...(lifecycle ? { lifecycle } : {}), event:null,
-        parallelTextProgress:{ requests:needed.length, completed, failed, total:batch.tasks.length } }); } catch { /* observer */ }
+        parallelTextProgress:{ requests, completed, failed, total:batch.tasks.length } }); } catch { /* observer */ }
     };
     progress('started');
-    const children = plans.map(async plan => {
-      const { task, request, requestId, snapshotId, operationId } = plan;
-      const identity = { id:task.id, actor:task.actor, requestId, snapshotId };
+    const deadline = performance.now() + batch.timeoutMs;
+    const collect = async (plan: ReturnType<typeof prepare>): Promise<ParallelTextResult> => {
+      const { task, step, request, requestId, snapshotId, operationId } = plan;
+      const identity = { id:task.id, actor:task.actor, requestId, snapshotId, ...step };
+      const parallel = { parallelBatchId:batchId, parallelTaskId:task.id, parallelTurn:step.turn, ...(step.closing ? {parallelClosing:true} : {}) };
       this.#sessions.prepareRuntimeOperation({ projectId, runId, operationId, kind:'model_request', effect:'external_side_effect',
-        input:{ requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id } });
+        input:{ requestId, snapshotId, attemptIndex:0, ...parallel } });
       const dispatched = this.#sessions.dispatchRuntimeOperation({ projectId, runId, operationId, eventType:'request.dispatch_attempted',
-        eventPayload:{ actor:task.actor, requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id,
+        eventPayload:{ actor:task.actor, requestId, snapshotId, attemptIndex:0, ...parallel,
           ...(task.promptUses ? { promptUses: task.promptUses } : {}) }, budgetUse:{ modelRequests:1 } });
       if (!dispatched.dispatched) return { ...identity, ok:false as const, code:'BUDGET_EXHAUSTED' };
       const controller = new AbortController();
@@ -1026,15 +1058,16 @@ export class AgentRuntime {
       const began = performance.now();
       let timedOut = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const expired = new Promise<null>(resolve => { timer = setTimeout(() => { timedOut = true; controller.abort('parallel_task_timeout'); resolve(null); }, batch.timeoutMs); });
+      const expired = new Promise<null>(resolve => { timer = setTimeout(() => { timedOut = true; controller.abort('parallel_task_timeout'); resolve(null); }, Math.max(1, deadline - began)); });
       // Race also protects the parent from providers that ignore AbortSignal.
       const attempt = await Promise.race([this.#collectModelAttempt(request, plan.provider, { ...active, controller }, undefined, task.actor, undefined, false), expired, stopped]);
       clearTimeout(timer);
       active.controller.signal.removeEventListener('abort', stop);
       if (this.#sessions.getRun(runId)?.status !== 'running') return { ...identity, ok:false as const, code:'ABORTED' };
-      const valid = !timedOut && attempt && !attempt.error && attempt.finishReason === 'stop' && attempt.completedToolCalls.length === 0 && batch.validate(attempt.text);
+      const valid = !timedOut && attempt && !attempt.error && attempt.finishReason === 'stop' && attempt.completedToolCalls.length === 0 &&
+        (!!nextTurn(attempt.text, step) || batch.validate(attempt.text));
       const code = timedOut ? 'PARALLEL_TASK_TIMEOUT' : attempt?.error?.code ?? 'PARALLEL_TEXT_INVALID';
-      const eventPayload = { actor:task.actor, requestId, snapshotId, attemptIndex:0, parallelBatchId:batchId, parallelTaskId:task.id,
+      const eventPayload = { actor:task.actor, requestId, snapshotId, attemptIndex:0, ...parallel,
         stream:attempt?.stream ?? { totalMs:Math.round(performance.now() - began) }, ...usagePayload(attempt?.usage ?? null),
         ...(valid ? { finishReason:'stop', responseText:attempt.text, responseTextHash:contentHash(attempt.text), toolCallIds:[] }
           : { error:{ code, message:attempt?.error?.message ?? 'This simulated reader did not return a usable complete reaction', retryable:false },
@@ -1052,9 +1085,29 @@ export class AgentRuntime {
       this.#sessions.settleRuntimeOperation({ projectId, runId, operationId, state:valid ? 'completed' : 'failed',
         eventType:valid ? 'request.completed' : 'request.failed', eventPayload, tokenUsage:attempt?.usage ?? null,
         ...(valid ? { result:{ responseTextHash:contentHash(attempt.text) } } : { error:{ code } }) });
-      if (valid) completed++; else failed++;
-      progress();
       return valid ? { ...identity, ok:true as const, text:attempt.text } : { ...identity, ok:false as const, code };
+    };
+    const children = plans.map(async plan => {
+      let result = await collect(plan);
+      let step = plan.step;
+      while (result.ok) {
+        const next = nextTurn(result.text, step);
+        if (!next) break;
+        if (active.controller.signal.aborted) return { ...result, ok:false as const, code:'ABORTED' };
+        if (performance.now() >= deadline) {
+          result = { ...result, ok:false, code:'PARALLEL_TASK_TIMEOUT' };
+          break;
+        }
+        if (used.modelRequests + requests >= run.budget.maxModelRequests) return { ...result, ok:false as const, code:'BUDGET_EXHAUSTED' };
+        step = next;
+        const nextPlan = prepare(plan.task, step);
+        requests++;
+        progress();
+        result = await collect(nextPlan);
+      }
+      if (result.ok) completed++; else failed++;
+      progress();
+      return result;
     });
     const settled = await Promise.allSettled(children);
     if (this.#sessions.getRun(runId)?.status === 'cancelled') return { ok:false, result:this.#cancelledResult(active) };
@@ -1065,6 +1118,11 @@ export class AgentRuntime {
     const results = batch.tasks.map(t => cached.get(t.id)!);
     const successful = results.find(r => r.ok);
     progress('finished');
+    if (results.some(result => !result.ok && result.code === 'BUDGET_EXHAUSTED')) {
+      this.#sessions.finishRun({ projectId, runId, operationId:this.#idFactory(), status:'budget_exhausted', stopReason:'BUDGET_EXHAUSTED',
+        payload:{ parallelBatchId:batchId, neededModelRequests:1, neededToolCalls:1 } });
+      return { ok:false, result:this.#budgetResult(active) };
+    }
     if (!successful) {
       // This stage failed, but retain its assignment for an explicit retry;
       // terminal failure would force a new workflow and lose this entry point.

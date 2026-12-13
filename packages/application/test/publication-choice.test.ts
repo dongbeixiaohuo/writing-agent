@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
-import { publicationCandidateSubmissionSchema, publicationTitleSupport } from '../src/publication-choice.js';
+import { publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning } from '../src/publication-choice.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +39,26 @@ it('title preparation keeps limitations attached to complete claims from this pr
       { ...row, source_quote: '原始网页', source_url: 'https://example.org' },
     ], notes: '工作备注' }));
     assert.deepEqual(publicationTitleSupport(storage, 'p', id), { titleSources: [row] });
+    const text = '她在4月和队友约好，6月3日一起参加第一场比赛。';
+    const source = { ...row, claim_text: '两人约好参加比赛。', use_boundary: '只记录了计划。' };
+    const imagined = '她或许还等着队友来接她。';
+    save('body', '两人打算6月3日一起参加第一场比赛。\n\n' + imagined);
+    const storyId = storage.inspectProject('p')!.latestBodyVersionId!;
+    save('evidence', JSON.stringify({ claims: [{ ...source, claim_type: 'case_report', source_url: 'https://example.org/race',
+      verification_status: 'search_excerpt', source_quote: text + '没有写入正文的其他细节。' }] }));
+    const evidenceId = storage.inspectProject('p')!.currentEvidenceVersionId!;
+    const selected = { inspectProject: storage.inspectProject.bind(storage), getArtifactVersion(versionId: string) {
+      const value = storage.getArtifactVersion(versionId);
+      return value && versionId === evidenceId ?
+        { ...value, actor: { kind: 'agent' as const, id: 'writing-pack/researcher', runId: 'r' } } : value;
+    } };
+    const support = publicationTitleSupport(selected, 'p', storyId);
+    assert.deepEqual(support, { titleSources: [source], voiceCues: [imagined],
+      storyDetails: [{ evidence_id: 'E042', text }] });
+    assert.deepEqual(publicationTitleReasoning(support, null), {});
+    assert.deepEqual(publicationTitleReasoning(support, [{ index: 2 }]), { lightReasoning: true });
+    assert.deepEqual(publicationTitleReasoning(publicationTitleSupport(storage, 'p', storyId), null), { lightReasoning: true });
+    assert.deepEqual(publicationTitleSupport(storage, 'p', storyId), { titleSources: [source] });
     save('body', '# 工作标题\n\n第二稿。');
     assert.deepEqual(publicationTitleSupport(storage, 'p', id), {});
     save('evidence', '旧版纯文字台账');

@@ -65,7 +65,7 @@ type StreamInput = Parameters<NonNullable<AgentRuntimeOptions['onModelStream']>>
 /** Ephemeral preview only: never a committed reply, tool result, or publication authority. */
 export class ConversationStreamPreview {
   readonly #segments = new Map<string, { projectId: string; sessionId: string; startedAt: number; requests: number; workPreview?: { label: string; text: string }; previewRequestId?: string }>();
-  readonly #runs = new Map<string, { projectId: string; sessionId: string; requestId: string; outputPreview?: StreamInput['outputPreview']; phase: 'generating' | 'saving'; carried: boolean; calls: Map<number, { name: string; raw: string }>; plainText: string; text: string; activity: LiveConversationActivity }>();
+  readonly #runs = new Map<string, { projectId: string; sessionId: string; requestId: string; outputPreview?: StreamInput['outputPreview']; parallelTextProgress?: StreamInput['parallelTextProgress']; phase: 'generating' | 'saving'; carried: boolean; calls: Map<number, { name: string; raw: string }>; plainText: string; text: string; activity: LiveConversationActivity }>();
   observe = (input: StreamInput): void => {
     if (input.event === null && input.lifecycle !== 'started' && !input.parallelTextProgress) {
       // Empty requestId is the runtime's execution-segment finally, including
@@ -103,6 +103,13 @@ export class ConversationStreamPreview {
     const event = input.event;
     if (input.parallelTextProgress) {
       const p = input.parallelTextProgress;
+      const extra = p.requests - (state.parallelTextProgress?.requests ?? 0);
+      if (extra > 0) {
+        const segment = this.#segments.get(input.runId)!;
+        segment.requests += extra;
+        state.activity.requestOrdinal = segment.requests;
+        state.parallelTextProgress = p;
+      }
       state.activity.actor = 'review_reader';
       state.activity.workPreview = { label:'三个模拟读者 · 并行阅读',
         text:`已完成 ${p.completed} / ${p.total}；未返回 ${p.failed}；仍在阅读 ${p.total - p.completed - p.failed}。每人独立阅读，完成后合并显示，不作投票。` };

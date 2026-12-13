@@ -211,6 +211,32 @@ it('selects source bookmarks without requiring an essay, chapter obligations or 
   assert.throws(() => validateReadingRoute(personal, [{ url: 'https://example.org/source', text: '原文' }]), /actual moment/);
 });
 
+it('restores the stored link and exact text before remapping every dependent bookmark', () => {
+  const direction = '第一班车到底开到了哪里？';
+  const url = 'https://example.org/report';
+  const first = { url: url + '?at_link_id=post&at_campaign=share#1', text: '前文。首班车上周\n 试开到了北站。后文。' };
+  const second = { url: url + '/follow-up#2', text: '司机周五改走东门，进了新站。' };
+  const book = (sourceUrl: string, quote: string) => ({ sourceUrl, quote, interest: '行车经过。' });
+  const parse = (sources: typeof first[]) => parsePrewriting({ ...ready(),
+    readingRoute: { question: direction, moments: [
+      book(url, '找不到原文。'), book(url, '首班车上周试开到了北站。'),
+      book(url + '/follow-up', second.text), book(url + '?id=other', second.text),
+    ] }, transitionBridge: { moment: 2, connection: '车次。' }, practicalFriction: { moment: 3, connection: '路线。' },
+    guideSteps: [{ heading: '找入口', action: '看最新站牌。', moments: [1, 2, 3] }],
+    researchGap: { angle: 'counterexample', query: '试运营后线路调整', effectOfMoment: 3 },
+  }, '', '', true, { direction, sources, practicalGuide: true });
+  const plan = parse([first, second]);
+  assert.deepEqual(plan.readingRoute!.moments, [book(first.url, '首班车上周\n 试开到了北站。'), book(second.url, second.text)]);
+  assert.equal(plan.transitionBridge?.moment, 1);
+  assert.equal(plan.practicalFriction?.moment, 2);
+  assert.deepEqual(plan.guideSteps?.[0]?.moments, [1, 2]);
+  assert.equal(plan.researchGap?.effectOfMoment, 2);
+  validateReadingRoute(plan, [first, second]);
+  assert.equal(parse([first, { ...first, url: url + '?utm_source=elsewhere' }]).readingRoute!.moments.length, 0);
+  assert.equal(parse([{ ...first, url: url + '?id=42' }, { ...first, url: 'https://other.org/report' }]).readingRoute!.moments.length, 0);
+  assert.equal(parse([{ ...first, url }, first]).readingRoute!.moments[0]?.sourceUrl, url);
+});
+
 it('shows the translation to the author and keeps the exact bookmark for checking the source', () => {
   const quote = '取り組みを開始した2020年時点で1人しかいなかった匠は15人まで増え、5年で匠を育てるという目標は達成したとしている。';
   const quoteZh = '据介绍，项目于2020年启动时只有1人达到匠人级，如今已有15人。项目方称，5年培养出匠人的目标已经实现。';

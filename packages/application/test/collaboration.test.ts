@@ -349,7 +349,8 @@ it('waits for desktop approval of the selected search result before outlining fr
   const queries = ['案例一', '案例二', '案例三', '案例四', '案例五'].map(item => '团队交接 ' + item);
   const provider = new LightResearchProvider(state => state.researchPhase === 'plan'
     ? researchJson({ queries: [queries[0], ...queries] })
-    : researchJson({ selections: [{ id: 'Q2R1', point: '访谈描述团队交接。', boundary: '只使用访谈摘录。' }], gaps: ['缺少完整原文。'] }));
+    : researchJson({ selections: [{ id: 'Q2R1', claim_type: 'case_report', point: '访谈描述团队交接。', boundary: '只使用访谈摘录。' }],
+      gaps: [{ id: 'gap1', point: '缺少完整原文。', boundary: '不能据此断言交接已完成。' }] }));
   const f = setup(provider, 'co_creation', 0, 'deep');
   const original = globalThis.fetch;
   let local: ReturnType<typeof createApplicationBridge> | undefined;
@@ -416,6 +417,8 @@ it('waits for desktop approval of the selected search result before outlining fr
     assert.ok(outlineState.inputVersionIds.includes(saved.id));
     const outlineInput = outline.messages.find(message => message.role === 'user')?.content ?? '';
     assert.match(outlineInput, /原始访谈记录了团队交接时具体核对的两件事/u);
+    assert.deepEqual(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).sourceCautions, ['缺少完整原文。不能据此断言交接已完成。']);
+    assert.match(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).outputGuidance.story, /同一件事写下去就省略 analysisSections.*小标题.*书签里的言行/u);
     assert.match(outlineInput, /"canSupplementResearch":false/u);
     assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
     assert.equal(f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
@@ -538,6 +541,7 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
     assert.match(editorPrompt, /结尾若给建议.*前文最受影响的人.*机会、权限或资源/u);
     assert.match(editorPrompt, /引用结尾原句.*前文细节.*原来那群人的问题/u);
     assert.match(editorPrompt, /kind=audience_mismatch、severity=required/u);
+    assert.match(editorPrompt, /按叙事审.*不要追问尚未发生的后续/u);
     assert.equal(stages.filter(stage => stage === 'language_review').length, 1);
     const humanizerRequest = provider.requests[language]!;
     assert.match(humanizerRequest.messages[0]!.content, /测试用去 AI 味提示词/u);
@@ -3839,6 +3843,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
         assert.equal(request.tools?.some(tool => tool.name === 'submit_writing_stage'), false);
         const collision = request.messages.find(message => message.role === 'tool' && message.content.includes('PUBLICATION_TITLE_HEADING_COLLISION'));
         const schema = request.tools!.find(tool => tool.name === 'submit_publication_candidates')!.inputSchema;
+        assert.match(JSON.stringify(schema), /别照抄稿首的工作题/u);
+        assert.match(JSON.stringify(schema), /分清原计划与结果/u);
         assert.deepEqual(schema.required, [collision ? 'replacements' : 'candidates']);
         if (collision) {
           assert.deepEqual(JSON.parse(collision.content).error.details.collisions.map((item: { index: number }) => item.index), [1]);
@@ -3894,6 +3900,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.equal(provider.requests.filter(request => collaborationState(request)?.actor === 'title').length, 2,
       'the empty list must not trigger a retry before the one genuine heading collision');
     assert.match(titleRequest.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较.*去掉配文单读首推/u);
+    assert.match(titleRequest.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
   } finally { f.close(); }

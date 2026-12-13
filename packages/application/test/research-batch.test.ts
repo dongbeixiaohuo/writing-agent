@@ -9,7 +9,7 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { createFactSearchTools, RESEARCH_BATCH_SEARCH_ORIGIN, resolveSavedNumberedSearchResult } from '../src/fact-search.js';
 import { executeResearchBatch } from '../src/research-batch.js';
-import { lightResearchPolicy } from '../src/light-research.js';
+import { lightResearchPolicy, lightResearchTools } from '../src/light-research.js';
 import { mergeResearchSupplement } from '../src/research-evidence.js';
 import { researchReadings } from '../src/research-readings.js';
 
@@ -48,6 +48,25 @@ function makeSearch(storage: Storage, fetch: typeof globalThis.fetch, researchSe
 function context(operationId = 'batch', abortSignal = new AbortController().signal) {
   return { ...run, operationId, abortSignal, expectedBodyVersionId: null, permissionGrant };
 }
+
+it('keeps valid selections when a gap is returned as a note with its own local id and boundary', async () => {
+  const f = fixture();
+  try {
+    const search = makeSearch(f.storage, async () => assert.fail('Selection should not search again'));
+    const registry = ToolRegistry.create(lightResearchTools(f.storage, search));
+    const select = (args: any) => registry.execute({ id: 'save', name: 'select_research_materials', arguments: args,
+      rawArguments: JSON.stringify(args) }, { ...context(), permissionGrant: createToolPermissionGrant({ ...run, permissions: ['workflow:submit'] }) });
+    const selections = Array.from({ length: 6 }, (_, i) => ({ id: 'Q2R' + (i + 1), point: '货车当天已出发。', boundary: '到达时间未知。', claim_type: 'case_report' }));
+    const note = { id: 'gap1', point: '没有送达时间。', boundary: '出发不能写成已送达。' };
+    const result = await select({ selections, gaps: [note, '缺少收据。'] });
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.deepEqual(result.result, { selections, gaps: ['没有送达时间。出发不能写成已送达。', '缺少收据。'] });
+    const ordinary = await select({ selections, gaps: ['没有送达时间。出发不能写成已送达。', '缺少收据。'] });
+    assert.ok(ordinary.ok);
+    assert.deepEqual(ordinary.result, result.result);
+    assert.equal((await select({ selections: [{ ...selections[0], id: 42 }], gaps: [note] })).ok, false);
+  } finally { f.close(); }
+});
 
 it('research rework searches only the bound gap and keeps both the old and supplementary source identities', async () => {
   const f = fixture();

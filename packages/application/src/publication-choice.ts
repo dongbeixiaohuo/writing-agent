@@ -3,12 +3,15 @@ import remarkParse from 'remark-parse';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { StoragePort, MutationResult } from '../../writing-core/src/index.js';
+import { storyReferences } from './research-readings.js';
+import { narrativeVoiceCues } from './article-prose-lint.js';
 
 export interface PublicationCandidate { title: string; opening: string | null; distributionCopy: string | null; rationale: string }
 export interface PublicationCandidates { id: string; bodyVersionId: string; candidates: PublicationCandidate[] }
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string }[] };
 
-const titleField = { type: 'string', minLength: 1, maxLength: 200 };
+const titleField = { type: 'string', minLength: 1, maxLength: 200,
+  description: '另拟发布标题。作者未指定时别照抄稿首的工作题。人物报道有 storyDetails 时首推用姓名和一件有反差的具体行动，尊重隐私。同一件事只拟一条，别推算相隔几天。' };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
@@ -16,7 +19,8 @@ export const publicationCandidateSubmissionSchema = {
       type: 'object', properties: {
         rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '首推由贯穿首尾的具体难题或动作带出。用一句话说明读者会从正文带走什么。' },
         title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
-        distributionCopy: { type: ['string', 'null'], maxLength: 2000 } },
+        distributionCopy: { type: ['string', 'null'], maxLength: 2000,
+          description: '给标题补一处正文细节。分清原计划与结果，几个人同行不能写成其中一人主动承担整件事。' } },
       required: ['title', 'opening', 'distributionCopy', 'rationale'], additionalProperties: false,
     } },
     replacements: { type: 'array', description: '仅在要求局部替换时填写对应编号和新标题。', maxItems: 6, items: {
@@ -129,7 +133,21 @@ export function publicationTitleSupport(storage: Pick<StoragePort, 'inspectProje
     remaining -= size;
     if (titleSources.length === 8) break;
   }
-  return titleSources.length ? { titleSources } : {};
+  if (!titleSources.length) return {};
+  if (ledger.actor.kind !== 'agent' || ledger.actor.id !== 'writing-pack/researcher' ||
+      !data.claims.some((row: { claim_type?: unknown } | null) => row?.claim_type === 'case_report')) return { titleSources };
+  const body = storage.getArtifactVersion(bodyVersionId);
+  if (body?.projectId !== projectId || body.kind !== 'body') return { titleSources };
+  const storyDetails = storyReferences(ledger, body.content, [], new Set(titleSources.map(row => row.evidence_id)));
+  const voiceCues = narrativeVoiceCues(body.content);
+  return { titleSources, ...(storyDetails.length ? { storyDetails } : {}), ...(voiceCues.length ? { voiceCues } : {}) };
+}
+
+/** Let the configured model reconcile the actors and dates in a reported story.
+ * Routine headlines and single-purpose heading collision repairs stay fast. */
+export function publicationTitleReasoning(support: ReturnType<typeof publicationTitleSupport>, repair: readonly { index: number }[] | null) {
+  const details = 'storyDetails' in support ? support.storyDetails : undefined;
+  return !repair?.length && Array.isArray(details) && details.length ? {} : { lightReasoning: true as const };
 }
 
 export function publicationCandidateVersions(storage: StoragePort, projectId: string) {

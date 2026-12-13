@@ -48,17 +48,39 @@ export const FOCUSED_REVISION_CONTRACT = [
   '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
 ].join('\n');
 
+// Surface a repeated line of dialogue in context. A refrain can change meaning
+// when the situation changes, so this is never an instruction to delete it.
+function repeatedDialogue(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const first = new Map<string, string>();
+  const pairs: { quote: string; earlier: string; later: string }[] = [];
+  for (const [index, p] of paragraphs.entries()) {
+    if (!isArticleBodyBlock(p, index) || p.listItem || p.text.includes('`')) continue;
+    for (const [quote] of p.text.matchAll(/“[^“”\r\n]{12,120}”|「[^「」\r\n]{12,120}」/gu)) {
+      const earlier = first.get(quote);
+      if (!earlier) first.set(quote, p.id);
+      else if (earlier !== p.id && !pairs.some(pair => pair.quote === quote)) {
+        pairs.push({ quote, earlier, later: p.id });
+        if (pairs.length === 3) return pairs;
+      }
+    }
+  }
+  return pairs;
+}
+
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
   humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[]) {
   const reviewBody = scope ? scope.map(paragraph => paragraph.text).join('\n\n') : body;
   const proseFindings = articleProseFindings(reviewBody);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
-  const packedParagraphs = articleParagraphs(body).flatMap((p, index) =>
+  const paragraphs = articleParagraphs(body);
+  const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
+  const packedParagraphs = paragraphs.flatMap((p, index) =>
     p.packedInto && isArticleBodyBlock(p, index) && (!scope || scope.some(paragraph => paragraph.id === p.id))
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
+    ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
     ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),
     ...(repeatedContrasts ? ['repeatedContrasts 是全文里相似对照句的例子。对照 body 找出重复的节奏，保留确有作用的区别和条件，把机械复述改成直接叙述。例子只用于定位，不是必须删改的清单。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
@@ -66,7 +88,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
-    'quote 逐字引用，reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
+    '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
   return { systemPrompt, userMessage: `${scope ? '请润色本次返工涉及的句段。' : '请通读这篇稿件。'}\nCOLLABORATION_STATE=${JSON.stringify({
@@ -74,6 +96,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
+    ...(repeatedQuotes.length ? { repeatedQuotes } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
     ...(packedParagraphs.length ? { packedParagraphs } : {}),
     ...(!scope && revisionGroups.length ? { revisionGroups } : {}),
@@ -831,7 +854,7 @@ function changedFigure(before: string, after: string): string | undefined {
 
 type LintOptions = { checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
   preserveBoundaries?: boolean; legacyContextEdits?: boolean; preserveFigures?: boolean;
-  allowedParagraphIds?: ReadonlySet<string>;
+  allowedParagraphIds?: ReadonlySet<string>; recoverAdjacentContext?: boolean;
   validateBody?: (content: string, headingBaseline: string) => void };
 
 /** Apply bounded edits against exact anchors in the current article. */
@@ -851,6 +874,36 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     }
     return false;
   });
+  // Sometimes a model quotes two adjacent paragraphs just to cut a sentence
+  // from one of them. Narrow that exact deletion to a normal, replayable edit.
+  // Never infer how to split rewritten prose or accept a merge without sources.
+  const narrowDeletion = (edit: z.infer<typeof lintEdit>): z.infer<typeof lintEdit> => {
+    if (!options.recoverAdjacentContext || edit.kind !== 'wording' || !edit.replacement || !edit.quote.includes('\n')) return edit;
+    const start = content.indexOf(edit.quote);
+    const end = start + edit.quote.length;
+    if (start < 0 || content.indexOf(edit.quote, start + 1) !== -1) return edit;
+    const index = paragraphs.findIndex(p => p.start === start);
+    const left = paragraphs[index];
+    const right = paragraphs[index + 1];
+    if (!left || !right || end <= right.start || end > right.end ||
+        !/^\r?\n[ \t]*\r?\n$/u.test(content.slice(left.end, right.start)) ||
+        [left, right].some((p, i) => !isArticleBodyBlock(p, index + i) || p.listItem || p.packedInto ||
+          (options.allowedParagraphIds && !options.allowedParagraphIds.has(p.id))) ||
+        touchesProtected(start, end)) return edit;
+    const tail = content.slice(right.start, end);
+    if (!lintSentenceEnd.test(left.text) || !lintSentenceEnd.test(tail) || left.text === tail) return edit;
+    const dropLeft = edit.replacement === tail;
+    if (!dropLeft && !edit.replacement.startsWith(left.text)) return edit;
+    const keep = dropLeft ? '' : edit.replacement.slice(left.text.length);
+    if (!dropLeft && !tail.endsWith(keep)) return edit;
+    const target = dropLeft ? left : right;
+    const removed = dropLeft ? left.text : tail.slice(0, tail.length - keep.length);
+    if (/[\d“”‘’「」『』《》"'\x60\[\]<>*_]/u.test(removed) ||
+        !(lintSentenceEnd.test(removed) || /[。！？](?:能|可以|能够)(?:确认|确定)的是[，：]$/u.test(removed))) return edit;
+    const narrowed = lintEdit.safeParse({ kind: 'context', paragraphId: target.id, quote: target.text,
+      replacement: target.text.slice(removed.length), reason: edit.reason });
+    return narrowed.success ? narrowed.data : edit;
+  };
   const locateEdit = (change: z.infer<typeof lintEdit>) => {
     const paragraphId = change.kind === 'context' ? change.paragraphId : undefined;
     const named = paragraphId ? paragraphs.find(p => p.id === paragraphId) : undefined;
@@ -968,7 +1021,7 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
         const issue = decoded.error.issues[0]!;
         fail(`这条修改的字段不符合格式（${issue.path.join('.') || '整条'}）。`);
       }
-      const edit = decoded.data!;
+      const edit = narrowDeletion(decoded.data!);
       const change = locateEdit(edit);
       const conflict = accepted.find(prior => change.start < prior.change.end && prior.change.start < change.end);
       if (conflict) fail(`修改范围和已接受的第 ${conflict.index} 条重叠。`);
