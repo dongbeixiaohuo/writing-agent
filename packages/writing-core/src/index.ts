@@ -1464,6 +1464,32 @@ export function validatePublicationGate(
   };
 }
 
+/** Remove only an explicitly private, trailing author note. A published
+ * bibliography, a quotation or a Markdown example is part of the article. */
+export function withoutPrivatePostscript(content: string): string {
+  if (!/不随正文|不发布|不对外|仅供作者|仅给作者|不计入正文|不含在正文|材料查阅与待核说明/u.test(content)) return content;
+  const blocks = Lexer.lex(content).filter(token => token.type !== "space");
+  for (let i = blocks.length - 1; i > 0; i--) {
+    const token = blocks[i]!;
+    if (token.type === "list") continue;
+    if (token.type !== "paragraph" && token.type !== "heading") break;
+    const line = token.raw.split("\n", 1)[0]!.trim();
+    const label = line.replace(/^#{1,6}\s+/u, "").replace(/(?:\*\*|__)/gu, "").replace(/[：:]\s*$/u, "").trim();
+    const privateLabel = /^(?:材料查阅(?:与待核说明|情况)?|资料(?:查阅|核查|使用)说明|待核(?:说明|事项)|核查说明|写作说明|工作备注|编校说明|(?:给作者的|作者)(?:说明|备注|提示))\s*[（(](?:不随正文(?:发布|刊发|导出)?|不发布|不对外发布|仅供作者(?:参考|查看)?|仅给作者(?:看)?|不计入正文|不含在正文)[）)]$/u;
+    const separated = blocks[i - 1]?.type === "hr";
+    if (privateLabel.test(label) ||
+        (separated && label === "材料查阅与待核说明" && blocks[i + 1]?.type === "list")) {
+      const offset = content.lastIndexOf(line);
+      if (offset < 0) return content;
+      const before = content.slice(0, offset).trimEnd();
+      const article = separated ? before.replace(/(?:^|\n)[ \t]*(?:[-*_][ \t]*){3,}$/u, "").trimEnd() : before;
+      return article && withoutFirstMarkdownHeading(article) ? article : content;
+    }
+    if (token.type === "heading") break;
+  }
+  return content;
+}
+
 export function withoutFirstMarkdownHeading(content: string): string {
   const normalized = content.replace(/\r\n?/gu, "\n");
   const lines = normalized.split("\n");
@@ -1667,15 +1693,19 @@ export function preparePublicationContent(
 ): PreparedExportContent {
   const binding = validatePublicationGate(input);
   const layoutPreset = input.layoutPreset ?? "clean";
+  // Validate against the saved bytes above. Never rewrite the working copy or
+  // overwrite a previous export of that version with different bytes.
+  const article = withoutPrivatePostscript(input.body.content);
+  const articleSuffix = article === input.body.content ? "" : "-article";
   const content =
     input.format === "txt"
-      ? renderPublicationText(binding.title, input.body.content)
-      : renderPublicationHtml(binding.title, input.body.content, layoutPreset);
+      ? renderPublicationText(binding.title, article)
+      : renderPublicationHtml(binding.title, article, layoutPreset);
   const layoutSuffix = input.format === "html" && layoutPreset !== "clean"
     ? `-${layoutPreset}`
     : "";
   const titleSuffix = contentHash(binding.title).slice(0, 12);
-  const relativePath = `exports/${safeExportStem(input.project.id)}/publication/${safeExportStem(binding.title)}-${titleSuffix}-${binding.bodyHash.slice(0, 12)}${layoutSuffix}.${input.format}`;
+  const relativePath = `exports/${safeExportStem(input.project.id)}/publication/${safeExportStem(binding.title)}-${titleSuffix}-${binding.bodyHash.slice(0, 12)}${articleSuffix}${layoutSuffix}.${input.format}`;
   return {
     ...binding,
     mode: "publication",

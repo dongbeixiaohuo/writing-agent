@@ -3866,7 +3866,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
       if (state?.stage && ['draft', 'central_revision', 'language_review'].includes(state.stage)) {
         this.requests.push(structuredClone(request));
         yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: state.stage,
-          content: '我喜欢这样的安静。它不是退场，而是把注意力重新放回眼前。\n\n## 窗边的光\n\n窗边的光慢慢移动，房间也跟着有了层次。' })!;
+          content: '我喜欢这样的安静。它不是退场，而是把注意力重新放回眼前。\n\n## 窗边的光\n\n窗边的光慢慢移动，房间也跟着有了层次。' +
+            (state.stage === 'draft' ? '\n\n---\n\n**材料查阅与待核说明（不随正文发布）：**\n\n- 写作期间的备注' : '') })!;
         return;
       }
       yield* super.providerStream(request);
@@ -3886,6 +3887,9 @@ it('uses an isolated title expert when the final body has no explicit title inst
     const candidates = getPublicationCandidates(f.storage, 'p')!;
     assert.equal(f.storage.getRun(first.runId)!.status, 'waiting_user');
     assert.equal(f.storage.inspectProject('p')!.currentTitleVersionId, null);
+    const draft = f.storage.listArtifactVersions('p', 'body', 'main').find(row => row.reason === 'workflow:draft')!;
+    assert.ok(draft.content.endsWith('房间也跟着有了层次。'));
+    assert.doesNotMatch(draft.content, /待核说明|写作期间的备注/u);
     assert.equal(candidates.bodyVersionId, bodyId);
     assert.deepEqual(candidates.candidates.map(candidate => candidate.title), ['把安静留在窗边', '安静不是空白']);
     assert.equal(candidates.candidates.some(candidate => candidate.title === body.split(/\r?\n/u)[0]), false);
@@ -3896,10 +3900,15 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.equal(titleState.writingRequirements.publicationGoal, 'not_applicable');
     assert.equal(titleState.writingRequirements.voice, '克制');
     assert.equal(titleState.confirmedFocus, undefined, 'preliminary claims do not give the title a second source of facts');
+    assert.equal(titleState.titleFocus.topic, f.storage.getWritingBriefVersion(f.storage.inspectProject('p')!.currentBriefVersionId!)!.brief.topic);
+    const report = f.storage.listArtifactVersions('p', 'report', 'prewriting-assessment').at(-1)!;
+    const assessment = JSON.parse(report.content).assessment;
+    assert.equal(titleState.titleFocus.question, assessment.narrativePlan?.questionToAnswer ?? assessment.readingRoute?.question ?? assessment.promise);
+    assert.equal(titleState.titleFocus.readerPayoff, assessment.readerPayoff);
     assert.equal(titleRequest.parameters.lightReasoning, true);
     assert.equal(provider.requests.filter(request => collaborationState(request)?.actor === 'title').length, 2,
       'the empty list must not trigger a retry before the one genuine heading collision');
-    assert.match(titleRequest.messages[0]!.content, /首推必须准确承诺这一条主线.*只有同样扣住主线、且承诺都能兑现的候选，才比较.*去掉配文单读首推/u);
+    assert.match(titleRequest.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
     assert.match(titleRequest.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');

@@ -355,7 +355,12 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
     remediation: '回到对话重试核查，或让助手使用已经找到的其他资料。',
   }
 
-  if (code === 'PUBLICATION_TITLE_HEADING_COLLISION' || code === 'PUBLICATION_TITLE_REPAIR_REQUIRED') return {
+  if (code === 'PUBLICATION_TITLE_OFF_TOPIC' || code === 'PUBLICATION_TITLE_REPAIR_REQUIRED') return {
+    title: '正在调整个别候选标题',
+    detail: code === 'PUBLICATION_TITLE_OFF_TOPIC' ? '有标题只写到一段插曲，没能带出全文要讲的事。' : '这次重拟的编号和需要调整的编号没有对上。',
+    remediation: '其他候选和正文都会保留。如已暂停，点「重试这一步」继续拟题。',
+  }
+  if (code === 'PUBLICATION_TITLE_HEADING_COLLISION') return {
     title: '有候选标题与正文小标题重复',
     detail: '这组候选正在等重复项换一个标题。',
     remediation: '标题专家只需替换重复的编号，其他候选会保留。',

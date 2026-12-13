@@ -1937,7 +1937,7 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
       if (stage === 'central_revision') {
         assert.match(systemPrompt, /同一个限定只在最有用的地方交代一次/u);
         assert.match(systemPrompt, /期刊或会议有明确出处才写刊名/u);
-        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态写在给作者的记录里/u);
+        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态由程序另存/u);
         assert.doesNotMatch(systemPrompt, /显性免责最多两处|不声称读过全文/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
         assert.deepEqual(state.revisionReviews, []);

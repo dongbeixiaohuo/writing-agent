@@ -7,7 +7,7 @@ import type {
   WritingProjectProjection,
 } from "../../application/src/index.js";
 import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.js";
-import { withoutFirstMarkdownHeading } from '../../writing-core/src/index.js';
+import { withoutFirstMarkdownHeading, withoutPrivatePostscript } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
 import { needsResearchTranslation, readResearchDisplayTranslation, RESEARCH_DISPLAY_SOURCE_MAX } from '../../writing-core/src/research-display-language.js';
@@ -2872,7 +2872,7 @@ export class ApplicationClientBridge implements ClientBridge {
         status: currentBody === null ? "empty" : "draft",
         body:
           currentBody && selectedProjection?.publicationTitle
-            ? `# ${selectedProjection.publicationTitle.replace(/([\\`*_{}\[\]<>])/gu, '\\$1')}\n\n${withoutFirstMarkdownHeading(currentBody.content)}`
+            ? `# ${selectedProjection.publicationTitle.replace(/([\\`*_{}\[\]<>])/gu, '\\$1')}\n\n${withoutFirstMarkdownHeading(withoutPrivatePostscript(currentBody.content))}`
             : currentBody?.content ?? "尚无已保存稿件。确认简报并提交写作指令后，已持久保存的正文会显示在这里。",
       },
       liveReply: activeRun ? this.#service.getLiveReply(selectedProjection!.project.id, selectedSessionId, activeRun.id) : null,

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
-import { publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning } from '../src/publication-choice.js';
+import { publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -171,6 +171,104 @@ it('accepts unused empty title lists at the transport boundary without accepting
     { candidates, replacements: [{ index: 0, title: '越界' }] }, { candidates: [{}], replacements }]) {
     assert.equal(accepts(invalid), false);
   }
+});
+
+
+for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+  it('repairs a one-paragraph detour even at the end of the list, keeping the other choices and their order: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-focus-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '栏目', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      const content = '# 夜班工人怎么回家\n\n末班车改点后，厂里的夜班工人第一次能坐车回家。\n\n## 错开的十分钟\n\n' +
+        '以前，最晚的一班总在交班时开走。\n\n小店贴着“暂不接受代金券”，不少顾客绕路换零钱。\n\n' +
+        '公交公司试着让末班车等十分钟。\n\n夜班工人走到站台，终于赶上了回家的车。';
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', content, baseVersionId: null, reason: 'test', actor });
+      const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+      const scope = { ...run, bodyVersionId, toolName };
+      const candidates = ['末班车等了谁', '十分钟后的站台', '工厂门口的最后一班车', '终于赶得上的回家路', '小店暂不接受代金券，顾客该怎么办'].map(
+        (title, i) => ({ title, rationale: '说明' + i, distributionCopy: '旧配文' + i, opening: null }));
+      const submit = (operationId: string, payload: Parameters<typeof submitPublicationCandidates>[2]) =>
+        submitPublicationCandidates(storage, { ...scope, operationId }, payload);
+      storage.recordRunEvent({ ...run, operationId: 'initial', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submit('initial', { candidates }), (error: any) => {
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        assert.deepEqual(error.details.offTopic.map((item: { index: number }) => item.index), [5]);
+        storage.recordRunEvent({ ...run, operationId: 'initial', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      assert.equal(getPublicationCandidates(storage, 'p'), null);
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items.map(item => item.index), [5]);
+      assert.deepEqual(repair.retainedTitles, candidates.slice(0, 4).map(item => item.title));
+      assert.ok(!titleReplacementInstruction(repair).includes(candidates[4]!.title));
+      assert.match(titleReplacementInstruction(repair), /主线.*rationale.*distributionCopy/u);
+      assert.throws(() => submit('bad', { replacements: [{ index: 1, title: '换掉首推' }] }), { code: 'PUBLICATION_TITLE_REPAIR_REQUIRED' });
+      const edit = { index: 5, title: '等夜班工人的那盏车灯', rationale: '下班也能赶上末班车', distributionCopy: '公交改点后，工人走到了站台。' };
+      const result = submit('repair', { replacements: [edit] });
+      assert.deepEqual(result.candidates.slice(0, 4), candidates.slice(0, 4));
+      assert.deepEqual(result.candidates[4], { title: edit.title, rationale: edit.rationale, distributionCopy: edit.distributionCopy, opening: null });
+      assert.equal(publicationSelectionIndex('5', result), 5);
+      assert.equal(storage.getArtifactVersion(bodyVersionId)?.content, content);
+      assert.equal(storage.inspectProject('p')?.currentTitleVersionId, null);
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+}
+
+it('can fix a collision and a side detail together and keep the first correction on the next attempt', () => {
+  const path = mkdtempSync(join(tmpdir(), 'title-resubmit-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    const run = { projectId: 'p', runId: 'r' };
+    storage.createProject({ projectId: 'p', operationId: 'create', name: '栏目', mode: 'quick', actor });
+    storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+    const content = '# 夜班工人怎么回家\n\n夜班工人终于等到了回家的末班车。\n\n## 错开的十分钟\n\n' +
+      '以前，最晚的一班总在交班时开走。\n\n路边的小店不想搬迁，门口不接受采访。\n\n' +
+      '公交公司调整了发车时间。\n\n夜班工人走到站台，终于赶上了回家的车。';
+    storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+      kind: 'body', logicalKey: 'main', content, baseVersionId: null, reason: 'test', actor });
+    const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const toolName = 'submit_publication_candidates';
+    const scope = { ...run, bodyVersionId, toolName };
+    const proposals = ['错开的十分钟', '不接受采访，店家在怕什么', '小店不想搬迁，夜班工人怎么回家'].map(
+      (title, i) => ({ title, rationale: '说明' + i, distributionCopy: '配文' + i, opening: null }));
+    const reject = (operationId: string, args: Parameters<typeof submitPublicationCandidates>[2]) => {
+      storage.recordRunEvent({ ...run, operationId, type: 'tool.requested', payload: { toolName, arguments: args } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId }, args), (error: any) => {
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        storage.recordRunEvent({ ...run, operationId, type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      return pendingPublicationTitleRepair(storage, scope)!;
+    };
+    const initial = reject('initial', { candidates: proposals });
+    assert.deepEqual(initial.items, [{ index: 1, heading: '错开的十分钟' }, { index: 2, avoidDetail: '不接受采访' }]);
+    assert.deepEqual(initial.retainedTitles, [proposals[2]!.title]);
+    const corrected = '交班以后，还有车吗';
+    const second = reject('second', { replacements: [
+      { index: 1, title: corrected }, { index: 2, title: '他们为什么不接受采访', rationale: '仍然在说店家' },
+    ] });
+    assert.deepEqual(second.items.map(item => item.index), [2]);
+    assert.deepEqual(second.retainedTitles, [corrected, proposals[2]!.title]);
+    assert.equal(pendingPublicationTitleRepair(storage, { ...scope, bodyVersionId: 'other' }), null);
+    const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'last' }, {
+      replacements: [{ index: 2, title: '把末班车留给刚下班的人', rationale: '发车时间影响夜班工人' }],
+    });
+    assert.deepEqual(saved.candidates[0], { ...proposals[0], title: corrected });
+    assert.equal(saved.candidates[1]!.distributionCopy, null);
+    assert.deepEqual(saved.candidates[2], proposals[2]);
+    const requested = savePublicationCandidates(storage, 'p', 'user-angle', bodyVersionId, [proposals[1]!], 'r', '就从不接受采访这个角度起名');
+    assert.equal(requested.candidates[0]!.title, proposals[1]!.title);
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
 it('repairs only the ordinal that collides with a body subheading, without changing confirmed titles', () => {

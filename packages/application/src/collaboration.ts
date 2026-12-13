@@ -13,7 +13,7 @@ import type { JsonValue as ModelJsonValue } from '../../runtime/llm/src/index.js
 import { artifactReadNeedsPaging, ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
 import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
-import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
+import { FactClaimStatusSchema, FactClaimTypeSchema, withoutPrivatePostscript } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
 import { DRAFT_READER_EXPERIENCE, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
@@ -31,14 +31,14 @@ import { finalLintMessages, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRAC
   REVIEW_EXCERPT_SCHEMA, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewOriginQuote, reviewTargetParagraphs } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
-import { assertBusinessInputQuestions, bodyArticleBaseline, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
+import { assertBusinessInputQuestions, bodyArticleBaseline, titleContext, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
 import { articleSourceFormFindings } from './article-prose-lint.js';
 import { EDITORIAL_PLAN_INSTRUCTIONS } from './editorial-plan.js';
 import { REVISION_COMPARISON_INSTRUCTIONS, JSON_SCHEMA as REVISION_COMPARISON_SCHEMA } from './revision-comparison.js';
 import { PUBLICATION_REVIEW_INSTRUCTIONS, publicationReviewEvidence, publicationReviewSourceSlices } from './publication-review-context.js';
 import { FINDINGS_SUBMISSION, COLD_REVIEW_SUBMISSION, RESOLUTION_SUBMISSION, REDEVELOPMENT_SUBMISSION, finalRevisionAuditPrompt } from './review-closure-prompts.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, COLD_FINDINGS_JSON_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, recoverEditorialJson, isEditorialQualityKind, COLD_READING_JSON_SCHEMA, PERSUASION_FINDINGS_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA, READING_JSON_SCHEMA, needsArticleRedevelopment, type ReviewFinding } from './review-closure.js';
-import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissionFields, titleReplacementInstruction, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle, publicationFactGapContext, publicationTitleSupport, publicationTitleReasoning,
+import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissionFields, titleReplacementInstruction, submitPublicationCandidates, publicationCandidateSubmissionSchema, isPublicationSelectionCurrent, isPublicationSelectionWait, isUsablePublicationTitle, publicationFactGapContext, publicationTitleReasoning,
   PUBLICATION_SELECTION_WAIT_REASON, selectedPublicationContext, type PublicationCandidateSubmission } from './publication-choice.js';
 import { createFactSourceTool, factToolFailureLoopKey } from './fact-web.js';
 import { usesPublicSources, withResearchSupplement } from './research-supplement.js';
@@ -64,7 +64,7 @@ const DIRECTOR_WORK_PROMPT = defineRolePrompt('workflow.director', '写作导演
   "你是写作导演，只能调度独立专家、提问、返工或结束，不得直接写正文。");
 const DIRECTOR_WORK_PROMPT_CONTRACT = "director_decide.reason是传给专家的任务说明：明确本次解决什么、范围和预期输出。交接集中修订时，只补充作者的明确取舍、评审分歧和处理优先级，已保存的审校原句和意见由程序交接。nextStage仅约束普通dispatch，不覆盖用户当前修改要求；已完成正文需删改时先 rework central_revision，再按本轮顺序完成集中修订及后续阶段。不要直接dispatch已完成的language_review；它只能最小润色，不承担内容删改。事实blocked后若用户已授权删改，必须先实际修改当前被核查正文，再独立核查新版本，不能反复核查旧稿或再次索要同一授权；若只补充来源而无正文改动，可重新核查。提纲改向先rework outline再重新确认。全部阶段保存且当前事实门禁passed才finish，之后用一句话结束。";
 const DIRECTOR_REVISION_HANDOFF = '交接修订时说清作者要保留的判断和真正要解决的问题。查阅过程留在工作记录，正文怎么说由主笔决定。';
-const WORKFLOW_TITLE_PROMPT_CONTRACT = '调用 submit_publication_candidates 保存，首次提交 candidates，opening 填 null。遇到撞车时只提交列出编号的 replacements。不得改写正文，不得自行选择或声称用户已确认。';
+const WORKFLOW_TITLE_PROMPT_CONTRACT = '调用 submit_publication_candidates 保存，首次提交 candidates，opening 填 null。需要局部重拟时只提交列出编号的 replacements。不得改写正文，不得自行选择或声称用户已确认。';
 const DRAFT_OPENING_GUIDANCE = [DRAFT_READER_EXPERIENCE, '按作者要求自然展开开头。先复现一个有出处的场景、再设想另一种情况时，可在各自开始处自然交代叙述依据，没有指定开头时自行选择入口。'].join('\n');
 const DIRECT_DRAFT_PROMPT = defineRolePrompt('workflow.draft', '初稿主笔 · 完整初稿', agentPersonas.writer,
   ['你是这篇文章的主笔。承接作者确认的方向与试稿，写出完整文章。writingPlan中的development是可继续发展的起稿，不是必须逐字照抄的模板；用后续具体内容让读者不断多知道一点，不逐条讲解提纲。sourceReadings提供可用的来源片段和上下文；人物的愿望、行动和事情的变化都可以成为文章内容。必要时读取绑定材料补足上下文。遵守作者的实际要求和指定风格，保留指定标题；没有指定标题时只用已确认主题作工作标题。', DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE].join('\n'));
@@ -76,7 +76,7 @@ const READING_SELECTION_PROMPT = defineRolePrompt('workflow.reading_selection', 
   READING_SELECTION_INSTRUCTIONS.replace('\n' + READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
 const CONFIRMED_READING_SELECTION_PROMPT = defineRolePrompt('workflow.confirmed_reading_selection', '提纲 · 已确认方向选材', agentPersonas.outline,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS.replace('\n' + CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
-const READING_DRAFT_CONTRACT = '只交付完整 Markdown 文章，保留指定标题。材料查阅和待核情况留给作者看。';
+const READING_DRAFT_CONTRACT = '只交付完整 Markdown 文章，保留指定标题。写到文章结尾就停。资料与核查记录由程序单独保存，文末不附给作者的说明。';
 const READING_DRAFT_PROMPT = defineRolePrompt('workflow.reading_draft', '初稿主笔 · 按阅读路线起草', agentPersonas.writer,
   [READING_DRAFT_INSTRUCTIONS, DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE, ARTICLE_NO_WORK_NOTES].join('\n'));
 const READING_EDITOR_PROMPT = defineRolePrompt('workflow.reading_editor', '编辑审校 · 阅读体验', agentPersonas.editor,
@@ -476,7 +476,8 @@ export function createWritingCollaboration(options: {
         throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', 'The article changed; prepare candidates for its current version');
       }
       const saved = submitPublicationCandidates(storage, { projectId, operationId: context.operationId,
-        bodyVersionId, runId: context.runId, toolName: 'submit_publication_candidates' }, args);
+        bodyVersionId, runId: context.runId, toolName: 'submit_publication_candidates',
+        ...(options.authorInstructions ? { authorRequest: options.authorInstructions } : {}) }, args);
       const choices = saved.candidates.map((candidate, index) => `${index + 1}. 「${candidate.title}」${candidate.distributionCopy === null ? '' : `；分发文案：${candidate.distributionCopy}`}`).join('\n');
       return { stage: 'title', candidateVersionId: saved.id, bodyVersionId, bodyUnchanged: true,
         awaitingUserInput: { kind: 'publication_selection', reason: PUBLICATION_SELECTION_WAIT_REASON,
@@ -1164,7 +1165,9 @@ export function createWritingCollaboration(options: {
         authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'language_review',
       };
     }
-    const artifacts = inputs.map((id) => storage.getArtifactVersion(id)).filter((item) => item !== null).map((item) => ({ id: item.id, kind: item.kind, content: item.content }));
+    const artifacts = inputs.map((id) => storage.getArtifactVersion(id)).filter((item) => item !== null).map((item) => ({
+      id: item.id, kind: item.kind, content: actor === 'title' && item.kind === 'body' ? withoutPrivatePostscript(item.content) : item.content,
+    }));
     if (assignment?.stage === 'review_reader') {
       const body = artifacts.find(item => item.kind === 'body');
       if (!body) throw new ToolExecutionFault('REVIEW_DRAFT_MISSING', 'Reader simulation requires the bound complete draft');
@@ -1224,7 +1227,7 @@ export function createWritingCollaboration(options: {
       delegationTargetCharacters: 200,
     };
     const titleSupport = actor === 'title' && assignment?.expectedBodyVersionId
-      ? publicationTitleSupport(storage, projectId, assignment.expectedBodyVersionId) : {};
+      ? titleContext(storage, projectId, assignment.expectedBodyVersionId) : {};
     const summary = { actor, stage: assignment?.stage ?? null, nextStage: current.nextStage, inputVersionIds: inputs, ready: current.ready, finished: current.finished,
       ...(current.prewritingReturn ? { prewritingReturn: JSON.parse(current.prewritingReturn.content).assessment,
         researchSearchBudget: researchSearch.progress(runId), externalSearchEnabled: researchSearch.enabled() } : {}),
@@ -1336,8 +1339,8 @@ export function createWritingCollaboration(options: {
     const titleRepair = actor === 'title' && assignment?.expectedBodyVersionId ? pendingPublicationTitleRepair(storage, {
       projectId, runId, bodyVersionId: assignment.expectedBodyVersionId, toolName: 'submit_publication_candidates',
     }) : null;
-    const titleTask = actor === 'title' ? (titleRepair?.length
-      ? titleReplacementInstruction(titleRepair)
+    const titleTask = actor === 'title' ? (titleRepair
+      ? titleReplacementInstruction(titleRepair) + '\n' + JSON.stringify(titleRepair)
       : [assignment!.reason, options.authorInstructions].filter(Boolean).join('\n\n')) +
         publicationFactGapContext(storage, projectId, assignment!.expectedBodyVersionId!) : '';
     if (actor === 'director') rolePrompt += '\n共创审校为逐位交接：每位审校专家保存后程序暂停，先与作者核对当前意见，明确认可后才进入下一位。不能将编辑、发布、读者三份报告连续输出后才确认。作者在审校讨论中保留或拒绝的修改要传给修订主笔，不得被旧报告覆盖。';
@@ -1386,7 +1389,8 @@ export function createWritingCollaboration(options: {
       },
     } : summary;
     return {
-      scopeId,
+      // Don't put rejected titles back in the model's tool history as examples.
+      scopeId: titleRepair?.items.some(item => item.avoidDetail) ? scopeId + ':refocus' : scopeId,
       ...(materialOnlyDeadline ? { materialResearchDeadlineAt: materialOnlyDeadline } : {}),
       ...(localDecision ? { localTool: { name: 'director_decide', arguments: localDecision } } : {}),
       ...(outputPreview ? { outputPreview } : {}),
@@ -1412,7 +1416,7 @@ export function createWritingCollaboration(options: {
           : intakeRequirements && line.startsWith('约束：')
             ? '具体写作要求以作者原话、最新讨论及当前确认的提纲为准。' : line).join("\n")}\n${styleContext(selectedStyle, actor)}\nCOLLABORATION_STATE=${JSON.stringify(userState)}`,
       allowedTools,
-      ...(actor === 'title' ? { ...publicationTitleReasoning(titleSupport, titleRepair),
+      ...(actor === 'title' ? { ...publicationTitleReasoning(titleSupport, titleRepair?.items ?? null),
         roleToolFields: { submit_publication_candidates: titleSubmissionFields(titleRepair) } }
         : stageFields ? { roleToolFields: { submit_writing_stage: stageFields } } : {}),
       ...(redevelopment ? { projectHistory: redevelopmentHistory } : {}),

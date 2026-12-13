@@ -11,7 +11,7 @@ describe("expert instruction migration", () => {
     for (const role of ['draft', 'central_revision'] as const) {
       const instruction = buildExpertInstructions(role);
       assert.match(instruction, /保留会改变理解的对象、时间、比较口径或结论强弱/u);
-      assert.match(instruction, /原话按原句引用.*查阅范围和待核状态写在给作者的记录里/u);
+      assert.match(instruction, /原话按原句引用.*查阅范围和待核状态由程序另存/u);
     }
     const editor = buildExpertInstructions('review_editor');
     assert.match(editor, /末节与结尾.*开头的追问/);
