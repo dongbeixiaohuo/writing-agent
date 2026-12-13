@@ -187,6 +187,27 @@ it('hands off the chosen topic and persists at most one independent evidence sup
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+it('recovers omitted context only from one unambiguous passage in the same report', () => {
+  const url = 'https://example.org/station';
+  const start = '客运站原计划当晚恢复夜班车。';
+  const end = '次日上午首班车才离开车站。';
+  const text = start + '山上大雪，复运时间随即推迟。\n' + end;
+  const direction = '最后一班车何时恢复？';
+  const bind = (quote: string, sources = [{ url, text }]) => parsePrewriting({
+    decision: 'ready', promise: direction, reason: '关注进展。', readerPayoff: '区分通知与复运。',
+    queries: [], questions: [], readingRoute: { question: direction, moments: [
+      { sourceUrl: url, quote, interest: '确认实际发车时间。' },
+    ] } }, JSON.stringify(ledger), '', true, { direction, sources }).readingRoute?.moments ?? [];
+  assert.equal(bind(start + '……' + end)[0]?.quote, text);
+  assert.equal(bind(end + '”')[0]?.quote, end);
+  assert.equal(bind(end + '…' + start).length, 0);
+  assert.equal(bind(start + '…' + end.replace('上午', '下午')).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: start }, { url: url + '-2', text: end }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: text + text }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text }, { url, text: start + '变更路线。' + end }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: start + '迟'.repeat(1200) + end }]).length, 0);
+});
+
 it('selects source bookmarks without requiring an essay, chapter obligations or a conclusion', () => {
   const selection = { decision: 'ready', promise: '看具体安排。', readerPayoff: '理解人的选择。', reason: '有可展开的行动。', queries: [], questions: [],
     readingRoute: { question: '同样安排住所，为何选择不同？', moments: [{ sourceUrl: 'https://example.org/source', quote: '希望安排家人居住在附近。', interest: '看各人如何回应。' }] } };
@@ -209,6 +230,32 @@ it('selects source bookmarks without requiring an essay, chapter obligations or 
   const personal = { ...plan, readingRoute: { ...plan.readingRoute!, moments: [] } };
   validateReadingRoute(personal, []); // A personal essay may have author words but no external source.
   assert.throws(() => validateReadingRoute(personal, [{ url: 'https://example.org/source', text: '原文' }]), /actual moment/);
+});
+
+it('restores the stored link and exact text before remapping every dependent bookmark', () => {
+  const direction = '第一班车到底开到了哪里？';
+  const url = 'https://example.org/report';
+  const first = { url: url + '?at_link_id=post&at_campaign=share#1', text: '前文。首班车上周\n 试开到了北站。后文。' };
+  const second = { url: url + '/follow-up#2', text: '司机周五改走东门，进了新站。' };
+  const book = (sourceUrl: string, quote: string) => ({ sourceUrl, quote, interest: '行车经过。' });
+  const parse = (sources: typeof first[]) => parsePrewriting({ ...ready(),
+    readingRoute: { question: direction, moments: [
+      book(url, '找不到原文。'), book(url, '首班车上周试开到了北站。'),
+      book(url + '/follow-up', second.text), book(url + '?id=other', second.text),
+    ] }, transitionBridge: { moment: 2, connection: '车次。' }, practicalFriction: { moment: 3, connection: '路线。' },
+    guideSteps: [{ heading: '找入口', action: '看最新站牌。', moments: [1, 2, 3] }],
+    researchGap: { angle: 'counterexample', query: '试运营后线路调整', effectOfMoment: 3 },
+  }, '', '', true, { direction, sources, practicalGuide: true });
+  const plan = parse([first, second]);
+  assert.deepEqual(plan.readingRoute!.moments, [book(first.url, '首班车上周\n 试开到了北站。'), book(second.url, second.text)]);
+  assert.equal(plan.transitionBridge?.moment, 1);
+  assert.equal(plan.practicalFriction?.moment, 2);
+  assert.deepEqual(plan.guideSteps?.[0]?.moments, [1, 2]);
+  assert.equal(plan.researchGap?.effectOfMoment, 2);
+  validateReadingRoute(plan, [first, second]);
+  assert.equal(parse([first, { ...first, url: url + '?utm_source=elsewhere' }]).readingRoute!.moments.length, 0);
+  assert.equal(parse([{ ...first, url: url + '?id=42' }, { ...first, url: 'https://other.org/report' }]).readingRoute!.moments.length, 0);
+  assert.equal(parse([{ ...first, url }, first]).readingRoute!.moments[0]?.sourceUrl, url);
 });
 
 it('shows the translation to the author and keeps the exact bookmark for checking the source', () => {

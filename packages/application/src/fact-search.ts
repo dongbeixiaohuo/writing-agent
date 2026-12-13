@@ -60,6 +60,13 @@ export function factSearchResultUrls(evidenceText: string): string[] {
   }
   return [...urls];
 }
+// A search index can encode a local publication day as UTC midnight in
+// another zone. Keep the raw receipt for provenance, but never turn its
+// timestamp into a calendar day for a writer or a fact checker.
+export function searchDayHint(value?: string) {
+  return value && /^\d{4}-\d{2}-\d{2}$/u.test(value) ? value : undefined;
+}
+
 export type NumberedSource = { resultNumber: number; url: string; title: string; excerpt: string; publishedDate: string };
 
 export function numberedSearchResults(evidenceText: string): NumberedSource[] {
@@ -125,7 +132,8 @@ function numberedReceiptResults({ result, ...search }: ReturnType<typeof savedEx
     } catch { return []; }
     const matching = evidence.find(entry => entry.resultNumber === row.resultNumber && entry.url === row.url);
     return [{ resultNumber: row.resultNumber, url: row.url, title: matching?.title ?? String(row.title ?? ''),
-      excerpt: matching?.excerpt ?? String(row.excerpt ?? ''), publishedDate: matching?.publishedDate ?? '' }];
+      excerpt: matching?.excerpt ?? String(row.excerpt ?? ''),
+      publishedDate: matching?.publishedDate || (typeof row.publishedDate === 'string' ? row.publishedDate.slice(0, 100) : '') }];
   }) : evidence;
   return rows.map(row => ({ ...row, ...search }));
 }

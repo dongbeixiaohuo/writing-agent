@@ -71,11 +71,11 @@ function artifact(
   };
 }
 
-function fixture(titleText = '安全发布标题', distributionText = '安全摘要') {
+function fixture(titleText = '安全发布标题', distributionText = '安全摘要', appendix = '') {
   const body = artifact(
     "body-v1",
     "body",
-    "# 旧正文标题\n\n正文有 **重点**。\n\n<script onclick=\"steal()\">alert(1)</script>\n\n[x](javascript:alert(1))",
+    "# 旧正文标题\n\n正文有 **重点**。\n\n<script onclick=\"steal()\">alert(1)</script>\n\n[x](javascript:alert(1))" + appendix,
   );
   const title = artifact(
     "title-v1",
@@ -194,6 +194,33 @@ describe("working-copy and publication export contracts", () => {
       writingCore.contentHash(prepared.manifestContent),
       prepared.manifestHash,
     );
+  });
+
+  it("exports just the article after verifying the original, including legacy author-only postscripts", () => {
+    const appendix = "\n\n---\n\n**材料查阅与待核说明（不随正文发布）：**\n\n- 待核记录\n- 备选标题";
+    const source = fixture(undefined, undefined, appendix);
+    const input = { ...source, factSnapshotId: source.factCheck.currentSnapshotId };
+    for (const format of ["txt", "html"] as const) {
+      const result = writingCore.preparePublicationContent({ ...input, format });
+      assert.match(result.content, /正文有/u);
+      assert.doesNotMatch(result.content, /材料查阅|待核记录|备选标题|<hr>|---/u);
+      assert.equal(result.bodyHash, source.body.contentHash);
+      assert.equal(source.body.content.endsWith(appendix), true);
+      assert.throws(() => writingCore.preparePublicationContent({
+        ...input, format, body: { ...source.body, content: source.body.content.replace("待核记录", "已改记录") },
+      }));
+    }
+  });
+
+  it("keeps public endnotes, quoted examples and later article sections intact", () => {
+    const label = "**材料查阅与待核说明（不随正文发布）：**";
+    for (const tail of ["## 参考资料\n\n- 书目", "## 材料说明\n\n引用说明。", "> " + label,
+      "~~~md\n" + label + "\n~~~", label + "\n\n## 结语\n\n这是正文。", "我读到了" + label]) {
+      const article = "# 稿件\n\n一段话。\n\n---\n\n" + tail;
+      assert.equal(writingCore.withoutPrivatePostscript(article), article);
+    }
+    const article = "# 稿件\r\n\r\n一段话。";
+    assert.equal(writingCore.withoutPrivatePostscript(article + "\r\n\r\n## 给作者的说明（仅供作者参考）\r\n\r\n待核。"), article);
   });
 
   it("uses one strict gate for TXT and HTML and renders the locked title safely", () => {

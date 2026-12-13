@@ -2,23 +2,63 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { createReaderTextTasks } from '../src/reader-simulation.js';
 
-it('sends each reader only their own identity, an open invitation and the complete article', () => {
+it('shows short articles once with only the reader’s identity, everyday context and an unprompted reaction', () => {
   const article = '# 标题\n\n长文的第一段。\n\n最后一段。';
   const batch = createReaderTextTasks({ article });
   assert.deepEqual(batch.tasks.map(task => task.actor), ['review_reader_a', 'review_reader_b', 'review_reader_c']);
   const names = ['陈悦', '周远', '林秋'];
-  const readingHabits = [/和自己或同事的处境对得上的细节/u, /只有到站前几分钟/u, /见过的事是不是也这样/u];
+  assert.equal(batch.followUp, undefined);
+  const settings = [/吃午饭/u, /上班的地铁/u, /沙发/u];
   for (const [index, task] of batch.tasks.entries()) {
     assert.deepEqual(task.messages.map(message => message.role), ['system', 'user']);
     assert.equal(task.messages[1]!.content, article);
     const prompt = task.messages[0]!.content;
     assert.match(prompt, new RegExp(`^你叫${names[index]}，\\d+ 岁，.*\\n`, 'u'));
     assert.match(prompt, /想划走就停.*没感觉也可以直说/u);
-    assert.match(prompt, /不想往下看、看不明白或不买账/u);
-    assert.match(prompt, readingHabits[index]!);
+    assert.match(prompt, /心里冒出来的那一句/u);
+    assert.doesNotMatch(prompt, /哪句话|看到哪儿|不买账|停了一下|对得上|说得很满|看不明白/u);
+    assert.match(prompt, settings[index]!);
     assert.doesNotMatch(prompt, new RegExp(names.filter((_, i) => i !== index).join('|'), 'u'));
     assert.doesNotMatch(prompt, /READER_|JSON|编辑|问题清单|点开|转发|模板|工具|任务编号/u);
   }
+});
+
+it('offers just the opening, preserves all prose in order and identifies the last screen offered outside the quote', () => {
+  const article = ['# 旧标题', '第一段。'.repeat(88), '开场结束。', '## 中间', '具体经过。'.repeat(70),
+    '这段到这里。', '后面的事。'.repeat(69), '末段独有。'.repeat(56)].join('\n\n');
+  const batch = createReaderTextTasks({article, title:'新标题', distributionCopy:'导语'});
+  const flow = batch.followUp!;
+  assert.equal(flow.userMessages.length, 3);
+  assert.equal(flow.close?.reply, '划走');
+  assert.doesNotMatch(flow.close!.userMessage, /具体经过|后面的事|末段独有|哪句|为什么/u);
+  assert.equal(batch.validate(' 下一屏\n'), false);
+  assert.equal(batch.validate('划走'), false);
+  const first = batch.tasks[0]!.messages[1]!.content;
+  assert.match(first, /# 新标题\n\n导语\n\n第一段/u);
+  assert.doesNotMatch(first, /中间|具体经过|后面的事|末段独有|旧标题/u);
+  const screens = [first, ...flow.userMessages].map(page => page.slice(page.indexOf('\n\n') + 2));
+  assert.equal(screens.join(''), article.replace('# 旧标题', '# 新标题\n\n导语'));
+  assert.ok(screens[1]!.startsWith('## 中间'));
+  const rendered = batch.combine(['嗯', '这事跟我没啥关系。', '我想发给姐看看。'].map((text,i) =>
+    ({ id:['a','b','c'][i]!, actor:'reader', requestId:'r', snapshotId:'s', ok:true, text, turn:[1,2,4][i]!, closing:i<2 })));
+  assert.match(rendered, /第 1 屏划走 · 这屏到「开场结束。」\n\n> 嗯/u);
+  assert.match(rendered, /第 2 屏划走 · 这屏到「这段到这里。」\n\n> 这事跟我没啥关系。/u);
+  assert.match(rendered, /滑到第 4 屏（末屏）\n\n> 我想发给姐看看。/u);
+  assert.doesNotMatch(rendered, /下一屏|末段独有/u);
+  const direct = batch.combine([{ id:'a',actor:'reader',requestId:'r',snapshotId:'s',ok:true,text:'心里堵得慌。',turn:1 }]);
+  assert.match(direct,/展示到第 1 屏/u);
+  assert.doesNotMatch(direct,/划走/u);
+});
+
+it('bounds long unbroken text without losing characters or splitting surrogate pairs', () => {
+  const article = '文'.repeat(399) + '🌕'.repeat(9000) + '结束';
+  const batch = createReaderTextTasks({ article });
+  const pages = [batch.tasks[0]!.messages[1]!.content,...batch.followUp!.userMessages]
+    .map(page => page.slice(page.indexOf('\n\n') + 2));
+  assert.equal(pages.length, 4);
+  assert.ok(pages[0]!.length < 460);
+  assert.ok(pages.every(page => !/[\uD800-\uDFFF]/u.test(page)));
+  assert.equal(pages.join(''), article);
 });
 
 it('shows the confirmed title and distribution copy with the full article prose', () => {
@@ -38,7 +78,7 @@ it('keeps free reader prose and reports omissions without forcing a questionnair
   const reflection = '68%、24%放在一起，我读了两遍才懂。\n\n最后一句让我想起我爸。\n## 我记在备忘录里的话';
   assert.ok(batch.validate(brief));
   assert.ok(batch.validate(reflection));
-  assert.ok(batch.validate('还有些地方想起以前的经历。'.repeat(31)));
+  assert.ok(batch.validate('嗯'));
   assert.equal(batch.validate('\n 　 \t'), false);
   const rendered = batch.combine([
     { id: 'a', actor: 'review_reader_a', requestId: 'r1', snapshotId: 's1', ok: true, text: brief },

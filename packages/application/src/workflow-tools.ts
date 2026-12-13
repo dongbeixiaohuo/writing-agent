@@ -36,8 +36,8 @@ type WorkflowStorage = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRe
 
 type ContentStage = Exclude<WritingWorkflowStage, "fact_check">;
 type StageWriteContext = Pick<ToolExecutionContext, 'projectId' | 'runId' | 'operationId' | 'expectedBodyVersionId'>;
-import { canonicalJson, contentHash, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
-import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext } from './publication-choice.js';
+import { canonicalJson, contentHash, withoutPrivatePostscript, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
+import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext, publicationTitleSupport } from './publication-choice.js';
 import { COMPACT_RESEARCH_SCHEMA, mergeResearchSupplement, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
 import { deliveredLedgerRow, validateFixedFactSubmission } from './fixed-fact-check.js';
@@ -47,7 +47,7 @@ import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedResearchTask, confirmedWritingDirection } from './conversation-intake.js';
-import { researchReadings, writingSourceBoundary, writingSourceReading } from './research-readings.js';
+import { eventReports, researchReadings, writingSourceBoundary, writingSourceReading } from './research-readings.js';
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
@@ -56,7 +56,7 @@ import { applyLintEdits, applyStageReviewEdits, bindReviewExcerpt, isArticleHead
   REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
-import { articleSourceFormFindings } from './article-prose-lint.js';
+import { articleSourceFormFindings, assertEventOutline } from './article-prose-lint.js';
 import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
@@ -481,6 +481,45 @@ export function isReadOnlyRevisionAudit(storage: WorkflowStorage, projectId: str
 export function stageArtifact(storage: StoragePort, projectId: string, runId: string, stage: WritingWorkflowStage): ArtifactVersion | null {
   const payload = markerPayload(stageMarker(storage, projectId, runId, stage));
   return payload ? storage.getArtifactVersion(payload.artifactVersionId) : null;
+}
+
+function boundPrewritingReports(storage: StoragePort, projectId: string, runId: string) {
+  const research = stageArtifact(storage, projectId, runId, 'research');
+  const markers = stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'research')).map(marker => marker.id);
+  const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
+  return storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment').filter(report => {
+    const data = JSON.parse(report.content);
+    return data.schemaVersion === 'prewriting-v1' && markers.includes(data.researchMarkerId) &&
+      data.researchVersionId === research?.id && data.briefVersionId === briefId;
+  });
+}
+
+function approvedPrewriting(storage: StoragePort, projectId: string, runId: string): PrewritingAssessment | null {
+  const outline = stageArtifact(storage, projectId, runId, 'outline');
+  if (!outline) return null;
+  const report = boundPrewritingReports(storage, projectId, runId).findLast(report => {
+    const data = JSON.parse(report.content);
+    return data.outlineVersionId === outline.id && data.assessment.decision === 'ready';
+  });
+  return report ? JSON.parse(report.content).assessment : null;
+}
+
+/** Both naming entry points use the manuscript's run, not the latest outline
+ * in the project or the standalone chat run. The brief is intent, not proof. */
+export function titleContext(storage: StoragePort, projectId: string, bodyVersionId: string) {
+  const project = storage.inspectProject(projectId);
+  if (project?.latestBodyVersionId !== bodyVersionId) return {};
+  const body = storage.getArtifactVersion(bodyVersionId);
+  if (body?.kind !== 'body' || body.projectId !== projectId) return {};
+  const brief = project.currentBriefVersionId ? storage.getWritingBriefVersion(project.currentBriefVersionId)?.brief : null;
+  const topic = brief?.confirmationStatus === 'confirmed' ? brief.topic : undefined;
+  const plan = body.actor.kind === 'agent' && body.actor.runId && body.reason.startsWith('workflow:')
+    ? approvedPrewriting(storage, projectId, body.actor.runId) : null;
+  const question = plan?.narrativePlan?.questionToAnswer ?? plan?.readingRoute?.question ?? plan?.promise;
+  return {
+    ...publicationTitleSupport(storage, projectId, bodyVersionId),
+    ...(topic || question ? { titleFocus: { topic, question, readerPayoff: plan?.readerPayoff } } : {}),
+  };
 }
 
 /** Bind a supplement to the research actually invalidated by this run, including after restart. */
@@ -1333,18 +1372,7 @@ export function createWritingWorkflowTools(options: {
     return decision?.intent === 'revise_checkpoint' ? decision.instruction : null;
   };
   const prewritingReports = () => storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment');
-  const boundPrewriting = (runId: string) => {
-    const research = stageArtifact(storage, projectId, runId, 'research');
-    const markers = stageMarkerLineage(storage, stageMarker(storage, projectId, runId, 'research')).map(marker => marker.id);
-    const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
-    return prewritingReports().filter(report => { const data = JSON.parse(report.content); return data.schemaVersion === 'prewriting-v1' &&
-      markers.includes(data.researchMarkerId) && data.researchVersionId === research?.id && data.briefVersionId === briefId; });
-  };
-  const prewritingApproval = (runId: string): PrewritingAssessment | null => {
-    const outline = stageArtifact(storage, projectId, runId, 'outline');
-    const report = boundPrewriting(runId).findLast(report => { const data = JSON.parse(report.content); return data.outlineVersionId === outline?.id && data.assessment.decision === 'ready'; });
-    return report ? JSON.parse(report.content).assessment : null;
-  };
+  const prewritingApproval = (runId: string) => approvedPrewriting(storage, projectId, runId);
   const sectionLayout = (runId: string, events?: readonly RuntimeEvent[]): AnalysisSectionLayout => {
     const plan = prewritingApproval(runId);
     if (!plan?.narrativePlan?.analysisSections?.length || plan.guideSteps?.length) return { sections: [], omitSubheadings: false };
@@ -1413,7 +1441,7 @@ export function createWritingWorkflowTools(options: {
   const pendingPrewritingReturn = (runId: string): ArtifactVersion | null => {
     if (!prewritingRequired(runId) || prewritingApproval(runId)) return null;
     const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
-    const report = boundPrewriting(runId).filter(report => JSON.parse(report.content).assessment.decision !== 'ready').at(-1);
+    const report = boundPrewritingReports(storage, projectId, runId).filter(report => JSON.parse(report.content).assessment.decision !== 'ready').at(-1);
     if (!report) return null;
     if (readerValueRequired(runId) && briefId && storage.getWritingBriefVersion(briefId)?.brief.confirmationStatus === 'confirmed' &&
         JSON.parse(report.content).inspirationSupplement !== true) return null;
@@ -1513,6 +1541,11 @@ export function createWritingWorkflowTools(options: {
         }
       },
     });
+  };
+  const currentLintSubmission = (runId: string, base: ArtifactVersion, edits: unknown) => {
+    const scoped = !articleSourceFormFindings(base.content).length && publicationRecheck(runId, base)?.paragraphs;
+    return checkLintSubmission(runId, base, edits, { recoverAdjacentContext: true,
+      ...(scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {}) });
   };
   const lintStageData = (lint: ReturnType<typeof applyLintEdits>) => ({
     lintEdits: lint.edits, ...(lint.rejected.length ? { lintRejectedEdits: lint.rejected } : {}),
@@ -1842,7 +1875,8 @@ export function createWritingWorkflowTools(options: {
           (!recorded || (canonicalJson(recorded.lintEdits) === canonicalJson(lint.edits) &&
             canonicalJson(recorded.editorialCuts ?? []) === canonicalJson(lint.editorialCuts) &&
             canonicalJson(recorded.lintRejectedEdits ?? []) === canonicalJson(lint.rejected)));
-        let lint = checkLintSubmission(runId, base, args.lintEdits);
+        let lint = currentLintSubmission(runId, base, args.lintEdits);
+        if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits);
         const historical = { legacyContextEdits: true, preserveFigures: false };
         if (!matchesSaved(lint)) lint = checkLintSubmission(runId, base, args.lintEdits, historical);
         for (const preserveBoundaries of [true, false]) {
@@ -2358,9 +2392,7 @@ export function createWritingWorkflowTools(options: {
         if (args.audit !== undefined || args.comparison !== undefined) {
           throw new ToolExecutionFault('FINAL_LINT_INVALID', '终稿检查只提交局部修改。', true);
         }
-        const scoped = !articleSourceFormFindings(base.content).length && publicationRecheck(context.runId, base)?.paragraphs;
-        lint = checkLintSubmission(context.runId, base, args.lintEdits,
-          scoped ? { allowedParagraphIds: new Set(scoped.map(paragraph => paragraph.id)) } : {});
+        lint = currentLintSubmission(context.runId, base, args.lintEdits);
       } else if (args.lintEdits !== undefined) {
         throw new ToolExecutionFault('FINAL_LINT_INVALID', '只有终稿检查可以提交这组局部修改。', true);
       }
@@ -2371,6 +2403,7 @@ export function createWritingWorkflowTools(options: {
       if (content.length > 1_000_000) throw new ToolExecutionFault('TOOL_INPUT_INVALID', 'Stage content exceeds the supported size; no content was saved or truncated.');
       const isBody = args.stage === 'draft' || args.stage === 'central_revision' || args.stage === 'language_review';
       const readOnlyAudit = args.stage === 'language_review' && !focusedLint && isReadOnlyRevisionAudit(storage, projectId, context.runId);
+      if (isBody && !readOnlyAudit && !lint) content = withoutPrivatePostscript(content);
       const layout = isBody && !readOnlyAudit ? sectionLayout(context.runId) : undefined;
       if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
         throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');
@@ -2474,7 +2507,11 @@ export function createWritingWorkflowTools(options: {
               ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
           if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
           if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
-          if (prewriting.decision === 'ready') assertOutlineTranslations(prewriting);
+          if (prewriting.decision === 'ready') {
+            assertOutlineTranslations(prewriting);
+            if (prewriting.narrativePlan && briefVersion?.brief.genre === 'argument_commentary' && !independentAnalysis &&
+                !practicalGuide && eventReports(sources, research.content).length) assertEventOutline(prewriting.narrativePlan);
+          }
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }
         if (confirmedDirection && independentAnalysis) {

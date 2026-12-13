@@ -74,6 +74,83 @@ it('fans out isolated requests concurrently, persists all inputs/usage, saves an
   } finally { f.close(); }
 });
 
+it('sends only requested follow-ups, stops children independently and saves their final words once', async () => {
+  const inputs: string[][] = [];
+  class Provider extends ModelProviderBase {
+    constructor() { super('parallel', '1', { protocol:'mock', streaming:'supported', tools:'supported', usage:'reported' }); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const messages = request.messages.map(m => m.content);
+      inputs.push(messages);
+      const end = { 'persona-a':2, 'persona-b':4, 'persona-c':6 }[messages[0]!]!;
+      const terminal = messages.at(-1) === 'private reaction' || messages.at(-1) === 'last';
+      yield { type:'text_delta', delta:terminal ? 'reaction-' + messages[0] : messages.length === end ? 'leave' : 'next' };
+      yield { type:'usage', usage:{inputTokens:10,outputTokens:2,totalTokens:12,cacheReadTokens:null,reasoningTokens:null} };
+      yield { type:'completed', finishReason:'stop' };
+    }
+  }
+  const f = fixture(new Provider());
+  let responses: {turn?:number; closing?:boolean; text:string}[] = [];
+  const batch = f.policy.parallelTextTasks!;
+  Object.assign(f.policy, { parallelTextTasks:{...batch, followUp:{reply:'next',userMessages:['middle','last'],
+    close:{reply:'leave',userMessage:'private reaction'}},
+    combine:(results:Parameters<typeof batch.combine>[0]) => {
+      responses = results.filter(r => r.ok);
+      return batch.combine(results);
+    } } });
+  try {
+    const result = await f.runtime().run({...f.input, budget:{...f.input.budget,maxModelRequests:8}});
+    assert.equal(f.saves, 1);
+    assert.equal(inputs.length, 8);
+    for (const [i,id] of ['a','b','c'].entries()) {
+      const sent = inputs.filter(row => row[0] === 'persona-' + id);
+      const expected = ['persona-' + id,'COMPLETE_ARTICLE','next','middle','next','last'].slice(0, 2 * (i+1));
+      if (i<2) expected.push('leave','private reaction');
+      assert.equal(sent.length, expected.length / 2);
+      for (const [turn,row] of sent.entries()) {
+        assert.deepEqual(row, expected.slice(0, 2 * (turn+1)));
+      }
+    }
+    assert.deepEqual(responses.map(r => [r.turn,r.text]), [[1,'reaction-persona-a'],[2,'reaction-persona-b'],[3,'reaction-persona-c']]);
+    assert.deepEqual(responses.map(r => !!r.closing), [true,true,false]);
+    assert.equal(f.storage.getRun(result.runId)?.usage.totalTokens, 96);
+    assert.equal(f.storage.listRequestSnapshots(result.runId).length, 8);
+  } finally { f.close(); }
+});
+
+it('resumes from a durable continuation without resending the opening or publishing the control reply', async () => {
+  const inputs: string[][] = [];
+  class Provider extends ModelProviderBase {
+    constructor() { super('parallel', '1', {protocol:'mock', streaming:'supported', tools:'supported', usage:'unknown'}); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const messages = request.messages.map(m => m.content);
+      inputs.push(messages);
+      yield { type:'text_delta', delta:messages[0] === 'persona-b' && messages.length === 2 ? 'next' : 'reaction-final' };
+      yield { type:'completed', finishReason:'stop' };
+    }
+  }
+  const f = fixture(new Provider());
+  const input = {...f.input, budget:{...f.input.budget,maxModelRequests:4}};
+  Object.assign(f.policy.parallelTextTasks!, {followUp:{reply:'next',userMessages:['last']}});
+  try {
+    const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+    f.storage.settleRuntimeOperation = op => {
+      const result = settle(op);
+      if (op.eventPayload?.responseText === 'next') throw new Error('crash after opening');
+      return result;
+    };
+    const h = f.runtime().start(input);
+    await assert.rejects(h.result, /crash after opening/);
+    assert.equal(f.saves, 0);
+    f.storage.settleRuntimeOperation = settle;
+    f.storage.recoverProjectRuns('p');
+    f.storage.resumeRun({projectId:'p', runId:h.runId, operationId:'resume', decision:'resume'});
+    await f.runtime().resume(input,h.runId).result;
+    assert.equal(inputs.length, 4);
+    assert.deepEqual(inputs[3], ['persona-b','COMPLETE_ARTICLE','next','last']);
+    assert.equal(f.saves, 1);
+  } finally { f.close(); }
+});
+
 it('routes every reader child to its assigned model and records the actual binding', async () => {
   const requests: Array<{ provider: string; model: string }> = [];
   const actors: string[] = [];
@@ -99,6 +176,31 @@ it('routes every reader child to its assigned model and records the actual bindi
       assert.equal(snapshot.request.model, 'review-model');
       assert.equal(snapshot.provider, 'review-provider');
     }
+  } finally { f.close(); }
+});
+
+it('does not spend beyond the budget or save actions as feedback, and resumes an exit without sending further text', async () => {
+  const inputs: string[][] = [];
+  class Provider extends ModelProviderBase {
+    constructor() { super('parallel', '1', {protocol:'mock', streaming:'supported', tools:'supported', usage:'unknown'}); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      inputs.push(request.messages.map(m => m.content));
+      yield { type:'text_delta', delta:request.messages.length === 2 ? 'leave' : 'reaction-final' };
+      yield { type:'completed', finishReason:'stop' };
+    }
+  }
+  const f = fixture(new Provider());
+  Object.assign(f.policy.parallelTextTasks!, {followUp:{reply:'next',userMessages:['unseen'],close:{reply:'leave',userMessage:'thought'}}});
+  try {
+    const first = await f.runtime().run(f.input);
+    assert.equal(f.storage.getRun(first.runId)?.status, 'budget_exhausted');
+    assert.equal(inputs.length, 3);
+    assert.equal(f.saves, 0);
+    f.storage.resumeRun({projectId:'p',runId:first.runId,operationId:'resume-exits',decision:'resume',refreshLoopAllowance:true});
+    await f.runtime().resume(f.input, first.runId).result;
+    assert.equal(inputs.length, 6);
+    for (const row of inputs.slice(3)) assert.deepEqual(row.slice(1), ['COMPLETE_ARTICLE','leave','thought']);
+    assert.equal(f.saves, 1);
   } finally { f.close(); }
 });
 

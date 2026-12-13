@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
-import { articleProseFindings } from '../src/article-prose-lint.js';
+import { articleProseFindings, assertEventOutline, eventProgressCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
+
+test('story reading cues point to the narrator’s words, not quotations, without assigning a finding', () => {
+  const thought = '推开旧厂房的门，她记得的，还是第一天的汽笛。';
+  const guess = '他大概觉得，最后一班车还会再来。';
+  const body = ['# 她记得的那个车间', '“她记得我。”', '> 他一定想过回家。', '我想起第一次见他。',
+    '队友回忆，她当时以为要下雨。', '如果他觉得天冷，可以回来。', thought, guess, guess].join('\n\n');
+  assert.deepEqual(narrativeVoiceCues(body), [thought, guess]);
+  assert.deepEqual(narrativeVoiceCues('她也许还等着队友。\n\n她等的就是那封信。\n\n他在大门口等着。\n\n领队说，她也许还等着队友。'),
+    ['她也许还等着队友。', '她等的就是那封信。']);
+  assert.equal(articleProseFindings('报道里没有写他们私下怎样商量。')[0]?.rule, 'sourcing_aside');
+  assert.deepEqual(articleProseFindings(body), []);
+  const cues = narrativeVoiceCues([1, 2, 3, 4].map(i => `她只记得第${i}次出发，${'很冷'.repeat(85)}。`).join('\n'));
+  assert.equal(cues.length, 3);
+  assert.match(cues[0]!, /第2次/u);
+  assert.ok(cues.every(cue => cue.length <= 96));
+});
+
+test('publication pairs repeated actions without deciding who did them or treating quoted examples as narration', () => {
+  const earlier = '阿卓给站长送了一把雨伞。';
+  const later = '站长值夜、巡线、替阿卓送雨伞。';
+  const story = [earlier, '收工了。', later, '“他收到雨伞。”', '> 他又收到雨伞。'].join('\n\n');
+  assert.deepEqual(narrativeActionCues(story), [{ earlier, later: '替阿卓送雨伞' }]);
+  assert.deepEqual(narrativeActionCues('有人交还画稿。\n\n她给师傅煮面。'), []);
+  assert.deepEqual(narrativeActionCues(earlier.repeat(20)), []);
+  assert.ok(narrativeActionCues([1, 2, 3, 4, 5].map(i => `他送来第${i}把雨伞。`).join('\n')).length <= 3);
+});
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 
@@ -339,6 +365,40 @@ for (const failedAt of ['schema', 'sentence anchor', 'multiple items', 'duplicat
   assert.equal(attempts, 2);
   assert.equal(replay.finalBody, draft.replace(claim, '工资区间只能用于了解固定工资。').replace(attribution, multiple ? attribution : second)
     .replace(notice, multiple ? revisedNotice : notice));
+});
+
+test('a chapter move gets a local goal and a failed heading swap is retried without its deletion or unrelated edits', async () => {
+  const keep = '不要把这一节提前，保留原来的开头。';
+  assert.equal(localEditorialTarget(keep), keep);
+  assert.equal(localEditorialTarget('把这一句提前。'), '把这一句提前。');
+  const move = '把“谁拿奖金”这一节提前，紧接“发工资”，让两种口径的区别更清楚。';
+  const draft = [title, opening, claim, '工资按月发。', '## 谁拿奖金', attribution].join('\n\n');
+  let attempts = 0;
+  const replay = await replayReadingHandoff(fixture, 'not_authorized', { body: draft, finalPublication: true,
+    answer(request, stage) {
+      const state = JSON.parse(request.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
+      if (stage === 'review_editor') return { content: '区分固定工资和奖金。', findings: [
+        { ...finding, kind: 'other', repairTarget: move },
+        { ...finding, kind: 'other', quote: attribution, repairTarget: '写清楚公布的是固定工资。' },
+      ] };
+      if (stage === 'language_review') return { lintEdits: patch([], state.baseBodyVersionId) };
+      const [first, other] = state.revisionFeedback.findings;
+      assert.match(first.repairTarget, /保留章节.*两种口径的区别/u);
+      assert.doesNotMatch(first.repairTarget, /一节提前/u);
+      if (++attempts === 1) return { reviewEdits: patch([
+        { findingId: first.id, kind: 'paragraph', replacement: '', relatedEdits: [
+          { paragraphId: 'p4', quote: '工资按月发。', replacement: '## 谁拿奖金', reason: '提前整节。' }] },
+        { findingId: other.id, kind: 'sentence', replacement: '这里公开的是固定工资区间。' },
+      ], state.baseBodyVersionId) };
+      assert.equal(other, undefined);
+      assert.deepEqual(state.rejectedEdit, { findingId: first.id });
+      assert.match(state.validationFeedback, /不能用 relatedEdits 搬动章节/u);
+      assert.doesNotMatch(JSON.stringify(state.paragraphScope), /谁拿奖金/u);
+      return { edit: { findingId: first.id, kind: 'paragraph', replacement: correction } };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(replay.finalBody, draft.replace(claim, correction).replace(attribution, '这里公开的是固定工资区间。'));
 });
 
 test('a conflicting suggestion cannot displace a required edit, a second valid suggestion or a heading', () => {
@@ -691,6 +751,7 @@ test('verified sentence anchors and an explicitly named companion heading can be
   const apply = (edits: unknown[], target = findings) => applyReviewEdits(article, 'body', patch(edits), target, []).content;
   const expected = article.replace('别急着签字。', sentence.replacement).replace('谁能签字', '谁给第一单');
   assert.equal(apply([sentence, heading, retain]), expected);
+  assert.equal(apply([sentence, heading], [{ ...findings[0]!, repairTarget: '把小标题“## 1｜谁能签字”改为读者能用的判断。' }]), expected);
   assert.equal(apply([heading, sentence]), expected);
   assert.equal(apply([sentence, retain]), article.replace('别急着签字。', sentence.replacement));
   for (const edits of [
@@ -832,6 +893,64 @@ test('trims an unattributed research aside only when the article already states 
   assert.equal(repeatedResult.content, repeated);
   assert.equal(repeatedResult.editorialCuts.length, 101);
   assert.ok(repeatedResult.editorialCuts.every(cut => !cut.applied), 'a repeated anchor is ambiguous and must survive');
+});
+
+test('a repeated quotation is compared in the existing language pass without automatically removing a refrain', () => {
+  const quote = '“你先走，今天这趟车我来开。”';
+  const article = [title, '师傅当时说过' + quote, '## ' + quote, '> ' + quote, '多年后，他记起那句' + quote].join('\n\n');
+  const request = finalLintMessages(article, 'body', false);
+  const state = (r: typeof request) => JSON.parse(r.userMessage.split('COLLABORATION_STATE=').at(-1)!);
+  assert.deepEqual(state(request).repeatedQuotes, [{ quote, earlier: 'p2', later: 'p5' }]);
+  assert.match(request.systemPrompt, /保留呼应.*不要改写引号里的话/u);
+  assert.equal(state(finalLintMessages(article, 'body', true)).repeatedQuotes, undefined);
+  assert.equal(state(finalLintMessages(article, 'body', false, [], undefined, undefined,
+    [{ id: 'p5', text: '多年后，他记起那句' + quote }])).repeatedQuotes, undefined);
+  assert.equal(applyLintEdits(article, 'body', patch([]), []).content, article);
+});
+
+test('language review narrows exact adjacent deletions to one paragraph and replays the saved edit', () => {
+  const left = '这些话还需要再说一遍。';
+  const kept = '工友给她留了饭。';
+  const question = '下一站去哪儿？';
+  const aside = '报道里没有写他心里怎么想。能确认的是，';
+  const action = '他先去了码头。';
+  const extra = '船还没靠岸。';
+  const options = { recoverAdjacentContext: true };
+  for (const gap of ['\n\n', '\r\n\r\n']) {
+    const article = [title, left, kept, question, aside + action + extra].join(gap);
+    const edits = patch([
+      { kind: 'wording', quote: left + gap + kept, replacement: kept, reason: '去掉多余的过渡。' },
+      { kind: 'wording', quote: question + gap + aside + action, replacement: question + action, reason: '只留动作。' },
+    ]);
+    const result = applyLintEdits(article, 'body', edits, [], [], options);
+    assert.deepEqual(result.appliedIndexes, [1, 2]);
+    assert.equal(result.content, [title, kept, question, action + extra].join(gap));
+    assert.deepEqual(result.edits.edits.map(e => e.kind === 'context' && e.paragraphId), ['p2', 'p5']);
+    assert.equal(applyLintEdits(article, 'body', result.edits, []).content, result.content);
+    assert.equal(applyLintEdits(article, 'body', edits, []).content, article, 'old receipt remains reproducible');
+    assert.deepEqual(applyLintEdits(article, 'body', edits, [], [], { ...options,
+      allowedParagraphIds: new Set(['p2', 'p3', 'p4']) }).appliedIndexes, [1]);
+    assert.deepEqual(applyLintEdits(article, 'body', edits, [], [left], options).appliedIndexes, [2]);
+  }
+});
+
+test('language review never infers a rewrite across paragraphs or removes a figure, quote or protected block', () => {
+  const left = '还需要再补充一句。';
+  const right = '终于开门了。';
+  const check = (quote: string, replacement: string, body = title + '\n\n' + quote) => {
+    const result = applyLintEdits(body, 'body', patch([{ kind: 'wording', quote, replacement, reason: '简化。' }]),
+      [], [], { recoverAdjacentContext: true });
+    assert.deepEqual(result.appliedIndexes, []);
+    assert.equal(result.content, body);
+  };
+  const pair = left + '\n\n' + right;
+  check(pair, '后来门开了。');
+  check(pair, left + '当晚开门了。');
+  check(pair, right, [title, pair, pair].join('\n\n'));
+  for (const line of ['## 先看这一节。', '1. 先登记。', '> 保留原话。', '他有3个包。', '她说“别开门”。', '一个条件。\n\n第二个条件。']) {
+    check(line + '\n\n' + right, right);
+  }
+  check(left + '\n\n如果明天不下雨，才会开门。', left + '开门。');
 });
 
 test('lint accepts a uniquely quoted full paragraph longer than one line without expanding the edit', () => {
@@ -1312,6 +1431,95 @@ test('a closing question can stand after dropping its unsupported answer while a
   assert.deepEqual(replay.publicQueries, []);
 });
 
+test('a news edit cannot repeat an adjacent finding with slightly different connectors', () => {
+  const first = '三名当事人都是学生，接下来既关系到学校如何处理，也关系到社区对结果的期待。';
+  const second = '校方安排当事人的家属在次日见面。';
+  const repeat = '三名当事人都是学生，事情进入听证后学校如何处理，会牵动社区对结果的期待。';
+  const start = '消息传到了学校里面。';
+  const article = [title, start, first, second].join('\n\n');
+  const edits = [{ kind: 'wording', quote: second, replacement: repeat, reason: '整理转述。' },
+    { kind: 'wording', quote: start, replacement: '消息传到了学校。', reason: '去赘词。' }];
+  const outcome = applyLintEdits(article, 'body', patch(edits), []);
+  assert.deepEqual(rejectedIndexes(outcome, 'FINAL_LINT_ADJACENT_REPEAT'), [1]);
+  assert.equal(outcome.content, article.replace(start, edits[1]!.replacement));
+  const changed = [title, first.replace('三名', '3名'), repeat.replace('三名', '4名')].join('\n\n');
+  assert.equal(findAdjacentRepeatCandidates(articleParagraphs(changed)).some(p => p.strong), false);
+});
+
+test('a unique heading fragment must be tied to a requested change and an edit in that section', () => {
+  const name = '追问之后，下一班车究竟何时能到站';
+  const before = '旅客们只能等下一班车。';
+  const original = [title, '## ' + name, before].join('\n\n');
+  const edits = [{ kind: 'sentence', findingId: 'F1', paragraphId: 'p3', quote: before, replacement: '调度员确认恢复夜班车。' },
+    { kind: 'section_heading', findingId: 'F1', paragraphId: 'p2', replacement: '## 夜班车恢复了' }];
+  const repair = (note: string, text = original) => applyReviewEdits(text, 'body', patch(edits),
+    [{ id: 'F1', quote: before, repairTarget: note, severity: 'required' }], []).content;
+  const target = '本节不该写成“下一班车究竟何时能到站”，改写为已公布的决定。';
+  assert.ok(repair(target).includes('## 夜班车恢复了'));
+  assert.throws(() => repair('我喜欢“下一班车究竟何时能到站”。'), { code: 'REVIEW_EDITS_INVALID' });
+  assert.throws(() => repair(target, original + '\n\n## 下一班车究竟何时能到站'), { code: 'REVIEW_EDITS_INVALID' });
+});
+
+test('news closing cautions and a leap from plan to result are comparisons, not automatic cuts', () => {
+  const earlier = '工会计划把这笔补助交给家人。';
+  const later = '有人登记，有人开车，有人把钱送到。';
+  assert.deepEqual(eventProgressCues(earlier + '\n\n' + later), [{ earlier, later }]);
+  assert.deepEqual(eventProgressCues(earlier + '家人还没收到。'), []);
+  assert.deepEqual(eventProgressCues(earlier + '\n\n## 另一座城\n\n' + later), []);
+  const claims = ['“河岸改造方案”还没有提交。', '截至本周，桥梁施工仍是计划。'];
+  assert.deepEqual(unconfirmedStatusCues(claims.join('\n\n') + '如果还没有实施呢？倡议者去年已提交申请。'), claims);
+  assert.deepEqual(unconfirmedStatusCues('“他还没有提交申请。”她说。'), []);
+  const pending = ['这个提议尚未成为结果。', '改造仍是一个提议。', '方案还没有落地。'];
+  assert.deepEqual(unconfirmedStatusCues(pending.join('')), pending);
+  const wait = '活动是否按计划举行、要求得到哪些回应，都要等后续事实。';
+  assert.equal(articleProseFindings('联署人已经到场。\n\n' + wait + '\n\n灯还亮着。')[0]?.rule, 'sourcing_aside');
+  assert.deepEqual(articleProseFindings('次日，主办方宣布活动延期。'), []);
+  assert.deepEqual(articleProseFindings('“' + wait + '”她说。'), []);
+});
+
+test('flags a condensed list of actions from the preceding paragraph but leaves a different sequence alone', () => {
+  const first = '参赛者需要报到时出示证件，到窗口领取号码，签字确认领取物资后方能离场。';
+  const second = '主办方另外提醒，首次到场的选手要记清顺序：出示证件、领取号码、领取物资，三步都在同一个窗口。';
+  const pairs = (text: string) => findAdjacentRepeatCandidates(articleParagraphs(first + '\n\n' + text));
+  assert.ok(pairs(second).some(pair => pair.strong));
+  assert.deepEqual(pairs(second.replace('领取号码、领取物资', '领取物资、领取号码')), []);
+  assert.deepEqual(pairs(second.replace('领取物资', '办理退赛')), []);
+  const old = '拿到物资，就可以离开现场。';
+  const before = first + '\n\n' + old;
+  const edit = { findingId: 'F1', kind: 'paragraph', paragraphId: 'p2', replacement: second };
+  const apply = (replacement: string) => applyReviewEdits(before, 'body', patch([{ ...edit, replacement }]), [{ id: 'F1', quote: old }], []);
+  assert.throws(() => apply(second), { code: 'REVIEW_EDITS_INVALID', details: { invalidIndexes: [0] } });
+  assert.equal(apply('物资丢失的选手可以到窗口补领。').content, first + '\n\n物资丢失的选手可以到窗口补领。');
+});
+
+test('the editor sees planned quantities reused as heading results, not unrelated counts or actual dates', () => {
+  const heading = '## 沿线开设30家服务站';
+  const sentence = '当地计划开设30家门店';
+  const article = heading + '\n\n' + sentence + '。';
+  assert.deepEqual(headlinePlanCues(article), [{ heading, sentence }]);
+  assert.deepEqual(headlinePlanCues(article.replace('30家', '30 多家')).map(x => x.sentence), [sentence]);
+  for (const safe of [article.replace('开设', '预计开设'), article.replace('30家服务站', '130家服务站'),
+    article.replace('计划', '已经'), article.replace('\n\n', '\n\n## 另一座城市\n\n')]) {
+    assert.deepEqual(headlinePlanCues(safe), []);
+  }
+  assert.equal(articleProseFindings('截至上周，材料能确认的是这个计划已经被公开提出。')[0]?.rule, 'source_form');
+  assert.deepEqual(articleProseFindings('申请材料能确认的是他有资格。'), []);
+  assert.equal(articleProseFindings('再往前，材料里还没有结果。')[0]?.rule, 'source_form');
+  assert.deepEqual(articleProseFindings('她说：“申请材料里还没有结果。”'), []);
+});
+
+test('a news outline cannot promote an announced total or end on an internal search note', () => {
+  const readerGain = '最初计划开通30站。';
+  const heading = '30多站连起沿线社区';
+  const ending = { focus: '回到首班车停靠的站台。' };
+  assert.throws(() => assertEventOutline({ analysisSections: [{ heading, readerGain }], ending: { focus: '再往前，材料里还没有结果。' } }),
+    /analysisSections\[0\]\.heading.*计划数[\s\S]*ending\.focus/u);
+  assertEventOutline({ analysisSections: [{ heading: '预计开通30站', readerGain }], ending });
+  assertEventOutline({ analysisSections: [{ heading, readerGain: readerGain + '到月底实际开通30多站。' }], ending });
+  assertEventOutline({ analysisSections: [{ heading, readerGain: '招募30人的计划里写明了车站的具体分布。' }], ending });
+  assertEventOutline({ ending });
+});
+
 test('checks applied lint patches for newly repeated adjacent study statements', () => {
   const first = '受访者自述的情况是：当他们对AI能力比较有信心时，会觉得批判性思考这件事变省力了；但当他们对自己的专业判断有信心时，反而会觉得评估和采用AI给出的答案更费劲。';
   const second = '信AI多的人，容易觉得核验这一步没那么费力；信自己多的人，反而更愿意在评估和采用AI答案上多花时间。';
@@ -1729,7 +1937,7 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
       if (stage === 'central_revision') {
         assert.match(systemPrompt, /同一个限定只在最有用的地方交代一次/u);
         assert.match(systemPrompt, /期刊或会议有明确出处才写刊名/u);
-        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态写在给作者的记录里/u);
+        assert.match(systemPrompt, /已有材料支持的意思自然转述.*查阅范围和待核状态由程序另存/u);
         assert.doesNotMatch(systemPrompt, /显性免责最多两处|不声称读过全文/u);
         assert.equal(state.writingRequirements.audience, '职场读者');
         assert.deepEqual(state.revisionReviews, []);

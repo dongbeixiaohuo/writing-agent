@@ -129,6 +129,31 @@ it('uses clustered original-language terms to locate the two ILO statements in t
   assert.equal(bilingualLedgerAnchor(point, { ...ledger, url: wrongIssuer.url }), undefined);
 });
 
+it('can locate a bound foreign dispatch by its named outlet and a shared translated detail', () => {
+  const point = { articleQuote: '城市通讯社的报道里，大家带着帐篷和毛毯。',
+    claimText: '现场的居民带着帐篷和毛毯。', suggestedQuery: '现场 帐篷 毛毯 城市通讯社' };
+  const row = { ledgerId: 'E042', claim_text: '城市通讯社报道，当地居民带来帐篷和毛毯。',
+    source_quote: 'Local residents brought tents and blankets to the shelter on Monday.',
+    url: 'https://example.org/dispatch', use_boundary: '仅限现场所见。' };
+  assert.ok(bilingualLedgerAnchor(point, row, true));
+  assert.equal(bilingualLedgerAnchor(point, row), undefined);
+  assert.equal(bilingualLedgerAnchor(point, { ...row, claim_text: '另一家通讯社报道，当地居民带来帐篷和毛毯。' }, true), undefined);
+  assert.equal(bilingualLedgerAnchor(point, { ...row, claim_text: '城市通讯社报道，当地居民带来帐篷和食物。' }, true), undefined);
+  assert.equal(bilingualLedgerAnchor({ ...point, claimText: '现场的居民都已转移。' }, row, true), undefined);
+});
+
+it('finds a saved traditional Chinese source using both the shared detail and the simplified index', () => {
+  const point = { articleQuote: '建议增加周末夜市摊位和广场照明，附近居民也能来购物。',
+    claimText: '当地建议增加周末夜市摊位和广场照明。', suggestedQuery: '周末 夜市 摊位 照明' };
+  const row = { ledgerId: 'E042', claim_text: '增加夜市摊位，改善广场照明，调整周末开放安排。',
+    source_quote: '當地代表在會上建議增設週末夜市攤位，改善廣場燈光。另有代表提出不同意見。',
+    url: 'https://example.org/brief', use_boundary: '仅为建议。' };
+  assert.ok(bilingualLedgerAnchor(point, row, true));
+  assert.equal(bilingualLedgerAnchor(point, row), undefined);
+  assert.equal(bilingualLedgerAnchor(point, { ...row, source_quote: '另一份會議紀錄只提及山區交通問題。' }, true), undefined);
+  assert.equal(bilingualLedgerAnchor(point, { ...row, claim_text: '周末夜市举办花车巡游。' }, true), undefined);
+});
+
 it('keeps the OECD labour share and capital share passages together and checks attribution', () => {
   const point = claim('OECD 提出，技术进步即使不减少岗位总数，也可能因资本取得的产出份额更高而压低劳动收入份额。',
     'OECD technological progress labour income share capital output share');
