@@ -7,7 +7,9 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { hasReportedCase, narrativeContext, outlineSourceReadings, readingExcerpt, researchReadings, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
+import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
+import { selectedResearchGaps } from '../src/light-research.js';
+import { eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, outlineSourceReadings, readingExcerpt, researchReadings, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
@@ -171,6 +173,67 @@ function read(text = snapshot.content, seq = 10): RuntimeEvent[] {
       result: { requestedUrl: url, finalUrl: url, text, bodyHash: 'source-hash', instructionAuthority: 'none' } },
   } }] as RuntimeEvent[];
 }
+
+it('carries only an authorized intake search into the same project, session and selected dated report', () => {
+  const turn = { materialId: 'intake-user-42', contentVersionId: 'v2' };
+  const report: ArtifactVersion = { ...research, kind: 'report', id: 'intro', logicalKey: 'conversation-intake',
+    actor: { kind: 'agent', id: 'conversation-intake', runId: 'intro-run' }, createdEventSeq: 12,
+    content: JSON.stringify({ sessionId: 's', sourceTurns: [turn], summary: '不能把助手的概述当成原文。' }) };
+  const text = '11月2日，工会提出延长服务时间。11月4日，服务站为夜班工人增设了一个窗口。';
+  const intake = read().map(e => ({...e, runId: 'intro-run'}));
+  const request = intake[0]!, done = intake[1]!;
+  request.payload = { ...request.payload, toolName: 'search_research_sources' };
+  done.payload = { ...done.payload, result: { ok: true, operationId: 'read', callId: 'call', runId: 'intro-run',
+    toolName: 'search_research_sources', result: { mode: 'external', originals: [{ resultNumber: 7, url, excerpt: text,
+      publishedDate: '2026-11-04', title: '夜班开窗' }] } } };
+  const start: RuntimeEvent = { ...request, id: 's', type: 'run.started', projectSeq: 1,
+    payload: { sessionId: 's', purpose: 'writing-pack:intake' } };
+  const current: RuntimeEvent = { ...start, id: 'now', runId: 'r', projectSeq: 13, payload: { sessionId: 's', purpose: 'writing-pack:draft' } };
+  const plan: RuntimeEvent = { ...current, type: 'tool.completed', id: 'plan', projectSeq: 14,
+    payload: { result: { ok: true, toolName: 'plan_research_queries', result: { intakeReportIds: [report.id] } } } };
+  const store = { listRunEvents: (id: string) => id === 'r' ? [current, plan] : [start, request, done],
+    getArtifactVersion: (id: string) => id === report.id ? report : null, listArtifactVersions: () => [report] };
+  assert.deepEqual(intakeReportIds(store, [current], [turn]), ['intro']);
+  assert.deepEqual(intakeReportIds(store, [current], [{ ...turn, contentVersionId: 'old' }]), []);
+  assert.deepEqual(intakeSearchReceipts(store, [current]), []);
+  assert.deepEqual(intakeSearchReceipts(store, [current, plan]).map(row => [row.sourceRunId, row.resultNumber, row.excerpt]),
+    [['intro-run', 7, text]]);
+  const entry = { claim_type: 'case_report', claim_text: '延长服务时间的要求与后续', evidence_id: 'E042',
+    verification_status: 'search_excerpt', source_url: url, source_quote: text };
+  const ledger = { ...research, content: JSON.stringify({ claims: [entry] }) };
+  const saved = researchReadings(store, 'p', ledger);
+  const selected = eventReports(saved, ledger.content);
+  assert.equal(selected[0]?.source.text, text);
+  assert.deepEqual(eventReferences(selected, text).map(r => [r.evidence_id, r.publishedDate, r.text]), [
+    ['E042', '2026-11-04', '11月2日，工会提出延长服务时间。'], ['E042', '2026-11-04', '11月4日，服务站为夜班工人增设了一个窗口。']]);
+  const indexed = { ...saved[0]!, publishedDate: '2026-11-03T16:00:00+00:00' };
+  const reports = eventReports([indexed], ledger.content);
+  const bookmarks = text.split('。').filter(Boolean).map(s => ({ ...indexed, text: s + '。' }));
+  const draft = eventDraftReadings(bookmarks, reports).map(writingSourceReading);
+  assert.equal(draft.length, 1);
+  assert.equal(draft[0]?.text, text);
+  assert.equal(draft[0]?.publishedDate, undefined);
+  assert.equal(outlineSourceReadings([indexed], ledger.content)[0]?.publishedDate, undefined);
+  assert.ok(eventReferences(reports, text).every(r => !r.publishedDate));
+  assert.equal(indexed.publishedDate, '2026-11-03T16:00:00+00:00');
+  assert.deepEqual(eventReports(saved.map(r => ({ ...r, candidateOnly: true })), ledger.content), []);
+  assert.deepEqual(eventReports(saved, JSON.stringify({ claims: [{...entry, source_quote: text + '擅自添加。'}] })), []);
+  for (const altered of [{ ...current, projectId: 'other' }, { ...current, payload: {sessionId: 'other'} },
+    { ...current, projectSeq: 11 }]) assert.deepEqual(intakeSearchReceipts(store, [altered, plan]), []);
+  request.operationId = 'unrelated';
+  assert.deepEqual(intakeSearchReceipts(store, [current, plan]), []);
+  assert.deepEqual(researchReadings(store, 'p', ledger), []);
+});
+
+it('does not project the searcher’s missing items into news as facts about the outside world', () => {
+  const gaps = ['缺少公开文件及回信。', '仍不能据此断言文件已送达。'];
+  const receipt: RuntimeEvent = { ...read()[1]!, payload: { result: { ok: true, toolName: 'select_research_materials', result: {gaps} } } };
+  const ledger = { ...research, content: JSON.stringify({ notes: gaps.join('\n') }) };
+  assert.deepEqual(selectedResearchGaps([receipt], ledger, true), {sourceCautions: [gaps[1]]});
+  assert.deepEqual(selectedResearchGaps([receipt], ledger), {sourceCautions: gaps});
+  assert.equal(writingDate(new Date(2026, 0, 1, 0, 2)), '2026-01-01');
+});
+
 
 it('carries the original context from the bound research without converting it to analyst prose', () => {
   const queried: string[] = [];

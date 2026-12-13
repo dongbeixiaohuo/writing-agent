@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -44,7 +44,7 @@ class FactProvider extends ModelProviderBase {
     const system = request.messages[0]!.content;
     this.requests.push({ input, system, size: request.messages.reduce((size, item) => size + item.content.length, 0) });
     let output: unknown;
-    const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof';
+    const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof' || this.scenario === 'title-ellipsis';
     if (input.factPhase === 'extract') {
       if (this.scenario === 'title' || titleProof) {
         assert.match(system, /标题也一样.*作者的主张和可验证的事实.*某种效果，仍须核对/u);
@@ -114,7 +114,8 @@ class FactProvider extends ModelProviderBase {
         claimId: claim.claimId, status, important: this.scenario !== 'title', summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
         ...(this.scenario === 'title' && index === 0 ? { titleEvidence: null, blockerResolution: null } : {}),
         ...(titleProof && index === 0 ? { status: 'SUPPORTED', evidenceIds: ['E042'],
-          titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-proof' ? headQuotes[0] : headQuotes[1] } } : {}),
+          titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-ellipsis' && attempt === 1
+            ? '示例项目……在2025年发布。' : this.scenario === 'title-bad-proof' ? headQuotes[1] : headQuotes[0] } } : {}),
         ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
         ...(this.scenario === 'bad-row' && index === 1 ? { evidenceIds: ['C002.5'] } : {}),
       })) };
@@ -264,19 +265,26 @@ it('judges a shared title and body fact only once and blocks the unsupported tit
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
 });
 
-for (const supported of [true, false]) it(`checks quoted title evidence against the actual source (${supported ? 'supported' : 'changed quote'})`, async t => {
+for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis'] as const) it(`checks quoted title evidence against the actual source (${scenario})`, async t => {
+  const supported = scenario !== 'title-bad-proof';
   const first = headQuotes[0]!;
   const f = fixture(['# ' + first, first, headQuotes[1]].join('\n\n'),
     JSON.stringify({ claims: [{ evidence_id: 'E042', claim_type: 'date', claim_text: first, source_quote: first,
       source_title: '项目登记', source_publisher: '项目档案馆', source_url: 'https://example.test/register',
       accessed_at: '2026-01-01', reliability: 'high', use_boundary: '仅说明该项目的发布年份。', verification_status: 'source_verified' }] }));
   t.after(() => f.close());
-  const run = f.start(new FactProvider(supported ? 'title-proof' : 'title-bad-proof'));
+  const provider = new FactProvider(scenario);
+  const run = f.start(provider);
   const result = await run.result;
   const state = f.storage.getFactCheckStatus(f.projectId);
   assert.equal(state.status, supported ? 'passed' : 'blocked', JSON.stringify({ result, events: f.storage.listRunEvents(run.runId).slice(-4)
     .map(e => [e.type, e.payload.stopReason, (e.payload.result as any)?.error ?? e.payload.error]) }));
   assert.equal(state.assessment!.payload.claims[0]!.status, supported ? 'SUPPORTED' : 'UNSUPPORTED');
+  if (scenario === 'title-ellipsis') {
+    const verified = provider.requests.flatMap(r => r.input.factPhase === 'verify' ? [r.input.claims.map(c => c.claimId)] : []);
+    assert.ok(verified[0]!.length > 1);
+    assert.deepEqual(verified.slice(1), [['C001']]);
+  }
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
 });
 

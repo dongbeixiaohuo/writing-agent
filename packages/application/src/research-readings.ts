@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
-import { resolveSavedNumberedSearchResult, savedNumberedSearchResults } from './fact-search.js';
+import { resolveSavedNumberedSearchResult, savedNumberedSearchResults, searchDayHint } from './fact-search.js';
+import { intakeSearchReceipts } from './intake-research.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
@@ -51,6 +52,7 @@ export function writingSourceBoundary(value: string): string {
 
 export function writingSourceReading(reading: ResearchReading): ResearchReading {
   const { useBoundary, ...source } = reading;
+  if (source.sourceType === 'search_excerpt' && !searchDayHint(source.publishedDate)) delete source.publishedDate;
   const boundary = writingSourceBoundary(useBoundary ?? '');
   return boundary ? { ...source, useBoundary: boundary } : source;
 }
@@ -73,6 +75,51 @@ export function hasReportedCase(readings: readonly ResearchReading[], ledgerCont
   const cases = readingLeads(ledgerContent).filter(row => row.type === 'case_report');
   return readings.some(source => source.sourceType === 'search_excerpt' && !source.candidateOnly &&
     cases.some(row => (row.url === source.url || row.url === source.finalUrl) && source.text.includes(row.quote)));
+}
+
+// Commentary can depend on a reported event without becoming a narrative.
+// Only use excerpts actually selected and backed by a saved receipt.
+export function eventReports(readings: readonly ResearchReading[], ledgerContent: string) {
+  const rows = readingLeads(ledgerContent).filter(row => row.status === 'search_excerpt');
+  const reports = readings.flatMap(source => {
+    if (source.candidateOnly || source.sourceType !== 'search_excerpt') return [];
+    const row = rows.find(r => (r.url === source.url || r.url === source.finalUrl) && source.text.includes(r.quote));
+    return row ? [{ source, type: row.type, ...row.lead }] : [];
+  });
+  return reports.some(r => r.type === 'case_report' && /(?:\d{1,2}月\d{1,2}[日号]|近日|当地时间|当天|日前|事发|现场|将于|发起联署|发表声明|记者获悉)/u.test(r.source.text + '\n' + r.note))
+    ? reports.slice(0, MAX_SELECTED_RESEARCH_SOURCES) : [];
+}
+
+// Two bookmarks can refer to different slices of the same short receipt.
+// Keep the context that distinguishes the date of a report from the event,
+// and who spoke from who signed. Never enlarge an unrelated user source.
+export function eventDraftReadings(selected: ResearchReading[], reports: ReturnType<typeof eventReports>) {
+  const matched = selected.map(reading => reports.find(({ source }) =>
+    source.url === reading.url && source.text.includes(reading.text))?.source ?? reading);
+  return fitResearchReadings([...new Set([...matched, ...reports.map(r => r.source)])]);
+}
+
+const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+// Give editors a couple of actual sentences for each selected event, not the
+// entire ledger or the planner's interpretation. Include later lines even
+// when the evidence index stopped halfway through a sentence.
+export function eventReferences(reports: ReturnType<typeof eventReports>, body: string) {
+  const family = new Set(body.match(/父亲|母亲|父母|妻子|丈夫|儿子|女儿|子女|兄弟|姐妹/gu) ?? []);
+  return reports.flatMap(({ source, evidenceId, note }) => {
+    const terms = [...new Set([...note.matchAll(/(?=([\p{L}\p{N}]{3}))/gu)].map(m => m[1]!))];
+    const lines = [...eventSentences.segment(source.text)].flatMap(m => {
+      const text = m.segment.trim();
+      if (text.length < 9 || text.length > 340 || !/[。！？.!?][”」’"』]?$/.test(text)) return [];
+      const score = Math.min(10, terms.filter(t => text.includes(t)).length) +
+        Math.min(2, [...family].filter(role => text.includes(role)).length) * 9 +
+        (/(?:要求|提出|呼吁|发起|回应|举行|抵达|取消|延期|呼籲|舉行|planned|announced|turned out|cancelled)/iu.test(text) ? 4 : 0) +
+        Math.min(4, [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!)).length);
+      return score ? [{ text, score, index: m.index }] : [];
+    });
+    const selected = lines.sort((a, b) => b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
+    return selected.map(({ text }) => ({ evidence_id: evidenceId, text, publishedDate: searchDayHint(source.publishedDate) }));
+  });
 }
 
 // Short comparisons only. A later paraphrase can be right when the first
@@ -249,6 +296,9 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     return [operationId, url];
   }));
   const searched = savedNumberedSearchResults(events).filter(source => source.searchTool === 'search_research_sources');
+  for (const runId of cutoffs.keys()) {
+    searched.push(...intakeSearchReceipts(storage, events.filter(e => e.runId === runId)));
+  }
   const quotes = claims.flatMap(claim => {
     const url = claim?.source_url ?? sourceRows.find(row => row?.source_id === claim?.source_id)?.source_url;
     const quote = claim?.source_quote;

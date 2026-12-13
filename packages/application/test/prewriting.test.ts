@@ -187,6 +187,27 @@ it('hands off the chosen topic and persists at most one independent evidence sup
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+it('recovers omitted context only from one unambiguous passage in the same report', () => {
+  const url = 'https://example.org/station';
+  const start = '客运站原计划当晚恢复夜班车。';
+  const end = '次日上午首班车才离开车站。';
+  const text = start + '山上大雪，复运时间随即推迟。\n' + end;
+  const direction = '最后一班车何时恢复？';
+  const bind = (quote: string, sources = [{ url, text }]) => parsePrewriting({
+    decision: 'ready', promise: direction, reason: '关注进展。', readerPayoff: '区分通知与复运。',
+    queries: [], questions: [], readingRoute: { question: direction, moments: [
+      { sourceUrl: url, quote, interest: '确认实际发车时间。' },
+    ] } }, JSON.stringify(ledger), '', true, { direction, sources }).readingRoute?.moments ?? [];
+  assert.equal(bind(start + '……' + end)[0]?.quote, text);
+  assert.equal(bind(end + '”')[0]?.quote, end);
+  assert.equal(bind(end + '…' + start).length, 0);
+  assert.equal(bind(start + '…' + end.replace('上午', '下午')).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: start }, { url: url + '-2', text: end }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: text + text }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text }, { url, text: start + '变更路线。' + end }]).length, 0);
+  assert.equal(bind(start + '…' + end, [{ url, text: start + '迟'.repeat(1200) + end }]).length, 0);
+});
+
 it('selects source bookmarks without requiring an essay, chapter obligations or a conclusion', () => {
   const selection = { decision: 'ready', promise: '看具体安排。', readerPayoff: '理解人的选择。', reason: '有可展开的行动。', queries: [], questions: [],
     readingRoute: { question: '同样安排住所，为何选择不同？', moments: [{ sourceUrl: 'https://example.org/source', quote: '希望安排家人居住在附近。', interest: '看各人如何回应。' }] } };

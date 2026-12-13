@@ -2,7 +2,8 @@ import type { SessionStore } from '../../runtime/session/src/index.js';
 import type { StoragePort } from '../../writing-core/src/index.js';
 import type { FactPreparation } from './fact-context.js';
 import type { FactWindow } from './fact-evidence-windows.js';
-import { savedNumberedSearchResults } from './fact-search.js';
+import { savedNumberedSearchResults, searchDayHint } from './fact-search.js';
+import { intakeSearchReceipts } from './intake-research.js';
 import type { LedgerEntry } from './fact-ledger-comparison.js';
 import type { PrewritingAssessment } from './prewriting.js';
 
@@ -242,12 +243,34 @@ export function ledgerScopeAnchor(claim: FocusClaim, row: LedgerEntry): string |
   return shared.find(term => row.claim_text.includes(term) || row.source_quote.toLowerCase().includes(term));
 }
 
+// The search query can itself be in Chinese. A named dispatch and a shared
+// translated detail locate its saved original for judgment, never prove it.
+function translatedDispatchDetail(quote: string, focus: Focus, row: LedgerEntry) {
+  if (!/[a-z]{3,}\s+[a-z]{3,}/iu.test(row.source_quote) || /\p{Script=Han}{4}/u.test(row.source_quote)) return;
+  const outlet = /^(?:据)?([\p{Script=Han}]{2,12}?(?:社|台|报|网|杂志))(?:的)?报道/u;
+  const byline = outlet.exec(quote);
+  const source = outlet.exec(row.claim_text);
+  if (!byline || !source || byline[1] !== source[1]) return;
+  const detail = row.claim_text.slice(source[0].length);
+  const hits = words(detail).filter(w => focus.native.has(w.term) && focus.draft.has(w.term));
+  for (const [i, word] of hits.entries()) {
+    const next = hits[i + 1];
+    if (!next || word.term === next.term) continue;
+    const phrase = detail.slice(word.index, next.index + next.term.length);
+    if (/^\p{Script=Han}{5,16}$/u.test(phrase) && quote.slice(byline[0].length).includes(phrase)) return phrase;
+  }
+}
+
 export function bilingualLedgerAnchor(claim: FocusClaim,
   row: LedgerEntry, fromBoundReceipt = false): string | undefined {
   if (/释义|缩写|原话|逐字|引语|[“「"][^”」"]+[”」"]/u.test(claim.claimText)) return;
   const source = { url: row.url, text: row.source_quote };
   const focus = focusFor(claim, [source], fromBoundReceipt ? [row.url] : []);
   if (!sourceMatches(focus, source) || !hasBoundPublisher(focus, source)) return;
+  if (fromBoundReceipt) {
+    const detail = translatedDispatchDetail(claim.articleQuote, focus, row);
+    if (detail) return detail;
+  }
   const hit = selectWords(focus, source);
   if (passageScore(focus, { ...source, ...(fromBoundReceipt ? { localKind: 'research' } : {}) }, passageQuery(focus, source), source.text, hit, () => 1)) {
     return row.source_quote.slice(hit[0]!.index, hit[0]!.index + 70);
@@ -255,7 +278,15 @@ export function bilingualLedgerAnchor(claim: FocusClaim,
   // A truncated ledger row can be a partial candidate when it matches both
   // the author's assertion in the ledger and several terms in the saved excerpt.
   const shared = words(row.claim_text).filter(word => focus.native.has(word.term) && focus.draft.has(word.term));
-  return new Set(shared.map(word => word.term)).size >= 3 && new Set(hit.map(word => word.term)).size >= 4
+  const sharedCount = new Set(shared.map(word => word.term)).size;
+  // Simplified and traditional spellings can break word segmentation. Require
+  // both a strong index match and a literal fragment in the saved original.
+  if (fromBoundReceipt && sharedCount >= 4) {
+    for (const [, phrase] of claim.articleQuote.matchAll(/(?=(\p{Script=Han}{3}))/gu)) {
+      if (claim.claimText.includes(phrase!) && row.source_quote.includes(phrase!)) return phrase;
+    }
+  }
+  return sharedCount >= 3 && new Set(hit.map(word => word.term)).size >= 4
     ? row.claim_text.slice(shared[0]!.index, shared[0]!.index + 60) : undefined;
 }
 export function boundLocalFactSources(storage: Store, projectId: string, versionId: string): Source[] {
@@ -297,7 +328,8 @@ function sourcesFromResearchRun(storage: Store, projectId: string, runId: string
       sourceLabel: m.displayName, url: m.sourceReference || m.id, text: m.content,
       useBoundary: '只证明材料记载的内容和作者归属，作者的判断不能充当独立实证。'});
   }
-  const results = savedNumberedSearchResults(events).filter(row => row.searchTool === 'search_research_sources');
+  const results = [...savedNumberedSearchResults(events).filter(row => row.searchTool === 'search_research_sources')
+    .map(row => ({ ...row, sourceRunId: runId })), ...intakeSearchReceipts(storage, events)];
   const receipts = new Map<string, number>();
   for (const row of results) {
     const previous = receipts.get(row.searchCallId);
@@ -307,9 +339,10 @@ function sourcesFromResearchRun(storage: Store, projectId: string, runId: string
     if (receipts.get(row.searchCallId) !== row.searchSeq || !row.excerpt.trim()) continue;
     // PDF search results often put the date and document title in the first lines
     // and leave the provider's publishedDate empty. Keep the original wording.
-    const heading = !row.publishedDate && row.excerpt.match(/^.{1,80}(?:19|20)\d{2}.{0,15}\r?\n#{1,3} [^\r\n]{4,100}/u)?.[0];
-    sources.push({localKind: 'research', sourceRunId: runId, sourceCallId: row.searchCallId, resultNumber: row.resultNumber,
-      sourceLabel: [row.title.slice(0, 110), new URL(row.url).hostname, row.publishedDate.slice(0, 10) || heading].filter(Boolean).join('\n'),
+    const hint = searchDayHint(row.publishedDate);
+    const heading = row.excerpt.match(/^.{1,80}(?:19|20)\d{2}.{0,15}\r?\n#{1,3} [^\r\n]{4,100}/u)?.[0];
+    sources.push({localKind: 'research', sourceRunId: row.sourceRunId, sourceCallId: row.searchCallId, resultNumber: row.resultNumber,
+      sourceLabel: [row.title.slice(0, 110), new URL(row.url).hostname, heading ?? (hint ? `检索日期线索 ${hint}（不代表事件日期）` : undefined)].filter(Boolean).join('\n'),
       url: row.url, text: row.excerpt, useBoundary: '调研保存的搜索摘录，仅按原文的对象、时间和范围判断。'});
   }
   return sources;

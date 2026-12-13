@@ -8,7 +8,7 @@ import { chooseFactGapWindows, searchOriginals } from '../src/fact-evidence-wind
 import { savedNumberedSearchResults } from '../src/fact-search.js';
 import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import type { FactPreparation } from '../src/fact-context.js';
-import { validateFixedFactSubmission } from '../src/fixed-fact-check.js';
+import { eventFactRisks, gapStatement, pairVerdicts, validateFixedFactSubmission } from '../src/fixed-fact-check.js';
 import { WritingApplicationService } from '../src/index.js';
 import { copyFactReplay, replayJudgment } from './helpers/fixed-fact-replay.js';
 import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
@@ -573,4 +573,59 @@ test('an existing ledger number sent only to another claim is rejected at judgme
   assert.match(JSON.stringify(failure.payload.result), /FACT_EVIDENCE_GROUP_INVALID/);
   assert.deepEqual(submissions, []);
   assert.deepEqual(queries, []);
+});
+test('dated news prioritizes a counterexample, changed participant and forecast without inventing a verdict', () => {
+  const rows = ['4月2日，家长发起联署，要求公开录取程序。', '他打算在4月3日和母亲、儿子团聚。',
+    '4月2日，志愿者准备把收到的补助金交给家人。'].map((source_quote, index) => ({
+    ledgerId: 'E04' + (index + 2), url: 'https://example.org/news/' + index, source_quote, claim_text: source_quote, use_boundary: '',
+  }));
+  const denial = '从公开报道看，还没有人就录取程序提出具体诉求。';
+  const changed = '他打算在4月3日和父亲、儿子团聚。';
+  assert.deepEqual(eventFactRisks(denial + changed, rows).map(c => [c.articleQuote, c.matchedEvidenceIds]),
+    [[denial, ['E042']], [changed, ['E043']]]);
+  assert.deepEqual(eventFactRisks('是否无人就录取程序提出具体诉求？' + rows[1]!.source_quote, rows), []);
+  assert.deepEqual(eventFactRisks('没有人就“录取程序”提出意见。', rows).map(c => c.matchedEvidenceIds), [['E042']]);
+  assert.deepEqual(eventFactRisks('记者追问“没有人就录取程序提出意见吗？”', rows), []);
+  assert.deepEqual(eventFactRisks('有人说“没有人就录取程序提出意见”。', rows), []);
+  const plan = '志愿者准备把收到的补助金交给家人。';
+  const result = '大家分头行动，有人把钱送到。';
+  const cues = eventFactRisks(plan + '\n\n' + result, rows);
+  assert.deepEqual(cues.map(c => [c.articleQuote, c.claimText, c.matchedEvidenceIds]), [[plan + '\n\n' + result, result, ['E044']]]);
+  assert.deepEqual(eventFactRisks(plan + '家人能否收到？', rows), []);
+  assert.deepEqual(eventFactRisks(denial + changed, []), []);
+  const resolution = { ...rows[0]!, ledgerId: 'E045', source_quote: '理事会建议起草《公交接驳方案》。' };
+  const negative = '“公交接驳方案”是当地居民的主张，还没有提交或通过。';
+  assert.deepEqual(eventFactRisks('后来呢。' + negative, [...rows, resolution]).map(c => [c.claimText, c.matchedEvidenceIds]),
+    [[negative, ['E045']]]);
+  for (const text of ['《公交接驳方案》还没正式提交吗？', '理事会建议起草《公交接驳方案》。', '“停车方案”还没有通过。']) {
+    assert.deepEqual(eventFactRisks(text, [...rows, resolution]), []);
+  }
+});
+
+test('a green proposal citation does not verify a later status added to the claim', () => {
+  const proposal = '有人建议把旧码头改作公共步道。';
+  const pending = '这个提议尚未成为结果。';
+  const receipt = { claimId: 'C005', status: 'SUPPORTED', important: false, summary: '当地报道证实有人提议改造旧码头。', action: '无需修改。', evidenceIds: ['E042'] };
+  function check(claimText: string, source_quote = proposal, summary = receipt.summary) {
+    return pairVerdicts([{ claimId: 'C005', articleQuote: proposal, claimText, route: 'ledger', searchLimitations: [],
+      evidence: [{ id: 'E042', ledgerId: 'E042', claimId: 'C005', url: 'https://example.org/news',
+        claim_text: proposal + pending, source_quote, use_boundary: '' }] }], [{ ...receipt, summary }])[0]!.verdict;
+  }
+  const limited = check(proposal + pending);
+  assert.equal(limited.status, 'UNSUPPORTED');
+  assert.equal(limited.partial, true);
+  assert.match(limited.summary, /只.*提议.*后续/u);
+  assert.deepEqual(limited.evidenceIds, ['E042']);
+  assert.equal(limited.gapQuote, undefined);
+  assert.equal(check(proposal).status, 'SUPPORTED');
+  assert.equal(check(proposal + pending, proposal + '截至周五，议会仍未通过。', '报道明确提到议会仍未通过。').status, 'SUPPORTED');
+  assert.equal(check('有人提议改造旧码头，如果未通过就另做打算。').status, 'SUPPORTED');
+});
+
+test('a search gap judges the original claim, not whether the previous search proved it', () => {
+  const quote = '三项建议均已获通过';
+  assert.equal(gapStatement(quote, 'S5未明确证明三项建议全部获通过。'), quote);
+  assert.equal(gapStatement(quote, '原文只说明了两项，材料无法确认第三项。'), quote);
+  assert.equal(gapStatement(quote, '第三项获通过'), '第三项获通过');
+  assert.equal(gapStatement('申请未获批准', '申请未获批准'), '申请未获批准');
 });
