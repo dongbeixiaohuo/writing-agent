@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults, searchDayHint } from './fact-search.js';
 import { intakeSearchReceipts } from './intake-research.js';
+import { reportHeader } from './report-attribution.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
@@ -358,14 +359,18 @@ export function hasBonusCalculationDetails(text: string) {
 /** Keep the selected quote verbatim with nearby source context. */
 function clippedCitationHeader(reading: ResearchReading, excerpt: string) {
   if (reading.sourceType !== 'search_excerpt' || reading.candidateOnly) return;
+  const printed = reportHeader(reading.text)?.header;
+  const credit = printed && !excerpt.includes(printed) ? printed : undefined;
   const lines = reading.text.slice(0, 600).split(/\r?\n/u).slice(0, 8);
   const start = lines.findIndex(line => /^(?:作者[：:]|(?:来源[：:]|原载[于：:]?)\s*《[^》\n]+》|Authors?\s*[:：]|By\s+\p{L}|(?:19|20)\d{2}\s*(?:[,，]?\s*vol\b|年第?\d+[期卷]))/iu.test(line.trim()));
-  if (start < 0) return;
+  if (start < 0) return credit;
   let end = start + 1;
   while (end < lines.length && end <= start + 2 && /^[^。！？!?]{1,80}$/u.test(lines[end]!) &&
     !/^(?:abstract\b|摘要|关键词|#{1,6}\s)/iu.test(lines[end]!.trim())) end++;
   const header = lines.slice(start, end).join('\n').trim();
-  if (header.length <= 240 && !excerpt.includes(header)) return header;
+  if (header.length > 240 || excerpt.includes(header)) return credit;
+  if (!credit || header.includes(credit)) return header;
+  return [credit, lines[start]!.trim()].join('\n');
 }
 
 export function readingExcerpt(reading: ResearchReading, quote?: string, around = 350): ResearchReading {

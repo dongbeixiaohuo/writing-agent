@@ -25,6 +25,7 @@ export const rolePromptUsage: Readonly<Record<string, RolePromptUsage>> = {
   'conversation.proposal': projectUsage('写作方向方案', '准备把已讨论的方向交给作者确认时，用来保存选题、读者、篇幅和写作要求。'),
   'conversation.intake_save': projectUsage('需求回复保存', '需求讨论的公开回复已生成、需要另一次请求保存时，用来保留同一条回复和摘要。'),
   'conversation.author': projectUsage('写作合作伙伴', '进入已有写作会话后，用来接住作者新问题、讨论稿件或把专业任务交给对应角色。'),
+  'conversation.body_revision': projectUsage('按要求局部改稿', '已有正文，作者在对话里要求修改具体内容或查看修改对比时，主笔先准备预览。'),
   'conversation.fact_revision': projectUsage('按事实核查报告起草修订', '核查发现阻断项且作者同意按报告修订时，用来生成可预览的原句改稿提案。'),
   'conversation.handoff': projectUsage('作者确认与交接', '作者确认此阶段、选定标题或明确要求开始写作、核查等操作时，用来执行对应交接。'),
   'conversation.intent': projectUsage('作者意图判断', '已有需求对话、待确认方向或稿件时，用来判断作者本轮是在讨论、确认、调整还是请求下一步。'),

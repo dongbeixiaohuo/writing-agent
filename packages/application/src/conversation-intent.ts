@@ -9,7 +9,7 @@ import type { WritingWorkflowStage } from '../../writing-pack/src/index.js';
 import { isDirectionAcknowledgment, selectedDirection } from './conversation-ideation.js';
 
 export const AUTHOR_INTENTS = ['approve_checkpoint', 'revise_checkpoint', 'confirm_direction', 'revise_direction', 'propose_direction',
-  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
+  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
 export type AuthorIntent = typeof AUTHOR_INTENTS[number];
 export interface ReplyIntent { intent: AuthorIntent; sourceQuote?: string; selectionIndex?: number | null; reason: string }
 type IntentStorage = StoragePort & SessionStore;
@@ -27,6 +27,22 @@ function factReplyCommand(message: string): 'revise_fact_check' | 'fact_check' |
     .replace(/^(?:按照|按|照着?|根据)(?:你(?:的|给的)?|刚才的|上述)?(?:建议|意见|报告|核查结果)(?:来)?/u, '')
     .replace(/(?:完|好|完后|后|然后)?(?:再|重新)(?:核|核查|复核)(?:吧)?$/u, '');
   return /^(?:改稿|改正文|改|修改|修订|修正|更新)(?:吧|一下)?$/u.test(command) ? 'revise_fact_check' : null;
+}
+
+// A request for a patch cannot authorize an expensive new workflow. Keep
+// ambiguous requests in conversation, and never read quoted prose as consent.
+function manuscriptIntent(message: string, intent: AuthorIntent): AuthorIntent {
+  if (!['revise_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
+  const text = message.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|《[^》]*》/gu, '').trim();
+  if (!text || /^(?:假如|假设|如果|讨论一下|能否解释)|(?:只|仅)(?:讨论|分析|解释)|(?:吗|么)[？?]?$/u.test(text)) return 'discuss';
+  if (/(?:只|仅)(?:修改?|改动?|修正|换)(?:一下)?(?:主)?标题/u.test(text)) return 'discuss';
+  const checkOnly = /(?:只|仅)(?:做)?(?:重新)?(?:事实)?(?:核查|核对|检查|查证|复核)/u.test(text);
+  const preserve = /(?:^|[，。；,\s])(?:请)?(?:先|暂时)?(?:正文|原稿|稿件)?(?:不要|不用|别|不)(?:直接)?(?:修改|改动?|动|重写)(?:正文|原稿|稿件|文章)?(?:$|[，。；,\s])/u.test(text);
+  if (preserve || checkOnly) return intent === 'fact_check' ? intent : 'discuss';
+  const patch = /(?:只|仅)(?:做)?(?:局部(?:改|修|事实纠错)|修改|修正|改动?|修订|纠正)|(?:出|看|给|生成).{0,10}(?:修改|改稿|修订)对比|(?:直接|请)(?:修改|修订|改动)正文/u.test(text);
+  if (patch) return 'revise_body';
+  if (intent === 'full_writing' && !/(?:重写|重新写|从头|写一篇|再写|重跑|重新创作|整篇|全文|完整(?:稿|文章|写作|流程))/u.test(text)) return 'discuss';
+  return intent;
 }
 
 export function pendingCheckpoint(storage: IntentStorage, projectId: string, sessionId?: string) {
@@ -84,9 +100,13 @@ export function createConversationIntent(options: {
       } else if (directions.length && isDirectionAcknowledgment(userMessage)) {
         args = { ...args, intent: 'discuss', selectionIndex: null };
       }
-      if (options.allowedIntents.includes('revise_fact_check') && ['fact_check', 'revise_fact_check', 'discuss'].includes(args.intent)) {
+      if (options.allowedIntents.includes('revise_fact_check') && ['fact_check', 'revise_body', 'revise_fact_check', 'full_writing', 'discuss'].includes(args.intent)) {
         const command = factReplyCommand(userMessage);
         if (command) args = { ...args, intent: command, selectionIndex: null };
+      }
+      if (options.allowedIntents.includes('revise_body')) {
+        const intent = manuscriptIntent(userMessage, args.intent);
+        if (intent !== args.intent) args = { ...args, intent, selectionIndex: null };
       }
       if (resolved) throw new ToolExecutionFault('INTENT_ALREADY_RESOLVED', 'One interpretation per author reply');
       if (!options.allowedIntents.includes(args.intent))
@@ -100,7 +120,7 @@ export function createConversationIntent(options: {
         throw new ToolExecutionFault('INTENT_CONTEXT_STALE', 'The pending question or manuscript changed. Interpret the new context instead.');
       if (['approve_checkpoint', 'revise_checkpoint'].includes(args.intent) && !checkpoint)
         throw new ToolExecutionFault('INTENT_CONTEXT_INVALID', 'No pending stage to approve or revise');
-      const data = { ...args, ...(args.intent !== modelIntent && args.intent === 'revise_fact_check' ? { modelIntent } : {}),
+      const data = { ...args, ...(args.intent !== modelIntent ? { modelIntent } : {}),
         ...(options.decisionSource ? { decisionSource: options.decisionSource } : {}), checkpoint, sessionId: storage.getRun(context.runId)?.sessionId, bodyVersionId: project.latestBodyVersionId,
         briefVersionId: project.currentBriefVersionId, userMessage, sourceRunId: context.runId };
       const saved = storage.commitArtifactVersion({ projectId, operationId: context.operationId, expectedProjectRevision: current.revision,
@@ -118,6 +138,9 @@ export function createConversationIntent(options: {
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
         ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '作者明确要求按具体缺口补查时选 revise_checkpoint。仅询问来源、方法或是否值得使用时选 discuss。只有明确同意用这版资料开始做提纲时才选 approve_checkpoint。' } : {}),
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',
+        ...(options.allowedIntents.includes('revise_body') ? {
+          bodyRevisionPolicy: '已有正文。作者要局部改稿、改错或看修改对比，含先对照来源再改，选 revise_body，交主笔出预览。只要求正式核查用 fact_check。明确要求重新从头写一篇才用 full_writing。单独换标题用 generate_titles。拿不准或只讨论如何改用 discuss。',
+        } : {}),
         ...(options.allowedIntents.includes('revise_fact_check') ? {
           factRevisionPolicy: '当前稿有已保存的事实核查阻断。作者明确要求按该报告修改，包括“改吧”“按你的意见修改”或“修完再查”，选 revise_fact_check。先提交可预览提案，作者接受后复核新稿。明确只检查现稿时用 fact_check。仅认可、询问或反对意见用 discuss。',
         } : {}),
