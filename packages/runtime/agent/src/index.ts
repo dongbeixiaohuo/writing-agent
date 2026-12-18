@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { loopBudgetUsage } from '../../session/src/index.js';
-import { INVALID_MESSAGE_START, MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
+import { loopBudgetUsage, recoverableEmptyReply } from '../../session/src/index.js';
+import { MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
 
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
 import type {
@@ -786,7 +786,7 @@ export class AgentRuntime {
     message: string,
     retryable: boolean,
     outputPolicy?: AgentRequestPolicy,
-    pauseMalformedStart = false,
+    pauseEmptyReply = false,
   ): AgentRunResult {
     const current = this.#sessions.getRun(active.runId);
     if (current?.status === "cancelled") return this.#cancelledResult(active);
@@ -794,9 +794,9 @@ export class AgentRuntime {
     if (current?.status === "waiting_user") {
       return this.#unknownOutcomeResult(active);
     }
-    if (outputPolicy && (pauseMalformedStart || outputPolicy.pauseOnModelFailure?.includes(code))) {
+    if (outputPolicy && (pauseEmptyReply || outputPolicy.pauseOnModelFailure?.includes(code))) {
       this.#sessions.pauseRun({ projectId: active.projectId, runId: active.runId, operationId: this.#idFactory(),
-        reason: code, payload: { code, actor: outputPolicy.actor, nextStage: outputPolicy.actor } });
+        reason: code, payload: { code, actor: outputPolicy.actor, nextStage: outputPolicy.fixedFactBinding ? 'fact_check' : outputPolicy.actor } });
       return { ok: false, ...this.#facts(active), error: { code, message, retryable: true } };
     }
     this.#sessions.finishRun({
@@ -1582,9 +1582,8 @@ export class AgentRuntime {
               attemptIndex += 1;
               continue;
             }
-            const malformedStart = failure.code === 'MODEL_RESPONSE_INVALID' && failure.message === INVALID_MESSAGE_START &&
-              attempt.stream.contentEvents === 0 && (policy?.actor === 'outline' || policy?.actor === 'draft');
-            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy, malformedStart);
+            const pauseEmpty = policy && recoverableEmptyReply(policy, failure, attempt.stream.contentEvents);
+            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy, pauseEmpty);
           }
           if (attempt.finishReason === null) {
             this.#sessions.settleRuntimeOperation({

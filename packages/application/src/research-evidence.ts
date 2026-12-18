@@ -110,10 +110,18 @@ function usableCounterclaims(value: unknown) {
   });
 }
 
-export function researchWritingContext(content: string | undefined) {
+export function researchWritingContext(content: string | undefined, rework?: {
+  base: { id: string }; earlierFocus?: { question: string };
+} | null) {
   const ledger = content ? readResearch(content) : null;
   const counterclaims = usableCounterclaims(ledger?.counterclaims);
   return {
+    // A request for more evidence is not approval of the tentative lead or
+    // conclusion. Reuse only its question, not model-written trial prose.
+    ...(rework?.earlierFocus?.question && ledger?.supplementBaseVersionId === rework.base.id ? {
+      earlierFocus: { question: rework.earlierFocus.question },
+      supplementFocus: '补查是为回答这个问题。沿作者选定的处境写。新材料只能解释局部，就放在那一步或舍去，不拿它另立主角和结尾。作者的新要求优先。',
+    } : {}),
     ...(counterclaims.length ? { counterclaims, counterclaimGuidance: COUNTERCLAIM_GUIDANCE } : {}),
     ...(typeof ledger?.supplementNotes === 'string' ? { supplementNotes: ledger.supplementNotes.slice(0, 2000) } : {}),
   };

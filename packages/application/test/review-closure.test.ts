@@ -33,6 +33,20 @@ test('editorial anchors restore unique typography from the bound draft without c
   ] as const) assert.throws(() => validateEditorialFindings([{ ...item, quote: anchor }], source), /verbatim/u);
 });
 
+test('only a unique long editorial locator may recover a single omitted particle from prose', () => {
+  const quote = '市场每天清晨六点开门，摊位费已经算进当天的收入。邻居搭车过来，省下来的不只是买菜的时间，还有来回的车费。';
+  const original = quote.replace('来的不', '来的也不');
+  const row = { kind: 'other', quote, issue: '还要交代谁付了车费。', severity: 'required', repairTarget: '写清这笔账。' };
+  assert.equal(validateEditorialFindings([row], original)[0]?.quote, original);
+  assert.equal(row.quote, quote);
+  for (const body of [original + '\n\n' + original, quote.replace('来的不', '来的并不'), quote.replace('菜的时间', '菜的3时间'),
+    quote.replace('来的不', '来的也都不'), '## ' + original, original.replace('邻居', '\n\n邻居')]) {
+    assert.throws(() => validateEditorialFindings([row], body), /verbatim/u);
+  }
+  assert.throws(() => validateEditorialFindings([{ ...row, kind: 'section_repetition' }], original), /verbatim/u);
+  assert.throws(() => validatePublicationFindings([{ ...row, evidenceIds: [] }], original, new Set()), /verbatim/u);
+});
+
 test('an editorial cold read has no sources to cite, so an omitted empty list needs no second model call', () => {
   const finding = { kind: 'minor_repetition', quote: oldInference, issue: '重复前一段。', severity: 'suggestion', repairTarget: '删去重述。' };
   const accepts = new Ajv().compile(EDITORIAL_FINDINGS_JSON_SCHEMA);

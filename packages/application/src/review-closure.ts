@@ -31,7 +31,7 @@ const findingSchema = z.strictObject({
 const findingsSchema = z.array(findingSchema).max(12);
 const coldFindingsSchema = z.array(findingSchema.omit({ recovery: true }).extend({ evidenceIds: z.array(nonBlank).max(0) })).max(12);
 const editorialFinding = coldFindingsSchema.element.extend({
-  kind: z.enum([...findingSchema.shape.kind.options, 'audience_mismatch', 'minor_repetition']),
+  kind: z.enum([...findingSchema.shape.kind.options, 'audience_mismatch', 'minor_repetition', 'section_repetition']),
   // The editor sees the draft alone. Omission has one possible value, never a guessed source.
   evidenceIds: coldFindingsSchema.element.shape.evidenceIds.optional(),
 });
@@ -104,7 +104,7 @@ export type ReviewFinding = Omit<StandardFinding, 'kind'> & {
   kind: z.infer<typeof editorialFinding>['kind']; originQuote?: string;
 };
 export function isEditorialQualityKind(kind: ReviewFinding['kind']): boolean {
-  return kind === 'other' || kind === 'audience_mismatch' || kind === 'minor_repetition';
+  return kind === 'other' || kind === 'audience_mismatch' || kind === 'minor_repetition' || kind === 'section_repetition';
 }
 export type ReadingAssessment = z.infer<typeof readingSchema>;
 export type BoundReviewFinding = ReviewFinding & {
@@ -254,9 +254,30 @@ export function validateColdReviewFindings(value: unknown, body: string, reading
   return validateReviewFindings(parseContract(coldFindingsSchema, value, 'REVIEW_FINDINGS_INVALID', 'findings'), body, new Set(), reading);
 }
 
+// Restore one dropped particle in a long, otherwise literal editorial
+// locator. Never change revision text, fact quotes or heading permissions.
+function restoreEditorialSpan(body: string, quote: string): string {
+  if (quote.length < 32 || quote.length >= 900 || /[\r\n“”「」『』"《》]/u.test(quote) || body.includes(quote)) return quote;
+  const prefix = quote.slice(0, 12);
+  const start = body.indexOf(prefix);
+  if (start < 0 || start !== body.lastIndexOf(prefix)) return quote;
+  const saved = body.slice(start, start + quote.length + 1);
+  if (saved.length !== quote.length + 1) return quote;
+  let at = 12;
+  while (at < quote.length && saved[at] === quote[at]) at++;
+  if (at > quote.length - 8 || saved.slice(at + 1) !== quote.slice(at)) return quote;
+  if (!/\p{Script=Han}[的地也而]\p{Script=Han}/u.test(saved.slice(at - 1, at + 2))) return quote;
+  // A character inside a word (e.g. a place name) is not a particle.
+  const word = new Intl.Segmenter('zh', { granularity: 'word' }).segment(saved).containing(at);
+  if (word?.index !== at || !/^(?:[的地]|[也而][不是会有能可要]?)$/u.test(word.segment)) return quote;
+  const locations = reviewTargetParagraphs(body, saved, articleParagraphs(body));
+  return locations.length === 1 && !locations[0]!.listItem && locations[0]!.text.includes(saved) ? saved : quote;
+}
+
 export function validateEditorialFindings(value: unknown, body: string): ReviewFinding[] {
   const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings')
-    .map(row => ({ ...row, evidenceIds: row.evidenceIds ?? [] }));
+    .map(row => ({ ...row, evidenceIds: row.evidenceIds ?? [],
+      quote: row.kind === 'other' || row.kind === 'minor_repetition' ? restoreEditorialSpan(body, row.quote) : row.quote }));
   assertFindingQuotes(findings, body, new Set(), 'REVIEW_FINDINGS_INVALID', 'findings');
   for (const [index, finding] of findings.entries()) {
     if (finding.kind === 'audience_mismatch') {
@@ -266,6 +287,24 @@ export function validateEditorialFindings(value: unknown, body: string): ReviewF
       finding.severity = 'required';
     }
     if (finding.kind === 'minor_repetition') finding.severity = 'suggestion';
+    if (finding.kind === 'section_repetition') {
+      const paragraphs = articleParagraphs(body);
+      const heading = reviewHeadingTarget(body, finding.quote, paragraphs);
+      // Re-anchoring a unique passage of prose on its heading would expand
+      // permission to edit that paragraph into permission to delete a section.
+      const local = reviewTargetParagraphs(body, finding.quote, paragraphs);
+      if (!heading && local.length === 1 && !local[0]!.listItem && local[0]!.text.includes(finding.quote) &&
+          body.indexOf(finding.quote) === body.lastIndexOf(finding.quote)) {
+        finding.kind = finding.severity === 'required' ? 'other' : 'minor_repetition';
+        continue;
+      }
+      if (!heading || !/^##[\t ]/u.test(heading.line) ||
+          ![heading.line, heading.line.replace(/^##[\t ]+/u, '')].includes(finding.quote)) {
+        invalid('REVIEW_FINDINGS_INVALID', '只改一段时保留正文定位，必改用 other，建议删重用 minor_repetition。只有整节重复才逐字引用唯一的完整二级小标题，包含 ##。', `findings.${index}.quote`);
+      }
+      finding.quote = heading.line;
+      finding.severity = 'required';
+    }
   }
   return findings;
 }

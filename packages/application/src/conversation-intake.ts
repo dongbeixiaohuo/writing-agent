@@ -652,8 +652,19 @@ export function confirmedWritingDirection(storage: StoragePort, projectId: strin
     .filter(material => materialIds.includes(material.id) && material.id.startsWith('intake-user-') && !isDirectionAcknowledgment(material.content))
     .map(material => material.content);
   if (!originals.length || originals.some(text => text.includes(topic))) return topic;
-  const intake = getConversationIntakeState(storage, projectId);
-  if (intake.proposalVersionId === version.id && intake.ideation?.directions.includes(topic)) return topic;
+  // A directly confirmed proposal may never have had a list of choices.
+  // The projected intake state infers its version from the current brief even
+  // without a matching receipt, so check the persisted binding itself.
+  const report = latestStateArtifact(storage, projectId);
+  const receipt = report && parsePersistedState(report);
+  if (receipt?.proposalVersionId === version.id && receipt.invalidatedProposalVersionId !== version.id &&
+      ((receipt.phase === 'confirmed' && version.brief.authorAuthorization.directionDecision === 'user_confirmed') ||
+        receipt.ideation?.directions.includes(topic))) return topic;
+  // The brief can be committed just before a crash interrupted the receipt.
+  if (version.actor.id === 'conversation-user' && version.brief.authorAuthorization.directionDecision === 'user_confirmed' &&
+      version.parentVersionId && receipt?.phase === 'proposal' && receipt.proposalVersionId === version.parentVersionId &&
+      receipt.invalidatedProposalVersionId !== version.parentVersionId &&
+      storage.getWritingBriefVersion(version.parentVersionId)?.brief.topic === topic) return topic;
   return originals.findLast(text => topic.includes(text)) ?? originals.join('\n');
 }
 

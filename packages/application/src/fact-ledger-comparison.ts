@@ -4,6 +4,7 @@ export type LedgerEntry = {
   source_quote: string;
   use_boundary: string;
   url: string;
+  titleZh?: string;
 };
 
 export function matchesLedgerEntry(actual: Partial<LedgerEntry>, original: LedgerEntry | undefined): boolean {
@@ -16,7 +17,7 @@ const record = (value: unknown): Record<string, unknown> | null =>
 const string = (value: unknown) => typeof value === 'string' ? value : '';
 const evidenceId = /^E\d{3,}$/u;
 
-export function ledgerEntries(content: string): LedgerEntry[] {
+export function ledgerEntries(content: string, includeTranslatedTitles = false): LedgerEntry[] {
   let value: Record<string, unknown> | null;
   try { value = record(JSON.parse(content)); } catch { return []; }
   if (!Array.isArray(value?.claims)) return [];
@@ -41,6 +42,7 @@ export function ledgerEntries(content: string): LedgerEntry[] {
       }
       if ((!string(claim_text).trim() && !string(source_quote).trim()) || claim.verification_status === 'illustrative') continue;
       rows.set(id, { ledgerId: id, claim_text: string(claim_text), source_quote: string(source_quote),
+        ...(includeTranslatedTitles && string(claim.titleZh).trim() ? { titleZh: string(claim.titleZh).trim() } : {}),
         use_boundary: string(use_boundary), url: string(claim.source_url ?? urls.get(string(claim.source_id))) });
     }
   }
@@ -172,9 +174,65 @@ function contextWords(text: string): Set<string> {
   return new Set(Array.from(segmenter.segment(normalized(text)), s => s.segment)
     .filter(word => /\p{Script=Han}{2}|[a-z]{4}/u.test(word) && !generic.has(word)));
 }
-export function sharesFactContext(left: string, right: string): boolean {
+export function sharesFactContext(left: string, right: string, minimum = 1): boolean {
   const terms = contextWords(right);
-  return [...contextWords(left)].some(word => terms.has(word));
+  return [...contextWords(left)].filter(word => terms.has(word)).length >= minimum;
+}
+
+// Article locators refer to sentences, not individual facts. Compare normalized
+// values so that different spellings of the same date do not create two checks.
+export function factValues(text: string) {
+  return quantities(text).filter(s => /\d/u.test(s.text) || /^(?:date|percent|[A-Z]{3}):/u.test(s.key))
+    .map(s => s.key + (s.year ? ':' + s.year : ''));
+}
+
+/** Find competing dates only for the same action in the supplied originals.
+ * An unrelated date in the same report (including the publication date) is
+ * never enough. A match is a reason to compare, not proof of either date. */
+export function conflictingLedgerDates(article: string, claim: string, rows: readonly LedgerEntry[]) {
+  if (rows.length < 2) return;
+  const dates = (text: string) => quantities(text).filter(s => s.key.startsWith('date:'));
+  const focus = dates(claim);
+  if (!focus.length) return;
+  const clause = /[。！？；，、,;!?\n]/u;
+  function sides(text: string, date: Signal) {
+    const before = text.slice(Math.max(0, date.start - 18), date.start).split(clause).at(-1)!;
+    const after = text.slice(date.start + date.text.length, date.start + date.text.length + 18).split(clause)[0]!;
+    return { before, after };
+  }
+  for (const target of dates(article)) {
+    if (!focus.some(date => equivalent(target, date))) continue;
+    const { before, after } = sides(article, target);
+    if (!after || /^(?:的)?(?:报道|消息|电|发布|公布)/u.test(after)) continue;
+    // The same action and object may belong to different people. Require
+    // a shared lead outside the verb, or a nearby, explicit antecedent.
+    // Leave ambiguous wording to the verifier instead of forcing a conflict.
+    const lead = before.slice(0, -3).split(/[\d\s]|早在|原本|已经|计划|将于/u)[0]!;
+    if (lead.length < 2) continue;
+    const mentionsSubject = (source: string, date: Signal) => {
+      const { before: prefix } = sides(source, date);
+      if (/^(?:他|她|它|该)/u.test(prefix)) return source.slice(Math.max(0, date.start - 80), date.start).includes(lead);
+      const at = prefix.lastIndexOf(lead);
+      return at >= 0 && !prefix.slice(at + lead.length).startsWith('的');
+    };
+    const accounts = rows.flatMap(row => {
+      const matches = dates(row.source_quote).filter(date => {
+        if (target.year && date.year && date.year !== target.year) return false;
+        const other = sides(row.source_quote, date);
+        if (!sharesFactContext(after, other.after)) return false;
+        return equivalent(target, date) || (before.length >= 3 && other.before.endsWith(before.slice(-3))) ||
+          (after.length >= 4 && other.after.startsWith(after.slice(0, 4)) && sharesFactContext(before, other.before));
+      });
+      // Multiple dates for this action in a single account need human context.
+      if (new Set(matches.map(date => date.key)).size !== 1) return [];
+      const date = matches.find(item => mentionsSubject(row.source_quote, item));
+      return date ? [{ row, date }] : [];
+    });
+    const same = accounts.find(a => equivalent(target, a.date));
+    const different = accounts.find(a => !equivalent(target, a.date) &&
+      (!same?.date.year || !a.date.year || a.date.year === same.date.year));
+    if (same && different) return [same, different];
+  }
 }
 
 export function listFactDurations(text: string) {

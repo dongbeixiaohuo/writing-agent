@@ -289,7 +289,7 @@ export function bilingualLedgerAnchor(claim: FocusClaim,
   return sharedCount >= 3 && new Set(hit.map(word => word.term)).size >= 4
     ? row.claim_text.slice(shared[0]!.index, shared[0]!.index + 60) : undefined;
 }
-export function boundLocalFactSources(storage: Store, projectId: string, versionId: string): Source[] {
+export function boundLocalFactSources(storage: Store, projectId: string, versionId: string, bodyVersionId?: string): Source[] {
   let version = storage.getArtifactVersion(versionId);
   if (!version || version.projectId !== projectId || version.kind !== 'evidence' || version.actor.kind !== 'agent' ||
       version.actor.id !== 'writing-pack/researcher') return [];
@@ -306,14 +306,21 @@ export function boundLocalFactSources(storage: Store, projectId: string, version
     version = parent;
   }
   const sources: Source[] = [];
+  // A reading draft can be the first step to open a supplied article. Only
+  // extend the cut for material reads in this workflow before the bound body.
+  // Search results still belong to the exact time the ledger was saved.
+  const body = bodyVersionId ? storage.getArtifactVersion(bodyVersionId) : null;
   for (const [runId, before] of cutoffs) {
-    const events = storage.listRunEvents(runId).filter(e => e.projectId === projectId && e.runId === runId && e.projectSeq < before);
-    sources.push(...sourcesFromResearchRun(storage, projectId, runId, events));
+    const materialCut = body?.projectId === projectId && body.kind === 'body' ? body.createdEventSeq : before;
+    const events = storage.listRunEvents(runId).filter(e => e.projectId === projectId && e.runId === runId &&
+      (e.projectSeq < before || e.projectSeq < materialCut && e.type === 'tool.completed' &&
+        (e.payload.result as {toolName?: string} | undefined)?.toolName === 'read_material'));
+    sources.push(...sourcesFromResearchRun(storage, projectId, runId, events, before));
   }
   return sources;
 }
 
-function sourcesFromResearchRun(storage: Store, projectId: string, runId: string, events: ReturnType<Store['listRunEvents']>) {
+function sourcesFromResearchRun(storage: Store, projectId: string, runId: string, events: ReturnType<Store['listRunEvents']>, before: number) {
   const sources: Source[] = [];
   for (const e of events) {
     if (e.type !== 'tool.completed') continue;
@@ -323,9 +330,11 @@ function sourcesFromResearchRun(storage: Store, projectId: string, runId: string
     if (!receipt?.ok || receipt.toolName !== 'read_material' || !item?.materialId || !item.contentVersionId) continue;
     const m = storage.getMaterial(projectId, item.materialId);
     if (!m || m.contentVersionId !== item.contentVersionId || m.role === 'illustrative' ||
+      (e.projectSeq >= before && m.role !== 'source_verified') ||
       (!m.sourceReference && m.role !== 'user_firsthand') || sources.some(s => s.sourceCallId === m.contentVersionId)) continue;
     sources.push({localKind: 'material', sourceRunId: runId, sourceCallId: m.contentVersionId, resultNumber: 1,
-      sourceLabel: m.displayName, url: m.sourceReference || m.id, text: m.content,
+      sourceLabel: e.projectSeq < before ? m.displayName : [m.displayName, m.sourceAccount, m.sourceAuthor].filter(Boolean).join(' · '),
+      url: m.sourceReference || m.id, text: m.content,
       useBoundary: '只证明材料记载的内容和作者归属，作者的判断不能充当独立实证。'});
   }
   const results = [...savedNumberedSearchResults(events).filter(row => row.searchTool === 'search_research_sources')
@@ -346,6 +355,43 @@ function sourcesFromResearchRun(storage: Store, projectId: string, runId: string
       url: row.url, text: row.excerpt, useBoundary: '调研保存的搜索摘录，仅按原文的对象、时间和范围判断。'});
   }
   return sources;
+}
+
+/** Match a translated work title to its saved original. A translated label
+ * only directs the search. It is never supplied to the judge as evidence. */
+export function translatedStudyPassage(claim: Claim, sources: readonly Source[], rows: readonly LedgerEntry[],
+  preceding?: string, bookmarks: ReadingBookmarks = []): FactWindow | undefined {
+  if (claim.location !== 'body') return;
+  const titles = [...(preceding ?? claim.articleQuote).matchAll(/《([^》\n]+)》/gu)];
+  const title = titles[0]?.[1];
+  if (!title || title.length < 10 || title.length > 180 || titles.length !== 1) return;
+  if (!preceding && (!claim.candidateEvidenceIds?.length || !claim.claimText.includes(title))) return;
+  const key = (s: string) => normalizedTitle(s).replace(/[和与]/gu, '与');
+  const selected = rows.filter(row => row.titleZh && key(row.titleZh) === key(title));
+  if (selected.length !== 1) return;
+  const row = selected[0]!;
+  if ((claim.candidateEvidenceIds?.length && !claim.candidateEvidenceIds.includes(row.ledgerId)) || row.source_quote.length < 40 ||
+      !/[a-z]{4}/iu.test(row.source_quote)) return;
+  const originals = sources.filter(s => s.localKind === 'research' && s.url === row.url &&
+    s.text.includes(row.source_quote));
+  if (originals.length !== 1) return;
+  const source = originals[0]!;
+  const start = source.text.indexOf(row.source_quote);
+  if (start !== source.text.lastIndexOf(row.source_quote)) return;
+  if (preceding) return bookmarkedFactPassage(claim, [source], [row.url], bookmarks);
+  return { ...source, claimId: claim.claimId, start, text: source.text.slice(start, start + 1200) };
+}
+
+// Only the immediate antecedent can direct a shorthand reference. A title
+// from an earlier paragraph or another study isn't evidence for this one.
+export function precedingStudy(body: string, quote: string): string | undefined {
+  if (!/^(?:该|这项|此项|上述)?(?:研究|调查|实验|报告)(?:指出|显示|表明|还|发现|提到|认为|称|中|结果)/u.test(quote) || quote.includes('《')) return;
+  const at = body.indexOf(quote);
+  if (at < 1 || at !== body.lastIndexOf(quote)) return;
+  const paragraph = body.slice(0, at).trimEnd();
+  if (/\n/u.test(body.slice(paragraph.length, at))) return;
+  const previous = [...sentences.segment(paragraph.split(/\r?\n/u).at(-1)!)].at(-1)?.segment;
+  return previous?.includes('《') && previous.length <= 300 ? previous : undefined;
 }
 
 // Search saved originals with corpus term rarity and continuous local context.
@@ -386,22 +432,42 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
 export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
   'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
 
-/** A translated bookmark is a locator only. Replay a unique original in the bound research receipt. */
+// A short title can lack enough terms to locate a passage on its own.
+// Use its linked body sentence as a second locator, never as evidence.
+function titleBookmarkMatches(claim: Claim, quote: string) {
+  if (!claim.requireTitleSupport || !claim.bodyQuote) return false;
+  const segments = (text: string, size: number) => {
+    const runs = text.match(/\p{Script=Han}+/gu) ?? [];
+    return runs.flatMap(run => Array.from({ length: run.length - size + 1 }, (_, i) => run.slice(i, i + size)));
+  };
+  const anchors = segments(claim.claimText, 3).filter(s => claim.articleQuote.includes(s) &&
+    quote.includes(s) && claim.bodyQuote!.includes(s));
+  if (!anchors.length) return false;
+  // Neither just a name, nor just a date or a neighbouring speaker suffices.
+  const other = (s: string) => quote.includes(s) && !anchors.some(anchor => anchor.includes(s));
+  return segments(claim.claimText, 2).some(s => claim.articleQuote.includes(s) && other(s)) &&
+    segments(claim.bodyQuote, 3).some(other);
+}
+
+/** A bookmark is a locator only. Replay a unique original in the bound research receipt. */
 export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[],
   bookmarks: ReadingBookmarks): FactWindow | undefined {
-  if (claim.location !== 'body' || !preferredUrls.length || !bookmarks.length) return;
+  if (!['body', 'title'].includes(claim.location) || !preferredUrls.length || !bookmarks.length) return;
   const focus = focusFor(claim, sources, preferredUrls);
   let result: FactWindow | undefined;
   for (const mark of bookmarks) {
-    if (!preferredUrls.includes(mark.sourceUrl) || mark.quote.length < 25 || mark.quote.length > 1200 ||
-        !/[a-z]{3}/i.test(mark.quote)) continue;
-    const translated = new Set(words(mark.quoteZh ?? '').map(w => w.term));
-    const shared = new Set([...translated, ...words(mark.supportedClaim ?? '').map(w => w.term)]
-      .filter(term => /\p{Script=Han}/u.test(term) && focus.native.has(term)));
-    // The planner's note may locate a translated paraphrase, never prove it.
-    // Still require overlap with the actual draft and the translated passage.
-    const inDraft = [...shared].filter(term => focus.draft.has(term));
-    if (shared.size < 3 || inDraft.length < 2 || (translated.size && !inDraft.some(term => translated.has(term)))) continue;
+    if (!preferredUrls.includes(mark.sourceUrl) || mark.quote.length < 25 || mark.quote.length > 1200) continue;
+    if (claim.location === 'title') {
+      if (!titleBookmarkMatches(claim, mark.quote)) continue;
+    } else {
+      if (!/[a-z]{3}/i.test(mark.quote)) continue;
+      const translated = new Set(words(mark.quoteZh ?? '').map(w => w.term));
+      const shared = new Set([...translated, ...words(mark.supportedClaim ?? '').map(w => w.term)]
+        .filter(term => /\p{Script=Han}/u.test(term) && focus.native.has(term)));
+      // The planner's note may locate a translated paraphrase, never prove it.
+      const inDraft = [...shared].filter(term => focus.draft.has(term));
+      if (shared.size < 3 || inDraft.length < 2 || (translated.size && !inDraft.some(term => translated.has(term)))) continue;
+    }
     // A PDF line break may have become a space in the bookmark. Keep the
     // actual range and whitespace of the original, including when replayed.
     const literal = mark.quote.trim().split(/\s+/u).map(s => s.replace(/[.*+?()^${}|[\]\\]/g, '\\$&')).join('\\s+');
@@ -420,6 +486,45 @@ export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], 
     }
   }
   return result;
+}
+
+// A candidate ledger id is a routing hint. A title may quote a different
+// bookmarked paragraph. A translation can locate its original, never certify it.
+export function additionalTitlePassage(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  primary?: FactWindow): FactWindow | undefined {
+  if (!claim.requireTitleSupport || claim.location !== 'title' || !claim.bodyQuote || !bookmarks.length) return;
+  const focus = focusFor(claim, sources);
+  const bound = sources.filter(s => s.localKind === 'research' && sourceMatches(focus, s) &&
+    bookmarks.some(m => m.sourceUrl === s.url && m.quote.length >= 25 && s.text.includes(m.quote)));
+  const speech = [...claim.articleQuote.matchAll(/[“「"]([^“”「」"\n]{6,96})[”」"]/gu)]
+    .map(m => m[1]!).filter(q => claim.claimText.includes(q));
+  if (!speech.length) {
+    if (primary) return;
+    const hit = localFactPassage(claim, bound, bound.map(s => s.url));
+    return hit && titleBookmarkMatches(claim, hit.text) ? hit : undefined;
+  }
+  const hits: FactWindow[] = [];
+  for (const mark of bookmarks) {
+    if (mark.quote.length < 25 || mark.quote.length > 900) continue;
+    const match = speech.some(line => {
+      const text = [mark.quote, mark.quoteZh].find(s => s?.includes(line));
+      if (!text) return false;
+      const subject = claim.claimText.replaceAll(line, '');
+      return [...subject.matchAll(/(?=(\p{Script=Han}{3}))/gu)].some(m =>
+        claim.articleQuote.includes(m[1]!) && text.replaceAll(line, '').includes(m[1]!));
+    });
+    if (!match) continue;
+    for (const source of bound) {
+      if (source.url !== mark.sourceUrl || !source.text.includes(mark.quote)) continue;
+      const pos = source.text.indexOf(mark.quote);
+      if (pos !== source.text.lastIndexOf(mark.quote)) return;
+      if (primary?.url === source.url && primary.text.includes(mark.quote)) return;
+      const start = Math.max(0, pos - Math.min(500, 1200 - mark.quote.length));
+      const text = source.text.slice(start, Math.min(pos + mark.quote.length + 80, start + 1200));
+      hits.push({ ...source, claimId: claim.claimId, start, text });
+    }
+  }
+  return hits.length === 1 ? hits[0] : undefined;
 }
 
 export function matchesLocalPassage(w: FactWindow, sources: readonly Source[]) {

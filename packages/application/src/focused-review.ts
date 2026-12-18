@@ -6,7 +6,7 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
-import { articleProseFindings, repeatedContrastExamples } from './article-prose-lint.js';
+import { articleProseFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
 export const MAX_PERSUASION_FINDINGS = 2;
@@ -34,10 +34,10 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
   ARTICLE_NO_WORK_NOTES,
-  '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
+  '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。补设例时让读者直接看见两种说法或做法，会让谁下一步做出什么不同的事。一个日常细节就够。人物只能提醒、核对时，别让他擅自改变原意、替当事人拍板。别编造专业规则、权利或实验结果。exampleDetails 是提纲和原稿共有的设例细节。修解释时留下这些细节，让读者看出差别如何改变决定。细节本身有问题或作者不要才舍去。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
   '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述，别把几条修改逐一拼进末段。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
-  '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。研究口径放在首次介绍研究的句子里。每段只改一次，保留各节顺序和正常衔接。',
+  '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
   '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
@@ -45,8 +45,10 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
 export const FOCUSED_REVISION_CONTRACT = [
   '只输出 JSON {"reviewEdits":{"baseBodyVersionId":"本次正文版本号","edits":[]}}。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
   'sentence 只填 findingId、kind 和一句 replacement，由程序定位，不回传 originQuote。审校只圈了半句时用 paragraph，交修改后的完整段落，跨段引文写 paragraphId，删整段用空串。alsoResolves 只列同段一起解决且未单列的意见编号。有 sectionHeading 的意见只改小标题，交一次 section_heading，replacement 填新标题文字，不用此编号修改正文。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
-  '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
+  '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，直接改写引文，不要原样留下再追加解释。明确要求移动原句时用 paragraph，原处删去这句，目标段可在整段原文前或后原样接入所移引文一次，别挤掉原有细节或对话。drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
 ].join('\n');
+
+export const SECTION_MERGE_CONTRACT = '合并小节用 {"findingId":"本条编号","kind":"merge_section","replacement":"合并后留下的正文"}。section_repetition 是问题名。先读完 targetParagraphIds，再按 allowedEdits 处理。merge_section 会去掉小标题和整节正文。保留例子时写明是谁、遇到什么事、怎样改变了前面的判断，压进一段，最多三句。删完前文无人可指，别独留评语。仅需转场就留一句，确实没有要留下的内容才能填空串。本节有独立内容、作者要求保留或只能 retain 时用 retain 说明理由。';
 
 // Surface a repeated line of dialogue in context. A refrain can change meaning
 // when the situation changes, so this is never an instruction to delete it.
@@ -67,14 +69,37 @@ function repeatedDialogue(paragraphs: ReturnType<typeof articleParagraphs>) {
   return pairs;
 }
 
+const conditionPhrases = (text: string) => text.match(/(?:取决于|关键在于|要看|在于|需要|前提是|只有)[\p{Script=Han}]{5,32}(?=[，,。；;：:！？!?]|$)/gu) ?? [];
+
+// A companion edit can repeat a point just outside the paragraphs in its
+// receipt. Show that wording to the reader pass, without rejecting a callback.
+function nearbyRevisionEchoes(paragraphs: ReturnType<typeof articleParagraphs>, groups: ReturnType<typeof linkedRevisionParagraphs>) {
+  const changed = new Set(groups.flatMap(group => group.locations.map(p => p.id)));
+  const echoes: { ids: string[]; phrase: string }[] = [];
+  for (const [i, p] of paragraphs.entries()) {
+    if (!changed.has(p.id) || !isArticleBodyBlock(p, i)) continue;
+    const phrases = conditionPhrases(p.text);
+    if (!phrases.length) continue;
+    for (let j = i - 1; j >= 0 && j >= i - 2 && isArticleBodyBlock(paragraphs[j]!, j); j--) {
+      const earlier = paragraphs[j]!;
+      const phrase = phrases.find(part => earlier.text.includes(part));
+      if (phrase) echoes.push({ ids: [earlier.id, p.id], phrase });
+      if (echoes.length === 3) return echoes;
+    }
+  }
+  return echoes;
+}
+
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
   humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[]) {
   const reviewBody = scope ? scope.map(paragraph => paragraph.text).join('\n\n') : body;
-  const proseFindings = articleProseFindings(reviewBody);
+  const proseFindings = articleProseFindings(reviewBody, body);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
   const paragraphs = articleParagraphs(body);
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
+  const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
+  const revisionEchoes = !scope && revisionGroups.length ? nearbyRevisionEchoes(paragraphs, revisionGroups) : [];
   const adjacent = findAdjacentRepeatCandidates(paragraphs).filter(pair => pair.strong &&
     (!scope || [pair.earlier, pair.later].every(item => scope.some(p => p.id === item.paragraphId))))
     .slice(0, 3).map(pair => [pair.earlier.paragraphId, pair.later.paragraphId]);
@@ -83,14 +108,19 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
-    ...(adjacent.length ? ['adjacent 标出有相似句子的相邻段落。只删读者刚读过的同一件事，保留不同的人、数字、时间、立场和后续进展。'] : []),
+    ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
     ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),
-    ...(repeatedContrasts ? ['repeatedContrasts 是全文里相似对照句的例子。对照 body 找出重复的节奏，保留确有作用的区别和条件，把机械复述改成直接叙述。例子只用于定位，不是必须删改的清单。'] : []),
+    ...(repeatedContrasts ? ['先连读 repeatedContrasts 里小标题和正文的对照句。保留确有作用的区别和条件。开头立住的判断，后文又用两半句讲一遍时，直接删去复述，让具体动作接上。节奏撞车的几句一起改进 edits，只换连接词没有用。处理前次修订的重复时也别漏了这里。'] : []),
+    ...(repeatedExamples.length ? ['repeatedExamples 标出隔着小标题可能重复举例的段落。若前面已经讲过这组类比，后面直接接着讲新的发现。换了条件、有新进展或有意呼应时保留。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
-    ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 提醒你看一眼取材备注。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
+    ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。'] : []),
+    ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。'] : []),
+    ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁参加、在什么条件下、实际观察到什么写进发现本身。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
+    ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 标出了取材备注。若问题后面只说手头材料够不够，直接用下文已有的区别来回答。具体报道没有公开什么本身就是新闻时保留。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
+    ...(revisionEchoes.length ? ['revisionEchoes 是修订后与前文重复的条件。前文已经讲过、后来只换种说法时，让后段接着讲主角，别把旁人的处境再带回来。条件或后果有变化时保留。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
@@ -101,7 +131,9 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
     ...(repeatedQuotes.length ? { repeatedQuotes } : {}),
+    ...(repeatedExamples.length ? { repeatedExamples } : {}),
     ...(adjacent.length ? { adjacent } : {}),
+    ...(revisionEchoes.length ? { revisionEchoes } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
     ...(packedParagraphs.length ? { packedParagraphs } : {}),
     ...(!scope && revisionGroups.length ? { revisionGroups } : {}),
@@ -194,8 +226,71 @@ function repeatedList(earlier: string, later: string) {
   return false;
 }
 
+// A heading often separates an example from a paraphrase. Only cue the
+// humanizer; shared objects do not justify deleting a paragraph.
+const exampleWords = new Intl.Segmenter('zh', { granularity: 'word' });
+function examplesAcrossHeadings(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const pairs: string[][] = [];
+  const clauses = (text: string) => plainSentences(text.slice(0, 480)).slice(0, 4).filter(s =>
+    /[，；]/u.test(s) && !/[“”「」"『』\d]|后来|随后|直到|相比|反而|相反/u.test(s));
+  function sameExample(first: string, later: string) {
+    const words = new Set<string>();
+    let cursor = 0;
+    for (const { segment } of exampleWords.segment(first)) {
+      if (!/^\p{Script=Han}{2,8}$/u.test(segment) || words.has(segment) ||
+        /^(?:没有|不能|仍然|需要|已经|可以|如果|知道|还是|自己|我们|他们|因为|所以|一个|这个|问题|这些|这样)$/u.test(segment)) continue;
+      const next = later.indexOf(segment, cursor);
+      if (next < 0) continue;
+      words.add(segment);
+      cursor = next + segment.length;
+      if (words.size >= 3) return true;
+    }
+    return false;
+  }
+  // A revision can lift a short question from an earlier scene and put
+  // quotation marks around it. Require a second, independent overlap.
+  function quotesScene(first: string, later: string) {
+    if (/(?:后来|随后|直到|相比|反而|相反)/u.test(later)) return false;
+    for (const [, quote] of later.matchAll(/[“「]([^”」\r\n]{6,60})[”」]/gu)) {
+      if (!first.includes(quote!)) continue;
+      const rest = first.replaceAll(quote!, ' ');
+      for (const [part] of later.replaceAll(quote!, ' ').matchAll(/[\p{Script=Han}]{6,}/gu)) {
+        for (let i = 0; i <= part.length - 6; i++) if (rest.includes(part.slice(i, i + 6))) return true;
+      }
+    }
+    return false;
+  }
+  for (const [i, heading] of paragraphs.entries()) {
+    if (!isArticleHeading(heading, i)) continue;
+    for (let j = i - 1; j >= 0 && j >= i - 6 && isArticleBodyBlock(paragraphs[j]!, j); j--) {
+      const earlier = paragraphs[j]!;
+      for (let k = i + 1; k < paragraphs.length && k <= i + 2 && isArticleBodyBlock(paragraphs[k]!, k); k++) {
+        const later = paragraphs[k]!;
+        if ((j >= i - 2 && clauses(earlier.text).some(a => clauses(later.text).some(b => sameExample(a, b)))) ||
+            quotesScene(earlier.text.slice(0, 480), later.text.slice(0, 480))) pairs.push([earlier.id, later.id]);
+        if (pairs.length >= 3) return pairs;
+      }
+    }
+  }
+  return pairs;
+}
+
+// A long clause can recur in two otherwise different sentences. Look for
+// a second shared word outside that clause, rather than matching topic words.
+function sharedClause(a: string, b: string) {
+  const endings = (s: string): string[] => s.match(/\p{Script=Han}{12}(?=[，,；;。！？!?]|$)/gu) ?? [];
+  const right = endings(b);
+  for (const phrase of endings(a)) {
+    if (!right.includes(phrase)) continue;
+    if (/(?:中心|委员会|研究院|研究所|大学|公司|协会|基金会|办公室|出版社|图书馆)$/u.test(phrase)) return 'name';
+    const other = b.replace(phrase, ' ');
+    if ([...exampleWords.segment(a.replace(phrase, ' '))].some(({ segment }) =>
+      /^\p{Script=Han}{2,}$/u.test(segment) && other.includes(segment))) return 'clause';
+  }
+}
+
 /** Compare neighbors inside a section. Measures are hints, never proof of repetition. */
-export function findAdjacentRepeatCandidates(paragraphs: ReturnType<typeof articleParagraphs>) {
+export function findAdjacentRepeatCandidates(paragraphs: ReturnType<typeof articleParagraphs>, legacySentenceChecks = false) {
   const candidates: { earlier: { paragraphId: string; excerpt: string }; later: { paragraphId: string; excerpt: string };
     basis: 'measures' | 'wording'; strong: boolean }[] = [];
   for (const [index, earlier] of paragraphs.entries()) {
@@ -216,8 +311,11 @@ export function findAdjacentRepeatCandidates(paragraphs: ReturnType<typeof artic
         // A short exact repeat or extensive shared wording is suitable for a
         // correction request, never for deleting the sentence automatically.
         const same = a.normalized === b.normalized;
+        const sharedEnding = !legacySentenceChecks && !same && shared >= 9 ? sharedClause(a.excerpt, b.excerpt) : undefined;
+        if (sharedEnding === 'name' && shared <= 18) continue;
         if (shared >= 3 && a.amounts === b.amounts && !/[“”「」"]/u.test(a.excerpt + b.excerpt) &&
-            (repeatedClauses(a.normalized, b.normalized) || repeatedList(a.excerpt, b.excerpt))) {
+            (repeatedClauses(a.normalized, b.normalized) || repeatedList(a.excerpt, b.excerpt) ||
+              sharedEnding === 'clause')) {
           add(a.excerpt, b.excerpt, 'wording', true);
         } else if (same || (shared >= 10 && shared >= shorter * 0.19)) {
           add(a.excerpt, b.excerpt, 'wording', same || (a.amounts === b.amounts && shared >= 12 && shared >= shorter * 0.22));
@@ -233,6 +331,20 @@ const repeatKey = (pair: AdjacentRepeat) =>
   `${normalizedSentence(pair.earlier.excerpt)}\n${normalizedSentence(pair.later.excerpt)}`;
 const isRepeatedSentence = (pair: AdjacentRepeat) => pair.basis === 'wording' &&
   normalizedSentence(pair.earlier.excerpt) === normalizedSentence(pair.later.excerpt);
+
+// Compare what the two passages actually share. Cutting a sentence lead or
+// shortening a neighboring sentence changes its key without adding a repeat.
+function addsSharedWording(pair: AdjacentRepeat, before: ReturnType<typeof articleParagraphs>) {
+  const left = before.find(p => p.id === pair.earlier.paragraphId);
+  const right = before.find(p => p.id === pair.later.paragraphId);
+  if (!left || !right) return true;
+  const a = normalizedSentence(left.text), b = normalizedSentence(right.text);
+  const next = phrasesOf(normalizedSentence(pair.later.excerpt));
+  for (const phrase of phrasesOf(normalizedSentence(pair.earlier.excerpt))) {
+    if (next.has(phrase) && (!a.includes(phrase) || !b.includes(phrase))) return true;
+  }
+  return false;
+}
 
 /** Catch a numeric comparison replaced by a demonstrative whose local premise has disappeared. */
 function detachedComparison(before: ReturnType<typeof articleParagraphs>, after: ReturnType<typeof articleParagraphs>) {
@@ -281,13 +393,16 @@ const headingText = shortText(200).regex(/^(?![\t ]*#)(?!.*[\t ]+#+[\t ]*$)[^\r\
 const boundParagraphId = shortText(40).optional().describe('可省略，填写时须与该意见定位出的段落一致。');
 const headingEdit = z.strictObject({ findingId, kind: z.literal('section_heading'), paragraphId: boundParagraphId,
   replacement: shortText(200).regex(/^[^\r\n]+$/u).describe('只填新小标题文字，不含 Markdown 标记。') });
+const mergeSection = z.strictObject({ findingId, kind: z.literal('merge_section'),
+  replacement: z.union([z.literal(''), span]).describe('合并整节。按意见保留必要内容，压成一段至多三句；只需转场时留一句，无需保留内容时才留空。') });
 const retainFinding = z.strictObject({ findingId, kind: z.literal('retain'), paragraphId: boundParagraphId,
   reason: shortText(500).describe('写明现稿可以保留的具体理由。') });
 const relatedParagraphEdit = relatedAnchor.extend({
   quote: shortText(20_000).describe('逐字引用本段正文。删除整段时须引用完整段落。'),
-  replacement: paragraphReplacement.describe('整段修改引用完整段落，单句修改引用能唯一定位的完整原句。只填对应的新段或新句；删除所引范围填空串。reason 留作审校记录。'),
+  replacement: paragraphReplacement.describe('只替换 quote 覆盖的范围。改完整段就引用整段，改一句或几句就引用能唯一定位的连续完整原句，允许拆句。删除所引范围填空串。'),
 });
 const paragraphEdit = z.strictObject({ findingId, kind: z.literal('paragraph'),
+  reason: shortText(500).optional().describe('可选的修改说明，不写入正文。'),
   paragraphId: shortText(40).optional().describe('目标正文段编号。审稿引文跨段时必填，取自本条意见的 targetParagraphIds。'),
   alsoResolves: z.array(findingId).max(MAX_REVIEW_EDITS).optional().describe('这一整段修改一并处理的其他审稿意见编号。'),
   replacement: paragraphReplacement.describe('改好的完整正文段落，确定该段可删时填空字符串。保留作者必要的判断和读者做法，审校理由及仅用于检验的例外留在评审记录。'),
@@ -302,11 +417,11 @@ const dropClaim = z.strictObject({ findingId, kind: z.literal('drop_claim'),
 const sourceEdit = z.strictObject({ findingId, kind: z.literal('source'),
   source: sourceReference.describe('绑定已提供的来源编号和逐字原文。'), replacement: revisedParagraph.describe('写出把核实的信息接入正文后的整段。') });
 const reviewEdits = z.strictObject({ baseBodyVersionId: shortText(200).describe('复制本次绑定的正文版本编号。'),
-  edits: z.array(z.discriminatedUnion('kind', [dropClaim, paragraphEdit, sentenceEdit, sourceEdit, headingEdit, retainFinding])).max(MAX_REVIEW_EDITS)
+  edits: z.array(z.discriminatedUnion('kind', [dropClaim, paragraphEdit, sentenceEdit, sourceEdit, headingEdit, mergeSection, retainFinding])).max(MAX_REVIEW_EDITS)
     .describe('每项 findingId 复制本次审校意见编号，同一段只提交一次修改。') });
 // Keep interrupted writes with legacy sentence edits recoverable.
 const recordedReviewEdits = reviewEdits.extend({ edits: z.array(z.discriminatedUnion('kind', [
-  dropClaim, paragraphEdit, sentenceEdit, sourceEdit.partial({ replacement: true }), headingEdit, retainFinding,
+  dropClaim, paragraphEdit, sentenceEdit, sourceEdit.partial({ replacement: true }), headingEdit, mergeSection, retainFinding,
   z.strictObject({ findingId, kind: z.literal('remove') }),
   z.strictObject({ findingId, kind: z.literal('hypothesis'), lead: z.enum(['如果', '要是']).optional(), condition: clause, consequence: clause }),
 ])).max(MAX_REVIEW_EDITS) });
@@ -334,16 +449,48 @@ export function linkedRevisionParagraphs(body: string, sourceBodyId: string, rec
 const { $schema: _reviewSchema, ...reviewSchema } = z.toJSONSchema(reviewEdits, { target: 'draft-07' });
 export const REVIEW_EDITS_SCHEMA = reviewSchema;
 
+/** Models sometimes echo the finding name as the edit kind. Only a bound
+ * whole-section repair with explicit text can use the alias. Never infer a cut. */
+export function normalizeSectionEdits(input: Readonly<Record<string, JsonValue>>, allowedIds: ReadonlySet<string>) {
+  const patch = input.reviewEdits;
+  if (!patch || typeof patch !== 'object' || !('edits' in patch) || !Array.isArray(patch.edits)) return input;
+  const edits = patch.edits.map((edit: JsonValue) => {
+    if (!edit || typeof edit !== 'object' || !('kind' in edit) || edit.kind !== 'section_repetition' ||
+        typeof edit.findingId !== 'string' || !allowedIds.has(edit.findingId) ||
+        typeof edit.replacement !== 'string' || !edit.replacement.trim()) return edit;
+    const normalized = { ...edit, kind: 'merge_section' };
+    return mergeSection.safeParse(normalized).success ? normalized : edit;
+  });
+  return { ...input, reviewEdits: { ...patch, edits } };
+}
+
+/** A normally finished reply can omit the wrapper's final brace. Read only
+ * a complete, standalone edit object. The normal version, anchor and author
+ * permission checks still run on the original values. */
+export function recoverReviewEdits(text: string) {
+  const wrapper = /^\s*\{\s*"reviewEdits"\s*:\s*(?=\{)/u.exec(text);
+  if (!wrapper) return null;
+  try {
+    const edits: unknown = JSON.parse(text.slice(wrapper[0].length));
+    return reviewEdits.safeParse(edits).success ? { reviewEdits: edits } : null;
+  } catch {
+    return null;
+  }
+}
+
 const excerptEdits = z.strictObject({ baseBodyVersionId: shortText(200), replacement: span });
 const { $schema: _excerptSchema, ...excerptSchema } = z.toJSONSchema(excerptEdits, { target: 'draft-07' });
 export const REVIEW_EXCERPT_SCHEMA = excerptSchema;
 const sentenceContinuation = /([。！？!?][”’」』）)"']*)[\t ]*[^\s”’」』）)"']/u;
 const withinSentence = (value: string) => !sentenceContinuation.test(value);
-function completeSentence(paragraph: string, quote: string, start: number) {
+function completeSentenceRange(paragraph: string, quote: string, start: number) {
   const end = start + quote.length;
   const sentenceEnd = /[。！？!?][”’」』）)"']*\s*$/u;
-  return withinSentence(quote) && (start === 0 || sentenceEnd.test(paragraph.slice(0, start))) &&
+  return (start === 0 || sentenceEnd.test(paragraph.slice(0, start))) &&
     (end === paragraph.length || sentenceEnd.test(quote));
+}
+function completeSentence(paragraph: string, quote: string, start: number) {
+  return withinSentence(quote) && completeSentenceRange(paragraph, quote, start);
 }
 function firstSentence(value: string) {
   const output = value.trim();
@@ -370,6 +517,29 @@ export function reviewHeadingTarget(body: string, quote: string, paragraphs: Ret
   if (!paragraph || !line || !sectionHeadingLine.test(line) || at + quote.length > paragraph.start + line.length) return undefined;
   return markdown.parse(body).children.some(n => n.type === 'heading' && n.depth > 1 && n.position?.start.offset === paragraph.start)
     ? { paragraphId: paragraph.id, start: paragraph.start, line } : undefined;
+}
+
+/** A section edit is authorized by one *whole* unique H2, never by an
+ * occurrence of its text inside a paragraph or by a model-supplied range. */
+export function reviewSectionTarget(body: string, quote: string, paragraphs = articleParagraphs(body)) {
+  const target = reviewHeadingTarget(body, quote, paragraphs);
+  const label = target && sectionHeadingLine.exec(target.line)?.[2];
+  if (!target || !label || !/^##[\t ]/u.test(target.line) || ![target.line, label].includes(quote)) return;
+  const blocks = markdown.parse(body).children;
+  const start = blocks.findIndex(node => node.position?.start.offset === target.start);
+  const headings = blocks.filter(node => node.type === 'heading' && node.depth === 2);
+  const index = headings.findIndex(node => node.position?.start.offset === target.start);
+  if (start < 0 || index < 0 || headings.length < 2) return;
+  // A local edit must not silently renumber later sections or leave a gap.
+  if (index < headings.length - 1 && sectionOrdinal.test(label)) return;
+  const next = blocks.findIndex((node, i) => i > start && node.type === 'heading' && node.depth <= 2);
+  const inside = blocks.slice(start + 1, next < 0 ? undefined : next);
+  // Preserve nested sections, lists, quoted blocks and other protected Markdown.
+  if (!inside.length || inside.some(node => node.type !== 'paragraph')) return;
+  const end = inside.at(-1)!.position!.end.offset!;
+  const members = paragraphs.filter(p => p.start > target.start && p.end <= end);
+  if (members.length !== inside.length || members.some(p => p.protected || p.title || p.listItem)) return;
+  return { ...target, index, end, paragraphIds: members.map(p => p.id) };
 }
 
 // A single finding can flag a sentence and explicitly name its own section heading.
@@ -465,12 +635,25 @@ function namedRepeatToDrop(body: string, finding: FindingAnchor, sentence?: stri
 
 // Editorial advice may ask for a chapter move. A focused patch has fixed
 // paragraph positions. Keep the original review intact for the author.
-export function localEditorialTarget(target: string | undefined) {
+export function localEditorialTarget(target: string | undefined, paragraphs: ReturnType<typeof articleParagraphs> = [],
+  targets: readonly string[] = []) {
   if (!target) return target;
+  // A suggestion to shorten a study is not authority to drop its attribution
+  // while keeping a broader claim. The original finding stays in the report.
+  if (/(?:^|[。！？；，：\s])(?:删掉|删除|去掉|省略|省去)(?:这[项篇份])?(?:研究|论文|调查|报告)的?(?:标题|题名|出处|来源)/u.test(target)
+      && paragraphs.some(p => targets.includes(p.id) && /《[^》\n]+》/u.test(p.text))) {
+    return '先看前面的例子是否已讲清这一点。如果研究不再增加新意思，连同研究结果、后面的回指和限定一起省去，接回文中的人和事。确需保留就用最短的可靠出处，写准受访者和实际测量的那一项。不要把某一项指标扩大成整体表现或写成已经发生的变化。';
+  }
   const section = /(?:这[一]?节|这[一]?章|整[节章]|第[一二三四五六七八九十\d]+[章节]|小节|章节)/u;
   const move = /(?:提前|前移|挪到|挪至|移到|移至|放到|置于|交换|对调|调换|重排|后移|调序)/u;
   const parts = target.split(/[，；。\n]/u);
-  if (!parts.some(p => section.test(p) && move.test(p) && !/不必|不要|无需|不用|不宜|禁止/u.test(p))) return target;
+  if (!parts.some(p => section.test(p) && move.test(p) && !/不必|不要|无需|不用|不宜|禁止/u.test(p))) {
+    const quotes = Array.from(target.matchAll(/[“「]([^”」\r\n]{6,80})[”」]/gu), m => m[1]!);
+    const seen = quotes.length ? paragraphs.filter((p, i) => !targets.includes(p.id) &&
+      isArticleBodyBlock(p, i) && quotes.some(q => p.text.includes(q))).slice(0, 2) : [];
+    return seen.length ? target + ' 提到的情节已在 ' + seen.map(p => p.id).join('、') +
+      ' 写过。需要照应时直接写新的变化或后果。没有新进展就删去多余的部分，不复述这一幕。' : target;
+  }
   const aim = parts.filter(p => p && !move.test(p) && !/^(?:紧接|接在|放在|接到)/u.test(p)).join('，');
   return '保留章节和小标题原序。只在引文所在段用 paragraph 就地改写，直接说出新判断，删去重复结论。不要用 relatedEdits 搬动章节。' + aim;
 }
@@ -527,7 +710,7 @@ export function bindReviewExcerpt<T extends FindingAnchor>(base: Pick<ArtifactVe
 
 /** Apply only paragraphs bound to an original finding and verbatim text in the current draft. */
 export function applyReviewEdits(content: string, bodyVersionId: string, input: unknown,
-  findings: readonly FindingAnchor[], sources: readonly LintSource[], reconcileRecorded = false) {
+  findings: readonly FindingAnchor[], sources: readonly LintSource[], reconcileRecorded = false, preserveSections = false) {
   const fail = (message: string): never => { throw new ToolExecutionFault('REVIEW_EDITS_INVALID', message, true); };
   const parsed = (reconcileRecorded ? recordedReviewEdits : reviewEdits).safeParse(input);
   if (!parsed.success) return fail(`按局部修订格式提交：${parsed.error.issues.slice(0, 6).map(issue =>
@@ -545,6 +728,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   };
   const droppedIn = new Set<string>();
   const covered = new Set<string>();
+  const mergedSections: { index: number; start: number; end: number }[] = [];
   const pairedHeadings = new Set<string>();
   const retained: FindingAnchor[] = [];
   const dropSentence = (paragraph: (typeof paragraphs)[number], quote: string) => {
@@ -572,6 +756,31 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     const field = `reviewEdits.edits[${editIndex}]`;
     const finding = findings.find(finding => finding.id === change.findingId);
     if (!finding) return fail(`${field}.findingId 未匹配到本轮意见：${change.findingId}。`);
+    if (change.kind === 'merge_section') {
+      const target = finding.kind === 'section_repetition' && finding.bodyVersionId === bodyVersionId &&
+        !preserveSections && reviewSectionTarget(content, finding.quote, paragraphs);
+      if (!target || covered.has(finding.id)) return fail('只能合并当前稿上编辑明确圈出的重复小节。无法合并时用 retain 说明保留理由。');
+      const replacement = change.replacement.trim();
+      const keep = /(?:^|[，。；：\s])(?:请|要|须|应|只|需|仍|务必|必须)?(?:(?:把|将)[^。！？；\n]{1,100}?)?(?:保留|留下|压成|压缩为|压缩成|缩成)/u.test(finding.repairTarget ?? '');
+      if (keep && !replacement && !reconcileRecorded) {
+        return fail('这条意见要求保留内容。请把要留下的具体内容压成一段，最多三句。无法合并时用 retain 说明理由。');
+      }
+      if (replacement && (markdown.parse(replacement).children[0]?.type !== 'paragraph' ||
+          (keep ? plainSentences(replacement).length > 3 : !withinSentence(replacement)))) {
+        return fail(keep ? '请保留指定的内容，压成一段正文，最多三句。' : '只需转场时保留一句正文。若有独立内容，用 retain 说明理由。');
+      }
+      const { index, start, end } = target;
+      const figures = figureValues(content.slice(start + target.line.length, end));
+      if (figureValues(replacement).some(n => !figures.includes(n))) {
+        return fail('合并后不能引入本节没有的数字。请按原文保留必要内容。');
+      }
+      covered.add(finding.id);
+      mergedSections.push({ index, start, end });
+      return [{ start, end, replacement }];
+    }
+    if (finding.kind === 'section_repetition' && change.kind !== 'retain') {
+      return fail('本条涉及整节。请用 merge_section 合并重复小节，或用 retain 写明独立内容。');
+    }
     if (change.kind === 'section_heading') {
       const direct = reviewHeadingTarget(content, finding.quote, paragraphs);
       const target = direct ?? companionHeading(content, finding, paragraphs);
@@ -689,6 +898,10 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       return [{ start, end, replacement: hypothesis }];
     }
     const replacement = change.kind === 'sentence' ? firstSentence(change.replacement) : change.replacement?.trim();
+    if (!reconcileRecorded && change.kind === 'sentence' && finding.kind === 'audience_mismatch' &&
+        finding.severity === 'required' && change.replacement.trim().slice(replacement!.length).includes(quote)) {
+      return fail('必改原句前只加了另一句，缺少对原句的修订。请把适用条件和结论写在同一句，或用 paragraph 交完整段落。');
+    }
     if (change.kind === 'source') {
       const source = change.source;
       if (!sources.some(candidate => candidate.id === source.id && candidate.text.includes(source.quote)) ||
@@ -710,6 +923,11 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
         plainSentences(replacement).some(sentence => normalizedSentence(sentence) === normalizedSentence(quote))) {
       return fail('原句仍独立作出同一断言。请删掉无依据的句子，或在句中写出使结果成立的具体条件。确有依据时用 retain 说明。');
     }
+    // Moving a passage may displace a whole paragraph into its neighbour.
+    // Only allow verbatim moves where each fragment disappears from its old location.
+    const move = !reconcileRecorded && finding.kind === 'other' && change.kind === 'paragraph' &&
+      /前移|后移|移到|移至|移回|移入|挪到|挪至|挪回|提前到|提到开头/u.test(finding.repairTarget ?? '') &&
+      paragraph.text.includes(quote) && !replacement.includes(quote) && content.lastIndexOf(quote) === start;
     const linked = change.kind === 'paragraph' || change.kind === 'sentence' ? (change.relatedEdits ?? []).map(edit => {
       if (/^ {0,3}#{1,6}[\t ]/mu.test(edit.replacement) || /^ {0,3}#{1,6}[\t ]/mu.test(edit.quote)) {
         return fail('关联修改不能用 relatedEdits 搬动章节或改写小标题。保留章节原序，只在意见引用的正文段落就地改写。');
@@ -720,14 +938,50 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       if (!text && target.listItem) return fail('列表项须保留本项内容和原有编号。');
       if (isArticleHeading({ ...target, text }, targetIndex)) return fail('关联修改只能改正文。保留小标题和原顺序。');
       if (text === target.text.trim() || text.includes(edit.quote)) {
-        return fail(`请在 ${edit.paragraphId} 的完整修订段中改掉重复推断。relatedEdits 的 replacement 不能照留 quote 再追加解释；无需修改时移除这项关联编辑。`);
+        const extra = text.startsWith(edit.quote) ? text.slice(edit.quote.length) :
+          text.endsWith(edit.quote) ? text.slice(0, -edit.quote.length) : '';
+        const once = (fragment: string) => !replacement.includes(fragment) &&
+          change.relatedEdits?.filter(other => other.replacement.includes(fragment)).length === 1;
+        const moved = move && extra && edit.quote === target.text && !target.listItem && !edit.quote.includes(extra) &&
+          !extra.includes(edit.quote) && once(quote) && once(extra) && (extra === quote || change.relatedEdits?.some(other => {
+            if (other.quote !== extra || other.replacement !== quote || content.indexOf(extra) !== content.lastIndexOf(extra)) return false;
+            const displaced = relatedTarget(other);
+            return Math.abs(displaced.targetIndex - targetIndex) === 1 && !displaced.target.listItem && displaced.target.text === extra;
+          }));
+        if (!moved) return fail(`请在 ${edit.paragraphId} 的完整修订段中改掉重复推断。relatedEdits 的 replacement 不能照留 quote 再追加解释；无需修改时移除这项关联编辑。`);
       }
-      if (!reconcileRecorded && text && withinSentence(text)) {
-        const start = target.text.indexOf(edit.quote);
-        if (completeSentence(target.text, edit.quote, start)) {
-          if (target.text.indexOf(edit.quote, start + 1) !== -1) return fail(`${edit.paragraphId} 的关联原句重复，无法唯一定位。`);
-          return { start: target.start + start, end: target.start + start + edit.quote.length, replacement: text };
+      // Fixing a dangling reference after an audience correction must not
+      // add another person's already stated condition to the next paragraph.
+      if (!reconcileRecorded && finding.kind === 'audience_mismatch' && targetIndex > 1 &&
+          paragraphs[targetIndex - 1]?.id === paragraph.id && isArticleBodyBlock(paragraphs[targetIndex - 2]!, targetIndex - 2)) {
+        const prior = paragraphs[targetIndex - 2]!;
+        const first = firstSentence(text);
+        const who = exampleWords.segment(first).containing(0)?.segment;
+        if (who && /^\p{Script=Han}{2,}$/u.test(who) && prior.text.includes(who) &&
+            !target.text.includes(who) && !paragraph.text.includes(who) &&
+            !/不再|相反|不同|改为|[0-9“”「」]/u.test(first)) {
+          const repeat = conditionPhrases(first).find(s => s.length >= 9 && prior.text.includes(s) && !target.text.includes(s));
+          if (repeat) return fail(prior.id + ' 已讲过「' + who + '」和「' + repeat + '」。' + target.id +
+            ' 只接回本段原来的人。若上句改写后回指失效，可删掉回指，保留原段余下的判断，别再转回旁例。');
         }
+      }
+      // The quote determines the edit's extent. Splitting it into several
+      // sentences never gives the replacement ownership of the rest of the paragraph.
+      if (!reconcileRecorded && edit.quote !== target.text) {
+        const start = target.text.indexOf(edit.quote);
+        if (target.text.indexOf(edit.quote, start + 1) !== -1) return fail(`${edit.paragraphId} 的关联原句重复，无法唯一定位。`);
+        if (!completeSentenceRange(target.text, edit.quote, start)) {
+          return fail(edit.paragraphId + ' 请在 quote 逐字引用要改的完整原句或整段。replacement 只填所引范围的新文字。');
+        }
+        const end = start + edit.quote.length;
+        const before = target.text.slice(0, start);
+        const after = target.text.slice(end);
+        // Some models return the whole paragraph with the unchanged context.
+        // Trim exact copies only, never widen the quoted range.
+        const from = before && text.startsWith(before) ? before.length : 0;
+        const to = after && text.endsWith(after) ? text.length - after.length : text.length;
+        if (from >= to) return fail(edit.paragraphId + ' 改写内容只剩引文外的原话。只填引文的新文字，删除引文请填空字符串。');
+        return { start: target.start + start, end: target.start + end, replacement: text.slice(from, to) };
       }
       return { start: target.start, end: target.end, replacement: text };
     }) : [];
@@ -768,30 +1022,55 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
       `两条局部修改不能覆盖同一处原文（${p?.id ?? '同一段'}）。该段只交一份修改，涉及多条段落意见时用 alsoResolves 关联其他 findingId。`,
       true, { invalidIndexes: indexes, overlap: true });
   }
-  // A new list that simply relabels the preceding paragraph can undo an
-  // otherwise valid revision. Ask only its author to retry that edit.
+  // Reject just the edit that copied a neighboring passage. Compare against
+  // untouched neighbors so independent edits can still be applied.
   if (!reconcileRecorded) for (const change of changes) {
-    if (!change.replacement.includes('、')) continue;
+    if (!change.replacement) continue;
     const i = paragraphs.findIndex(p => p.start <= change.start && p.end >= change.end);
-    const previous = paragraphs[i - 1], current = paragraphs[i];
-    if (!previous || !current || !isArticleBodyBlock(previous, i - 1) || !isArticleBodyBlock(current, i) ||
-        changes.some(c => c.start < previous.end && c.end > previous.start)) continue;
-    const prior = sentences(previous.text);
-    const repeats = (text: string) => sentences(text).some(b =>
-      !/[“”「」"]|反而|相反|此前|后来|不再/u.test(b.excerpt) && prior.some(a =>
-        a.amounts === b.amounts && repeatedList(a.excerpt, b.excerpt)));
-    if (repeats(change.replacement) && !repeats(current.text)) {
-      throw new ToolExecutionFault('REVIEW_EDITS_INVALID',
-        '这条改动把 ' + previous.id + ' 已经讲过的同一组动作又列了一遍。保留前一段，' + current.id +
-        ' 只写接下来发生了什么或多出的判断，省去清单。', true, { invalidIndexes: [change.editIndex] });
+    const current = paragraphs[i];
+    if (!current || !isArticleBodyBlock(current, i)) continue;
+    const updated = { ...current, text: content.slice(current.start, change.start) + change.replacement + content.slice(change.end, current.end) };
+    for (const j of [i - 1, i + 1]) {
+      const neighbor = paragraphs[j];
+      if (!neighbor || !isArticleBodyBlock(neighbor, j) ||
+          changes.some(c => c.start < neighbor.end && c.end > neighbor.start)) continue;
+      const pair = j < i ? [neighbor, updated] : [updated, neighbor];
+      if (findAdjacentRepeatCandidates(pair).some(p => p.strong && addsSharedWording(p, paragraphs))) {
+        throw new ToolExecutionFault('REVIEW_EDITS_INVALID',
+          current.id + ' 的改写重复了 ' + neighbor.id + ' 已经说过的内容。请保留邻段，只在本段写出新的判断或具体动作。',
+          true, { invalidIndexes: [change.editIndex] });
+      }
     }
   }
-  const revised = replaceSpans(content, changes, fail, reconcileRecorded ? [] : paragraphs);
+  const revised = replaceSpans(content, changes, fail, reconcileRecorded && !mergedSections.length ? [] : [...paragraphs, ...mergedSections]);
+  // Check the finished patch so a companion edit can carry the credit.
+  if (!reconcileRecorded) for (const change of changes) {
+    if (!change.replacement || parsed.data.edits[change.editIndex]?.kind === 'source') continue;
+    const title = anonymizedCredit(content, revised, content.slice(change.start, change.end), change.replacement);
+    if (title) throw new ToolExecutionFault('REVIEW_EDITS_INVALID',
+      '改写保留了研究结论，却删掉了出处' + title + '。无关的研究可以连同结果和回指整段省去。要用就保留可识别的出处、研究对象和实际测量的内容。',
+      true, { invalidIndexes: [change.editIndex] });
+  }
+  if (mergedSections.length && !markdown.parse(revised).children.some(n => n.type === 'heading' && n.depth === 2)) {
+    return fail('至少保留一个有独立内容的小节，不要一次合并所有小节。');
+  }
   if (!reconcileRecorded) {
     for (const finding of findings) {
       if (finding.kind !== 'audience_mismatch' || finding.severity !== 'required') continue;
       const quote = reviewOriginQuote(content, finding.quote, finding.originQuote) ?? finding.quote;
       if (quote && content.includes(quote) && revised.includes(quote)) {
+        // An explicit, quoted prerequisite supplied by the reviewer can
+        // change the scope of a whole sentence without replacing its tail.
+        const edit = parsed.data.edits.find(item => item.findingId === finding.id);
+        const condition = edit?.kind === 'sentence' && edit.replacement.endsWith(quote)
+          ? edit.replacement.slice(0, -quote.length).trim() : '';
+        const prefix = condition.slice(0, -1);
+        const instruction = finding.repairTarget ?? '';
+        if (condition && /^(?:只要|如果|只有|当|在|除非)[^。！？；，,\n]{4,72}[，,]$/u.test(condition) &&
+            /条件|前提|限定/u.test(instruction) && ['“”', '「」', '""'].some(pair =>
+              instruction.includes(pair[0]! + prefix + pair[1]!)) &&
+            !content.includes(condition + quote) && revised.includes(condition + quote) &&
+            revised.split(quote).length === 2) continue;
         return fail(`${finding.id} 的必改原句仍在正文中。请实际修订这处读者条件错位，或删除该原句。`);
       }
     }
@@ -804,21 +1083,22 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   }
   const linkedReplacements = parsed.data.edits.some(change =>
     (change.kind === 'paragraph' || change.kind === 'sentence') && change.relatedEdits?.length);
-  if (!reconcileRecorded && linkedReplacements && changes.some(change => change.replacement)) {
+  if (!reconcileRecorded && (mergedSections.length || linkedReplacements && changes.some(change => change.replacement))) {
     const previousRepeats = new Set(findAdjacentRepeatCandidates(paragraphs).filter(isRepeatedSentence).map(repeatKey));
     const repeat = findAdjacentRepeatCandidates(articleParagraphs(revised)).find(pair => isRepeatedSentence(pair) &&
       !previousRepeats.has(repeatKey(pair)));
     if (repeat) return fail(`修订让 ${repeat.earlier.paragraphId} 和 ${repeat.later.paragraphId} 新增了相同的句子。完整的句子留在最需要它的一段，另一段保留自己的判断或做法。`);
   }
-  return { content: revised, protectedHypotheses };
+  return { content: revised, protectedHypotheses,
+    ...(mergedSections.length ? { mergedSectionIndexes: mergedSections.map(section => section.index) } : {}) };
 }
 
 /** An unsafe optional rewrite must not make a valid required fix run through the model again.
  * Drop the entire suggestion (including companion edits), then validate the remaining patch
  * from scratch against the same body and every mandatory finding. Keep raw input in the event. */
 export function applyStageReviewEdits(content: string, bodyVersionId: string, input: JsonValue,
-  findings: readonly FindingAnchor[], sources: readonly LintSource[], legacy = false) {
-  const apply = (patch: JsonValue) => applyReviewEdits(content, bodyVersionId, patch, findings, sources, legacy);
+  findings: readonly FindingAnchor[], sources: readonly LintSource[], legacy = false, preserveSections = false) {
+  const apply = (patch: JsonValue) => applyReviewEdits(content, bodyVersionId, patch, findings, sources, legacy, preserveSections);
   try {
     return { ...apply(input), effectiveReviewEdits: input, skippedReviewSuggestions: [] as string[] };
   } catch (error) {
@@ -926,21 +1206,74 @@ const sampleCounts = (text: string) =>
   (text.normalize('NFKC').match(/\d+(?:[.,]\d+)*\s*[万千亿]?\s*(?:名|位|人次|人|款|辆|份|家|所|例)/gu) ?? [])
     .map(count => count.replace(/[\s,]/gu, '').replace(/[名位]$/u, '人'));
 
+const figureValues = (text: string) => (text.normalize('NFKC').match(/(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[ \t]*%)?/gu) ?? [])
+    .map(value => value.replace(/[, \t]/gu, ''));
+
 // Compare whole values even when the edit is anchored on a single digit. Removing
 // a redundant sentence or spelling out a number alone is not a numerical substitution.
 function changedFigure(before: string, after: string): string | undefined {
-  const values = (text: string) => (text.normalize('NFKC').match(/(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[ \t]*%)?/gu) ?? [])
-    .map(value => value.replace(/[, \t]/gu, ''));
   const balance = new Map<string, number>();
-  for (const value of values(before)) balance.set(value, (balance.get(value) ?? 0) - 1);
-  for (const value of values(after)) balance.set(value, (balance.get(value) ?? 0) + 1);
+  for (const value of figureValues(before)) balance.set(value, (balance.get(value) ?? 0) - 1);
+  for (const value of figureValues(after)) balance.set(value, (balance.get(value) ?? 0) + 1);
   if ([...balance.values()].some(count => count < 0)) return [...balance].find(([, count]) => count > 0)?.[0];
 }
 
+// A reference can carry a qualitative argument without a single number.
+// Catch the loss of attribution only when the claim is still being reported.
+function anonymizedCredit(previous: string, candidate: string, removed: string, replacement: string) {
+  if (!removed.includes('《') || !replacement || hasStudyCredit(replacement)) return;
+  const anonymous = /(?:[一某][项篇份本][^，。；：！？《》\r\n]{0,32}?|[此该这那]一?[项篇份本]?|有)(?:相关|既有|最新)?(?:研究|调查|分析|文章|报道|报告|论文|综述|文)(?:中|还|也|曾|明确|就|所){0,3}(?:指出|认为|写道|提出|提到|表示|发现|表明|显示|记载|记录|介绍|援引|转述|提及)/gu;
+  if ([...candidate.matchAll(anonymous)].length <= [...previous.matchAll(anonymous)].length) return;
+  for (const [title] of removed.matchAll(/《[^《》\r\n]{2,180}》/gu)) {
+    if (!candidate.includes(title)) return title;
+  }
+}
+
+type OrderCue = { article: string; sourceOrder: string[] };
+// Splitting a misordered quotation into action and response can take a few
+// extra words to identify the speaker. Require both original anchors to move
+// back into the documented order. Never trust an order supplied by the model.
+function restoresOrder(quote: string, replacement: string, cues: readonly OrderCue[]) {
+  const pair = plainSentences(replacement).map(normalizedSentence).filter(Boolean);
+  if (pair.length !== 2 || replacement.length > quote.length + 16 || !lintSentenceEnd.test(replacement)) return false;
+  const original = normalizedSentence(quote);
+  return cues.some(({ article, sourceOrder }) => {
+    if (article !== quote || sourceOrder.length !== 2) return false;
+    const positions = sourceOrder.map((line, i) => {
+      for (const [, fragment] of normalizedSentence(line).matchAll(/(?=(\p{Script=Han}{5}))/gu)) {
+        const pos = original.indexOf(fragment!);
+        if (pos >= 0 && pos === original.lastIndexOf(fragment!) && pair[i]!.includes(fragment!) &&
+            !pair[1 - i]!.includes(fragment!)) return pos;
+      }
+      return -1;
+    });
+    return positions[1]! >= 0 && positions[0]! > positions[1]!;
+  });
+}
+
 type LintOptions = { checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
+  orderCues?: () => readonly OrderCue[];
+  /** Only for verifying a past receipt against a body already saved on disk. */
+  legacySentenceChecks?: boolean;
   preserveBoundaries?: boolean; legacyContextEdits?: boolean; preserveFigures?: boolean;
   allowedParagraphIds?: ReadonlySet<string>; recoverAdjacentContext?: boolean;
   validateBody?: (content: string, headingBaseline: string) => void };
+
+// Reject a categorical negation of the very predicate the writer had
+// left open. Compare the local edit only, not distant parts of the article.
+function deniesOpenQuestion(before: string, after: string) {
+  const original = before.replace(/\s+/gu, '');
+  const edited = after.replace(/\s+/gu, '');
+  for (const [, claim] of original.matchAll(/(?:不代表|不意味着|不能说明|不能证明|不足以证明|无法断定|不能断定)([^，。！？、；：\n]{3,50})/gu)) {
+    const subject = claim!.slice(0, 20);
+    const negatives = subject.startsWith('有人') ? ['没人' + subject.slice(2), '没有人' + subject.slice(2)] : [];
+    for (let n = 0; n <= Math.min(6, subject.length - 2); n++) {
+      negatives.push(subject.slice(0, n) + '不' + subject.slice(n), subject.slice(0, n) + '没有' + subject.slice(n));
+    }
+    if (negatives.some(value => !original.includes(value) && edited.includes(value))) return true;
+  }
+  return false;
+}
 
 /** Apply bounded edits against exact anchors in the current article. */
 function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
@@ -1068,8 +1401,17 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     }
     if (touchesProtected(start, end)) return fail('保留修订时绑定的假设句，避免把假设改写成事实。');
     const coversParagraph = change.quote.trim() === paragraph.text.trim();
+    const shortSplit = !options.legacySentenceChecks && change.kind === 'wording' &&
+      completeSentence(paragraph.text, change.quote, start - paragraph.start) &&
+      change.replacement.length <= change.quote.length && plainSentences(change.replacement).length === 2 &&
+      lintSentenceEnd.test(change.replacement.trimEnd());
+    if (!coversParagraph && !shortSplit && withinSentence(change.quote) && !withinSentence(change.replacement) &&
+        !(change.kind === 'wording' && options.orderCues && !options.legacySentenceChecks &&
+          completeSentence(paragraph.text, change.quote, start - paragraph.start) &&
+          restoresOrder(change.quote, change.replacement, options.orderCues()))) {
+      return fail('这处只引用了段落里的一句或半句。请保持 quote 不变，replacement 也只写一句，保留相邻原句。');
+    }
     if ((!change.replacement && coversParagraph) ||
-        (!coversParagraph && withinSentence(change.quote) && !withinSentence(change.replacement)) ||
         isArticleHeading({ text: change.replacement }, -1) || change.quote === change.replacement) {
       return fail('请在原引用范围内修改，保留段落和小标题。');
     }
@@ -1093,7 +1435,6 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
   const accepted: { index: number; edit: Edit; change: ReturnType<typeof locateEdit> }[] = [];
   const rejected: { index: number; code: string; message: string; paragraphPairs?: string[][];
     reference?: { paragraphId: string; phrase: string } }[] = [];
-  let repeats: Set<string> | undefined;
   let revised = content;
   let headingBaseline = content;
   for (const [offset, item] of parsed.data.edits.entries()) {
@@ -1117,6 +1458,13 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
         : headingBaseline;
       // Historical receipts remain reproducible with the previous boundary rules.
       if (options.preserveBoundaries !== false) {
+        if (!options.legacySentenceChecks && edit.kind !== 'section_heading' && edit.kind !== 'material') {
+          if (deniesOpenQuestion(content.slice(change.start, change.end), change.replacement)) {
+            fail('这条润色把尚不能确定的事改成了否定断言。保留原句的判断强度。');
+          }
+          const credit = anonymizedCredit(revised, candidate, content.slice(change.start, change.end), change.replacement);
+          if (credit) fail('这条修改保留了原来的说法，却删掉了出处' + credit + '。保留首次题名，精简后面的解释即可。');
+        }
         const label = introducedReviewLabel(revised, candidate);
         if (label) fail(`修改加入了审校标签「${label}」。请直接保留场景条件或回指人物的具体动作。`);
         if (leavesConditionlessConsequence(revised, candidate)) {
@@ -1136,18 +1484,17 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
           }
         }
         if (options.checkIntroducedRepeats !== false) {
-          repeats ??= new Set(findAdjacentRepeatCandidates(before).map(repeatKey));
-          const candidates = findAdjacentRepeatCandidates(after);
+          const candidates = findAdjacentRepeatCandidates(after, options.legacySentenceChecks);
+          const prior = options.legacySentenceChecks ? new Set(findAdjacentRepeatCandidates(before, true).map(repeatKey)) : null;
           // Removing an entire paragraph brings surviving language together
           // without introducing any new wording.
           const introduced = edit.kind === 'context' && !change.replacement ? []
-            : candidates.filter(pair => pair.strong && !repeats!.has(repeatKey(pair))).slice(0, 4);
+            : candidates.filter(pair => pair.strong && (prior ? !prior.has(repeatKey(pair)) : addsSharedWording(pair, before))).slice(0, 4);
           if (introduced.length) {
             rejected.push({ index, code: 'FINAL_LINT_ADJACENT_REPEAT', message: '这条修改使相邻段落新增了高度重复的内容。',
               paragraphPairs: introduced.map(pair => [pair.earlier.paragraphId, pair.later.paragraphId]) });
             continue;
           }
-          repeats = new Set(candidates.map(repeatKey));
         }
       }
       accepted.push({ index, edit, change });
@@ -1166,15 +1513,50 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
 // limitation, or sentence whose actual conclusion still needs writing stays put.
 const breakdownQuestion = /^(?:[^，,。！？；;]{0,45}(?:多少|几成)[^，,。！？；;]{0,28})[，,]\s*/u;
 const workingMaterialAside = /^(?:(?:手头|现有|已有)的?)?(?:材料|资料|数据)(?:中|里)?(?:没有|没|并未|无法|未能)(?:拆开|拆清|拆分|细分)(?:计算|[^，,。！？；;]{1,36}(?:多少|几成))?[，,]\s*(?:因此|因而|所以)?/u;
-function findEditorialAsides(body: string) {
-  const cuts: { paragraphId: string; removed: string }[] = [];
-  if (!/(?:拆开|拆清|拆分|细分)/u.test(body)) return cuts;
-  const paragraphs = new Map(articleParagraphs(body).map(p => [p.start, p]));
+// Only a generic "but this points in a direction" lead can be cut. Match
+// against the incoming prose too: a standalone limitation is not disposable
+// just because a later sentence happens to start with "some".
+const studyLead = /^((?:这个|这一|该)(?:结果|发现|结论)不能(?:直接|简单)?(?:推广到|推及|外推到)所有人(?:群)?(?:[和及、]所有\s*(?:[A-Za-z]{1,8}\s*)?(?:使用|应用|工作|生活)?场景)?)(?:[，,]但它(?:指出|指向|提示|揭示)了?(?:一个)?(?:值得认真对待的)?方向[：:])/u;
+function removableStudyLeads(original: string) {
+  const leads = new Map<string, string>();
+  if (!original.includes('方向')) return leads;
+  for (const p of articleParagraphs(original)) {
+    const match = studyLead.exec(p.text);
+    if (!match) continue;
+    const point = p.text.slice(match[0].length).match(/^(?:有些|某些|部分|一些)[^。！？\n]{5,128}。/u)?.[0];
+    if (!point) continue;
+    for (const prefix of [match[0], match[1] + '。']) leads.set(prefix + point, prefix);
+  }
+  return leads;
+}
+// Only a narrator's absolute question with its own explanation in the same
+// paragraph. Keep the uncertainty. Never recast a named source's limitation.
+const rhetoricalAside = /^(?:那么[，,])?(?:是不是)?只要[^。？！\n“”「」『』《》"]{1,48}就(?:一定|必然)[^。？！\n“”「」『』《》"]{1,32}？((?:现有|手头的?|所给)材料不足以支持这(?:个|一)(?:结论|判断|说法)。)(?=[^？！\n]{0,72}(?:关键要看|关键在于|还要看|取决于))/u;
+type EditorialCut = { paragraphId: string; removed: string; replacement?: string };
+function findEditorialAsides(body: string, originalBody?: string) {
+  const cuts: EditorialCut[] = [];
+  if (!/(?:拆开|拆清|拆分|细分|所有人|材料不足以支持)/u.test(body)) return cuts;
+  const leads = removableStudyLeads(originalBody ?? '');
+  const blocks = articleParagraphs(body);
+  const paragraphs = new Map(blocks.map((p, i) => [p.start, { p, i }]));
   for (const node of markdown.parse(body).children) {
     // Exclude quoted speech, markdown links, code, blockquotes, and attributed documents.
     if (node.type !== 'paragraph' || !node.children.every(child => child.type === 'text')) continue;
-    const p = paragraphs.get(node.position?.start.offset ?? -1);
-    if (!p || /[“”「」『』《》"`]/u.test(p.text)) continue;
+    const block = paragraphs.get(node.position?.start.offset ?? -1);
+    if (!block) continue;
+    const { p, i } = block;
+    const previous = blocks[i - 1];
+    const aside = originalBody && rhetoricalAside.exec(p.text);
+    if (aside && originalBody.includes(aside[0])) {
+      cuts.push({ paragraphId: p.id, removed: aside[1]!, replacement: '未必。' });
+    }
+    if (leads.size && previous && isArticleBodyBlock(previous, i - 1) &&
+        /(?:研究|访谈|调查|实验)[^。！？\n]{0,90}(?:[一二两三四五六七八九十几\d]+(?:名|家|位|组|份|个|所|户)|受访者|参与者|的[\p{Script=Han}]{1,7}，)/u.test(previous.text)) {
+      for (const [start, removed] of leads) {
+        if (p.text.startsWith(start)) cuts.push({ paragraphId: p.id, removed });
+      }
+    }
+    if (/[“”「」『』《》"`]/u.test(p.text)) continue;
     for (const sentence of p.text.matchAll(/[^。！？!?；;\r\n]+/gu)) {
       const original = sentence[0];
       const leadingAside = workingMaterialAside.exec(original)?.[0];
@@ -1199,11 +1581,12 @@ export function applyLintEdits(content: string, bodyVersionId: string, input: un
   sources: readonly LintSource[], protectedHypotheses: readonly string[] = [],
   options: LintOptions & { trimEditorialAsides?: boolean } = {}) {
   const { headingBaseline, ...lint } = applyLocalEdits(content, bodyVersionId, input, sources, protectedHypotheses, options);
-  const candidates = options.trimEditorialAsides ? findEditorialAsides(lint.content) : [];
-  const editorialCuts: { paragraphId: string; removed: string; applied: boolean; reason?: string }[] = [];
+  const candidates = options.trimEditorialAsides ? findEditorialAsides(lint.content, options.legacySentenceChecks ? undefined : content) : [];
+  const editorialCuts: (EditorialCut & { applied: boolean; reason?: string })[] = [];
   for (let start = 0; start < candidates.length; start += maxLintEdits) {
     const batch = candidates.slice(start, start + maxLintEdits);
-    const edits = batch.map(({ removed }) => ({ kind: 'wording', quote: removed, replacement: '', reason: '原句后半已写清统计范围，可直接保留。' }));
+    const edits = batch.map(({ removed, replacement }) => ({ kind: 'wording', quote: removed, replacement: replacement ?? '',
+      reason: replacement ? '保留对绝对判断的质疑，接回原段的具体条件。' : '原句后半已写清统计范围，可直接保留。' }));
     const trimmed = applyLocalEdits(lint.content, bodyVersionId, { baseBodyVersionId: bodyVersionId, edits },
       sources, protectedHypotheses, { ...options, validateBody: (candidate) => options.validateBody?.(candidate, headingBaseline) });
     batch.forEach((cut, i) => {

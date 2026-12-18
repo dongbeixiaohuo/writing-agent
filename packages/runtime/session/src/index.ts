@@ -4,7 +4,7 @@ import type {
   ProviderRequestSnapshot,
   TokenUsage,
 } from "../../llm/src/index.js";
-import { INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode } from "../../llm/src/model-service-failures.js";
+import { INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode, UNKNOWN_FINISH_REASON } from "../../llm/src/model-service-failures.js";
 import type {
   ToolEffect,
   ToolSchemaSnapshot,
@@ -136,7 +136,17 @@ export interface RuntimeEvent {
   readonly occurredAt: string;
 }
 
-const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish'] as const;
+const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const;
+
+// A provider can finish after sending only reasoning. Offer a manual retry
+// of the bound step. Never treat a partial reply or an invalid tool as empty.
+export function recoverableEmptyReply(request: { actor?: unknown; fixedFactBinding?: unknown },
+  error: { code?: unknown; message?: unknown } | undefined, contentEvents: unknown): boolean {
+  if (error?.code !== 'MODEL_RESPONSE_INVALID' || contentEvents !== 0 ||
+      (error.message !== INVALID_MESSAGE_START && error.message !== UNKNOWN_FINISH_REASON)) return false;
+  return request.actor === 'outline' || request.actor === 'draft' ||
+    ((request.actor === 'fact_extract' || request.actor === 'fact_check') && Boolean(request.fixedFactBinding));
+}
 
 /** Recognize saved model failures that can resume the assigned stage. */
 export function retryableWritingFailure(run: RunRecord, events: readonly Pick<RuntimeEvent, 'type' | 'payload'>[]):
@@ -145,7 +155,8 @@ export function retryableWritingFailure(run: RunRecord, events: readonly Pick<Ru
       !events.some(event => event.type === 'run.started' && event.payload.purpose === 'writing-pack:draft')) return null;
   const dispatch = events.findLast(event => event.type === 'request.dispatch_attempted')?.payload;
   if (!dispatch) return null;
-  const stage = assignedModelStages.find(value => value === dispatch.actor);
+  const actor = dispatch.actor === 'fact_extract' && dispatch.fixedFactBinding ? 'fact_check' : dispatch.actor;
+  const stage = assignedModelStages.find(value => value === actor);
   if (!stage) return null;
   const failed = typeof dispatch.requestId === 'string' ? events.findLast(event => event.type === 'request.failed' &&
     event.payload.requestId === dispatch.requestId && event.payload.attemptIndex === dispatch.attemptIndex)?.payload : undefined;
@@ -155,8 +166,8 @@ export function retryableWritingFailure(run: RunRecord, events: readonly Pick<Ru
   const draftOutput = stage === 'outline' || stage === 'draft';
   const stream = failed?.stream as { contentEvents?: unknown } | undefined;
   if (stopReason && (isModelServicePause(stopReason) ||
-      (draftOutput && (stopReason === 'MODEL_OUTPUT_TRUNCATED' ||
-        (stopReason === 'MODEL_RESPONSE_INVALID' && error?.code === stopReason && error.message === INVALID_MESSAGE_START && stream?.contentEvents === 0))) ||
+      (draftOutput && stopReason === 'MODEL_OUTPUT_TRUNCATED') ||
+      (stopReason === 'MODEL_RESPONSE_INVALID' && recoverableEmptyReply(dispatch, error, stream?.contentEvents)) ||
       (stopReason === 'MODEL_REQUIRED_TOOL_MISSING' && stage === 'research'))) return { stage, stopReason };
   return null;
 }

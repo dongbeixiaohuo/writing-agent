@@ -5,20 +5,56 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { confirmedWritingFocus, createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
+import { bindConfirmedReadingPlan, confirmedWritingFocus, createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { confirmedResearchTask, confirmedWritingDirection } from '../src/conversation-intake.js';
+import { researchWritingContext } from '../src/research-evidence.js';
 import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { stageArtifactContext } from '../src/agent-context.js';
-import { assertSourceArticleOutline } from '../src/source-article-writing.js';
+import { articleCreditsForReadings, assertSourceArticleOutline } from '../src/source-article-writing.js';
 
 const ledger = { claims: [{ evidence_id: 'E001', claim_type: 'other', claim_text: '报道提出家庭住所安排。',
   source_title: '公开报道', source_publisher: '报刊', source_quote: '希望安排家人居住在附近。', accessed_at: '本次运行',
   reliability: 'medium', use_boundary: '只说明住所设想，不证明事业布局。', verification_status: 'user_provided' }],
   notes: '研究备注：动机未明。', editorialPlan: editorialPlanFixture(['E001']) };
 const outline = '# 家庭安排\n\n## 居住安排\n讨论报道中的住所设想。';
+
+it('recovers the saved percentage notation without rewriting the number, changing a claim or losing a later bookmark', () => {
+  const direction = '排队时间缩短了吗？';
+  const sourceUrl = 'https://example.org/queue';
+  const quote = 'More than 41.5% of these first-time visitors said the wait felt shorter.';
+  const original = String.raw`More than \(41.5\%\) of these first- time visitors said the wait felt shorter.`;
+  const moment = { sourceUrl, quote, quoteZh: '超过41.5%的首次来访者觉得等候时间缩短了。',
+    supportedClaim: '回答的是等候感受。', interest: '和计时的差别' };
+  const other = { sourceUrl, quote: '另一项实验记录了实际等待时长。', interest: '观察时间' };
+  const plan: PrewritingAssessment = { ...ready(), promise: direction, readingRoute: { question: direction, moments: [moment, other] } };
+  const bind = (line: string) => bindConfirmedReadingPlan(plan, { direction, sources: [{ url: sourceUrl, text: line + '\n' + other.quote }] }).readingRoute!.moments;
+  assert.deepEqual(bind(original), [{ ...moment, quote: original }, other]);
+  assert.deepEqual(bind(original.replace('41.5', '141.5')), [other]);
+  assert.deepEqual(bind(original.replace('More', 'Less')), [other]);
+  assert.deepEqual(bind(original.replace(String.raw`\%`, '')), [other]);
+  assert.deepEqual(bind('One: ' + original + '\nTwo: ' + original), [other]);
+});
+
+it('keeps exact bookmarks when a saved direct intake used the author turns as the question, but never trusts new off-topic output', () => {
+  const authorWords = ['写小店老板退休的一天', '用采访和照片来写'];
+  const direction = '一个人最后一次把店门锁上';
+  const sourceUrl = 'https://example.org/closing', quote = '周五晚上六点，店主把最后一串钥匙交到徒弟手上。';
+  const moment = { sourceUrl, quote, interest: '交接时的动作' };
+  const question = authorWords.join('\n');
+  const original: PrewritingAssessment = { ...ready(), promise: question,
+    readingRoute: { question, moments: [moment] },
+    narrativePlan: { questionToAnswer: '两种材料怎样互补', openingSituation: '从交接钥匙说起。', ending: { focus: '回到店门。' } } };
+  const selection = { authorWords, direction, sources: [{ url: sourceUrl, text: quote }] };
+  const saved = bindConfirmedReadingPlan(original, { ...selection, approvedIntakePlan: true });
+  assert.deepEqual(saved.readingRoute, { question: direction, moments: [moment] });
+  assert.equal(saved.narrativePlan?.questionToAnswer, direction);
+  assert.deepEqual(bindConfirmedReadingPlan(original, selection).readingRoute?.moments, []);
+  assert.deepEqual(bindConfirmedReadingPlan(original, { ...selection, approvedIntakePlan: true, sources: [] }).readingRoute?.moments, []);
+  assert.deepEqual(bindConfirmedReadingPlan(original, { ...selection, approvedIntakePlan: true, authorWords: ['另一份简报'] }).readingRoute?.moments, []);
+});
 
 it('shows the saved payoff once in a complete author outline without changing stored content or writer projection', () => {
   const plan: PrewritingAssessment = { ...ready(), promise: '加班消息', readerPayoff: '理解晚回消息的顾虑。',
@@ -81,7 +117,13 @@ it('keeps a repeated relationship in the approved question without treating ever
   const focus = confirmedWritingFocus(direction, authorWords);
   assert.deepEqual(focus.linkedTerms, ['效率', '公平']);
   assert.equal(confirmedWritingFocus(direction, [direction]).linkedTerms, undefined);
+  assert.deepEqual(confirmedWritingFocus(direction, [...authorWords, direction]).linkedTerms, ['效率', '公平']);
   assert.equal(confirmedWritingFocus('请按时间和地点叙述。', authorWords).linkedTerms, undefined);
+  const turns = ['写小店老板退休的一天', '用采访和照片来写'];
+  assert.equal(confirmedWritingFocus(turns.join('\n'), turns).linkedTerms, undefined, 'concatenating turns is not a second endorsement');
+  assert.equal(confirmedWritingFocus('用采访和照片写老板退休的最后一天', turns).linkedTerms, undefined);
+  assert.equal(confirmedWritingFocus('公开报道与细节追忆的路线', ['我选公开报道与细节追忆']).linkedTerms, undefined);
+  assert.deepEqual(confirmedWritingFocus('采访和照片记录的现场有何区别？', ['想比较采访和照片']).linkedTerms, ['采访', '照片']);
   const plan = (questionToAnswer: string) => parsePrewriting({
     decision: 'ready', promise: direction, readerPayoff: '辨认分流的影响。', reason: '已确认', queries: [], questions: [],
     readingRoute: { question: direction, moments: [] },
@@ -127,6 +169,33 @@ it('hands short confirmed instructions to research in full without crediting att
     requiredMaterialIds: materialIds, independentResearchAvailable: () => online }).unreadReadinessMaterialIds('r');
   assert.deepEqual(required(true), []);
   assert.deepEqual(required(false), materialIds);
+
+  const topic = '最后一班车开走后，谁还能借到书？';
+  assert.ok(storage.saveWritingBrief({ projectId: 'p', operationId: 'retitled', expectedProjectRevision: revision(),
+    baseVersionId: version.id, actor, brief: { ...version.brief, topic } }).ok);
+  const approved = storage.getWritingBriefVersion(storage.inspectProject('p')!.currentBriefVersionId!)!;
+  const direction = () => confirmedWritingDirection(storage, 'p', approved);
+  assert.equal(direction(), text + '\n' + note, 'no confirmation for the rewritten proposal');
+  const receipt = (id: string) => storage.commitArtifactVersion({ projectId: 'p', operationId: 'receipt-' + id,
+    expectedProjectRevision: revision(), kind: 'report', logicalKey: 'conversation-intake',
+    baseVersionId: storage.listArtifactVersions('p', 'report', 'conversation-intake').at(-1)?.id ?? null,
+    reason: 'conversation-intake-confirmed', actor,
+    content: JSON.stringify({ schemaVersion: 'conversation-intake-v1', phase: 'confirmed',
+      proposalVersionId: id, questions: [], sourceTurns: [], pendingAuthorization: null }) });
+  assert.ok(receipt(version.id).ok);
+  assert.equal(direction(), text + '\n' + note, 'a stale receipt does not authorize a different topic');
+  assert.ok(receipt(approved.id).ok);
+  assert.equal(direction(), topic, 'a confirmed proposal need not have a numbered options list');
+  assert.equal(confirmedResearchTask(storage, 'p', approved), text + '\n' + note, 'original turns remain context');
+});
+
+it('sends inspiration credits only for included sources and retains attribution when responding to an article', () => {
+  const article = { url: 'https://mp.weixin.qq.com/s/one', author: '梁文', title: '家门口的修车铺' };
+  const other = { url: 'https://mp.weixin.qq.com/s/two', title: '街区的十年' };
+  const all = [article, other];
+  assert.deepEqual(articleCreditsForReadings('inspiration', all, [{ url: 'https://example.org/one' }]), {});
+  assert.deepEqual(articleCreditsForReadings('inspiration', all, [{ url: article.url + '#p2' }]), { sourceArticles: [article] });
+  assert.deepEqual(articleCreditsForReadings('response', all, []), { sourceArticles: all });
 });
 
 it('hands off the chosen topic and persists at most one independent evidence supplement', () => {
@@ -179,12 +248,26 @@ it('hands off the chosen topic and persists at most one independent evidence sup
     assert.equal(workflow.canSupplementInspiration('r'), false);
     assert.equal(researchRework(storage, 'p', 'r')?.independentEvidence, true);
     assert.deepEqual(researchRework(storage, 'p', 'r')?.queries, [plan.researchGaps[0]!.query]);
+    assert.deepEqual(researchRework(storage, 'p', 'r')?.earlierFocus, { question: topic });
     submit('research', JSON.stringify({ claims: [], notes: '这次补查未取得合用材料。' }));
     const ready = submit('outline', '按现有证据安排。', plan);
     assert.equal(ready.handoff, undefined, 'a second requested gap cannot restart research');
     assert.equal(workflow.prewritingApproval('r')?.readingRoute?.question, topic);
     assert.equal(JSON.parse(stageArtifact(storage, 'p', 'r', 'research')!.content).claims[0].evidence_id, 'E042');
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+it('uses the earlier question only for the matching supplemental ledger, never as a new source or a locked opening', () => {
+  const earlierFocus = { question: '末班车为什么会开空？', opening: '设想一位乘客在车站等车。', readerPayoff: '看懂两张时刻表的关系。' };
+  const rework = { base: { id: 'before' }, earlierFocus };
+  const ledger = JSON.stringify({ supplementBaseVersionId: 'before', claims: [], supplementNotes: '未找到当日到站记录' });
+  const saved = researchWritingContext(ledger, rework);
+  assert.deepEqual(saved.earlierFocus, { question: earlierFocus.question });
+  assert.equal(saved.supplementNotes, '未找到当日到站记录');
+  assert.doesNotMatch(JSON.stringify(saved), /在车站等车|两张时刻表/u);
+  assert.equal(researchWritingContext(ledger).earlierFocus, undefined);
+  assert.equal(researchWritingContext('非结构化资料', rework).earlierFocus, undefined);
+  assert.equal(researchWritingContext(ledger, { ...rework, base: { id: 'other' } }).earlierFocus, undefined);
 });
 
 it('recovers omitted context only from one unambiguous passage in the same report', () => {

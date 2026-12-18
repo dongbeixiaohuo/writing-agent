@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure } from "../../../runtime/llm/src/model-service-failures.js";
+import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -316,7 +316,7 @@ function mapFinishReason(
     case "content_filter":
       return "content_filter";
     default:
-      throw invalidResponse("模型返回了未知结束原因");
+      throw invalidResponse(UNKNOWN_FINISH_REASON);
   }
 }
 

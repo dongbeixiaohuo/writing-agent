@@ -5,19 +5,21 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { withoutPrivatePostscript, type StoragePort, type MutationResult } from '../../writing-core/src/index.js';
 import { storyReferences } from './research-readings.js';
 import { narrativeVoiceCues } from './article-prose-lint.js';
+import { listFactDurations } from './fact-ledger-comparison.js';
 
 export interface PublicationCandidate { title: string; opening: string | null; distributionCopy: string | null; rationale: string }
 export interface PublicationCandidates { id: string; bodyVersionId: string; candidates: PublicationCandidate[] }
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
+const practicalTitleInstruction = '问“该做什么”“怎样避免”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
-  description: '每条都要单独扣住正文主问题。作者未指定时别照抄稿首的工作题。可借局部动作带出全文，别让单段插曲成了题目。' };
+  description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
     candidates: { type: 'array', description: '首次提交 1–6 条，每条都围绕同一条主线，第一条为首推。局部替换时省略。', maxItems: 6, items: {
       type: 'object', properties: {
-        rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '用一句话说明该标题怎样带出全文的回答。只靠一段支撑就换题。' },
+        rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '用一句话说明标题怎样带出全文的回答。' + practicalTitleInstruction },
         title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
         distributionCopy: { type: ['string', 'null'], maxLength: 2000,
           description: '给标题补一处正文细节。分清原计划与结果，几个人同行不能写成其中一人主动承担整件事。' } },
@@ -53,7 +55,17 @@ function headingText(node: HeadingText): string {
 }
 const headingKey = (text: string) => comparableTitle(text).replace(/[\s\p{P}]/gu, '');
 
-type TitleRepair = { index: number; title: string } & ({ heading: string } | { detail: string });
+type TitleRepair = { index: number; title: string } & ({ heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string });
+const stockContrast = /不是[^。！？]{1,52}(?:而是|[，,、]是)|不等于|不在(?:于)?[^。！？]{1,52}而在/u;
+
+// Avoid seeding the first candidate with a working title that the headline
+// check would immediately send back. The manuscript and author request stay intact.
+export function manuscriptForNaming(content: string) {
+  const visible = withoutPrivatePostscript(content);
+  const working = /^ {0,3}#[ \t]+([^\r\n]+)\r?\n+/u.exec(visible);
+  if (!working || !stockContrast.test(working[1]!)) return visible;
+  return visible.slice(working[0].length).trimStart() || visible;
+}
 const words = new Intl.Segmenter('zh', { granularity: 'word' });
 
 /** A conservative backstop for the model's whole-article check. Absence of a
@@ -98,23 +110,94 @@ function isolatedDetail(title: string, paragraphs: readonly string[], frame: str
   return hits.length === 1 ? hits[0] : undefined;
 }
 
-function titleProblems(content: string, candidates: readonly PublicationCandidate[], authorRequest = '') {
+// Only direct requests for a method require a passage in the finished article.
+// A headline, a brief, a suggested opening or the rationale itself cannot supply it.
+const practicalQuestion = /(?:该|应当|需要|必须|可以|还得|[要得先还](?=[做练学查选改问]))[^，,。？！：:]{1,12}?(?:(?<!为|凭)什么|哪(?!里|儿)|多少|几步)|(?:怎样|如何|怎么)(?:自己|亲自|才能|继续|开始)?(?:练习?|做|操作|入手|应对|解决|准备|办理|挑选|避免|防止|防范)(?!到的|了|的)/u;
+function hasPracticalAnswer({ title, rationale }: PublicationCandidate, paragraphs: readonly string[]) {
+  const question = title.replace(/\s+/gu, '');
+  if (!practicalQuestion.test(question)) return true;
+  const multiple = /哪几|哪些|几步/u.test(question);
+  const answers: string[] = [];
+  for (const match of rationale.matchAll(/[「“『"]([^」”』"\n？?]{4,120})[」”』"]/gu)) {
+    const answer = headingKey(match[1]!);
+    if (answer.length < 4 || headingKey(title).includes(answer) ||
+        answers.some(a => a.includes(answer) || answer.includes(a))) continue;
+    if (paragraphs.some(p => p.match(/[^。！？!?]+[。！？!?]?/gu)?.some(s =>
+      !/[？?]$/u.test(s) && headingKey(s).includes(answer)))) answers.push(answer);
+  }
+  return answers.length >= (multiple ? 2 : 1);
+}
+
+/** Only called for an approved hypothetical. Take the time from the example
+ * itself, never from a neighbouring report, quotation or list of instructions. */
+export function exampleDurations(content: string) {
+  const times = new Set<string>();
+  for (const node of markdown.parse(withoutPrivatePostscript(content)).children) {
+    if (node.type !== 'paragraph') continue;
+    const text = headingText(node);
+    if (!/^(?:比如|譬如|例如|举个例子|假如|假设|(?:不妨)?(?:设想|想象))/u.test(text)) continue;
+    for (const sentence of text.match(/[^。！？!?]+/gu) ?? []) {
+      if (/据.{1,28}(?:报道|统计|调查)|(?:报道|研究|调查|报告|实测|记录)(?:显示|发现|称)|《[^》]+》/u.test(sentence)) continue;
+      for (const duration of listFactDurations(sentence)) times.add(duration.text);
+    }
+  }
+  return [...times];
+}
+
+// A clean result after someone fixed the work does not establish that the
+// original was error free. Look for support for the same subject and predicate.
+function unsupportedOutcome(title: string, paragraphs: readonly string[]) {
+  if (!paragraphs.some(p => /^(?:比如|譬如|例如|举个例子|假如|假设|(?:不妨)?(?:设想|想象))/u.test(p) &&
+    /(?:改|修改|修正|删|补|替换|纠正|调换)(?:了|过|掉|回|正|成)|重新(?:算|做|写|排)/u.test(p))) return;
+  const assertion = title.split(/[，,：:！!。；;]/u).map(part => part.trim()).find(part =>
+    /(?:没(?:有)?(?:任何)?(?:问题|错误|出错)|没错|完全正确|毫无差错|一次就对了)$/u.test(part) &&
+    !/^(?:如果|假如|即使|就算|要是|若|哪怕)|是否|未必|并非|以为|真的|难道/u.test(part));
+  if (!assertion) return;
+  const key = headingKey(assertion);
+  return paragraphs.some(p => headingKey(p).includes(key)) ? undefined : assertion;
+}
+
+function titleProblems(content: string, candidates: readonly PublicationCandidate[], authorRequest = '', examples: readonly string[] = []) {
   const blocks = markdown.parse(withoutPrivatePostscript(content)).children;
   const subheadings = blocks.flatMap((node, index) =>
     node.type === 'heading' && (node.depth !== 1 || index !== 0) ? [headingText(node)] : []);
   const byKey = new Map(subheadings.map(heading => [headingKey(heading), heading]));
   const paragraphs = blocks.flatMap(node => node.type === 'paragraph' || node.type === 'blockquote' ? [headingText(node)] : []);
+  const answers = paragraphs.concat(blocks.flatMap(node => node.type === 'list' ? node.children.map(headingText) : []));
   const frame = [authorRequest, blocks[0]?.type === 'heading' ? headingText(blocks[0]) : '', paragraphs[0]].join('\n');
   const collisions = [];
   const offTopic = [];
+  const templates: TitleRepair[] = [];
+  const durations = new Set(examples.flatMap(text => listFactDurations(text).map(d => d.key)));
+  let retainedContrast = false;
+  const requestedStyle = /(?:^|[，。！？\s]|请|(?<!不)要|就|都|指定|首推)(?:用|写成|采用|保留)[「《“"『]?(?:不是.{0,16}而是|不等于|对称辨析)/u.test(authorRequest);
   for (const [i, candidate] of candidates.entries()) {
     const { title } = candidate;
     const heading = byKey.get(headingKey(title));
     if (heading) collisions.push({ index: i + 1, title, heading });
+    const prescribed = authorRequest.includes(title) && /保留|就用|指定|照用/u.test(authorRequest);
+    const illustrative = durations.size && [title, candidate.distributionCopy].flatMap(line =>
+      !line || /^(?:如果|假如|假设|要是|倘若|不妨设想|设想)/u.test(line.trim()) ? [] : listFactDurations(line)
+    ).find(d => durations.has(d.key));
+    if (!prescribed && illustrative) {
+      offTopic.push({ index: i + 1, title, illustrativeDuration: illustrative.text });
+      continue;
+    }
+    const outcome = !prescribed && unsupportedOutcome(title, paragraphs);
+    if (outcome) {
+      offTopic.push({ index: i + 1, title, unsupportedOutcome: outcome });
+      continue;
+    }
     const detail = isolatedDetail(title, paragraphs, frame);
     if (detail) offTopic.push({ index: i + 1, title, detail });
+    if (!detail && !prescribed && !hasPracticalAnswer(candidate, answers)) {
+      offTopic.push({ index: i + 1, title, unanswered: true });
+    } else if (!heading && !detail && !requestedStyle && stockContrast.test(title)) {
+      if (!prescribed && (i === 0 || retainedContrast)) templates.push({ index: i + 1, title, template: true });
+      else if (!prescribed) retainedContrast = true;
+    }
   }
-  return { collisions, offTopic };
+  return { collisions, offTopic, templates };
 }
 
 /** A publication title is explicit single-line metadata, never an inferred body paragraph. */
@@ -269,7 +352,7 @@ export function publicationCopySelectionIndex(userText: string, saved: Publicati
     ?? /^(?:那就|我就|就|我)?(?:选用|选择|选|采用|确认|用|定)(?:第)?([1-6一二三四五六])(?:个|项|号|条)?标题[和与及跟、](?:配文|分发文案)(?:吧|就行|即可|好了)?[。!]*$/u.exec(text)?.[1];
   return number ? publicationSelectionIndex(`第${number}个`, saved) : null;
 }
-export function savePublicationCandidates(storage: StoragePort, projectId: string, operationId: string, bodyVersionId: string, candidates: PublicationCandidate[], runId?: string, authorRequest?: string): PublicationCandidates {
+export function savePublicationCandidates(storage: StoragePort, projectId: string, operationId: string, bodyVersionId: string, candidates: PublicationCandidate[], runId?: string, authorRequest?: string, examples?: readonly string[]): PublicationCandidates {
   const project = storage.inspectProject(projectId)!;
   if (project.latestBodyVersionId !== bodyVersionId) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_STALE', 'The article changed; prepare candidates for its current version');
   const body = storage.getArtifactVersion(bodyVersionId);
@@ -280,8 +363,10 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
   candidates = candidates.map(candidate => ({ ...candidate,
     distributionCopy: candidate.distributionCopy?.replace(/[\t ]*[\r\n]+[\t \r\n]*/gu, ' ').trim() || null }));
   if (new Set(candidates.map(c => c.title.trim().normalize('NFKC'))).size !== candidates.length) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_AMBIGUOUS', '候选标题不能同名；请为不同方案使用不同标题，避免误选分发文案。');
-  const { collisions, offTopic } = titleProblems(body.content, candidates, authorRequest);
-  if (offTopic.length) throw new ToolExecutionFault('PUBLICATION_TITLE_OFF_TOPIC', '有候选把一段插曲当成了全文主线。只重拟列出的编号。', true,
+  const { collisions, offTopic, templates } = titleProblems(body.content, candidates, authorRequest, examples);
+  if (templates.length) throw new ToolExecutionFault('PUBLICATION_TITLE_TEMPLATE', '首推套用了对称句式，或同组多次套用。只重拟列出的编号。', true,
+    { bodyVersionId, templates, collisions, offTopic, correction: '只交 replacements。用正文主线中的动作或追问替换对称句，同步更新说明与导语。' });
+  if (offTopic.length) throw new ToolExecutionFault('PUBLICATION_TITLE_OFF_TOPIC', '有候选偏离了全文主线，或标题许诺的做法没有对应的正文原句。只重拟列出的编号。', true,
     { bodyVersionId, collisions, offTopic, correction: '只交 replacements。偏题的条目重写 title、rationale 和 distributionCopy。撞小标题的条目只换 title。' });
   if (collisions.length) throw new ToolExecutionFault('PUBLICATION_TITLE_HEADING_COLLISION', '发布标题与正文小标题重复。只重出列出的候选标题。', true,
     { bodyVersionId, collisions, correction: '只提交 replacements，每项填原候选 index 和新 title。其余候选、开头、配文和正文由程序保留。' });
@@ -291,7 +376,7 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
   return { id: saved.versionId, bodyVersionId, candidates };
 }
 
-type TitleSubmissionScope = { projectId: string; runId: string; bodyVersionId: string; toolName: string; authorRequest?: string };
+type TitleSubmissionScope = { projectId: string; runId: string; bodyVersionId: string; toolName: string; authorRequest?: string; exampleDurations?: readonly string[] };
 type RejectedBatch = { candidates: PublicationCandidate[]; problems: TitleRepair[] };
 type TitleEdit = NonNullable<PublicationCandidateSubmission['replacements']>[number];
 
@@ -300,7 +385,7 @@ function applyTitleEdits(batch: RejectedBatch, edits: readonly TitleEdit[]) {
   return batch.candidates.map((candidate, i) => {
     const edit = byIndex.get(i + 1);
     if (!edit) return candidate;
-    if (!batch.problems.some(problem => problem.index === i + 1 && 'detail' in problem)) return { ...candidate, title: edit.title };
+    if (!batch.problems.some(problem => problem.index === i + 1 && !('heading' in problem))) return { ...candidate, title: edit.title };
     // A new promise invalidates the old blurb and any proposed opening.
     return { title: edit.title, opening: null, rationale: edit.rationale!.trim(),
       distributionCopy: edit.distributionCopy ?? null };
@@ -320,10 +405,10 @@ function rejectedCandidateBatch(storage: Pick<SessionStore, 'listRunEvents'>, { 
     if (event.type !== 'tool.failed') continue;
     const request = requests.get(event.operationId);
     const error = (event.payload.result as { error?: ToolExecutionFault } | undefined)?.error;
-    if (!request || !error || !['PUBLICATION_TITLE_HEADING_COLLISION', 'PUBLICATION_TITLE_OFF_TOPIC'].includes(error.code) ||
+    if (!request || !error || !['PUBLICATION_TITLE_HEADING_COLLISION', 'PUBLICATION_TITLE_OFF_TOPIC', 'PUBLICATION_TITLE_TEMPLATE'].includes(error.code) ||
         error.details?.bodyVersionId !== bodyVersionId) continue;
-    const { collisions = [], offTopic = [] } = error.details as { collisions?: TitleRepair[]; offTopic?: TitleRepair[] };
-    const problems = [...new Map([...collisions, ...offTopic].map(issue => [issue.index, issue])).values()];
+    const { collisions = [], offTopic = [], templates = [] } = error.details as { collisions?: TitleRepair[]; offTopic?: TitleRepair[]; templates?: TitleRepair[] };
+    const problems = [...new Map([...collisions, ...offTopic, ...templates].map(issue => [issue.index, issue])).values()];
     if (!problems.length) continue;
     if (pending && request.replacements?.length) pending = { candidates: applyTitleEdits(pending, request.replacements), problems };
     else if (request.candidates?.length && !request.replacements?.length) pending = { candidates: request.candidates, problems };
@@ -334,7 +419,11 @@ function rejectedCandidateBatch(storage: Pick<SessionStore, 'listRunEvents'>, { 
 function repairRequest(batch: RejectedBatch) {
   const numbers = new Set(batch.problems.map(problem => problem.index));
   return {
-    items: batch.problems.map(p => 'detail' in p ? { index: p.index, avoidDetail: p.detail } : { index: p.index, heading: p.heading }),
+    items: batch.problems.map(p => 'unanswered' in p ? { index: p.index, unanswered: true } :
+      'illustrativeDuration' in p ? { index: p.index, illustrativeDuration: p.illustrativeDuration } :
+      'unsupportedOutcome' in p ? { index: p.index, unsupportedOutcome: p.unsupportedOutcome } :
+      'detail' in p ? { index: p.index, avoidDetail: p.detail } :
+      'template' in p ? { index: p.index, avoidTemplate: p.title } : { index: p.index, heading: p.heading }),
     retainedTitles: batch.candidates.flatMap((c, i) => numbers.has(i + 1) ? [] : [c.title]),
   };
 }
@@ -348,16 +437,24 @@ export function pendingPublicationTitleRepair(storage: StoragePort & Pick<Sessio
 
 export function titleSubmissionFields(repair: TitleRepairRequest | null) {
   return { required: [repair ? 'replacements' : 'candidates'],
-    ...(repair?.items.some(item => item.avoidDetail) ? { allowed: ['replacements'] } : {}) };
+    ...(repair?.items.some(item => !item.heading) ? { allowed: ['replacements'] } : {}) };
 }
 
 export function titleReplacementInstruction(repair: TitleRepairRequest) {
   const shape = { replacements: repair.items.map(item => ({ index: item.index, title: '替换为新的标题',
-    ...(item.avoidDetail ? { rationale: '这个切口如何回答全文的主问题', distributionCopy: '与新标题匹配的导语' } : {}) })) };
+    ...(!item.heading ? { rationale: '这个切口如何回答全文的主问题', distributionCopy: '与新标题匹配的导语' } : {}) })) };
+  const answer = repair.items.some(item => item.unanswered)
+    ? '标有 unanswered 的候选缺少能兑现承诺的正文原句。有做法就按下述要求补齐引用，缺做法就改问全文真正回答的问题，同步更新说明和导语。' : '';
   const task = repair.items.some(item => item.avoidDetail)
     ? '只补列出的空位。上次拿了一个段落的插曲当主题。这次从全文主线与结尾的回答另起，标题本身就要看出主问题，同步重写 rationale 和 distributionCopy。避开 avoidDetail 中的局部细节，先看 retainedTitles 已经用了哪些切口，换一个读者关心的问题或具体画面，不能把保留项换个说法。若标了 heading，只换撞小标题的标题文字。'
-    : '只为这些撞到正文小标题的候选重拟标题。';
-  return task + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
+    : repair.items.some(item => item.heading) ? '只为这些撞到正文小标题的候选重拟标题。' : '';
+  const style = repair.items.some(item => item.avoidTemplate)
+    ? '标有 avoidTemplate 的候选换掉对称辨析句，沿全文主线写一个具体动作或追问，同步改说明和导语。不要拿单段数字代替主线。' : '';
+  const illustrative = repair.items.some(item => item.illustrativeDuration)
+    ? 'illustrativeDuration 来自假设场景。标题和导语都去掉这个时长，换用人物的动作或困惑，避开已有候选的句式。' : '';
+  const outcome = repair.items.some(item => item.unsupportedOutcome)
+    ? 'unsupportedOutcome 把人工修正后的结果算给了最初的产出。只写正文里的行动和处境，不断言最初就做对了。不要复用其他候选的问题。' : '';
+  return task + style + answer + illustrative + outcome + practicalTitleInstruction + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
 }
 
 /** Repair only the titles identified in a prior rejected batch for this run and body. */
@@ -369,7 +466,7 @@ export function submitPublicationCandidates(storage: StoragePort & Pick<SessionS
     // Gateways can include both array keys. Check the active list here, where the
     // bound run tells us whether this is a new batch or a partial repair.
     if (!submission.candidates?.length || submission.replacements?.length) throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '本轮没有等待替换的标题，请先提交候选列表。');
-    return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, submission.candidates, runId, input.authorRequest);
+    return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, submission.candidates, runId, input.authorRequest, input.exampleDurations);
   }
   const body = storage.getArtifactVersion(bodyVersionId);
   if (body?.kind !== 'body' || storage.inspectProject(projectId)?.latestBodyVersionId !== bodyVersionId)
@@ -377,12 +474,12 @@ export function submitPublicationCandidates(storage: StoragePort & Pick<SessionS
   const edits = submission.replacements ?? [];
   const indices = new Set(edits.map(edit => edit.index));
   if (!indices.size || indices.size !== pending.problems.length || indices.size !== edits.length ||
-      pending.problems.some(item => !indices.has(item.index) || 'detail' in item &&
+      pending.problems.some(item => !indices.has(item.index) || !('heading' in item) &&
         !edits.find(edit => edit.index === item.index)?.rationale?.trim())) {
-    throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '只替换退回的编号，偏离主线的条目要补上新标题的说明和导语。', true,
+    throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '只替换退回的编号，换切口或改句式的条目要补上新标题的说明和导语。', true,
       { correction: titleReplacementInstruction(repairRequest(pending)), repair: repairRequest(pending) });
   }
-  return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, applyTitleEdits(pending, edits), runId, input.authorRequest);
+  return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, applyTitleEdits(pending, edits), runId, input.authorRequest, input.exampleDurations);
 }
 
 /** The model chooses a proposed index; only the actual user operation can authorize it. */
