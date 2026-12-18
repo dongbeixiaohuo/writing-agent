@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
-import { publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
+import { exampleDurations, manuscriptForNaming, publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -174,7 +174,105 @@ it('accepts unused empty title lists at the transport boundary without accepting
 });
 
 
+it('removes a template working H1 from naming input only, never the opening or subheadings', () => {
+  const body = '不是下雨，是屋里漏水了。\r\n\r\n## 签字不等于交付\r\n\r\n他拿出钥匙。';
+  assert.equal(manuscriptForNaming('# 到期不等于交付\r\n\r\n' + body), body);
+  assert.equal(manuscriptForNaming(body), body);
+  assert.equal(manuscriptForNaming('# 钥匙\n\n' + body), '# 钥匙\n\n' + body);
+});
+
 for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+  it('keeps hypothetical times out of factual headlines and blurbs, replacing only affected options: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-example-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '专栏', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      const content = '# 什么值得检查\n\n比如一名设计师，五分钟拿到第一版。她又打开了图纸，改了比例尺。尺寸没问题。\n\n据报道，测试用了两小时。\n\n> 比如一个人用了一整天。';
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', content, baseVersionId: null, reason: 'test', actor });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId!, exampleDurations: exampleDurations(content) };
+      assert.deepEqual(scope.exampleDurations, ['五分钟']);
+      const candidates = ['她为什么又去看图纸', '5 分钟出了第一版，设计师在忙什么', '如果五分钟就能出图', '图纸有了，她还在等什么',
+        '机器画得没问题，设计师为什么还在改', '尺寸没问题，图纸就能交了吗'].map((title, i) =>
+        ({ title, opening: null, distributionCopy: i === 3 ? '五分钟拿到初版后，她打开图纸。' : null, rationale: '图纸交付' }));
+      storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), (error: any) => {
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items.map(x => x.index), [2, 4, 5]);
+      assert.equal(repair.items[2]!.unsupportedOutcome, '机器画得没问题');
+      assert.match(titleReplacementInstruction(repair), /假设场景/u);
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
+        { index: 2, title: '拿到第一版以后', rationale: '等待' }, { index: 4, title: '设计师舍不得交出去的活', rationale: '检查' },
+        { index: 5, title: '机器画得没问题吗', rationale: '保留追问' },
+      ] });
+      assert.deepEqual([saved.candidates[0], saved.candidates[2]], [candidates[0], candidates[2]]);
+      assert.equal(saved.candidates[3]!.distributionCopy, null);
+      assert.deepEqual(saved.candidates[5], candidates[5]);
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+
+  it('checks every practical title against an answer in the bound body and repairs only the missing one: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-answer-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '栏目', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      const content = '# 剪辑师的第一年\n\n自动剪辑普及后，谁来带新人？\n\n## 学徒还该自己练什么\n\n师傅让学徒关掉预览，先听一遍人声，再标出该留的停顿。';
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', content, baseVersionId: null, reason: 'test', actor });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
+      const choice = (title: string, rationale: string) => ({ title, rationale, opening: null, distributionCopy: null });
+      const candidates = [
+        choice('剪辑自动化，学徒还得练什么', '文中写了学徒要先「标出该留的停顿」。'),
+        choice('自动剪辑应用普及后，为什么还要带新人', '问的是师傅的责任。'),
+        choice('交出初剪，导演还该自己练什么', '用「自己练什么」带出谁该做决定。'),
+        choice('剪辑师应该先学什么', '「重新安排镜头」才是作者的答案。'),
+        choice('自动剪完，学徒还该改哪几遍', '正文提到「先听一遍人声」，所以可以问几遍。'),
+      ];
+      storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), (error: any) => {
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        assert.deepEqual(error.details.offTopic.map((p: { index: number }) => p.index), [3, 4, 5]);
+        storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.match(titleReplacementInstruction(repair), /正文.*做法/u);
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
+        { index: 3, title: '师傅带徒弟，先关掉预览', rationale: '师傅留下练习机会。' },
+        { index: 4, title: '学徒应该先学什么', rationale: '先“关掉预览”，练耳朵。' },
+        { index: 5, title: '剪辑学徒要练哪几步', rationale: '文中让学徒「先听一遍人声」，再「标出该留的停顿」。' },
+      ] });
+      assert.deepEqual(saved.candidates.slice(0, 2), candidates.slice(0, 2));
+      assert.equal(saved.candidates.length, 5);
+      const title = candidates[2]!.title;
+      assert.throws(() => savePublicationCandidates(storage, 'p', 'unanswered', scope.bodyVersionId,
+        [choice('学徒该自己练什么', '开篇问了「谁来带新人」，所以标题成立。')], 'r'),
+        { code: 'PUBLICATION_TITLE_OFF_TOPIC' });
+      assert.throws(() => savePublicationCandidates(storage, 'p', 'method', scope.bodyVersionId,
+        [choice('怎样避免剪完整条片子却没练出耳朵', '全文给学徒讲了办法。')], 'r'),
+        { code: 'PUBLICATION_TITLE_OFF_TOPIC' });
+      assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'method-ok', scope.bodyVersionId,
+        [choice('怎样避免剪完整条片子却没练出耳朵', '文中建议「先听一遍人声」。')], 'r'));
+      assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'author', scope.bodyVersionId, [candidates[2]!], 'r', '就用《' + title + '》'));
+      assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'question', scope.bodyVersionId,
+        [choice('剪辑应用为什么让带徒弟更难了', '解释一个变化。')], 'r'));
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+
   it('repairs a one-paragraph detour even at the end of the list, keeping the other choices and their order: ' + toolName, () => {
     const path = mkdtempSync(join(tmpdir(), 'title-focus-'));
     const storage = openWorkspaceStorage({ workspacePath: path });
@@ -268,6 +366,46 @@ it('can fix a collision and a side detail together and keep the first correction
     assert.deepEqual(saved.candidates[2], proposals[2]);
     const requested = savePublicationCandidates(storage, 'p', 'user-angle', bodyVersionId, [proposals[1]!], 'r', '就从不接受采访这个角度起名');
     assert.equal(requested.candidates[0]!.title, proposals[1]!.title);
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+it('replaces a stock contrast in the lead slot only, on both first and conversational title requests', () => {
+  const path = mkdtempSync(join(tmpdir(), 'publication-rhythm-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    storage.createProject({ projectId: 'p', operationId: 'p', name: '文章', mode: 'quick', actor });
+    storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    const title = 'AI 拿走的，可能不是你的能力，而是练习它的机会';
+    const content = '# AI 拿走的，可能不是你的能力，而是你练习它的机会\n\n独立判断靠练习。\n\n关掉 AI 时，你还会做吗？';
+    storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+      kind: 'body', logicalKey: 'main', baseVersionId: null, content, reason: 'test', actor });
+    const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const candidates = [title, 'AI 会做，不等于你可以不练', '你交给 AI 的，是任务还是判断？', '工具撤走以后'].map((title, i) =>
+      ({ title, rationale: '角度' + i, opening: null, distributionCopy: '配文' + i }));
+    for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+      const base = { projectId: 'p', runId: toolName };
+      const scope = { ...base, toolName, bodyVersionId, authorRequest: '重新来四个标题，不要用不是而是。' };
+      const operationId = toolName + '-first';
+      storage.startRun({ ...base, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: toolName });
+      storage.recordRunEvent({ ...base, operationId, type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId }, { candidates }), (error: any) => {
+        assert.equal(error.code, 'PUBLICATION_TITLE_TEMPLATE');
+        storage.recordRunEvent({ ...base, operationId, type: 'tool.failed', payload: { result: { ok: false, toolName,
+          error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items.map(item => item.index), [1]);
+      assert.deepEqual(repair.retainedTitles, candidates.slice(1).map(c => c.title));
+      assert.match(titleReplacementInstruction(repair), /对称/u);
+      const replacement = { index: 1, title: '关掉 AI，你还会自己判断吗？', rationale: '直接追问', distributionCopy: '保留练习。' };
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: toolName + '-fix' }, { replacements: [replacement] });
+      assert.equal(saved.candidates[0]?.title, replacement.title);
+      assert.equal(saved.candidates[0]?.distributionCopy, replacement.distributionCopy);
+      assert.deepEqual(saved.candidates.slice(1), candidates.slice(1));
+    }
+    assert.equal(savePublicationCandidates(storage, 'p', 'prescribed', bodyVersionId, candidates, 'r', '首推标题请保留「' + title + '」').candidates[0]?.title, title);
   } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });
 

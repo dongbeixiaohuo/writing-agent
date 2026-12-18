@@ -30,6 +30,9 @@ export interface ReadingHandoffFixture {
   researchLedger: string;
   assessment: PrewritingAssessment;
   outlineContent?: string;
+  outlineAnswer?(plan: PrewritingAssessment, request: ModelRequest): unknown;
+  columnSketch?(request: ModelRequest): string;
+  roleOverrides?: Record<string, string>;
   supplement: ResearchReading;
   firstSearchQuery?: string;
   style?: StyleSelectionSnapshot | null;
@@ -52,14 +55,15 @@ export interface ReadingHandoffFixture {
 
 interface PostDraftReplay {
   body: string;
+  draftAnswer?(request: ModelRequest): string;
   factAnswer?(request: ModelRequest): unknown;
   inspectRun?(storage: ReturnType<typeof openWorkspaceStorage>, sessionId: string, workspacePath: string): Promise<void>;
-  sectionAnchors?(request: ModelRequest): string[];
+  sectionAnchors?(request: ModelRequest): (string | number)[];
   publicationAnswer?(request: ModelRequest): Record<string, unknown>;
   reviewExcerpt?: ReviewExcerptSelection;
   stopAfterCentralRevision?: boolean;
   finalPublication?: boolean;
-  answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown>;
+  answer(request: ModelRequest, stage: 'review_editor' | 'central_revision' | 'language_review'): Record<string, unknown> | string;
 }
 
 const permissions = ['workflow:submit', 'artifact:read', 'material:list', 'material:read', 'network:https:read', 'network:http:read'];
@@ -75,6 +79,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
   outcome: 'found' | 'missing' | 'reprint' | 'not_authorized' | 'irrelevant' | 'blocked_first', postDraft?: PostDraftReplay) {
   const path = mkdtempSync(join(tmpdir(), 'wa-reading-handoff-'));
   const storage = openWorkspaceStorage({ workspacePath: path });
+  if (fixture.roleOverrides) storage.getRolePromptOverride = id => fixture.roleOverrides?.[id];
   const stop = new AbortController();
   const actor = { kind: 'user', id: 'replay' } as const;
   const publicQueries: string[] = [];
@@ -171,6 +176,12 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           return;
         }
         const state = stateOf(request);
+        if (state.columnSketchRequired) {
+          assert.ok(fixture.columnSketch, 'Unexpected independent column opening');
+          yield { type: 'text_delta', delta: fixture.columnSketch(request) };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
         if (state.sectionLayoutRepair) {
           assert.ok(postDraft?.sectionAnchors, 'Unexpected section layout repair');
           yield { type: 'text_delta', delta: JSON.stringify({ sectionAnchorParagraphIds: postDraft.sectionAnchors(request) }) };
@@ -180,7 +191,7 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         if (state.stage === 'draft') {
           draftRequest = structuredClone(request);
           if (postDraft || fixture.savedDraft) {
-            yield { type: 'text_delta', delta: postDraft?.body ?? fixture.savedDraft! };
+            yield { type: 'text_delta', delta: postDraft?.draftAnswer?.(request) ?? postDraft?.body ?? fixture.savedDraft! };
             yield { type: 'completed', finishReason: 'stop' };
           } else stop.abort();
           return;
@@ -193,7 +204,8 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
         }
         if (postDraft && ['review_editor', 'central_revision', 'language_review'].includes(state.stage)) {
           reviewRequests.push(structuredClone(request));
-          yield { type: 'text_delta', delta: JSON.stringify(postDraft.answer(request, state.stage)) };
+          const answer = postDraft.answer(request, state.stage);
+          yield { type: 'text_delta', delta: typeof answer === 'string' ? answer : JSON.stringify(answer) };
           yield { type: 'completed', finishReason: 'stop' };
           return;
         }
@@ -279,13 +291,14 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           }
           if (supplement && !fixture.recordedResearch && !fixture.recordedSupplement && outcome !== 'irrelevant') prewriting.readingRoute!.moments = [...prewriting.readingRoute!.moments.slice(0, 5),
             { sourceUrl: supplement.url, quote: fixture.supplement.text, interest: '检验公开区间能否解释奖金。' }];
-          yield { type: 'text_delta', delta: JSON.stringify({ content: fixture.outlineContent ?? '选材完成。', prewriting }) };
+          yield { type: 'text_delta', delta: JSON.stringify(fixture.outlineAnswer?.(prewriting, request) ??
+            { content: fixture.outlineContent ?? '选材完成。', prewriting }) };
           yield { type: 'completed', finishReason: 'stop' };
         }
       }
     }
     const runtime = new AgentRuntime({ provider: new ReplayProvider(), tools, sessions: storage, requestPolicy: collaboration.requestPolicy });
-    const handle = runtime.start({ projectId, purpose: 'writing-pack:draft', ...(postDraft?.finalPublication ? { planVersion: FINAL_PUBLICATION_PLAN,
+    const handle = runtime.start({ projectId, purpose: 'writing-pack:draft', ...(postDraft?.finalPublication || fixture.columnSketch ? { planVersion: FINAL_PUBLICATION_PLAN,
       budget: { maxModelRequests: 64, maxToolCalls: 96, maxRetriesPerRequest: 2, maxMajorRevisions: 2 } } : {}),
       model: fixture.model ?? 'offline', systemPrompt: '回放', userMessage: '回放',
       parameters: fixture.parameters ?? {}, grantedPermissions: postDraft?.factAnswer ? [...permissions, 'fact:submit'] : permissions,

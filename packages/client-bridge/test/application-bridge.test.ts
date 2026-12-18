@@ -1282,6 +1282,34 @@ describe("Application Service client bridge", () => {
     }
   });
 
+  it("honors an explicit recheck after the writing run finished, but replays the same click once", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "wa-bridge-recheck-same-body-"));
+    const storage = openWorkspaceStorage({ workspacePath });
+    const service = new WritingApplicationService({ storage, provider: new BridgeWritingProvider() });
+    seedProject(service, "project-1", "复核已完成稿件");
+    const bridge = bridgeFor(service);
+    try {
+      const draft = await bridge.sendMessage("先生成完整稿件", { operationId: "recheck-draft" });
+      await waitUntil(() => storage.getRun(draft.runId)?.status === "completed");
+      await bridge.refresh();
+      const before = storage.getFactCheckStatus("project-1");
+      assert.equal(before.status, "passed");
+      const operation = { operationId: "explicit-recheck" };
+      const checked = await bridge.runFactCheck(operation);
+      assert.notEqual(checked.runId, draft.runId);
+      await waitUntil(() => storage.getRun(checked.runId)?.status === "completed");
+      const after = storage.getFactCheckStatus("project-1");
+      assert.notEqual(after.assessment?.id, before.assessment?.id);
+      assert.equal(after.snapshot?.bodyVersionId, before.snapshot?.bodyVersionId);
+      assert.equal((await bridge.runFactCheck(operation)).runId, checked.runId);
+      assert.equal(storage.getFactCheckStatus("project-1").assessment?.id, after.assessment?.id);
+    } finally {
+      bridge.dispose();
+      storage.close();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
   it("FH-10 reruns only fact checking after a user edit without making the earlier run export-ready again", async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), "wa-bridge-fact-rerun-"));
     const storage = openWorkspaceStorage({ workspacePath });

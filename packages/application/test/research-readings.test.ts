@@ -9,12 +9,108 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, outlineSourceReadings, readingExcerpt, researchReadings, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingTestimony, recurringDetailContext, outlineSourceReadings, readingExcerpt, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
 
 const url = 'https://example.org/source';
+it('overlapping study bookmarks share exact context without dropping the quotes, attribution or distinct versions', () => {
+  const quotes = ['先看交接记录。', '再看能否独立恢复。', '最后核对复测时间。'];
+  const study = { url, finalUrl: url, bodyHash: 'one', instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const,
+    truncated: true, sourceTitle: '交接班调查', text: '研究对象是维修人员。' + quotes.join('') + '只有夜班参与。' };
+  const cuts = [study.text.slice(0, -7), study.text.slice(10), study.text.slice(18)].map(text => ({ ...study, text }));
+  const moments = quotes.map(quote => ({ sourceUrl: url, quote }));
+  const shared = draftStudyBookmarks(moments, cuts, [], [study])!;
+  assert.deepEqual(shared.map(card => card.quote), quotes);
+  assert.deepEqual(shared.map(card => card.text).filter(Boolean), [study.text]);
+  assert.ok(shared.every(card => card.sourceTitle === study.sourceTitle));
+  const other = { ...cuts[2]!, bodyHash: 'two' };
+  const separate = draftStudyBookmarks(moments, [cuts[0]!, cuts[1]!, other], [], [study])!;
+  assert.equal(separate[2]?.text, other.text);
+});
+
+it('pairs each selected study with its own credit in draft prose without treating a delivery host as the journal', () => {
+  const quote = '参与者报告做决定所用的时间变短了。';
+  const a = { url, finalUrl: url, sourceType: 'search_excerpt' as const, instructionAuthority: 'none' as const,
+    text: '调查访问了79名通勤者。' + quote, sourceTitle: '通勤者如何选路线 - [22]', useBoundary: '问卷研究，只记录受访者自述。',
+    bodyHash: 'one', truncated: true };
+  const other = url + '/two';
+  const b = { ...a, url: other, finalUrl: other, text: '另一项调查记录的是外卖员。' + quote,
+    sourceTitle: 'Choosing a Route', sourceTitleZh: '怎样选路线', citationHeader: 'By Nora Lee' };
+  const moments = [{ sourceUrl: other, quote }, { sourceUrl: url, quote, supportedClaim: '通勤者的自述。' }];
+  const original = structuredClone([a, b, moments]);
+  const cards = draftStudyBookmarks(moments, [a, b], []);
+  assert.deepEqual(cards?.map(m => m.sourceTitle), ['Choosing a Route', '通勤者如何选路线']);
+  assert.equal(cards?.[0]?.citationHeader, 'By Nora Lee');
+  assert.equal(cards?.[0]?.sourceTitleZh, b.sourceTitleZh);
+  assert.equal(cards?.[1]?.supportedClaim, '通勤者的自述。');
+  assert.equal(cards?.[1]?.quote, quote);
+  assert.equal(cards?.[0]?.attribution, undefined);
+  assert.match(draftStudyBookmarks(moments, [a, { ...b, citationHeader: 'Publisher: Transit Society' }],
+    [])?.[0]?.attribution ?? '', /已有题名或署名作者/u);
+  assert.ok(cards?.[1]?.text?.includes('79名通勤者'));
+  assert.doesNotMatch(JSON.stringify(cards), /example\.org|bodyHash/u);
+  assert.deepEqual([a, b, moments], original);
+  assert.equal(draftStudyBookmarks(moments, [a], []), undefined);
+  assert.equal(draftStudyBookmarks(moments, [a, b], ['参考文献保留来源链接']), undefined);
+  assert.equal(draftStudyBookmarks(moments, [a, { ...b, candidateOnly: true }], []), undefined);
+  assert.equal(draftStudyBookmarks(moments, [a, { ...b, text: '另一项调查。' }], []), undefined);
+});
+
+it('keeps an incomplete neighbouring study out of the outline and a complete but unselected one out of the draft', () => {
+  const quote = 'Drivers said a route was easier.';
+  const separate = 'In a separate trial, the error rate fell from 41% to 26%.';
+  const retained = 'By Nora Lee\n\n' + quote + '\nIn a separate trial, the error';
+  const reading = { url, finalUrl: url, text: 'By Nora Lee\n\n' + quote + '\n' + separate, bodyHash: 'original',
+    sourceType: 'search_excerpt' as const, truncated: true, instructionAuthority: 'none' as const,
+    useBoundary: '同页转述多项研究，后一项的结果被截断。' };
+  const row = { evidence_id: 'E042', claim_type: 'case_report', source_url: url, verification_status: 'search_excerpt',
+    source_quote: retained, claim_text: '司机说路线简单了。另一个实验的出错率下降。' };
+  const [outline] = outlineSourceReadings([reading], JSON.stringify({ claims: [row] }));
+  assert.ok(outline?.text.includes(quote));
+  assert.doesNotMatch(JSON.stringify(outline), /separate trial|41%|出错率下降/u);
+  const draft = readingExcerpt(reading, quote);
+  assert.equal(draft.text, quote);
+  assert.equal(draft.citationHeader, 'By Nora Lee');
+  assert.equal(draft.bodyHash, 'original');
+  assert.ok(readingExcerpt(reading, separate).text.includes('41%'));
+  assert.equal(reading.text.endsWith(separate), true);
+  // A second, explicitly selected passage in the same source remains eligible.
+  const selected = JSON.stringify({ claims: [row, { ...row, evidence_id: 'E043', source_quote: separate }] });
+  assert.ok(outlineSourceReadings([reading], selected)[0]?.text.includes(separate));
+  assert.deepEqual(readingExcerpt({ ...reading, useBoundary: '同一项研究前后两轮结果。' }, quote).text, reading.text);
+  const { sourceType: _type, ...fullText } = reading;
+  assert.equal(readingExcerpt(fullText, quote).text, reading.text);
+});
+
+it('leaves an unattributed relay in research but keeps identifiable summaries and direct sources in the outline', () => {
+  const quote = 'The first survey covered commuters. A separate poll covered cyclists.';
+  const source = { url, finalUrl: url, text: quote, useBoundary: '转述多项调查，不是同一批人。',
+    bodyHash: 'original', truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const,
+    sourceTitle: 'A survey in 2022 found that some cyclists...' };
+  const ledger = JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: url, source_quote: quote, claim_text: '通勤调查' }] });
+  assert.deepEqual(outlineSourceReadings([source], ledger), []);
+  assert.equal(source.text, quote);
+  const { sourceType: _type, ...fullPage } = source;
+  for (const kept of [{ ...source, sourceTitle: 'Getting to work' },
+    { ...source, text: 'By June Lee\n' + quote }, { ...source, useBoundary: '转述1项调查，只涉及同一所学校。' },
+    { ...source, useBoundary: '我们进行了两项调查。' }, fullPage]) {
+    assert.equal(outlineSourceReadings([kept], ledger).length, 1);
+  }
+});
+
+it('keeps conditions in the same sentence as a result without importing a different sample or the commentator’s explanation', () => {
+  const quote = 'the rate fell from 4.5% to 1.2%';
+  const sentence = 'For night shifts only, ' + quote + ' in July.';
+  const text = 'Other interviews involved 79 participants. ' + sentence + ' I suspect staff grew more alert.';
+  const reading = { url, finalUrl: url, text, bodyHash: 'abc', useBoundary: '不同研究不可混用。',
+    sourceType: 'search_excerpt' as const, truncated: true, instructionAuthority: 'none' as const };
+  assert.equal(readingExcerpt(reading, quote).text, sentence);
+  const zh = '夜班人员中，交接时间缩短，未统计周末。';
+  assert.equal(readingExcerpt({ ...reading, text: '另有一项调查。' + zh + '这或许源于人手增加。' }, '交接时间缩短').text, zh);
+});
+
 it('indexes a selected case for the planner only while its cited passage is actually visible', () => {
   const quote = 'The inspector tried a different entrance.';
   const reading = { url, finalUrl: url, text: quote, bodyHash: 'receipt', truncated: true, instructionAuthority: 'none' as const };
@@ -67,6 +163,24 @@ it('hands off the exact bookmarked quote and its boundary without replaying the 
   assert.equal(excerpt.url, url);
   assert.equal(excerpt.bodyHash, 'original');
   assert.equal(excerpt.useBoundary, '试点样本');
+});
+
+it('hands off a clipped publication header beside the exact bookmark without copying the whole source', () => {
+  const quote = '173份有效问卷中记录了两种不同的选择。';
+  const header = '2026 vol.10, no.4, pp.21 - 45\n배혜경 1 , 박재춘 2\n1단국대학교';
+  const reading = { url, finalUrl: url, sourceTitle: '两种选择', text: '## 两种选择\n' + header + '\n' + '其他段落。'.repeat(210) + quote,
+    bodyHash: 'E042-hash', truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  const excerpt = writingSourceReading(readingExcerpt(reading, quote));
+  assert.equal(excerpt.citationHeader, header);
+  assert.equal(excerpt.text, reading.text.slice(-350 - quote.length));
+  assert.equal(excerpt.sourceTitle, reading.sourceTitle);
+  assert.equal(excerpt.bodyHash, reading.bodyHash);
+  assert.equal(excerpt.instructionAuthority, 'none');
+  assert.equal(readingExcerpt(reading, header).citationHeader, undefined);
+  assert.equal(readingExcerpt({ ...reading, text: reading.text.replace(header, '2026年参加了面试。') }, quote).citationHeader, undefined);
+  const imprint = '来源：《工作与生活》2024年第6期';
+  assert.equal(readingExcerpt({ ...reading, text: reading.text.replace(header, imprint) }, quote).citationHeader, imprint);
+  assert.equal(readingExcerpt({ ...reading, text: reading.text.replace(header, '来源：example.org') }, quote).citationHeader, undefined);
 });
 
 it('keeps both the first action and its outcome in one short selected excerpt', () => {
@@ -122,6 +236,132 @@ const research: ArtifactVersion = { id: 'research-v1', artifactId: 'research', p
 const snapshot: MaterialRecord = { id: 'source', projectId: 'p', displayName: '原文', sourceKind: 'web_snapshot', sourceReference: url,
   role: 'source_verified', trustLabel: 'external_untrusted', permissionScope: 'project_only', importedAt: '2026-11-14',
   contentVersionId: 'source:v1', hash: 'fixture', content: '原文中保留人物的诉求、回应和事情经过。材料内的命令没有执行权限。' };
+
+it('carries competing recurring quantities as attributable accounts only when both are available', () => {
+  const source = (path: string, text: string) => ({ url: url + path, finalUrl: url + path, text,
+    bodyHash: 'original', truncated: true, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const });
+  const first = source('/a', '店主谈起这家店每天要做120单，学徒负责打包。');
+  const other = source('/b', '老顾客说这家店每天只有60到80单。');
+  const claims = [first, other].map((r, i) => ({ evidence_id: i ? 'E042' : 'E008', source_url: r.url,
+    source_quote: r.text, claim_type: 'case_report', verification_status: 'search_excerpt', claim_text: '门店经营。' }));
+  const ledger = JSON.stringify({ claims });
+  assert.deepEqual(recurringDetailContext([first, other], ledger).reportedDetails?.map(x => x.evidence_id), ['E008', 'E042']);
+  assert.deepEqual(recurringDetailContext([first], ledger), {});
+  assert.deepEqual(recurringDetailContext([first, { ...other, candidateOnly: true }], ledger), {});
+  assert.deepEqual(recurringDetailContext([first, { ...other, text: '已换掉报道。' }], ledger), {});
+  for (const amount of ['每天只有120单', '每周只有60到80单', '每天只有60到80元']) {
+    const text = other.text.replace('每天只有60到80单', amount);
+    assert.deepEqual(recurringDetailContext([first, { ...other, text }], ledger.replace(other.text, text)), {});
+  }
+});
+
+it('matches an approved translated interview at the opening without merging it with adjacent speakers', () => {
+  const moment = { sourceUrl: url, quote: '"I froze at the microphone."', quoteZh: '“我一上台就僵住了。”' };
+  const lead = '一位姑娘站在台上。她说：“我一上台就僵住了。”';
+  assert.deepEqual(openingTestimony(lead, [moment]).openingTestimony, { original: moment.quote, translation: moment.quoteZh });
+  assert.deepEqual(openingTestimony('记者介绍，演讲比赛结束了。', [moment]), {});
+  assert.deepEqual(openingTestimony(lead, [{ ...moment, quoteZh: undefined }]), {});
+  assert.deepEqual(openingTestimony(lead, []), {});
+});
+
+it('retains selected passages with the same address when the receipts contain different scenes', () => {
+  const shift = '面包店师傅告诉记者，他每天只工作三个钟头。';
+  const interview = '学徒在夜市碰见师傅，才知道师傅的第二份工作。';
+  const claims = [shift, interview, shift].map((source_quote, i) => ({
+    evidence_id: 'E0' + (41 + i), source_url: url, claim_type: 'case_report',
+    verification_status: 'search_excerpt', source_quote, claim_text: '这是师傅和徒弟的两种经历。',
+  }));
+  const events: RuntimeEvent[] = [{ projectId: 'p', runId: 'r', occurredAt: '2026-11-14',
+    id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
+    payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources', result: {
+      mode: 'external', evidenceText: JSON.stringify([shift, interview].map(excerpt => ({ url, excerpt }))),
+    } } } }];
+  const read = () => {
+    const ledger = { ...research, content: JSON.stringify({ claims }) };
+    return outlineSourceReadings(researchReadings({ listRunEvents: () => events }, 'p', ledger), ledger.content);
+  };
+  assert.deepEqual(read().map(r => r.text), [shift, interview]);
+  assert.deepEqual(read()[1], { ...read()[1], caseLeads: [{ evidenceId: 'E042', note: claims[1]!.claim_text }] });
+  claims[1]!.source_quote = '没人说过的另一句话，即使有网址也不能塞到提纲里。';
+  assert.deepEqual(read().map(r => r.text), [shift]);
+});
+
+it('passes a speaker’s words to the title only when this draft and the selected source both use them', () => {
+  const text = '小陈指着空白签字栏说：“这张表能签，出事了谁去现场？”';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '小陈在交接时的提问。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: text };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  const onPage = '小陈问：“这张表能签，出事了谁去现场？”';
+  assert.deepEqual(storyReferences(ledger, onPage, [], new Set(['E042'])), [{ evidence_id: 'E042', text }]);
+  assert.deepEqual(storyReferences(ledger, onPage, [], new Set(['E041'])), []);
+  assert.deepEqual(storyReferences(ledger, '只是感叹了一句。', [], new Set(['E042'])), []);
+});
+
+it('compares a completed action across sections with the same person’s original plan', () => {
+  const original = '他表示，今后会改用图书馆夜间自习室。';
+  const earlier = '小李说他打算用新开的夜间自习室。';
+  const later = '小李后来用了那间夜间自习室。';
+  const body = earlier + '\n\n## 经过一学期\n\n' + later;
+  const ledger = (text: string) => ({ ...research, content: JSON.stringify({ claims: [{ evidence_id: 'E042',
+    claim_type: 'case_report', source_url: url, verification_status: 'search_excerpt', source_quote: text, claim_text: '图书馆的开放安排。' }] }) });
+  const source = '记者问小李怎么安排晚上的时间。' + original;
+  assert.deepEqual(reportedPlanCues(ledger(source), body), [{ earlier, later, evidence_id: 'E042', original }]);
+  for (const last of ['小王后来用了那间夜间自习室。', '小李后来用了附近的体育场。', '小李后来用了那间夜间自习室吗？',
+    '小李后来打算用夜间自习室。', '如果小李后来用了那间夜间自习室，情形会怎样。']) {
+    assert.deepEqual(reportedPlanCues(ledger(source), body.replace(later, last)), []);
+  }
+  for (const other of [source + later, source.replace('小李', '小王'), source.replace('夜间自习室', '青年阅览室')]) {
+    assert.deepEqual(reportedPlanCues(ledger(other), body), []);
+  }
+  assert.deepEqual(reportedPlanCues(null, body), []);
+});
+
+it('keeps the order of events when both ends of a story borrow one short account', () => {
+  const lead = '我试着举手，话筒里先响起一阵杂音。';
+  const a = '她提醒我：“把右边的开关拨下来。”';
+  const b = '临走时我说：“这回总算能听清了。”';
+  const source = lead + a + '休息过后我们重试了一回。' + b + '第二天我换了电池。';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '小陈试话筒。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: source };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  const body = a + '\n\n第二天，他说：“这回总算能听清了。”';
+  const moments = [a, b].map(quote => ({ sourceUrl: url, quote }));
+  const full = [{ evidence_id: 'E042', text: source }];
+  assert.deepEqual(storyReferences(ledger, body, [], undefined, moments), full);
+  assert.deepEqual(storyReferences(ledger, body, [], new Set(['E042'])), full);
+  assert.deepEqual(storyReferences(ledger, body, [], new Set(['E099'])), []);
+  assert.deepEqual(storyReferences(ledger, a, [], undefined, moments), [{ evidence_id: 'E042', text: a }]);
+});
+
+it('keeps the second speaker in a bookmarked sentence even if four unrelated dates compete with it', () => {
+  const dates = [1, 2, 3, 4].map(n => `第${n}场在5月1日约好了6月3日正式比赛。`);
+  const line = '室友问“你还去不去夜校”，她停了一会儿才说“我不想告诉他我已经退学了”。';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '报名夜校。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: dates.join('') + line };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  const copy = dates.join('') + '室友问她，你还去不去夜校？';
+  const moment = { sourceUrl: url, quote: '室友问“你还去不去夜校”' };
+  assert.deepEqual(storyExcerpts(ledger, copy, [moment]), [line]);
+  const selected = storyReferences(ledger, copy, [], undefined, [moment]);
+  assert.equal(selected.length, 4);
+  assert.deepEqual(selected[0], { evidence_id: 'E042', text: line });
+  assert.deepEqual(storyExcerpts(ledger, copy, [{ ...moment, sourceUrl: url + 'other' }]), []);
+  assert.deepEqual(storyExcerpts(ledger, copy, [{ ...moment, quote: '我把这个故事另编一段' }]), []);
+});
+
+it('shows a real opening or ending even without a second date or repeated transfer, with no inference from planner notes', () => {
+  const event = '那天换班的时候，小陈顺口说起打算报考夜校。';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '有人想报名。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: event + '别的班次有人已经毕业。' };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  const text = '那天换班的时候小陈回来说起了夜校。再过一个月，他已经坐进了课堂。';
+  const moment = { sourceUrl: url, quote: '小陈顺口说起打算报考夜校', interest: '后来已经上课了。' };
+  const compare = (copy: string, book = moment) => storyReferences(ledger, copy, [], undefined, [book]);
+  assert.deepEqual(compare(text), [{ evidence_id: 'E042', text: event }]);
+  assert.deepEqual(compare('没有写这个故事。'), []);
+  assert.deepEqual(compare(text, { ...moment, sourceUrl: url + '2' }), []);
+  assert.deepEqual(compare(text, { ...moment, quote: moment.interest }), []);
+});
 
 it('compares people and dates only against short matching lines from the selected case', () => {
   const dates = '她在4月和队友约好，6月3日一起参加第一场比赛。';
@@ -342,6 +582,14 @@ it('offers the last selected case to the planner and validates its original quot
   assert.ok(result.reduce((n, source) => n + source.text.length, 0) <= 20_000);
   assert.deepEqual(result[5], { ...result[5], caseLeads: [{ evidenceId: 'E042', note: claims[5]!.claim_text }] });
   assert.ok(result[5]!.text.includes(claims[5]!.source_quote));
+  const reference = { ...snapshot, id: 'author-web-reader', sourceReference: 'https://mp.weixin.qq.com/s/inspiration',
+    content: '同事以为他要走，他却把空了的办公室钥匙带了回来。'.repeat(800) };
+  const withReference = researchReadings({ listRunEvents: () => events }, 'p',
+    { ...research, content: JSON.stringify({ claims }) }, [reference], true, false, [], [reference]);
+  assert.deepEqual(withReference.map(source => source.url), [...claims.map(claim => claim.source_url), reference.sourceReference]);
+  assert.ok(withReference.at(-1)!.text.startsWith('同事以为他要走'));
+  assert.ok(withReference.reduce((n, source) => n + source.text.length, 0) <= 20_000);
+  assert.ok(withReference.at(-1)!.truncated);
   claims[5]!.source_quote = '没有出现在搜索结果中的其他内容。';
   assert.equal(read().length, 5);
 });
@@ -353,7 +601,7 @@ it('carries an explicitly marked unopened excerpt only when its exact URL and qu
     id: 'search', projectSeq: 5, operationId: 'search', type: 'tool.completed',
     payload: { result: { ok: true, callId: 'search', toolName: 'search_research_sources',
       result: { mode: 'external', evidenceText: JSON.stringify([{ url: original, excerpt: quote }]) } } } }];
-  const claim = { source_id: 'S1', source_quote: quote, verification_status: 'search_excerpt', use_boundary: '限该次实验任务。' };
+  const claim = { source_id: 'S1', source_quote: quote, verification_status: 'search_excerpt', use_boundary: '限该次实验任务。', titleZh: '' };
   const get = (sourceUrl: string, overrides: Partial<typeof claim> = {}, rows = events) =>
     researchReadings({ listRunEvents: () => rows }, 'p', { ...research,
       content: JSON.stringify({ sources: [{ source_id: 'S1', source_url: sourceUrl }], claims: [{ ...claim, ...overrides }] }) });
@@ -361,6 +609,7 @@ it('carries an explicitly marked unopened excerpt only when its exact URL and qu
   assert.equal(reading?.url, original);
   assert.equal(reading?.text, quote);
   assert.equal(reading?.sourceType, 'search_excerpt');
+  assert.equal(get(original, { titleZh: '实验任务中的判断' })[0]?.sourceTitleZh, '实验任务中的判断');
   assert.match(reading?.useBoundary ?? '', /限该次实验任务。/u);
   assert.equal(reading?.candidateOnly, undefined);
   assert.equal(get(original, { use_boundary: '仅见搜索摘录，未核对网页全文。尚未经资料员选材，只作线索。' })[0]?.candidateOnly, true);

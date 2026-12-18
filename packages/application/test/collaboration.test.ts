@@ -677,7 +677,10 @@ it('sends the selected role text to each writing stage and preserves its actual 
   const catalog = new Map(getRolePromptCatalog().map(row => [row.id, row]));
   assert.equal(catalog.size, getRolePromptCatalog().length);
   assert.equal(catalog.get('workflow.confirmed_reading_selection')?.group, '提纲师段小纲');
-  for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection']) {
+  for (const id of ['workflow.column_sketch', 'workflow.column_outline']) {
+    assert.equal(catalog.get(id)?.group, '提纲师段小纲');
+  }
+  for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection', 'workflow.column_outline']) {
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
@@ -4372,6 +4375,44 @@ it("refuses to overwrite a concurrent user body edit after specialist dispatch",
     assert.match(f.storage.getArtifactVersion(f.storage.inspectProject("p")!.latestBodyVersionId!)!.content, /保留我的手动修改/u);
     assert.ok(f.storage.listRunEvents(result.runId).some((e) => ['BASE_VERSION_CONFLICT', 'WRITING_READINESS_REQUIRED', 'TOOL_PERMISSION_DENIED'].includes((e.payload.result as any)?.error?.code)), 'a concurrent edit must revoke write permission, invalidate admission or fail write CAS');
   } finally { f.close(); }
+});
+
+it('keeps the assigned fact check recoverable when a model reports an unknown stop before any answer', async () => {
+  class InterruptedCheck extends CollaborationProvider {
+    unavailable = true;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (this.unavailable && collaborationState(request)?.factPhase === 'extract') {
+        yield { type: 'response_activity', phase: 'reasoning' };
+        yield { type: 'error', error: { code: 'MODEL_RESPONSE_INVALID', message: '模型返回了未知结束原因', retryable: false } };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new InterruptedCheck();
+  const f = setup(provider);
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'check-retry',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+  try {
+    const result = await f.app.runDraft(f.input);
+    const before = f.storage.listRunEvents(result.runId);
+    const bound = f.storage.inspectProject('p')!;
+    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'MODEL_RESPONSE_INVALID');
+    assert.equal(f.storage.getRun(result.runId)?.status, 'waiting_user');
+    assert.notEqual(f.storage.getFactCheckStatus('p').status, 'passed');
+    await bridge.selectSession('p', result.sessionId);
+    assert.equal(bridge.getSnapshot().recoverableRuns.find(r => r.runId === result.runId)?.nextStage, 'fact_check');
+    provider.unavailable = false;
+    await bridge.resumeRun(result.runId, 'resume', { operationId: 'retry-extraction' });
+    for (let i = 0; i < 500 && f.storage.getRun(result.runId)?.status === 'running'; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    const resumed = f.storage.listRunEvents(result.runId).slice(before.length);
+    const next = resumed.find(e => e.type === 'request.dispatch_attempted')?.payload;
+    assert.equal(next?.actor, 'fact_extract');
+    assert.equal(next?.fixedFactBinding, before.findLast(e => e.type === 'request.dispatch_attempted')?.payload.fixedFactBinding);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, bound.latestBodyVersionId);
+    assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
+  } finally { bridge.dispose(); f.close(); }
 });
 
 it("rejects fact output when its bound body changed during the expert request", async () => {

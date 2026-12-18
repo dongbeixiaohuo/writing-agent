@@ -48,6 +48,7 @@ class FactProvider extends ModelProviderBase {
     if (input.factPhase === 'extract') {
       if (this.scenario === 'title' || titleProof) {
         assert.match(system, /标题也一样.*作者的主张和可验证的事实.*某种效果，仍须核对/u);
+        assert.match(system, /读整段.*虚拟人物.*真人经历.*真实事件、研究和统计照查/u);
         assert.match(system, /标题和正文有同一事实，只提交一条/u);
         output = { claims: [
           { paragraphId: 'T', bodyParagraphId: 'P2', claimText: headQuotes[0], ...(titleProof ? { matchedEvidenceIds: ['E042'] } : {}) },
@@ -263,6 +264,56 @@ it('judges a shared title and body fact only once and blocks the unsupported tit
   assert.match(status.assessment!.reportContent, /换一个不依赖这条说法的标题/u);
   assert.deepEqual(provider.requests.map(request => request.input.factPhase), ['extract', 'verify']);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+for (const explicit of [false, true]) it(`keeps a body-only date separate from a supported headline and compares both accounts (separate row: ${explicit})`, async t => {
+  const title = '乘客买好车票后，“没能回家”';
+  const body = '乘客早在9月就买好了12月3日回乡的车票。';
+  const other = '乘客12月4日搬了家。';
+  const tail = explicit ? [] : Array.from({ length: 6 }, (_, index) => `车站12月${index + 5}日加开了班车。`);
+  const reports = [
+    '乘客9月就已购买了12月3日回乡的车票。',
+    '乘客原本买好了12月4日回老家的车票，后来没能回家。',
+    '乘客12月4日搬了家，当天给邻居打过电话。' + tail.join(''),
+  ];
+  const f = fixture(['# ' + title, body + other, ...tail].join('\n\n'), JSON.stringify({ claims: reports.map((source_quote, i) => ({
+    evidence_id: 'E04' + (i + 2), claim_type: 'date', claim_text: source_quote, source_quote,
+    source_title: '返乡采访', source_publisher: '地方日报', source_url: 'https://example.test/' + i, accessed_at: '2026-12-01',
+    reliability: 'high', use_boundary: '采访', verification_status: 'search_excerpt',
+  })) }));
+  t.after(() => f.close());
+  const provider = new class extends FactProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      this.requests.push({ input, system: request.messages[0]!.content, size: 0 });
+      const matchedEvidenceIds = ['E042', 'E043', 'E044'];
+      const output = input.factPhase === 'extract' ? { claims: [
+        { paragraphId: 'T', bodyParagraphId: explicit ? 'P2.1' : 'P2.1-2', matchedEvidenceIds,
+          claimText: explicit ? title : '乘客9月买了12月3日回乡的车票，没能回家，并于12月4日搬了家' },
+        ...(explicit ? [{ paragraphId: 'P2.1', claimText: '乘客车票日期为12月3日', matchedEvidenceIds }] : []),
+        { paragraphId: 'P2.2', claimText: other, matchedEvidenceIds: ['E044'] },
+        ...tail.map((claimText, i) => ({ paragraphId: 'P' + (i + 3), claimText, matchedEvidenceIds: ['E044'] })),
+      ] } : { judgments: input.claims.map((claim: { claimId: string; articleQuote: string }) => ({
+        claimId: claim.claimId, status: 'SUPPORTED', important: false, summary: '有一条来源支持。', action: '无需修改。',
+        evidenceIds: [claim.articleQuote === other || tail.includes(claim.articleQuote) ? 'E044' : 'E043'],
+        ...(claim.articleQuote === title ? { titleEvidence: { evidenceId: 'E043', sourceQuote: reports[1] },
+          action: '标题无需修改，正文日期应改为12月4日。' } : {}),
+      })) };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  const run = f.start(provider);
+  const result = await run.result;
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims ?? [];
+  assert.deepEqual(claims.map(c => [c.articleQuote, c.status]), [
+    [title, 'SUPPORTED'], [body, 'UNSUPPORTED'], [other, 'SUPPORTED'], ...tail.map(text => [text, 'SUPPORTED']),
+  ], JSON.stringify({ result, claims: claims.map(c => [c.claimText, c.status]) }));
+  assert.equal(claims[0]!.claimText, title);
+  assert.deepEqual(claims[1]!.ledgerComparison?.evidenceIds, ['E042', 'E043']);
+  assert.match(claims[1]!.evidenceSummary, /12月3日.*12月4日/u);
+  assert.doesNotMatch(claims.map(c => c.recommendedAction).join(''), /改为.*4日/u);
+  assert.equal(provider.requests.length, 2);
 });
 
 for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis'] as const) it(`checks quoted title evidence against the actual source (${scenario})`, async t => {

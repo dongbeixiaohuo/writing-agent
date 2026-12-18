@@ -164,6 +164,11 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
     detail: '这次安排与当前写作进度或作者的选择对不上。',
     remediation: '回到对话查看现在停在哪一步，再重试或告诉助手要接着做什么。',
   }
+  if (code === 'BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS') return {
+    title: '这段正文还需要调整',
+    detail: '有一处资料引用没交代清楚，或把写稿时的备注带进了文章。之前保存的内容还在。',
+    remediation: '如已暂停，点「重试这一步」让主笔继续修改，无需重发资料。',
+  }
   if (code === 'BODY_STAGE_CONTAINS_PROCESS_NOTES' || code === 'BODY_STAGE_STRUCTURE_MISMATCH') return {
     title: '这次正文没有保存',
     detail: code === 'BODY_STAGE_CONTAINS_PROCESS_NOTES'
@@ -359,6 +364,11 @@ export function explainRunFailure(context: RunFailureContext): RunFailureExplana
     title: '正在调整个别候选标题',
     detail: code === 'PUBLICATION_TITLE_OFF_TOPIC' ? '有标题只写到一段插曲，没能带出全文要讲的事。' : '这次重拟的编号和需要调整的编号没有对上。',
     remediation: '其他候选和正文都会保留。如已暂停，点「重试这一步」继续拟题。',
+  }
+  if (code === 'PUBLICATION_TITLE_TEMPLATE') return {
+    title: '正在调整候选标题的写法',
+    detail: '首推用了常见的对比句，或多个标题的句式太像。',
+    remediation: '正文和其他候选已保留。如已暂停，点「重试这一步」只重拟这些标题。',
   }
   if (code === 'PUBLICATION_TITLE_HEADING_COLLISION') return {
     title: '有候选标题与正文小标题重复',

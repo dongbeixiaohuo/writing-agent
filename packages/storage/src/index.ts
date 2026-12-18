@@ -1618,17 +1618,18 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             (!blockedRun || blockedRun.id === assessmentRunId) &&
             (input.mode !== 'resume' || assessmentRunId === requestedRun?.id || matchedPointer)) {
           if (input.mode === 'recheck' && !matchedPointer && !sourceRunId && assessmentRun.status === 'completed') {
-            const independent = events.find(event => event.runId === assessmentRunId && event.type === 'run.started' &&
-              event.payload.purpose === 'writing-pack:fact-check' && !event.payload.factCheckHandoffKey);
-            const receipt = independent && events.some(event => {
+            const completedCheck = events.find(event => event.runId === assessmentRunId && event.type === 'run.started' &&
+              (event.payload.purpose === 'writing-pack:fact-check' || event.payload.purpose === 'writing-pack:draft') &&
+              !event.payload.factCheckHandoffKey);
+            const receipt = completedCheck && events.some(event => {
               const execution = event.payload.result as { ok?: boolean; toolName?: string; result?: { assessmentId?: string; snapshotId?: string } } | undefined;
               return event.runId === assessmentRunId && event.type === 'tool.completed' && event.projectSeq > assessment.createdEventSeq &&
                 execution?.ok && execution.toolName === 'submit_fact_check' && execution.result?.assessmentId === assessment.id &&
                 execution.result.snapshotId === snapshot.snapshotId;
             });
-            // A new click can revisit a fully settled independent check. Continue and an open
-            // handoff still adopt the existing result and recover its receipt when needed.
-            if (receipt && independent.operationId !== operationId) {
+            // A fresh click can revisit a settled report from either the writing
+            // flow or a standalone check. Continue and receipt recovery still reuse it.
+            if (receipt && completedCheck.operationId !== operationId) {
               const prior = events.findLast(event => event.type === 'run.started' && event.operationId === operationId &&
                 event.payload.purpose === 'writing-pack:fact-check' && event.payload.sessionId === sessionId &&
                 event.runId && matchesCurrent(event.payload.factCheckBinding, event.runId));

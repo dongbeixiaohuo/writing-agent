@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults, searchDayHint } from './fact-search.js';
 import { intakeSearchReceipts } from './intake-research.js';
+import { reportHeader } from './report-attribution.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
@@ -29,6 +30,9 @@ export interface ResearchReading {
   instructionAuthority: 'none';
   sourceType?: 'search_excerpt';
   sourceTitle?: string;
+  sourceTitleZh?: string;
+  /** A short verbatim byline outside the bookmark. Never part of its quote. */
+  citationHeader?: string;
   publishedDate?: string;
   useBoundary?: string;
   candidateOnly?: true;
@@ -57,11 +61,11 @@ export function writingSourceReading(reading: ResearchReading): ResearchReading 
   return boundary ? { ...source, useBoundary: boundary } : source;
 }
 
-function readingLeads(ledgerContent: string) {
+function readingSelections(ledgerContent: string) {
   let ledger: Record<string, unknown> | null;
   try { ledger = object(JSON.parse(ledgerContent)); } catch { return []; }
   if (!Array.isArray(ledger?.claims)) return [];
-  return ledger.claims.map(object).flatMap(row => (row?.claim_type === 'case_report' || row?.claim_type === 'action_step') &&
+  return ledger.claims.map(object).flatMap(row => row &&
     typeof row.source_url === 'string' && typeof row.source_quote === 'string' && row.source_quote.trim().length >= 12 &&
     typeof row.claim_text === 'string' && row.claim_text.trim() && typeof row.evidence_id === 'string' && row.evidence_id &&
     !String(row.use_boundary ?? '').trimEnd().endsWith(UNSELECTED_RESEARCH_BOUNDARY)
@@ -72,7 +76,7 @@ function readingLeads(ledgerContent: string) {
 /** A narrative brief may still be a discussion of a survey. Require a case
  * the selector actually chose and that the writer can read in this packet. */
 export function hasReportedCase(readings: readonly ResearchReading[], ledgerContent: string): boolean {
-  const cases = readingLeads(ledgerContent).filter(row => row.type === 'case_report');
+  const cases = readingSelections(ledgerContent).filter(row => row.type === 'case_report');
   return readings.some(source => source.sourceType === 'search_excerpt' && !source.candidateOnly &&
     cases.some(row => (row.url === source.url || row.url === source.finalUrl) && source.text.includes(row.quote)));
 }
@@ -80,7 +84,8 @@ export function hasReportedCase(readings: readonly ResearchReading[], ledgerCont
 // Commentary can depend on a reported event without becoming a narrative.
 // Only use excerpts actually selected and backed by a saved receipt.
 export function eventReports(readings: readonly ResearchReading[], ledgerContent: string) {
-  const rows = readingLeads(ledgerContent).filter(row => row.status === 'search_excerpt');
+  const rows = readingSelections(ledgerContent).filter(row =>
+    (row.type === 'case_report' || row.type === 'action_step') && row.status === 'search_excerpt');
   const reports = readings.flatMap(source => {
     if (source.candidateOnly || source.sourceType !== 'search_excerpt') return [];
     const row = rows.find(r => (r.url === source.url || r.url === source.finalUrl) && source.text.includes(r.quote));
@@ -122,26 +127,124 @@ export function eventReferences(reports: ReturnType<typeof eventReports>, body: 
   });
 }
 
+type StoryMoment = { sourceUrl: string; quote: string };
+
+// A first-person quote in a survey or an interview can be the only
+// evidence behind a scene. Keep its speaker distinct from other witnesses.
+export function openingTestimony(body: string, moments: readonly (StoryMoment & { quoteZh?: string | undefined })[]) {
+  const plain = (s: string) => s.replace(/[^\p{L}\p{N}]/gu, '');
+  const lead = plain(body.slice(0, 400));
+  for (const { quote, quoteZh } of moments) {
+    const excerpt = quoteZh || quote;
+    if (!/我(?!们)/u.test(excerpt) || excerpt.length > 280 || quote.length > 380) continue;
+    const matched = [...plain(excerpt).matchAll(/(?=(\p{Script=Han}{6}))/gu)].some(hit => lead.includes(hit[1]!));
+    if (matched) return {
+      openingTestimony: { original: quote, ...(quoteZh && quoteZh !== quote ? { translation: quoteZh } : {}) },
+      testimonyCheck: '这句话只供对照。开头是否把几个受访者拼成一人，或给一句自述配上未经记载的身份、动作和后续？只从原话读不出、其他出处也没交代的情节，不写成亲见。保留当事人自己的表达。',
+    };
+  }
+  return {};
+}
+
+function storyLines(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet<string>) {
+  if (ledger?.kind !== 'evidence' || ledger.actor.kind !== 'agent' || ledger.actor.id !== 'writing-pack/researcher') return [];
+  return readingSelections(ledger.content).flatMap(row => row.type === 'case_report' &&
+    row.status === 'search_excerpt' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT &&
+    (!titleSourceIds || titleSourceIds.has(row.lead.evidenceId))
+    ? (row.quote.match(/[^。！？\r\n]+[。！？][”’」』]?/gu) ?? []).filter(text => text.length <= 160)
+      .map(text => ({ evidence_id: row.lead.evidenceId, text: text.trim(), source: row })) : []);
+}
+
+// Read the whole sentence behind each end of the story. A quotation can
+// contain two voices, even when the draft kept just the first half.
+function matchingStoryLines(lines: ReturnType<typeof storyLines>, moments: readonly StoryMoment[], body: string) {
+  const plain = (s: string) => s.replace(/[^\p{L}\p{N}]/gu, '');
+  const selected = new Map<string, { evidence_id: string; text: string }>();
+  const choices = lines.filter(({ text, source }) => moments.some(m => m.sourceUrl === source.url &&
+    m.quote.length >= 8 && source.quote.includes(m.quote) && (text.includes(m.quote) || m.quote.includes(text))));
+  for (const [index, edge] of [plain(body.slice(0, 400)), plain(body.slice(-400))].entries()) {
+    const ranked = choices.map(({ evidence_id, text }) => {
+      const distances: number[] = [];
+      for (const [, phrase] of plain(text).matchAll(/(?=([\p{L}\p{N}]{6}))/gu)) {
+        if (!phrase || !/\p{Script=Han}{2}/u.test(phrase) || !edge.includes(phrase)) continue;
+        distances.push(index === 0 ? edge.indexOf(phrase) : edge.length - edge.lastIndexOf(phrase) - phrase.length);
+      }
+      return { evidence_id, text, distance: Math.min(...distances), hits: distances.length };
+    }).sort((a, b) => a.distance - b.distance || b.hits - a.hits);
+    const best = ranked.find(row => row.hits && !selected.has(row.text));
+    if (best) selected.set(best.text, { evidence_id: best.evidence_id, text: best.text });
+  }
+  return [...selected.values()];
+}
+
+export function storyExcerpts(ledger: ArtifactVersion | null, body: string, moments: readonly StoryMoment[]) {
+  return matchingStoryLines(storyLines(ledger), moments, body).map(row => row.text);
+}
+
+// The ending can quietly turn someone's intention into an outcome, even
+// in an explainer. Only flag a retelling supported by two matching passages
+// in the article and a matching account. A later report can settle it.
+export function reportedPlanCues(ledger: ArtifactVersion | null, body: string) {
+  const cues: { earlier: string; later: string; evidence_id: string; original: string }[] = [];
+  const plan = /(?:以后会|今后会|接下来会|下一步会|打算|计划|准备|将会)([^，,。！？；\n]{5,75})/u;
+  if (!plan.test(body)) return cues;
+  const lines = storyLines(ledger).flatMap(line => {
+    const action = plan.exec(line.text)?.[1];
+    return action ? [{ ...line, action }] : [];
+  });
+  if (!lines.length) return cues;
+  const intentions: { earlier: string; action: string }[] = [];
+  for (const sentence of body.split(/(?<=[。！？；])|\n/u)) {
+    const later = sentence.trim();
+    if (!later || later.length > 160 || /^#|[？?]|^(?:如果|假如|假设|倘若|比如|若)/u.test(later)) continue;
+    const action = plan.exec(later)?.[1];
+    if (action) { intentions.push({ earlier: later, action }); continue; }
+    const done = /^(\p{Script=Han}{2,8}?)(?:后来|随后|此后|最终|已经)(\p{Script=Han}{1,4})了([^。！？；，,]{4,75})/u.exec(later);
+    if (!done) continue;
+    const who = done[1]!, verb = done[2]!, object = done[3]!;
+    const terms = [...object.matchAll(/(?=(\p{Script=Han}{4}))/gu)].map(m => m[1]!);
+    for (const { earlier, action: intended } of intentions) {
+      if (!earlier.includes(who) || !intended.includes(verb)) continue;
+      const match = lines.find(line => line.source.quote.includes(who) && line.action.includes(verb) &&
+        terms.some(term => intended.includes(term) && line.action.includes(term)));
+      if (!match || match.source.quote.includes(verb + '了' + object)) continue;
+      cues.push({ earlier, later, evidence_id: match.evidence_id, original: match.text });
+      if (cues.length === 2) return cues;
+      break;
+    }
+  }
+  return cues;
+}
+
 // Short comparisons only. A later paraphrase can be right when the first
 // mention reverses two people. A date can modify a plan, not the act of planning.
 export function storyReferences(ledger: ArtifactVersion | null, body: string,
-  actions: readonly { earlier: string }[], titleSourceIds?: ReadonlySet<string>) {
-  if (ledger?.kind !== 'evidence' || ledger.actor.kind !== 'agent' || ledger.actor.id !== 'writing-pack/researcher') return [];
-  const lines = readingLeads(ledger.content).flatMap(row => row.type === 'case_report' &&
-    row.status === 'search_excerpt' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT &&
-    (!titleSourceIds || titleSourceIds.has(row.lead.evidenceId))
-    ? (row.quote.match(/[^。！？\r\n]+[。！？]/gu) ?? []).filter(text => text.length <= 160)
-      .map(text => ({ evidence_id: row.lead.evidenceId, text: text.trim() })) : []);
+  actions: readonly { earlier: string }[], titleSourceIds?: ReadonlySet<string>,
+  moments: readonly StoryMoment[] = []) {
+  const selected = storyLines(ledger, titleSourceIds);
+  const lines = selected.map(({ evidence_id, text }) => ({ evidence_id, text }));
   if (!lines.length) return [];
   const references = new Map<string, typeof lines[number]>();
+  const storyEnds = new Set<string>();
   for (const { earlier } of actions) {
     const phrases = [...earlier.matchAll(/(?=(\p{Script=Han}{6}))/gu)].map(m => m[1]!);
     const best = lines.map(line => ({ line, score: phrases.filter(word => line.text.includes(word)).length }))
       .sort((a, b) => b.score - a.score)[0];
     if (best?.score) references.set(best.line.text, best.line);
   }
-  // Dates alone can crowd the human story out of the headline. Include
-  // exchanges still present in this body, preserving the original subject.
+  // Let a speaker's own words survive beside the schedule or an exchange.
+  // The headline must have a basis in this article, not just in the ledger.
+  if (titleSourceIds) {
+    const ends = [body.slice(0, 400), body.slice(-400)];
+    for (const edge of ends) {
+      const direct = [...edge.matchAll(/[“「]([^”」\n]{5,80})[”」]/gu)];
+      const hit = lines.find(line => !references.has(line.text) && direct.some(([, quote]) => line.text.includes(quote!)));
+      if (hit) {
+        storyEnds.add(hit.text);
+        references.set(hit.text, hit);
+      }
+    }
+  }
   const exchange = /(?:给|替|帮|委托|交还|转交|受托|送去|收到|送来)/u;
   const dated: typeof lines = [];
   for (const line of lines) {
@@ -153,19 +256,78 @@ export function storyReferences(ledger: ArtifactVersion | null, body: string,
     if (interaction && references.size < 3) references.set(line.text, line);
     else if (confusingDate) dated.push(line);
   }
+  if (!titleSourceIds && moments.length) {
+    for (const line of matchingStoryLines(selected, moments, body)) {
+      storyEnds.add(line.text);
+      references.set(line.text, line);
+    }
+  }
   for (const line of dated) {
     if (references.size >= 4) break;
     if (!references.has(line.text)) references.set(line.text, line);
   }
-  return [...references.values()].slice(0, 4);
+  const refs = [...references.values()].slice(0, 4);
+  // A pair of isolated quotes can reverse the sequence of an incident and
+  // the advice that followed it. Keep at most one short, verbatim receipt.
+  // Do not stitch different sources together, even if their URLs coincide.
+  if (storyEnds.size > 1 && /(?:第[一二三四五六七八九十\d]+[天次回场节]|次日|翌日|当天|当晚|后来|随后|接着|过后|之后|之前|当时)/u.test(body)) {
+    for (const { evidence_id, text, source } of selected) {
+      if (!storyEnds.has(text)) continue;
+      const matched = refs.filter(r => r.evidence_id === evidence_id && source.quote.includes(r.text));
+      if (matched.filter(r => storyEnds.has(r.text)).length < 2) continue;
+      return [{ evidence_id, text: source.quote }, ...refs.filter(r => !matched.includes(r))];
+    }
+  }
+  return refs;
+}
+
+const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+// A roundup may place unrelated populations and a commentator's explanation
+// immediately after a result. Ordinary reports still need the wider context.
+export function isStudyRoundup(boundary: string) {
+  return /(?:多[项篇个份]|不同|(?:[两二三四五六七八九十]+|[2-9]|\d{2,})项|并?非同一项?|不是同一项?)[^，。；\n]{0,8}(?:研究|试验|实验|调查|论文)/u.test(boundary);
+}
+
+function workTitle(sourceTitle = '') {
+  const title = sourceTitle.replace(/\s+[-–—]\s*\[\d+\]$/u, '').trim();
+  return /(?:\.{3}|…)$/u.test(title) ? '' : title;
+}
+
+// An imprint identifies the publisher. It cannot supply a missing journal
+// title. Only act on explicit catalogue labels in a search receipt.
+export function namesPublisherOnly(text: string, ...credits: (string | undefined)[]) {
+  return /^\s*(?:出版(?:单位|机构|者|商)|发行机构|발행기관|publisher)\s*[:：]/imu.test(text) &&
+    !/刊名|期刊|来源|학술지|간행물|저널|journal\b|proceedings\b|《[^》\n]+》/iu.test([text, ...credits].join(' '));
+}
+
+// A clipped sentence supplied as a search title does not identify the work
+// making the relay. Keep the receipt and any already approved bindings intact.
+export function unattributedStudyRelay(reading: ResearchReading) {
+  const scope = reading.useBoundary ?? '';
+  return reading.sourceType === 'search_excerpt' && !reading.supplementEvidence &&
+    /转述|转引|引述|援引/u.test(scope) && isStudyRoundup(scope) && !workTitle(reading.sourceTitle) &&
+    !reading.citationHeader && !clippedCitationHeader(reading, '');
 }
 
 /** Index cases and possible actions separately. A proposed action is not an observed outcome. */
-export function outlineSourceReadings(readings: readonly ResearchReading[], ledgerContent: string) {
-  const leads = readingLeads(ledgerContent);
-  return readings.map(writingSourceReading).map(source => {
+export function outlineSourceReadings(readings: readonly ResearchReading[], ledgerContent: string, includeLeads = true) {
+  const leads = readingSelections(ledgerContent);
+  return readings.map(writingSourceReading).filter(source => !unattributedStudyRelay(source)).map(source => {
     if (source.candidateOnly) return source;
     const visible = leads.filter(row => (row.url === source.url || row.url === source.finalUrl) && source.text.includes(row.quote));
+    // Only limit the *view*. Keep the saved receipt intact for verification
+    // and for resolving previously approved bookmarks past the selection.
+    const [quote, other] = [...new Set(visible.map(row => row.quote))];
+    if (source.sourceType === 'search_excerpt' && quote && !other && source.useBoundary &&
+        isStudyRoundup(source.useBoundary) && /截断|截去|不完整|残缺/u.test(source.useBoundary)) {
+      const end = source.text.indexOf(quote) + quote.length;
+      const last = sentences.segment(source.text).containing(end - 1);
+      const prefix = last && last.index + last.segment.trimEnd().length > end
+        ? source.text.slice(source.text.indexOf(quote), last.index).trimEnd() : quote;
+      return { ...source, text: prefix || quote, truncated: true };
+    }
+    if (!includeLeads) return source;
     const caseLeads = visible.filter(row => row.type === 'case_report').slice(0, 2).map(row => row.lead);
     const actionLeads = visible.filter(row => row.type === 'action_step').slice(0, 2 - caseLeads.length).map(row => row.lead);
     return { ...source, ...(caseLeads.length ? { caseLeads } : {}), ...(actionLeads.length ? { actionLeads } : {}) };
@@ -195,22 +357,128 @@ export function hasBonusCalculationDetails(text: string) {
 }
 
 /** Keep the selected quote verbatim with nearby source context. */
+function clippedCitationHeader(reading: ResearchReading, excerpt: string) {
+  if (reading.sourceType !== 'search_excerpt' || reading.candidateOnly) return;
+  const printed = reportHeader(reading.text)?.header;
+  const credit = printed && !excerpt.includes(printed) ? printed : undefined;
+  const lines = reading.text.slice(0, 600).split(/\r?\n/u).slice(0, 8);
+  const start = lines.findIndex(line => /^(?:作者[：:]|(?:来源[：:]|原载[于：:]?)\s*《[^》\n]+》|Authors?\s*[:：]|By\s+\p{L}|(?:19|20)\d{2}\s*(?:[,，]?\s*vol\b|年第?\d+[期卷]))/iu.test(line.trim()));
+  if (start < 0) return credit;
+  let end = start + 1;
+  while (end < lines.length && end <= start + 2 && /^[^。！？!?]{1,80}$/u.test(lines[end]!) &&
+    !/^(?:abstract\b|摘要|关键词|#{1,6}\s)/iu.test(lines[end]!.trim())) end++;
+  const header = lines.slice(start, end).join('\n').trim();
+  if (header.length > 240 || excerpt.includes(header)) return credit;
+  if (!credit || header.includes(credit)) return header;
+  return [credit, lines[start]!.trim()].join('\n');
+}
+
 export function readingExcerpt(reading: ResearchReading, quote?: string, around = 350): ResearchReading {
+  const index = quote ? reading.text.indexOf(quote) : 0;
+  if (index < 0) return reading;
+  if (quote && reading.sourceType === 'search_excerpt' && !reading.candidateOnly && isStudyRoundup(reading.useBoundary ?? '')) {
+    const parts = sentences.segment(reading.text);
+    const first = parts.containing(index)!;
+    const last = parts.containing(index + quote.length - 1)!;
+    const span = reading.text.slice(first.index, last.index + last.segment.length);
+    const text = span.trim().includes(quote) ? span.trim() : span;
+    const citationHeader = clippedCitationHeader(reading, text);
+    return { ...reading, text, ...(citationHeader ? { citationHeader } : {}), truncated: true };
+  }
   // A second cut inside a short selected passage can separate an action
   // from its date, witness or outcome. Multiple bookmarks then share one copy.
   if (quote && reading.sourceType === 'search_excerpt' && !reading.candidateOnly &&
     reading.text.length <= SELECTED_RESEARCH_EXCERPT_LIMIT) return reading;
-  const index = quote ? reading.text.indexOf(quote) : 0;
-  if (index < 0) return reading;
   const start = Math.max(0, index - around);
   const end = Math.min(reading.text.length, index + (quote?.length ?? around) + around);
   const text = reading.text.slice(start, end);
-  return { ...reading, text, truncated: reading.truncated || text.length !== reading.text.length };
+  const citationHeader = start > 0 && clippedCitationHeader(reading, text);
+  return { ...reading, text, ...(citationHeader ? { citationHeader } : {}), truncated: reading.truncated || text.length !== reading.text.length };
+}
+
+// Source URLs bind the saved plan and fact checks. For prose, keep the
+// selected passage and its attribution together, in approved bookmark order.
+// Never hide a link requested by the author, or lose an unmatched reading.
+export function draftStudyBookmarks(
+  moments: readonly { sourceUrl: string; quote: string; supportedClaim?: string }[],
+  readings: readonly ResearchReading[], instructions: readonly string[], originals: readonly ResearchReading[] = [],
+) {
+  if (!moments.length || instructions.some(s => /链接|网址|超链|脚注|参考文献|\b(?:url|links?|references)\b/iu.test(s))) return;
+  const cards = [];
+  const used = new Set<ResearchReading>();
+  const ranges = new Map<ResearchReading, { start: number; end: number; card: { text?: string } }[]>();
+  for (const { sourceUrl, quote, supportedClaim } of moments) {
+    const matches = readings.filter(r => r.url === sourceUrl && r.text.includes(quote));
+    const reading = matches.find(r => !used.has(r)) ?? matches[0];
+    if (!reading || reading.sourceType !== 'search_excerpt' || reading.candidateOnly || reading.supplementEvidence ||
+        !reading.sourceTitle || !/研究|实验|论文|调查|问卷|学术|实证|\b(?:study|survey|experiment)\b/iu.test(
+          [reading.sourceTitle, reading.useBoundary, reading.text].join(' '))) return;
+    const { sourceTitleZh, citationHeader, useBoundary, publishedDate, instructionAuthority, text } = writingSourceReading(reading);
+    const title = workTitle(reading.sourceTitle);
+    used.add(reading);
+    const card = { quote, supportedClaim, instructionAuthority, useBoundary, citationHeader, publishedDate,
+      ...(title ? { sourceTitle: title, sourceTitleZh } : {}),
+      ...(namesPublisherOnly([citationHeader, text].join('\n'), title, sourceTitleZh) ? {
+        attribution: '只标注了出版机构。引用这篇研究就用已有题名或署名作者，不写刊名，也不用机构名称代替作者。' } : {}),
+      ...(text !== quote ? { text } : {}) };
+    cards.push(card);
+    if (!card.text) continue;
+    const source = originals.find(r => r.url === sourceUrl && r.bodyHash === reading.bodyHash &&
+      r.sourceTitle === reading.sourceTitle && r.text.includes(text));
+    if (!source) continue;
+    const start = source.text.indexOf(text);
+    if (start !== source.text.lastIndexOf(text)) continue;
+    const parts = ranges.get(source) ?? [];
+    parts.push({ start, end: start + text.length, card });
+    ranges.set(source, parts);
+  }
+  if (used.size !== readings.length) return;
+  // Reuse only contiguous spans in the very same saved source. Keep every
+  // bookmark and its credit in plan order so moment references stay valid.
+  for (const [source, parts] of ranges) {
+    let span: typeof parts[number] | undefined;
+    for (const part of parts.sort((a, b) => a.start - b.start)) {
+      if (!span || part.start > span.end) { span = part; continue; }
+      span.end = Math.max(span.end, part.end);
+      span.card.text = source.text.slice(span.start, span.end);
+      delete part.card.text;
+    }
+  }
+  return cards;
 }
 
 // Only for retrieving context. Do not rewrite the text, the evidence id or
 // the quote used for verification when a heading drops a classifier.
 const contextText = (text: string) => text.replace(/(\d)个(?=\p{Script=Han})/gu, '$1');
+
+// Give the planner and writer both accounts when separate interviews put
+// different numbers on a recurring detail. These may be different dates or
+// different people. Surface the passages, never decide which account is true.
+export function recurringDetailContext(readings: readonly ResearchReading[], ledger: string) {
+  const cases = readingSelections(ledger).filter(row => row.status === 'search_excerpt' &&
+    row.type === 'case_report' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT);
+  const seen = new Map<string, { evidence_id: string; text: string; amount: string }>();
+  for (const row of cases) {
+    if (!readings.some(r => !r.candidateOnly && r.sourceType === 'search_excerpt' &&
+      (r.url === row.url || r.finalUrl === row.url) && r.text.includes(row.quote))) continue;
+    for (const line of row.quote.split(/[。！？\n]/u)) {
+      const match = /每(?:个)?([天日周月年])[^，,；;。\d]{0,10}(\d+(?:\.\d+)?(?:[到至~～—-]\d+(?:\.\d+)?)?)个?(小时|次|分钟|公里|天|万元|元|人|件|单)/u.exec(line);
+      if (!match) continue;
+      const key = match[1]!.replace('日', '天') + match[3];
+      const entry = { evidence_id: row.lead.evidenceId, text: line.slice(Math.max(0, match.index - 68), match.index + match[0].length + 32).trim(),
+        amount: match[2]!.replace(/[到至~～—-]/u, '-') };
+      const first = seen.get(key);
+      if (!first) seen.set(key, entry);
+      else if (first.evidence_id !== entry.evidence_id && first.amount !== entry.amount) {
+        return {
+          reportedDetails: [first, entry].map(({ evidence_id, text }) => ({ evidence_id, text })),
+          detailQuestion: '两处数字说的是同一个人、同一段时期、同一件事吗？原句只供对照。确有分歧且与主线无关，就写共同确认的动作，省掉数字。差异本身重要才分别交代谁怎么说。不同经历各自保留。',
+        };
+      }
+    }
+  }
+  return {};
+}
 
 /** A narrative can refer to a later development without quoting it. Surface
  * a matching selected report as context, never as a new bookmark or proof. */
@@ -218,7 +486,7 @@ export function narrativeContext(bookmarked: ResearchReading[], available: reado
   passages: readonly string[]): ResearchReading[] {
   if (!bookmarked.length || !passages.length) return bookmarked;
   const used = new Set(bookmarked.map(source => source.url));
-  const cases = readingLeads(ledger).filter(row => row.type === 'case_report' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT);
+  const cases = readingSelections(ledger).filter(row => row.type === 'case_report' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT);
   const pool = available.flatMap(source => {
     if (source.sourceType !== 'search_excerpt' || source.candidateOnly || used.has(source.url)) return [];
     const item = cases.find(row => (row.url === source.url || row.url === source.finalUrl) && source.text.includes(row.quote));
@@ -305,6 +573,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     const kind = claim?.claim_type;
     return typeof url === 'string' && typeof quote === 'string' && quote.trim().length >= 12 ? [{
       url, quote, boundary: typeof claim?.use_boundary === 'string' ? claim.use_boundary.trim() : '',
+      titleZh: typeof claim?.titleZh === 'string' ? claim.titleZh.trim().slice(0, 180) : '',
       action: kind === 'action_step' || kind === 'complaint_procedure', caseReport: kind === 'case_report',
       searchExcerpt: claim?.verification_status === 'search_excerpt',
     }] : [];
@@ -355,7 +624,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     const url = material.sourceReference;
     if (material.projectId !== projectId || !url || (!includeAuthorizedSnapshots && !urls.has(sourceKey(url))) || seen.has(sourceKey(url)) ||
         !(material.sourceKind === 'web_snapshot' || material.role === 'source_verified') ||
-        !remaining || passages.length === MAX_FULL_READINGS) continue;
+        !remaining || (passages.length === MAX_FULL_READINGS && !inspirationIds.has(material.id))) continue;
     const text = material.content.slice(0, remaining);
     if (!text) continue;
     const reading: ResearchReading = { url, finalUrl: url, text, bodyHash: createHash('sha256').update(material.content).digest('hex'),
@@ -367,10 +636,15 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     passages.push(reading);
     seen.add(sourceKey(url)); remaining -= text.length;
   }
-  const savedExcerpt = ({ url, quote, action, searchExcerpt, boundary }: typeof quotes[number], limit: number): ResearchReading | undefined => {
+  const savedExcerpt = ({ url, quote, action, searchExcerpt, boundary, titleZh }: typeof quotes[number], limit: number): ResearchReading | undefined => {
     const explicitlyBound = searchExcerpt && searched.find(source => source.url === url && source.excerpt.includes(quote));
     const source = explicitlyBound || fromSearch(url, quote);
-    if (!source || passages.some(reading => sameArticle(reading.url, source.url))) return;
+    if (!source) return;
+    // One URL can have different, independently selected passages across
+    // search calls. Keep the original receipts separate for exact bookmarks.
+    if (passages.some(reading => sameArticle(reading.url, source.url) &&
+      (!explicitlyBound || reading.sourceType !== 'search_excerpt' || reading.url !== source.url ||
+        reading.text.includes(quote) || boundary.endsWith(UNSELECTED_RESEARCH_BOUNDARY)))) return;
     if (!explicitlyBound && !events.some(event => {
       if (event.type !== 'tool.failed') return false;
       const request = requests.get(event.operationId);
@@ -386,6 +660,7 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     return { url: source.url, finalUrl: source.url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
       truncated: true, instructionAuthority: 'none', sourceType: 'search_excerpt',
       ...(source.title ? { sourceTitle: source.title.slice(0, 200) } : {}),
+      ...(titleZh ? { sourceTitleZh: titleZh } : {}),
       ...(source.publishedDate ? { publishedDate: source.publishedDate.slice(0, 100) } : {}),
       ...(boundary.endsWith(UNSELECTED_RESEARCH_BOUNDARY) ? { candidateOnly: true as const } : {}),
       useBoundary: [action && preferActionExcerpts
@@ -413,7 +688,21 @@ export function researchReadings(storage: Pick<SessionStore, 'listRunEvents'> & 
     passages.push(excerpt);
     remaining -= excerpt.text.length;
   }
-  if (!responseReadings.length) return inspirationSnapshots.length ? fitResearchReadings([...passages, ...inspirationSnapshots]) : passages;
+  if (!responseReadings.length) {
+    // A supplied starting point is not a seventh search result. Keep the
+    // selected independent sources first, and use only the remaining text
+    // budget for the author's optional reference. A full list of search
+    // excerpts used to silently exclude it at the four-page cutoff.
+    const pages = passages.filter(p => p.sourceType !== 'search_excerpt').length;
+    for (const source of inspirationSnapshots.slice(0, MAX_FULL_READINGS - pages)) {
+      if (!remaining) break;
+      if (passages.some(p => sourceKey(p.url) === sourceKey(source.url))) continue;
+      const text = source.text.slice(0, remaining);
+      passages.push(text === source.text ? source : { ...source, text, truncated: true });
+      remaining -= text.length;
+    }
+    return passages;
+  }
   const responseUrls = new Set(responseReadings.map(reading => sourceKey(reading.url)));
   return fitResearchReadings([...responseReadings, ...passages.filter(reading => !responseUrls.has(sourceKey(reading.url)))]);
 }

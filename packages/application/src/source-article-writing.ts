@@ -51,6 +51,16 @@ export function sourceArticleReferences(materials: readonly SourceArticleMateria
     ...(!material.displayName.startsWith('Web source:') ? { title: material.displayName } : {}) }));
 }
 
+// With inspiration-only sources the original headline can otherwise take
+// over the approved angle even when the article itself was not selected.
+export function articleCreditsForReadings(use: SourceArticleUse | undefined, articles: ReturnType<typeof sourceArticleReferences>,
+  readings: readonly { url: string }[]) {
+  if (!use) return {};
+  const sourceArticles = use === 'inspiration'
+    ? articles.filter(article => readings.some(r => isInspirationReferenceUrl(r.url, [article]))) : articles;
+  return sourceArticles.length ? { sourceArticles } : {};
+}
+
 export function sourceArticleUseInstructions(use: SourceArticleUse | undefined, stage: 'outline' | 'draft') {
   if (!use) return '';
   if (use === 'inspiration') return '\n作者选择「只作创作灵感」。这条已确认的要求优先于其他阅读路线、选材及开头指令。以作者选定的题目和自己的问题组织文章，独立设计开头、主线和结尾。原文作者、人物的出场及故事推进不能充当本文结构；原文片段只是可选材料。只有正文实际引用或转述原文的观点、叙述或案例时，才在使用处交代出处；来源信息中的 author 是网页明确展示的署名，引用时可使用该署名，account 是公众号名称，不能当作作者。' +

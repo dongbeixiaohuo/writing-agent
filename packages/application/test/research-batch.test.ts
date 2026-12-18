@@ -117,13 +117,15 @@ it('keeps independent results and only the new anchored passage from mixed cover
       { url: source, title: '公共收入试点评估', content: quote },
     ] }));
     const assignment = f.storage.listRunEvents(run.runId)[0]!;
-    record('plan_research_queries', { queries: [query, '其他两地试点', '财政资金来源', '超出预留额度'] });
     const policy = () => lightResearchPolicy({ storage: f.storage, events: f.storage.listRunEvents(run.runId), assignment, expectedBodyVersionId: null,
-      ready: true, unreadArtifacts: [], topic: '全民基本收入如何影响议价？', task: '', directionFixed: true,
+      ready: true, unreadArtifacts: [], topic: '全民基本收入如何影响议价？', audience: '做临时工的人', task: '', directionFixed: true,
       materials: f.storage.listMaterials('p'), search, sourceArticleUse: 'inspiration', reserveIndependentSearch: true });
+    assert.equal(JSON.parse(policy().userMessage.split('COLLABORATION_STATE=')[1]!).audience, '做临时工的人');
+    record('plan_research_queries', { queries: [query, '其他两地试点', '财政资金来源', '超出预留额度'] });
     assert.deepEqual(policy().localTool?.arguments.queries, [query, '其他两地试点', '财政资金来源']);
     record('run_research_searches', await executeResearchBatch({ storage: f.storage, search, queries: [query] }, context()));
     const selectionPrompt = JSON.parse(policy().userMessage.split('COLLABORATION_STATE=')[1]!);
+    assert.equal(selectionPrompt.audience, '做临时工的人');
     assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R1').coversReference, true);
     assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R2').coversReference, true);
     const selection = (id: string, independentQuote?: string) => ({ id, point: '材料的要点', boundary: '限原摘录。',

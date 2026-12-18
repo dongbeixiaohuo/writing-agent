@@ -2,11 +2,25 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from '../src/fact-ledger-comparison.js';
+import { conflictingLedgerDates, ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, verifyLedgerCandidates, type LedgerEntry } from '../src/fact-ledger-comparison.js';
 import { selectLedgerCase } from '../src/fact-case-scope.js';
 
 const row = (claim_text: string, source_quote = 'Recorded evidence.', ledgerId = 'E042'): LedgerEntry => ({
   ledgerId, claim_text, source_quote, use_boundary: '查阅原文时注意适用范围。', url: 'https://example.com/source'
+});
+
+test('only compare dates for a common subject and action, not neighbouring passengers, trips or publication dates', () => {
+  const text = '陈小林9月就买好了12月3日回乡的车票。';
+  const compare = (second: string) => conflictingLedgerDates(text, text,
+    [row('返乡', text), row('返乡', second, 'E043')])?.map(entry => entry.date.text);
+  assert.deepEqual(compare('陈小林计划回家。他原本买好了12月4日回乡的车票。'), ['12月3日', '12月4日']);
+  for (const other of [
+    '陈小林的同事陈小华也买好了12月4日回乡的车票。',
+    '陈小华原本买好了12月4日回乡的车票。',
+    '陈小林原本买好了12月4日参观展览的门票。',
+    '陈小林接受了采访。12月4日的报道里提到回乡的车票。',
+    '陈小林买好了12月4日回乡的车票，又买好了12月8日回乡的车票。',
+  ]) assert.equal(compare(other), undefined, other);
 });
 
 test('case matching requires a unique actor/action and the corresponding label in the original', () => {

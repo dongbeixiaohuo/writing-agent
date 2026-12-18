@@ -6,30 +6,41 @@ const markdown = unified().use(remarkParse);
 export const SECTION_LAYOUT_REQUIRED = 'BODY_SECTION_LAYOUT_REQUIRED';
 
 type Section = { heading: string; readerGain: string };
-export type AnalysisSectionLayout = { sections: Section[]; omitSubheadings: boolean };
+export type AnalysisSectionLayout = { sections: Section[]; omitSubheadings: boolean; preserveSections?: true };
 
 const authorPreamble = /^(?:(?:这篇(?:文章|稿)?|正文|全文|文章|我希望|我想|请|就|也|还是)\s*)+/u;
 const layoutLabel = /^(?:排版(?:要求)?|正文结构)[：:]\s*/u;
 const noSubheadings = /^(?:(?:不要|不用|无需|别|不必|不需要)(?:再|另)?(?:加上?|设(?:置)?|用|保留)?|不加|不设|不带|无|去掉|取消|删除|删掉)(?:小标题|分段标题|[二2]级标题)|^(?:(?:不要|不用|无需|别|不必)分|不分)(?:成)?(?:[一二三四五六七八九十0-9]+个?)?(?:小节|章节|节)|^(?:小标题(?:都|全)?(?:不要|取消|去掉)|no (?:section headings|subheadings)|without (?:section headings|subheadings))/iu;
 const useSubheadings = /^(?:恢复|加上?|保留|设置|使用|采用|需要|可以用)(?:原来的|原有的|原有|各节)?(?:[一二三四五六七八九十0-9]+个)?(?:小标题|分节|小节|[二2]级标题)|^分成[一二三四五六七八九十0-9]+个?(?:小节|章节|节)|^(?:please )?(?:add|keep|restore) (?:the )?(?:section headings|subheadings)\b/iu;
 
+const keepSectionLayout = /^(?:(?:不要|不得|不能|不许|别)(?:改动|合并|删减|删掉|删除)(?:原有的?|任何)?|(?:保留|保持)(?:原来的|原有的?|全部|所有|每个|各节)?)(?:章节|小节|小标题|分节|[二2]级标题)|^(?:保留|分成|写成|分为|保持|设置|使用|需要|用)\s*[一二三四五六七八九十0-9]+\s*个?(?:小标题|章节|小节|节|[二2]级标题)|^(?:please )?keep (?:the )?(?:section headings|subheadings)\b/iu;
+
 export function analysisSectionLayout(plan: PrewritingAssessment | null, authorInstructions: readonly string[]): AnalysisSectionLayout {
   let omitSubheadings = false;
+  let preserveSections = Boolean(plan?.guideSteps?.length);
   for (const sentence of authorInstructions.flatMap(line => line.split(/[。！？；，,\n]/u))) {
     const instruction = sentence.trim().replace(layoutLabel, '').replace(authorPreamble, '');
+    if (keepSectionLayout.test(instruction)) preserveSections = true;
     if (noSubheadings.test(instruction)) omitSubheadings = true;
     else if (useSubheadings.test(instruction)) omitSubheadings = false;
   }
   const sections = !omitSubheadings && !plan?.guideSteps?.length ? plan?.narrativePlan?.analysisSections ?? [] : [];
-  return { omitSubheadings, sections: sections.map(section => ({ ...section,
+  return { omitSubheadings, ...(preserveSections ? { preserveSections: true } : {}), sections: sections.map(section => ({ ...section,
     heading: section.heading.trim().replace(/^#{1,6}(?:\s+|$)/u, '').replace(/\s+#+$/u, '').replace(/\s+/gu, ' '),
   })) };
+}
+
+/** Only validated editorial edits change the layout, never a missing heading in model output. */
+export function afterSectionMerges(layout: AnalysisSectionLayout, indexes?: readonly number[]): AnalysisSectionLayout {
+  if (!Array.isArray(indexes) || !indexes.length || layout.preserveSections || !layout.sections.length ||
+      indexes.length >= layout.sections.length || indexes.some(i => !Number.isInteger(i) || i < 0 || i >= layout.sections.length)) return layout;
+  return { ...layout, sections: layout.sections.filter((_, index) => !indexes.includes(index)) };
 }
 
 export function sectionLayoutPrompt(layout: AnalysisSectionLayout): string {
   if (layout.omitSubheadings) return '\n遵守作者的排版要求，全文连贯展开，不加分节小标题。';
   if (!layout.sections.length) return '';
-  return '\n正文按确认提纲的 analysisSections 顺序逐节展开，每节从相关正文开始处用一个独立的 Markdown 二级小标题（##）。标题可缩短，保留各节的辨识度和独立内容。';
+  return `\n正文按确认提纲的 analysisSections 顺序逐节展开，共 ${layout.sections.length} 个 Markdown 二级小标题（##）。开头引子不另加小标题。每节第一句就往前走，别把小标题再念一遍。作者没指定原句时，小标题可缩短，把提纲中的抽象术语换成读者听得懂的动作或追问。`;
 }
 
 function sectionText(text: string): string {
@@ -70,6 +81,17 @@ export function analysisSectionRepair(content: string, sections: readonly Sectio
   return { layoutMatches, subheadings, paragraphs };
 }
 
+export function recoverMisleveledTitle(content: string, sections: readonly Section[], repair: ReturnType<typeof analysisSectionRepair>) {
+  const [first, ...rest] = repair.subheadings;
+  if (!first || !rest.length || rest.length !== sections.length || content.slice(0, first.start).trim() ||
+      !/^##[ \t]+\S/u.test(first.text) || bindSectionIndexes(first.text, sections).length ||
+      !repair.paragraphs.some(block => first.end <= block.start && block.end <= rest[0]!.start) ||
+      !rest.every((heading, i) => sectionText(heading.text) === sectionText(sections[i]!.heading))) return;
+  const revised = content.slice(0, first.start) + content.slice(first.start + 1);
+  if (articleBlocks(revised).filter(block => block.depth === 1).length === 1 &&
+      analysisSectionRepair(revised, sections).layoutMatches) return revised;
+}
+
 function removeSpanEnd(content: string, end: number): number {
   return end + (content.slice(end).match(/^[\t ]*(?:\r?\n|$)(?:[\t ]*\r?\n)?/u)?.[0].length ?? 0);
 }
@@ -92,7 +114,13 @@ export function applyAnalysisSectionAnchors(content: string, sections: readonly 
     const before = subheadings.find(({ end }) => end <= paragraph.start && !content.slice(end, paragraph.start).trim());
     if (before) {
       const known = bindSectionIndexes(before.text, sections);
-      if (known.includes(index)) { reused.add(before.start); return []; }
+      // If the first sentence already says the plan heading, restoring that
+      // heading verbatim echoes it twice. Keep a distinct, aligned writer
+      // heading in this case, never one bound to a different section.
+      const lead = sectionText(paragraph.text.split(/[。！？\n]/u, 1)[0]!);
+      const echo = !known.length && lead.startsWith(sectionText(sections[index]!.heading)) &&
+        !lead.startsWith(sectionText(before.text)) && subheadings.filter(h => sectionText(h.text) === sectionText(before.text)).length === 1;
+      if (known.includes(index) || echo) { reused.add(before.start); return []; }
     }
     return [{ start: paragraph.start, end: paragraph.start, text: `## ${sections[index]!.heading}${newline}${newline}` }];
   });

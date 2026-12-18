@@ -804,6 +804,7 @@ it('routes a saved title intent directly to the specialist and presents the save
     assert.equal(provider.requests.length, 1);
     const expert = provider.requests[0]!;
     assert.match(expert.messages[0]!.content, /ACTOR=title/u);
+    assert.match(expert.messages[0]!.content, /别把改过后的结果算给最初那个人或工具/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
     assert.match(expert.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
     assert.match(expert.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
@@ -1151,6 +1152,44 @@ for (const question of ['只解释第二段为什么拖沓，不要执行专项�
     assert.equal(f.storage.listArtifactVersions('p', 'report', `author-turn:${result.runId}`).some(report => JSON.parse(report.content).requestedAction === 'fact_check'), false);
   } finally { f.close(); }
 });
+
+for (const [mistake, instruction] of [
+  ['fact_check', '请只做局部事实纠错，先对照台账核对原文的年份，改成准确的绝对年月，出修改对比。其余正文和标题保留。'],
+  ['full_writing', '请直接修改正文，生成一处可接受的段落修改对比。只修正第二段，其余文字、标题和结构保持原样。'],
+] as const) it(`routes a scoped correction to a preview even when classified as ${mistake}`, async () => {
+  const provider = new AuthorProvider([]);
+  const f = setup(provider, [mistake, null]);
+  try {
+    const before = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    const block = f.storage.getBodyDocument(before)!.blocks.at(-1)!;
+    provider.calls.push({ name: 'propose_author_revision', args: { edits: [{ blockId: block.id, content: '第二段修正。' }] } });
+    const result = await f.service.startAuthorTurn(input(instruction)).result;
+    const request = provider.requests[0]!;
+    assert.ok(request.tools?.some(tool => tool.name === 'propose_author_revision'));
+    assert.ok(!request.tools?.some(tool => /request_author_|search|delegate_author/u.test(tool.name)));
+    assert.ok(request.messages.some(m => m.content.includes(block.content) && m.content.includes(instruction)));
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.equal(provider.requests.length, 1);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, before);
+    assert.equal(f.storage.listRevisionProposals('p')[0]?.edits[0]?.targetBlockId, block.id);
+    assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+  } finally { f.close(); }
+});
+
+for (const message of ['请只讨论“直接修改正文”会怎么处理', '只换标题，正文别动', '如果我只改第二段，还需要再核查吗？']) {
+  it(`does not treat a title change, a quote or a question as an instruction to edit the body: ${message}`, async () => {
+    const provider = new AuthorProvider([{ name: 'respond_author', args: { reply: '正文保持原样。' } }]);
+    const f = setup(provider, ['revise_body', null]);
+    try {
+      const turn = await f.service.startAuthorTurn(input(message)).result;
+      assert.ok(turn.ok);
+      const receipt = f.storage.listArtifactVersions('p', 'report', `author-intent:${turn.runId}`)[0]!;
+      assert.equal(JSON.parse(receipt.content).intent, 'discuss');
+      assert.deepEqual(f.storage.listRevisionProposals('p'), []);
+      assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
+    } finally { f.close(); }
+  });
+}
 
 it('offers full-writing handoff only for an explicit full-writing request, never a scoped edit', async () => {
   const provider = new AuthorProvider([{ name: 'request_author_full_writing', args: {} }, { name: 'respond_author', args: { reply: '只准备第二段的修改建议。' } }]);

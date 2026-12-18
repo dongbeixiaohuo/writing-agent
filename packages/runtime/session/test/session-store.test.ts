@@ -8,9 +8,27 @@ import { describe, it } from "node:test";
 import { openWorkspaceStorage } from "../../../storage/src/index.js";
 import { contentHash } from "../../../writing-core/src/index.js";
 import type { JsonValue, ModelRequest } from "../../llm/src/index.js";
-import { SessionStoreError } from "../src/index.js";
+import { DEFAULT_RUN_BUDGET, EMPTY_RUN_USAGE, retryableWritingFailure, SessionStoreError, type RunRecord } from "../src/index.js";
 
 const runtimeActor = { kind: "runtime", id: "runtime-test" } as const;
+
+it("only reopens a saved empty extraction for the matching bound fact attempt", () => {
+  const run: RunRecord = { id: 'r', projectId: 'p', sessionId: 's', planVersion: 'v1', status: 'failed',
+    budget: DEFAULT_RUN_BUDGET, usage: EMPTY_RUN_USAGE, lastCommittedEventSeq: 4, stopReason: 'MODEL_RESPONSE_INVALID',
+    createdAt: '', startedAt: '', completedAt: '' };
+  const reopen = (contentEvents: number, attempt = 0, binding = 'snapshot', message = '模型返回了未知结束原因') =>
+    retryableWritingFailure(run, [
+      { type: 'run.started', payload: { purpose: 'writing-pack:draft' } },
+      { type: 'request.dispatch_attempted', payload: { actor: 'fact_extract', requestId: 'r1', attemptIndex: 0, fixedFactBinding: binding } },
+      { type: 'request.failed', payload: { requestId: 'r1', attemptIndex: attempt, stream: { contentEvents, reasoningEvents: 7 },
+        error: { code: 'MODEL_RESPONSE_INVALID', message } } },
+    ]);
+  assert.deepEqual(reopen(0), { stage: 'fact_check', stopReason: 'MODEL_RESPONSE_INVALID' });
+  assert.equal(reopen(1), null);
+  assert.equal(reopen(0, 1), null);
+  assert.equal(reopen(0, 0, ''), null);
+  assert.equal(reopen(0, 0, 'snapshot', '未授权的工具'), null);
+});
 
 function createProject(workspacePath: string) {
   const storage = openWorkspaceStorage({ workspacePath });

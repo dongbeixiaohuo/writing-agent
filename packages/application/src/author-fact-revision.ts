@@ -50,7 +50,11 @@ export function authorFactRevision(storage: WritingApplicationStorage, body: Bod
       claim.claimText].find(value => value && body.content.includes(value));
     const articleQuote = ['body', '正文'].includes(claim.location) ? quote ?? null : null;
     const blockIds = articleQuote ? blocksForFactQuote(body, articleQuote, locks) : [];
-    const matchedIds = new Set(articleQuote ? verifyLedgerCandidates(articleQuote, claim.claimText, evidenceIds, rows).map(match => match.ledgerId) : []);
+    // A recorded comparison already identified the conflicting source. Fuzzy
+    // rematching the incorrect attribution can pull in the very outlet it confused.
+    const compared = claim.ledgerComparison?.status === 'CONTRADICTED' ? claim.ledgerComparison.evidenceIds : [];
+    const matchedIds = new Set(!articleQuote ? [] : compared.length ? compared
+      : verifyLedgerCandidates(articleQuote, claim.claimText, evidenceIds, rows).map(match => match.ledgerId));
     return { claimId: claim.claimId, articleQuote, claimText: claim.claimText, evidenceSummary: claim.evidenceSummary,
       recommendedAction: claim.recommendedAction, blockIds, evidence: rows.filter(row => matchedIds.has(row.ledgerId)) };
   });

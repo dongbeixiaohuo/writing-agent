@@ -44,6 +44,15 @@ test('DeepSeek and same-run source-cache diagnostics identify service and avoide
   assert.match(steps[1]!.outputPreview!, /复用本轮缓存.*无新网络请求/);
 });
 
+test('explains attribution and template repairs without telling authors to start over', () => {
+  for (const [errorCode, expected] of [['PUBLICATION_TITLE_TEMPLATE', /对比句/u],
+    ['BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS', /资料引用/u]] as const) {
+    const explanation = explainRunFailure({ kind: 'tool', status: 'failed', errorCode });
+    assert.match(explanation.detail, expected);
+    assert.match(explanation.remediation, /重试这一步/u);
+  }
+});
+
 test('parallel reader requests have distinct ordinary persona labels and preserve their individual failures', () => {
   assert.equal(recordedActorLabel('review_reader_a'), '模拟读者 A');
   assert.equal(recordedActorLabel('review_reader_b'), '模拟读者 B');

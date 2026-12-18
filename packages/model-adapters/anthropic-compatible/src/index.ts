@@ -12,7 +12,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure } from "../../../runtime/llm/src/model-service-failures.js";
+import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 import { interruptedStream, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS } from "../../openai-compatible/src/index.js";
 
 export interface AnthropicCompatibleModelCapabilities {
@@ -432,7 +432,7 @@ function mapFinishReason(
     case "refusal":
       return "content_filter";
     default:
-      throw invalidResponse("模型返回了未知结束原因");
+      throw invalidResponse(UNKNOWN_FINISH_REASON);
   }
 }
 
