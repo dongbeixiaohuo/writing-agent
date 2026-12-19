@@ -6,7 +6,7 @@ import type { JsonValue, StoragePort } from '../../writing-core/src/index.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { stageArtifact, stageMarker } from './workflow-tools.js';
 import type { WritingWorkflowStage } from '../../writing-pack/src/index.js';
-import { isDirectionAcknowledgment, selectedDirection } from './conversation-ideation.js';
+import { isDirectionAcknowledgment, resolveDirectionChoice } from './conversation-ideation.js';
 
 export const AUTHOR_INTENTS = ['approve_checkpoint', 'revise_checkpoint', 'confirm_direction', 'revise_direction', 'propose_direction',
   'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
@@ -74,13 +74,16 @@ const AUTHOR_INTENT_CONTRACT = 'sourceQuote可以省略，程序会绑定当前�
 export function createConversationIntent(options: {
   storage: IntentStorage; projectId: string; sessionId: string | undefined; userMessage: string;
   context: unknown; allowedIntents: readonly AuthorIntent[]; directionCandidates?: readonly string[];
+  /** Canonical, non-authorizing decision already committed for this exact author turn. */
+  retryDecision?: { intent: 'propose_direction'; selectionIndex: number } | { intent: 'revise_direction' };
   decisionSource?: 'explicit_checkpoint_button';
 }) {
   const { storage, projectId, userMessage } = options;
   const project = storage.inspectProject(projectId)!;
   const checkpoint = pendingCheckpoint(storage, projectId, options.sessionId);
-  const directions = options.directionCandidates ?? [];
-  const exactDirection = selectedDirection(userMessage, directions);
+  const directions = !checkpoint && options.allowedIntents.includes('propose_direction') ? options.directionCandidates ?? [] : [];
+  const choice = resolveDirectionChoice(userMessage, directions);
+  const localDecision = options.retryDecision ?? (choice ? { intent: 'propose_direction' as const, selectionIndex: choice.index } : null);
   let resolved: (ReplyIntent & { artifactVersionId: string }) | null = null;
   const definition = {
     name: 'interpret_author_reply', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:intent'],
@@ -88,15 +91,24 @@ export function createConversationIntent(options: {
     inputSchema: { type: 'object', properties: {
       intent: { type: 'string', enum: [...options.allowedIntents] },
       sourceQuote: { type: 'string', minLength: 1, description: 'Legacy optional echo. The application binds the complete current author message.' },
-      selectionIndex: { type: ['integer', 'null'], minimum: 1, maximum: 6, description: '选标题或明确选中一个现有写作方向时填写从1开始的编号。自述方向或没有明确选择时省略。' }, reason: { type: 'string', minLength: 1, maxLength: 1200 },
+      selectionIndex: directions.length ? {
+        description: '明确选中已展示方向时填写从1开始的编号，例如选第一条填数字 1。另提方向或讨论时省略。',
+        anyOf: [{ type: ['integer', 'null'], minimum: 1, maximum: directions.length },
+          { type: 'string', enum: directions.map((_, i) => String(i + 1)) }],
+      } : { type: ['integer', 'null'], minimum: 1, maximum: 6, description: '选标题时填写从1开始的编号。没有明确选择时省略。' },
+      reason: { type: 'string', minLength: 1, maxLength: 1200 },
     }, required: ['intent', 'reason'], additionalProperties: false },
     execute(args, context) {
       // The model decides semantics only. Provenance is always the exact input
       // already held by the application, never a model-repeated quotation.
       const modelIntent = args.intent;
-      args = { ...args, sourceQuote: userMessage, selectionIndex: args.selectionIndex ?? null };
-      if (exactDirection && options.allowedIntents.includes('propose_direction')) {
-        args = { ...args, intent: 'propose_direction', selectionIndex: directions.indexOf(exactDirection) + 1 };
+      // Only the intake schema accepts a string, and only an exact displayed number.
+      const selectionIndex = directions.length && typeof args.selectionIndex === 'string'
+        ? Number(args.selectionIndex) : args.selectionIndex ?? null;
+      args = { ...args, sourceQuote: userMessage, selectionIndex };
+      if (localDecision) {
+        args = { ...args, intent: localDecision.intent,
+          selectionIndex: localDecision.intent === 'propose_direction' ? localDecision.selectionIndex : null };
       } else if (directions.length && isDirectionAcknowledgment(userMessage)) {
         args = { ...args, intent: 'discuss', selectionIndex: null };
       }
@@ -134,6 +146,9 @@ export function createConversationIntent(options: {
   return { definition: definition as ToolDefinition<ReplyIntent, JsonValue>, record: definition.execute, checkpoint, result: () => resolved,
     policy: (runId: string): AgentRequestPolicy => ({ scopeId: `author-intent:${runId}`, actor: 'director',
       toolChoice: 'required', allowedTools: [definition.name],
+      ...(localDecision ? { localTool: { name: definition.name, arguments: {
+        ...localDecision, reason: options.retryDecision
+          ? '继续使用本轮已保存的写作要求。' : '作者明确选中了本轮已展示的写作方向。' } } } : {}),
       systemPrompt: rolePrompt(storage, AUTHOR_INTENT_PROMPT, projectId) + AUTHOR_INTENT_CONTRACT,
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
         ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '明确要求继续找材料时才选 revise_checkpoint。作者说文章重点写什么、追问什么，不等于要求再查。只讨论写法、来源或取舍时选 discuss。明确同意用这版资料做提纲时选 approve_checkpoint，保留作者附带的写作重点。' } : {}),

@@ -12,6 +12,7 @@ import type {
   TokenUsage,
 } from "./types.js";
 import { isConnectionProbeRequest } from "./connection-probe-guard.js";
+import { EMPTY_TOOL_FINISH } from "./model-service-failures.js";
 
 export interface ProviderTokenUsage {
   readonly inputTokens: number | null;
@@ -356,9 +357,7 @@ export abstract class ModelProviderBase implements ModelProvider {
           case "completed": {
             sawTerminal = true;
             if (event.finishReason === "tool_calls" && calls.size === 0) {
-              yield emitError(
-                invalidResponse("模型声明了工具调用结束原因，但没有返回工具调用"),
-              );
+              yield emitError(invalidResponse(EMPTY_TOOL_FINISH));
               return;
             }
             if (event.finishReason === "max_tokens") {

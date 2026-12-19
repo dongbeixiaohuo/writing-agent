@@ -86,7 +86,7 @@ import css from './WritingAgentShell.module.css'
 import { ABOUT_DATA_DESCRIPTION, ABOUT_PRODUCT_DESCRIPTION, aboutVersionView } from './about.ts'
 import { conversationFollowTarget, isNearConversationBottom } from './conversation-follow.ts'
 import { ConversationNavigator } from './ConversationNavigator.tsx'
-import { checkpointCopy, composerRecoveryMode, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
+import { checkpointCopy, composerRecoveryMode, isDirectionRetry, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
 import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
@@ -445,6 +445,7 @@ export function CheckpointDecisionCard({
   const [error, setError] = useState<string | null>(null)
   const isCheckpoint = recovery.stopReason === 'CO_CREATION_CHECKPOINT' || !!recovery.checkpointApproval
   const needsInput = recovery.stopReason === 'WRITING_INPUT_REQUIRED'
+  const directionRetry = isDirectionRetry(recovery.stopReason)
   const isTitleDiscussion = recovery.inputRequest?.kind === 'publication_selection'
   const searchRecovery = recovery.inputRequest?.kind === 'search_recovery' ? recovery.inputRequest.searchRecovery : undefined
 
@@ -518,11 +519,11 @@ export function CheckpointDecisionCard({
     </p>}
     {error !== null && <p className={css.checkpointError} role="alert">{error}</p>}
     <div className={css.checkpointActions}>
-      <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>
+      {!directionRetry && <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>}
       <div>
         {(modelInterrupted || recovery.modelFailure) && onVerifyConnection
           ? <button className={preferVerify ? css.primaryAction : css.secondaryAction} type="button" disabled={busy} onClick={onVerifyConnection}>验证模型连接</button>
-          : (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
+          : !directionRetry && (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
           <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch(searchRecovery.kind === 'limit' ? 'extend' : 'retry')}>{searchRecovery.kind === 'limit' ? '追加3次搜索' : '重试本次搜索'}</button></>}
         {!searchRecovery && !isCheckpoint && !needsInput && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
@@ -1449,6 +1450,8 @@ export function WritingAgentShell({
   const otherRunningSession = snapshot.sessions.find(session => session.projectId === snapshot.selectedProjectId &&
     session.id !== snapshot.selectedSessionId && session.status === 'running')
   const timeline = conversationWithPreview(snapshot.timelineBySession[snapshot.selectedSessionId] ?? [], snapshot.liveReply, snapshot.activeRunId)
+  const latestMessage = snapshot.conversationIntake?.phase === 'proposal'
+    ? timeline.findLast(item => item.kind === 'message' && item.audience !== 'diagnostic') : undefined
   if (snapshot.liveReply?.id && snapshot.liveReply.runId === snapshot.activeRunId) streamedMessageIdRef.current = snapshot.liveReply.id
   const selectedRecoveries = snapshot.recoverableRuns.filter(run => run.sessionId === snapshot.selectedSessionId)
   const selectedRecoveryKey = selectedRecoveries.map(run => `${run.runId}:${run.status}:${run.stopReason ?? ''}:${run.inputRequest?.candidateVersionId ?? ''}`).join('|')
@@ -1883,7 +1886,9 @@ export function WritingAgentShell({
                 (run === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(run => renderDecision(run))}
               {snapshot.connection === 'running' && <ConversationWorking snapshot={snapshot} bridge={bridge} />}
             {snapshot.conversationIntake?.phase === 'proposal' && <section className={css.intakeConfirmation} aria-label="确认写作方向">
-              <MarkdownContent content={snapshot.conversationIntake.summary} />
+              {!(latestMessage?.kind === 'message' && latestMessage.role === 'assistant' && !latestMessage.streaming &&
+                latestMessage.body.includes(snapshot.conversationIntake.summary)) &&
+                <MarkdownContent content={snapshot.conversationIntake.summary} />}
               <p>这个方向符合你的想法吗？也可以直接在下方告诉我怎么调整。</p>
               <button className={css.primaryAction} type="button" disabled={briefConfirming || snapshot.connection === 'running'} onClick={() => void confirmBrief()}>{briefConfirming ? '正在确认…' : '按这个方向继续'}</button>
               {briefConfirmationError !== null && <p role="alert">{briefConfirmationError}</p>}

@@ -17,13 +17,13 @@ test('a new topic and an earlier unfinished conversation open a direct composer'
         import { renderToStaticMarkup } from 'react-dom/server';
         import { WritingAgentShell } from './packages/ui/src/shell/WritingAgentShell.tsx';
         import { createDeterministicMockBridge } from './packages/client-bridge/src/mock-bridge.ts';
-        export function renderEntry(existing, savedReply) {
+        export function renderEntry(existing, savedReply, recoverableRuns = [], conversationIntake = null) {
           const mock = createDeterministicMockBridge();
           const original = mock.getSnapshot();
           const snapshot = { ...original, mode:'application', selectedProjectId: existing ? original.selectedProjectId : '', selectedSessionId:savedReply ? 'history' : '',
             timelineBySession: savedReply ? {history: [{kind:'message', role:'assistant', id:'saved', body:savedReply, createdAt:'10:00'}]} : original.timelineBySession,
             brief:existing ? {...original.brief, confirmationStatus:'tentative'} : null,
-            projects:existing ? original.projects : [], sessions:[], activeRunId:null, recoverableRuns:[],
+            projects:existing ? original.projects : [], sessions:[], activeRunId:null, recoverableRuns, conversationIntake,
             settings:{...original.settings,credentialReference:'TEST_ONLY'}, runRecords:[] };
           const bridge = {...mock,getSnapshot:()=>snapshot};
           const extensions = {extensionIds:[],listLaunchers:()=>[],getPanel:()=>undefined};
@@ -46,6 +46,27 @@ test('a new topic and an earlier unfinished conversation open a direct composer'
       if (existing) assert.match(html, /查看写作设置/u, 'Existing brief editing remains available')
       else assert.doesNotMatch(html, /高级设置（可选）/u, 'New projects must not show an empty setup menu')
     }
+    const failure = renderEntry(true, '选一个方向', [{ runId: 'old', sessionId: 'history', stopReason: 'INTAKE_SELECTION_INVALID',
+      status: 'waiting_user', checkpointStage: null, nextStage: null }])
+    assert.match(failure, /用原话重试/u)
+    assert.match(failure, /contenteditable="true"[^>]*role="textbox"/i)
+    assert.doesNotMatch(failure, /结束本轮|打开稿件与过程|验证模型连接/u)
+    const missing = renderEntry(true, '先写第1条', [{ runId: 'old', sessionId: 'history', stopReason: 'INTAKE_PROPOSAL_MISSING',
+      status: 'waiting_user', checkpointStage: null, nextStage: null }])
+    assert.match(missing, /方向已选好，写作方案还没生成/u)
+    assert.equal(missing.match(/重新生成方案/gu)?.length, 1)
+    assert.match(missing, /contenteditable="true"[^>]*role="textbox"/i)
+    assert.doesNotMatch(missing, /结束本轮|打开稿件与过程|验证模型连接|选项编号无法识别/u)
+    const revising = renderEntry(true, '开头保留', [{ runId: 'old', sessionId: 'history', stopReason: 'INTAKE_REVISION_NOT_SAVED',
+      status: 'waiting_user', checkpointStage: null, nextStage: null }])
+    assert.match(revising, /修改要求已收到，新方案还没保存/u)
+    assert.equal(revising.match(/继续修改方案/gu)?.length, 1)
+    assert.match(revising, /contenteditable="true"[^>]*role="textbox"/i)
+    const pending = { phase: 'proposal', summary: '开头从那条绕远路写起', proposalVersionId: 'v2' }
+    const proposal = renderEntry(true, '待确认的方向\n\n' + pending.summary, [], pending)
+    assert.equal(proposal.match(/开头从那条绕远路写起/gu)?.length, 1)
+    assert.match(proposal, /按这个方向继续/u)
+    assert.match(renderEntry(true, '你还想怎么调？', [], pending), /开头从那条绕远路写起/u)
     const inline = '1. 客户要的是"系统上线"\n2. 招人是补产品还是补销售\n3. 报价里怎么算毛利'
     const appended = inline.replace('"系统上线"', '“系统上线”')
     const history = `有三个切口。\n\n${inline}\n\n想先确认目标读者。\n\n${appended}\n\n你可以选一个编号，也可以直接说想写哪个方向。`

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { loopBudgetUsage, recoverableEmptyReply } from '../../session/src/index.js';
-import { MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
+import { EMPTY_TOOL_FINISH, MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
 
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
 import type {
@@ -116,6 +116,8 @@ interface RoleToolFields {
 
 type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>> } & (
   { readonly format?: 'text'; readonly contentArgument: string } | { readonly format: 'json_object';
+    /** A recovery attempt must not start another automatic generation loop. */
+    readonly singleAttempt?: boolean;
     readonly completeArguments?: (submitted: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>> | null;
     readonly recoverJson?: (text: string) => unknown;
     readonly formatRepairInstruction?: string }
@@ -140,6 +142,9 @@ export interface AgentRequestPolicy {
   /** Application-owned binding: save a complete text response through the normal
    * tool pipeline, without asking the model to reproduce it as JSON. */
   readonly textOutputTool?: TextOutputTool;
+  /** Opt in to a different submission format before retrying a rejected
+   * single-tool response. No operation from the rejected batch was executed. */
+  readonly recoverSubmission?: (feedback: NonNullable<ModelError['toolSchemaFeedback']> | 'empty') => boolean;
   readonly expectedBodyVersionId?: string | null;
   readonly scopeId: string;
   /** Optional application-owned semantic task state for progress detection.
@@ -1157,7 +1162,11 @@ export class AgentRuntime {
     let pendingOutputTokenLimit: number | null = null;
     let textSaveFailures = 0;
     const rejectedTextHashes = new Set<string>();
-    const rejectTextOutput = (actor: string | undefined, code: string, text: string, automaticCorrections = 2): AgentRunResult | null => {
+    const rejectTextOutput = (policy: AgentRequestPolicy | undefined, code: string, text: string, automaticCorrections = 2): AgentRunResult | null => {
+      if (policy?.textOutputTool?.format === 'json_object' && policy.textOutputTool.singleAttempt) {
+        return this.#failRun(active, 'STAGE_OUTPUT_NOT_SAVED', code, true);
+      }
+      const actor = policy?.actor;
       textSaveFailures++;
       const failureKey = `${code}:${contentHash(text.trim())}`;
       const repeated = rejectedTextHashes.has(failureKey);
@@ -1538,6 +1547,12 @@ export class AgentRuntime {
               messages.push({ role: "user", content: "上次回复达到单次输出长度上限而被截断，本批工具全部未执行，残缺文本没有保存。请重新完整提交当前任务结果，不续接残缺JSON，不重复已完成的阶段。保持要求的正文、研究和事实完整；工具内容直接放入参数，不先在聊天中重复全文，省略重复过程说明。不要为了精简删掉必要事实或伪称任务完成；真实业务缺口仍按原规则提问。" });
               continue executionLoop;
             }
+            if (policy?.recoverSubmission && tools.length === 1 && !attempt.completedToolCalls.length &&
+                modelError?.code === 'MODEL_RESPONSE_INVALID') {
+              const rejected = modelError.message === EMPTY_TOOL_FINISH && attempt.stream.contentEvents === 0 && !attempt.text
+                ? 'empty' : modelError.toolSchemaFeedback;
+              if (rejected && policy.recoverSubmission(rejected)) continue executionLoop;
+            }
             if (modelError?.code === "MODEL_RESPONSE_INVALID" && modelError.toolSchemaFeedback !== undefined) {
               schemaCorrectionCount += 1;
               if (schemaCorrectionCount <= 2) {
@@ -1642,6 +1657,10 @@ export class AgentRuntime {
 
       if (attempt && attempt.completedToolCalls.length === 0 && !policy?.textOutputTool &&
           (submissionOnly || requireToolOnContinuation || policy?.toolChoice === 'required')) {
+        if (tools.length === 1 && attempt.finishReason === 'stop' && attempt.stream.contentEvents === 0 &&
+            !attempt.text && policy?.recoverSubmission?.('empty')) {
+          continue executionLoop;
+        }
         schemaCorrectionCount += 1;
         if (schemaCorrectionCount > 2) return this.#failRun(active, 'MODEL_REQUIRED_TOOL_MISSING',
           'Model did not submit the required operation; no result was saved', true, policy);
@@ -1667,7 +1686,7 @@ export class AgentRuntime {
         ? parsedResearchTextOutput ?? fixedFactOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
-        const stopped = rejectTextOutput(policy?.actor, localCall, attempt.text);
+        const stopped = rejectTextOutput(policy, localCall, attempt.text);
         if (stopped) return stopped;
         if (localCall === 'STAGE_OUTPUT_JSON_INVALID' && textOutputTool?.format === 'json_object' &&
             textOutputTool.formatRepairInstruction && attempt.text) {
@@ -1837,7 +1856,7 @@ export class AgentRuntime {
           }
           if (!result.ok && policy?.recoverAfterToolFailure?.(operationId)) continue executionLoop;
           if (harnessTextOutput && !result.ok) {
-            const stopped = rejectTextOutput(policy?.actor, result.error.code, attempt.text,
+            const stopped = rejectTextOutput(policy, result.error.code, attempt.text,
               result.error.details?.automaticCorrections === 1 ? 1 : undefined);
             if (stopped) return stopped;
           }

@@ -1,4 +1,4 @@
-import type { WritingProjectProjection } from '../../application/src/index.js'
+import { directionRetryOperation, type WritingProjectProjection } from '../../application/src/index.js'
 import type { RunRecord } from '../../runtime/session/src/index.js'
 
 /** Reconnect attempts using the operation recorded on both sides of an authorized
@@ -15,7 +15,9 @@ export function conversationRetries(events: WritingProjectProjection['events'], 
     const id = event.runId
     if (!id || !runIds.has(id)) continue
     const p = event.payload
-    if (event.type === 'run.cancelled' && event.operationId.endsWith(':retire')) {
+    if (event.type === 'run.failed') {
+      pendingStarts.set(directionRetryOperation(id), id)
+    } else if (event.type === 'run.cancelled' && event.operationId.endsWith(':retire')) {
       const suffix = p.stopReason === 'conversation_retry_authorized' ? 'intake'
         : p.stopReason === 'author_retry_authorized' ? 'author-retry' : null
       if (suffix) pendingStarts.set(event.operationId.slice(0, -'retire'.length) + suffix, id)

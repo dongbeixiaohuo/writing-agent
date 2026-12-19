@@ -17,7 +17,7 @@ import {
 } from "../src/index.js";
 import { buildConversationIntakePrompt, confirmConversationBriefState, getConversationIntakeState } from "../src/conversation-intake.js";
 import { createConversationIntent } from "../src/conversation-intent.js";
-import { mergeConversationIdeation, readConversationIdeation } from '../src/conversation-ideation.js';
+import { mergeConversationIdeation, readConversationIdeation, resolveDirectionChoice } from '../src/conversation-ideation.js';
 import { intentFixtureEvents } from './intent-fixture.js';
 
 type ToolArgs = Readonly<Record<string, unknown>>;
@@ -425,12 +425,115 @@ describe("conversation intake", () => {
       const intent = provider.intentRequests.at(-1)!;
       assert.match(intent.messages[0]!.content, /核对作者本轮选了哪个方向。.*只调用interpret_author_reply/su);
       assert.doesNotMatch(intent.messages[0]!.content, /你只负责理解作者本轮的真实意图/u);
-      assert.match(intent.messages[1]!.content, /第二个/u);
+      assert.equal(provider.intentRequests.length, 1);
+      assert.equal(JSON.parse(intent.messages[1]!.content).currentUserMessage, '继续');
+      assert.equal(second.modelRequestCount, 1);
       const confirmed = f.service.confirmConversationBrief('project-1', pending.proposalVersionId!, 'notes-confirm');
       assert.equal(confirmed.phase, 'confirmed');
       assert.equal(confirmed.brief.topic, '夜跑后的观察');
       assert.deepEqual(confirmed.ideation, pending.ideation);
       assert.deepEqual(confirmed.brief.authorAuthorization.firsthandMaterialIds, []);
+      assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
+    } finally { f.close(); }
+  });
+
+  it('uses only one clearly selected displayed direction and preserves quoted wording', () => {
+    const choices = ['城市：谁在跑步', '夜班：为什么绕路', '陪伴：同行的人'];
+    const supplement = '第一段就问“走哪一条？”';
+    assert.deepEqual(resolveDirectionChoice('就写第２条，夜班。' + supplement, choices),
+      { index: 2, direction: choices[1], supplement });
+    const extra = '但别写成三问清单；开头就用绕路这件事，结尾留一个具体追问给读者。';
+    assert.deepEqual(resolveDirectionChoice('先写第1条，' + extra, choices),
+      { index: 1, direction: choices[0], supplement: extra });
+    for (const text of ['先写第1条，但先别写正文', '先写第2条，还是换成第3条', '先写第1条，但先别动笔',
+      '先写第1条，夜班。', '先写一个，看看感觉', '先写第1条，别写了']) {
+      assert.equal(resolveDirectionChoice(text, choices), undefined, text);
+    }
+    for (const text of ['就写第4条', '第1条和第2条对比一下', '第1条，还是选第2条', '选1，先别写',
+      '我选第1条吗？', '就写第1条，夜班。', '“选第2个”', '继续', '写一个，别太长', '1. 第一项']) {
+      assert.equal(resolveDirectionChoice(text, choices), undefined, text);
+    }
+    assert.equal(resolveDirectionChoice('就写第1条', []), undefined);
+  });
+
+  it('binds a numbered direction with extra writing instructions before requesting a proposal', async () => {
+    const directions = ['夜跑路线：夜跑的人为什么绕远路？', '谁在陪你跑', '从夜班说起'];
+    const extra = '开头别复述路线，直接从“绕远的那座桥”切入，落到谁在绕路。';
+    const message = '就写第1条，夜跑路线。' + extra;
+    const provider = new IntakeProvider([[{ ...ideaResponse, ideation: { directions, reactions: [] } }],
+      [proposalResponse('模型换了另一个方向')]]);
+    const f = fixture(provider);
+    try {
+      const first = await f.service.startConversationTurn(runInput('想写夜跑', 'offer')).result;
+      const result = await f.service.startConversationTurn(runInput(message, 'choose-and-explain', first.sessionId)).result;
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 1);
+      const request = provider.requests.at(-1)!;
+      assert.equal(request.tools?.[0]?.name, 'submit_writing_proposal');
+      const prompt = request.messages.find(m => m.role === 'user')!.content;
+      assert.ok(prompt.includes(message));
+      assert.ok(prompt.includes('本轮已选方向：' + directions[0]));
+      assert.doesNotMatch(prompt, /respond_writing_intake/u);
+      const state = f.service.getConversationIntake('project-1');
+      assert.equal(state.phase, 'proposal');
+      assert.equal(state.brief?.topic, directions[0]);
+      assert.deepEqual(state.brief?.constraints, [extra]);
+      assert.ok(state.reply.includes(extra));
+      assert.equal(state.sourceTurns.at(-1)?.quote, message);
+      assert.equal(state.brief?.confirmationStatus, 'tentative');
+      assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
+    } finally { f.close(); }
+  });
+
+  it('recovers an empty tool finish with one private proposal response through the same save checks', async () => {
+    const directions = ['绕远的桥｜夜跑的人为什么绕远路', '夜班｜谁陪你跑', '灯光｜沿街的变化'];
+    const extra = '但别写成三问清单；开头就用绕路这件事，结尾留一个具体追问给读者。';
+    const input = '先写第1条，' + extra;
+    class EmptyProposal extends IntakeProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (request.tools?.some(tool => tool.name === 'interpret_author_reply')) {
+          yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'interpret_author_reply',
+            argumentsDelta: JSON.stringify({ intent: 'propose_direction', selectionIndex: '1', reason: '第一个方向' }) };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        } else if (request.tools?.some(tool => tool.name === 'submit_writing_proposal')) {
+          this.requests.push(request);
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        } else if (!request.tools?.length) {
+          this.requests.push(request);
+          const { brief, assumptions } = proposalResponse(directions[1]!).proposal;
+          yield { type: 'text_delta', delta: JSON.stringify({ brief, assumptions }) };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else yield* super.providerStream(request);
+      }
+    }
+    const provider = new EmptyProposal([[{ ...ideaResponse, ideation: { directions, reactions: [] } }]]);
+    const f = fixture(provider);
+    try {
+      const first = await f.service.startConversationTurn(runInput('想写夜跑', 'offer')).result;
+      const result = await f.service.startConversationTurn(runInput(input, 'choose', first.sessionId)).result;
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 2);
+      const [initial, repair] = provider.requests.slice(-2);
+      assert.deepEqual(initial!.tools?.map(t => t.name), ['submit_writing_proposal']);
+      assert.equal(repair!.tools, undefined);
+      assert.equal(repair!.parameters.toolChoice, 'none');
+      assert.equal(initial!.model, repair!.model);
+      const messages = repair!.messages.map(m => m.content).join('\n');
+      assert.ok(messages.includes(input) && messages.includes('本轮已选方向：' + directions[0]));
+      assert.doesNotMatch(messages, /respond_writing_intake|调用submit_writing_proposal/u);
+      const state = f.service.getConversationIntake('project-1');
+      assert.equal(state.phase, 'proposal');
+      assert.equal(state.brief?.topic, directions[0]);
+      assert.deepEqual(state.brief?.constraints, [extra]);
+      assert.equal(state.brief?.confirmationStatus, 'tentative');
+      assert.equal(state.sourceTurns.length, 2);
+      assert.equal(state.assistantTurns.length, 2);
+      assert.match(state.reply, /别写成三问清单/u);
+      assert.doesNotMatch(state.reply, /"brief"|targetCharacters/u);
+      const events = f.storage.listRunEvents(result.runId);
+      assert.equal(events.filter(e => e.type === 'request.failed').length, 1);
+      assert.equal(events.filter(e => e.type === 'tool.requested' && e.payload.toolName === 'submit_writing_proposal').length, 1);
+      assert.equal(f.storage.inspectProject('project-1')!.currentBriefVersionId, state.proposalVersionId);
       assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
     } finally { f.close(); }
   });

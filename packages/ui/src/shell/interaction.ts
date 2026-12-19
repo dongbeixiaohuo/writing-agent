@@ -91,11 +91,33 @@ export interface CheckpointCopy {
   readonly primaryAction: string
 }
 
+export function isDirectionRetry(stopReason: RecoverableRunSummary['stopReason']): boolean {
+  return stopReason === 'INTAKE_SELECTION_INVALID' || stopReason === 'INTAKE_PROPOSAL_MISSING' || stopReason === 'INTAKE_REVISION_NOT_SAVED'
+}
+
 export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
   saved?: { body: boolean; brief: boolean },
 ): CheckpointCopy {
+  if (isDirectionRetry(recovery.stopReason)) {
+    const model = run?.diagnostics?.trace?.findLast(step => step.kind === 'model')?.connectionTarget?.model
+    if (recovery.stopReason === 'INTAKE_REVISION_NOT_SAVED') return {
+      persona: 'assistant', eyebrow: '调整写作方案', title: '修改要求已收到，新方案还没保存',
+      description: `${model ?? '模型'} 没有返回可保存的新方案。你的修改要求和原方案都在，可以接着改，也可以在下方补充。确认新方案前不会开始写作。`,
+      feedbackPlaceholder: '', primaryAction: '继续修改方案',
+    }
+    if (recovery.stopReason === 'INTAKE_PROPOSAL_MISSING') return {
+      persona: 'assistant', eyebrow: '整理写作方案', title: '方向已选好，写作方案还没生成',
+      description: `${model ?? '模型'} 没有返回可保存的方案。你的选择和写作要求都在，可以直接重新生成，也可以在下方改选。`,
+      feedbackPlaceholder: '', primaryAction: '重新生成方案',
+    }
+    return {
+      persona: 'director', eyebrow: '选择写作方向', title: '写作方向还没保存',
+      description: `${model ?? '模型'} 返回的选项编号无法识别。你的原话已保存，可以用原话重新生成方案，也可以在下方改选。`,
+      feedbackPlaceholder: '', primaryAction: '用原话重试',
+    }
+  }
   if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',
     title: '稿件还有事实问题待处理', description: '查看这次核查指出的原句，你可以在主对话说明怎么修改。',
     feedbackPlaceholder: '', primaryAction: '查看核查报告' };
@@ -290,7 +312,7 @@ export function recoveryContinueAction(recovery: RecoverableRunSummary): Recover
 }
 
 export function composerRecoveryMode(runs: readonly RecoverableRunSummary[], sessionId: string): 'answer' | 'decision' | null {
-  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED')
+  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED' && !isDirectionRetry(run.stopReason))
   if (pending.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED' || run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)) return 'answer'
   return pending.length > 0 ? 'decision' : null
 }

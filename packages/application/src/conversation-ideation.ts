@@ -53,14 +53,32 @@ export function formatDirectionOptions(directions: readonly string[]): string {
   return directions.map((direction, index) => `${index + 1}. ${direction}`).join('\n');
 }
 
-export function selectedDirection(input: string, directions: readonly string[]): string | undefined {
-  const text = input.trim().replace(/[。！!]+$/u, '');
-  const exact = directions.find(direction => direction.replace(/[。！!]+$/u, '') === text);
-  if (exact) return exact;
-  const ordinal = /^(?:我选|选|用|就选|就用)?\s*(?:第\s*)?([1-5一二三四五])\s*(?:个|项|条)?\s*(?:吧|就好)?$/u.exec(text);
-  if (!ordinal) return undefined;
-  const index = '一二三四五'.includes(ordinal[1]!) ? '一二三四五'.indexOf(ordinal[1]!) : Number(ordinal[1]) - 1;
-  return directions[index];
+/** Only bind an unambiguous answer to the actual options shown in this conversation.
+ * A choice requests a proposal, never approval to start writing. */
+export function resolveDirectionChoice(input: string, directions: readonly string[]) {
+  if (!directions.length) return;
+  const text = input.trim();
+  const exact = directions.findIndex(direction => direction.replace(/[。！!]+$/u, '') === text.replace(/[。！!]+$/u, ''));
+  if (exact >= 0) return { index: exact + 1, direction: directions[exact]!, supplement: '' };
+  const match = /^(我?就?先?(?:选择|选|用|写|按))?\s*(第\s*)?([1-5１-５一二三四五])\s*(?:个|项|条|种)?(?:方向|切口|角度)?\s*(?:吧|就好)?(?:$|[，,。！!；;：:\n]\s*([\s\S]*))$/u.exec(text);
+  if (!match) return;
+  if (!match[2] && match[1]?.endsWith('写') && match[3] === '一') return; // “写一个” can mean asking for one more option.
+  const digit = match[3]!.normalize('NFKC');
+  const index = '一二三四五'.indexOf(digit) + 1 || Number(digit);
+  const direction = directions[index - 1];
+  if (!direction) return;
+  let supplement = match[4]?.trim() ?? '';
+  if (supplement) {
+    // Leave comparisons, questions, changes of mind and numbered lists to the interpreter.
+    const instruction = supplement.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, '');
+    if ((!match[1] && !match[2]) || /[?？]|第\s*[一二三四五1-5１-５]\s*(?:个|项|条|种|方向|切口|角度)|(?:改选|换成|换个方向|算了|还是选)/u.test(instruction) ||
+        /(?:别|不要|不急着|暂不)(?:写(?!成|得)|定|选|开始|动笔)|(?:怎么选|合适吗|怎么样|比较一下|再推荐|先讨论|先聊聊)/u.test(instruction)) return;
+    const label = supplement.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
+    const named = directions.find(item => item.split(/[：:｜|]/u, 1)[0]!.trim() === label);
+    if (named && named !== direction) return;
+    if (named) supplement = supplement.slice(label.length).replace(/^[，,。！!；;：:\s]+/u, '');
+  }
+  return { index, direction, supplement };
 }
 
 export function isDirectionAcknowledgment(input: string): boolean {

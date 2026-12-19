@@ -17,6 +17,7 @@ import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
 import { conversationRetries } from './conversation-retries.js';
+import { failedDirectionSelection, failedDirectionStep } from '../../application/src/index.js';
 import { explainRunFailure, modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
@@ -506,7 +507,9 @@ function timelineForSession(
   projection: WritingProjectProjection,
   sessionId: string,
   retries: ReturnType<typeof conversationRetries>,
+  directionRetryId?: string,
 ): readonly TimelineItem[] {
+  const latestRunId = projection.runs.findLast(run => run.sessionId === sessionId)?.id;
   const runIds = new Set(
     projection.runs
       .filter((run) => run.sessionId === sessionId)
@@ -926,6 +929,10 @@ function timelineForSession(
     const terminalState = terminal[event.type];
     if (terminalState !== undefined) {
       if (event.type === 'run.cancelled' && retries.retired.has(event.runId)) continue;
+      // The current failure has a retry card. Once the author moves on,
+      // keep this failed attempt in run records without reviving the alert.
+      if (event.type === 'run.failed' && (event.runId === directionRetryId ||
+          (event.runId !== latestRunId && failedDirectionStep(recorded)))) continue;
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
       const modelCode = latestModelFailureCodes.get(event.runId);
@@ -1998,8 +2005,9 @@ export class ApplicationClientBridge implements ClientBridge {
       this.#snapshot.revision + 1, this.#snapshot.settings, null), true);
   }
 
-  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string): { runId: string } {
+  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string, retryDirectionRunId?: string): { runId: string } {
     const handle = this.#service.startConversationTurn({ projectId,
+      ...(retryDirectionRunId ? { retryDirectionRunId } : {}),
       ...(sessionId === undefined ? {} : { sessionId }), model: this.#model.model, parameters: this.#model.parameters,
       userInstruction: body, operationId });
     this.#handoffError = null;
@@ -2229,6 +2237,16 @@ export class ApplicationClientBridge implements ClientBridge {
         const run = projection.runs.find((candidate) => candidate.id === runId);
         if (run === undefined) throw new Error("RUN_SCOPE_INVALID");
         const start = projection.events.find(event => event.runId === runId && event.type === 'run.started');
+        if (run.status === 'failed' && start?.payload.purpose === 'writing-pack:intake') {
+          const failed = failedDirectionSelection(projection.events, this.#snapshot.selectedSessionId,
+            this.#service.getConversationIntake(projectId, projection), projection.project);
+          if (failed?.runId !== run.id || decision !== 'resume' || feedback || options.checkpointApproval || options.factSearchDecision) {
+            throw new Error('RUN_NOT_RECOVERABLE');
+          }
+          this.#requireModelConfiguration();
+          this.#startIntake(projectId, run.sessionId, failed.message, operationId, run.id);
+          return;
+        }
         if (!feedback && !options.checkpointApproval) {
           const independent = start?.payload.purpose === 'writing-pack:fact-check';
           const entry = this.#service.enterFactCheck({ projectId, runId, sessionId: run.sessionId, operationId,
@@ -2816,7 +2834,11 @@ export class ApplicationClientBridge implements ClientBridge {
     const selectedSessionId = selectedSession?.id ?? "";
     const selectedRuns = selectedProjection?.runs.filter(run => run.sessionId === selectedSessionId) ?? [];
     const retries = conversationRetries(selectedProjection?.events ?? [], selectedRuns);
-    const savedMessages = selectedProjection && selectedSessionId ? timelineForSession(selectedProjection, selectedSessionId, retries) : [];
+    const intakeState = selectedProjection ? this.#service.getConversationIntake(selectedProjectId, selectedProjection) : null;
+    const directionRetry = selectedProjection && intakeState && selectedRuns.at(-1)?.status === 'failed'
+      ? failedDirectionSelection(selectedProjection.events, selectedSessionId, intakeState, selectedProjection.project) : undefined;
+    const savedMessages = selectedProjection && selectedSessionId
+      ? timelineForSession(selectedProjection, selectedSessionId, retries, directionRetry?.runId) : [];
     const savedReplies = new Map<string, NonNullable<RunRecordView['successfulRetry']>>();
     if (retries.successors.size) {
       const visibleMessages = new Set(savedMessages.filter(item => item.kind === 'message').map(item => item.id));
@@ -3016,12 +3038,13 @@ export class ApplicationClientBridge implements ClientBridge {
         const selection = this.#service.getProjectStyleSelection(selectedProjectId);
         return selection === undefined ? {} : { projectStyle: selection ? { id: selection.id, version: selection.version, name: selection.name } : null };
       })()),
-      conversationIntake: selectedProjection === undefined ? null : (() => {
-        const state = this.#service.getConversationIntake(selectedProjectId, selectedProjection);
-        return { phase: state.phase, summary: state.summary, proposalVersionId: state.proposalVersionId };
-      })(),
+      conversationIntake: intakeState === null ? null : {
+        phase: intakeState.phase, summary: intakeState.summary, proposalVersionId: intakeState.proposalVersionId,
+      },
+      // A superseded proposal remains available to the revision tool, not
+      // to the composer's legacy confirmation button or the run status.
       brief:
-        selectedProjection?.brief === null || selectedProjection?.brief === undefined
+        selectedProjection?.brief == null || selectedProjection.brief.id === intakeState?.invalidatedProposalVersionId
           ? null
           : {
               versionId: selectedProjection.brief.id,
@@ -3053,6 +3076,10 @@ export class ApplicationClientBridge implements ClientBridge {
             },
       recoverableRuns: selectedRuns
         .flatMap((run) => {
+          if (directionRetry?.runId === run.id) return [{
+            runId: run.id, sessionId: run.sessionId, status: 'waiting_user' as const,
+            stopReason: directionRetry.stopReason, checkpointStage: null, nextStage: null,
+          }];
           const historicalFailure = retryableWritingFailure(run, run.status === 'failed'
             ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
           if (!(historicalFailure || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
