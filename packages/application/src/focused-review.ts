@@ -69,6 +69,48 @@ function repeatedDialogue(paragraphs: ReturnType<typeof articleParagraphs>) {
   return pairs;
 }
 
+// Compare short clauses locally. A long paragraph can hide a second
+// telling of the same action; don't make the whole paragraph a deletion target.
+function sectionEchoes(paragraphs: ReturnType<typeof articleParagraphs>, allowed?: Set<string>) {
+  const cues: { paragraphId: string; earlier: string; later: string }[] = [];
+  const prose = (p: typeof paragraphs[number], i: number) => isArticleBodyBlock(p, i) &&
+    !p.listItem && !p.text.includes('`') && (!allowed || allowed.has(p.id));
+  const suffix = (a: string, b: string) => {
+    let n = 0;
+    while (n < Math.min(a.length, b.length) && a.at(-n - 1) === b.at(-n - 1)) n++;
+    return n;
+  };
+  const pairs = (text: string) => Array.from(text.slice(0, 1600)
+    .matchAll(/[^。！？!?\n]+[。！？!?]?/gu), ([s]) => s.trim()).flatMap(line => {
+      if (line.length > 130 || /[“”「」"]|不再|并非|并未|没有|反而|改为|改成|后来|原先|改用|从未/u.test(line)) return [];
+      const parts = line.split(/[，,；;：:。！？!?]/u).filter(Boolean);
+      const a = parts.at(-2), b = parts.at(-1);
+      return a && b && a.length >= 6 && b.length >= 4 ? [{ line, a, b }] : [];
+    });
+  for (const [i, p] of paragraphs.entries()) {
+    if (!prose(p, i)) continue;
+    // A label after a quotation that simply names what was just said.
+    for (const [, speech, gloss, phrase] of p.text.matchAll(/[“「]([^“”「」\n]{8,240})[”」]\s*((?:这句(?:话)?|这段话|这番话|换句话说|也就是说|说白了)[^。！？\n]{0,36}?(?:是|在于|[：:，,])([\p{Script=Han}]{4,18})。)/gu)) {
+      if (speech!.includes(phrase!)) cues.push({ paragraphId: p.id, earlier: phrase!, later: gloss! });
+      if (cues.length === 3) return cues;
+    }
+    const next = paragraphs[i + 1];
+    if (!next || !prose(next, i + 1)) continue;
+    const earlier = pairs(p.text);
+    for (const later of pairs(next.text)) {
+      // Require both parts, in order. A topic or a place name alone is not enough.
+      const match = earlier.find(prev => {
+        const a = suffix(prev.a, later.a), b = suffix(prev.b, later.b);
+        return a >= 6 && b >= 4 && a + b >= 11 && a + b >= Math.min(prev.line.length, later.line.length) * 0.5 &&
+          prev.line.match(/\d+/gu)?.join('|') === later.line.match(/\d+/gu)?.join('|');
+      });
+      if (match) cues.push({ paragraphId: next.id, earlier: match.line, later: later.line });
+      if (cues.length === 3) return cues;
+    }
+  }
+  return cues;
+}
+
 const conditionPhrases = (text: string) => text.match(/(?:取决于|关键在于|要看|在于|需要|前提是|只有)[\p{Script=Han}]{5,32}(?=[，,。；;：:！？!?]|$)/gu) ?? [];
 
 // A companion edit can repeat a point just outside the paragraphs in its
@@ -100,6 +142,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
   const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
   const openingRepeat = scope || practicalGuide ? undefined : openingReplay(paragraphs);
+  const echoes = practicalGuide ? [] : sectionEchoes(paragraphs, scope && new Set(scope.map(p => p.id)));
   const revisionEchoes = !scope && revisionGroups.length ? nearbyRevisionEchoes(paragraphs, revisionGroups) : [];
   const adjacent = findAdjacentRepeatCandidates(paragraphs).filter(pair => pair.strong &&
     (!scope || [pair.earlier, pair.later].every(item => scope.some(p => p.id === item.paragraphId))))
@@ -109,6 +152,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
+    ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
     ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),
@@ -143,6 +187,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(repeatedQuotes.length ? { repeatedQuotes } : {}),
     ...(repeatedExamples.length ? { repeatedExamples } : {}),
     ...(openingRepeat ? { openingRepeat } : {}),
+    ...(echoes.length ? { sectionEchoes: echoes } : {}),
     ...(adjacent.length ? { adjacent } : {}),
     ...(revisionEchoes.length ? { revisionEchoes } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),

@@ -7,6 +7,34 @@ import { articleProseFindings, articleSourceFormFindings, assertEventOutline, ev
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
+test('language review locates a gloss after a quote and an action repeated as a question well beyond the opening', () => {
+  const dialogue = '老徐说：“我把晚饭提前，吃完饭还能多陪孩子走一会儿。”';
+  const gloss = '这句话里最具体的动作是晚饭提前。';
+  const first = '他把晚饭提早半小时，给回家的路留足时间。';
+  const other = '周五还有一趟延时班车。';
+  const later = '那该怎么安排呢？能不能也把晚饭提早半小时，给绕行的车留足时间？';
+  const begin = ['# 回程', '街边的小店已经开门。', '## 街口', '夜班刚刚结束。', '## 另一件事'];
+  const story = [...begin, dialogue + gloss + first, other + later].join('\n\n');
+  const sent = (text: string, scope?: { id: string; text: string }[], practical = false) => {
+    const msg = finalLintMessages(text, 'body', practical, [], undefined, undefined, scope);
+    return JSON.parse(msg.userMessage.split('COLLABORATION_STATE=')[1]!).sectionEchoes;
+  };
+  const echoes = sent(story);
+  assert.deepEqual(echoes?.map((e: {later: string}) => e.later), [gloss, later.slice(later.indexOf('能不能'))]);
+  assert.equal(sent(story, [{ id: 'p7', text: other + later }]), undefined);
+  assert.equal(sent(story, undefined, true), undefined);
+  const edited = applyLintEdits(story, 'body', { baseBodyVersionId: 'body',
+    edits: echoes.map(({ later }: {later: string}) => ({ kind: 'wording', quote: later, replacement: '', reason: '只去掉重复说明。' })) }, []);
+  assert.deepEqual(edited.rejected, []);
+  assert.equal(edited.content, [...begin, dialogue + first, other + '那该怎么安排呢？'].join('\n\n'));
+  assert.equal(sent(edited.content), undefined);
+  for (const pair of [[first, '## 另一次', later], [first, '能不能也把晚饭提早半小时，去下一站取件？'],
+    [first, '后来他不再把晚饭提早半小时，给绕行的车留足时间。'], [dialogue + '这句话里的提前是指换班前。'],
+    ['> ' + dialogue + gloss, first], ['~~~', first, later, '~~~'], ['- ' + first, '- ' + later]]) {
+    assert.equal(sent([...begin, ...pair].join('\n\n')), undefined, JSON.stringify(pair));
+  }
+});
+
 test('the editor can locate a retold opening across a section break without deleting a callback', () => {
   const lead = ['# 码头的最后一夜', '天刚亮，老张就骑车穿过隧道，赶到江边码头。为了搬运货物，他每天清晨练习举重。',
     '那天的货船晚了两小时。', '天已经大亮。', '## 从岸边到船上'].join('\n\n');

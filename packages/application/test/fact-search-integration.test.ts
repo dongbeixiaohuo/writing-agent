@@ -297,6 +297,31 @@ test('a retry keeps the bound dateline and its clipped continuation, even withou
   assert.match(saved.payload.claims[0]!.recommendedAction, /2024年9月7日/u);
 });
 
+for (const omitted of [true, false]) test('a report of ongoing work does not certify a completed duration, omitted=' + omitted, async t => {
+  const quote = '林女士在北山档案馆整理档案已满两个月。';
+  const receipt = '本报记者看到，林女士在北山档案馆整理档案进入第二个月，每天完成三箱。';
+  const { storage, input, evidenceVersionId } = fixture(t, '# 整理旧资料\n\n' + quote, { claims: [{
+    evidence_id: 'E042', claim_type: 'other', claim_text: '档案整理进度', source_quote: receipt,
+    source_title: '整理档案', source_publisher: '报社', accessed_at: '2026-11-28', reliability: 'high',
+    verification_status: '待核实', use_boundary: '采访', source_url: 'https://example.org/registration',
+  }] });
+  bindResearch(storage, evidenceVersionId, receipt);
+  const provider = new FixedFactProvider({ claims: omitted ? [] : [
+    { ...publicClaim, articleQuote: quote, claimText: quote, matchedEvidenceIds: ['E042'] },
+  ], judge: ({ claims }) => claims.map(c => verdict(c, 'SUPPORTED', c.evidence.map(e => e.id))) });
+  const result = await new WritingApplicationService({ storage, provider }).runFactCheck(input());
+  assert.ok(result.ok, JSON.stringify(failures(storage, result.runId)));
+  assert.equal(result.publicationReady, false);
+  const saved = storage.getFactCheckStatus(projectId).assessment!;
+  assert.deepEqual(saved.blockers, ['C001']);
+  assert.equal(saved.payload.claims.length, 1);
+  const claim = saved.payload.claims[0]!;
+  assert.equal(claim.matchedEvidenceId, 'E042');
+  assert.equal(claim.articleQuote, quote);
+  assert.equal(claim.status, 'UNSUPPORTED');
+  assert.match(claim.evidenceSummary, /第二个月/u);
+});
+
 test('a group observation is checked against the named individual and preserves the speaker in the proposed correction', async t => {
   const detail = '出发前，叶宁把车钥匙交给前台。';
   const receipt = '叶宁说今年第一次来。记者在门口看到，车钥匙大多交给前台。';

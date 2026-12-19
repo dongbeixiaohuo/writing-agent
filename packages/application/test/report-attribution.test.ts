@@ -5,6 +5,54 @@ import { draftStudyBookmarks, readingExcerpt, writingSourceReading, type Researc
 import { reportCorrections, reportHeader } from '../src/report-attribution.js';
 import { dateReportSummary, reportTime } from '../src/report-time.js';
 
+it('keeps a period in progress distinct from elapsed time, even without a dateline', () => {
+  const url = 'https://example.org/field';
+  const dispatch = '许岚是海港维修站的技术员，这是她在青石码头检修吊车的第二个月。';
+  const intro = '许岚在海港维修站工作。她去青石码头检修吊车，住宿由班组安排。';
+  const check = (body: string, text = dispatch, receipt = text) => reportCorrections(body,
+    ledgerEntries(JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: url, source_quote: text }] })),
+    [{ url, localKind: 'research', text: receipt }], '2026-12-19');
+  for (const phrase of ['她已在那里干了两个月。', '她已经满2个月了。', '她在那里已经干满了两个月。']) {
+    const item = check(intro + phrase)[0];
+    assert.equal(item?.articleQuote, phrase);
+    assert.equal(item?.status, 'UNSUPPORTED');
+    assert.equal(item?.matchedEvidenceId, 'E042');
+    assert.equal(item?.risk, 'red');
+    assert.match(item!.recommendedAction, /第二个月/u);
+  }
+  for (const phrase of ['她在那里进入第二个月。', '她在那里还没满两个月。', '她干了不到两个月。', '如果她干满了两个月。', '她只在那里干了两周。',
+    '她快满两个月了。', '她干满两个月后才能参加考试。', '她准备再干两个月。', '另外，林师傅已在那里干了两个月。', '她的同事已在那里干了两个月。']) {
+    assert.deepEqual(check(intro + phrase), [], phrase);
+  }
+  const asserted = intro + '她已在那里干了两个月。';
+  const reprise = '回到许岚工作的码头。受访时，她已经在那里干了两个月。';
+  assert.equal(check(asserted + '\n\n' + reprise).length, 2);
+  assert.deepEqual(check(reprise), []);
+  assert.deepEqual(check(asserted, dispatch, '没有绑定的原报道。'), []);
+  assert.deepEqual(check(asserted, dispatch.replace('的第二个月', '满两个月的日子')), []);
+  assert.deepEqual(check(asserted, dispatch + '后来许岚在青石码头检修吊车已经满两个月。'), []);
+  assert.deepEqual(check(asserted, dispatch, dispatch + '后来她已在那里干了两个月。'), []);
+  assert.equal(check(asserted, dispatch, dispatch + '林师傅已在青石码头检修吊车两个月。').length, 1);
+  assert.deepEqual(check(intro + '他已经满两个月了。'), []);
+  assert.deepEqual(check(intro + '她在那里没干满两个月。'), []);
+  assert.deepEqual(check(intro + '她在那里住了两个月。'), []);
+  assert.deepEqual(check(intro + '另一位技师也来了。她已在那里干了两个月。'), []);
+  assert.deepEqual(check(intro + '林女士也来到这里实习。她已在那里干了两个月。'), []);
+  assert.deepEqual(check(intro + '她已经在隔壁学校实习了两个月。'), []);
+  assert.deepEqual(check('另一家工厂需要检修货架。她已在那里干了两个月。'), []);
+  assert.deepEqual(check(intro + '\n\n她已在那里干了两个月。'), []);
+  const other = '陈敏到边境站实习进入第3周，学习换轨。';
+  assert.equal(check('陈敏到边境站实习已满三周。', other).length, 1);
+  assert.deepEqual(check('张丹到边境站实习已满三周。', other), []);
+  assert.deepEqual(check('陈敏在另一家公司兼职已满三周。', other), []);
+  assert.deepEqual(check('陈敏到边境站实习已满三周。', other.replace('进入第3周', '已满三周')), []);
+  assert.equal(check('陈敏已到边境站实习三个星期。', '这是陈敏到边境站实习的第三周。').length, 1);
+  assert.deepEqual(check('陈敏到边境站实习已满三周。', '陈敏到边境站实习的第三周已经结束。'), []);
+  assert.deepEqual(check('陈敏到边境站实习还差两天才满三周。', other), []);
+  assert.deepEqual(check('陈敏到边境站实习满三周以后才有资格申请。', other), []);
+  assert.equal(check('中山隧道维修已持续十二天。', '中山隧道维修进入了第12天。').length, 1);
+});
+
 const line = '发稿时间：2024-09-07 06:00:00 来源： 远山日报';
 const action = '为了赶上最后一辆班车，值班员把交接本放在了站台。';
 const content = ['最后一班车的交接本（走基层）', line, '站台上的交接调查。'.repeat(100), action, '今年3月起，每周五下班后的固定行程是去车站值班。'].join('\n');

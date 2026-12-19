@@ -1,18 +1,23 @@
 import type { FactClaim } from '../../writing-core/src/index.js';
 import type { LedgerEntry } from './fact-ledger-comparison.js';
+import { durationCorrections } from './report-duration.js';
 import { compactFact, reportHeader, reportYearChanges, sharedAction } from './report-time.js';
 
 export { reportHeader } from './report-time.js';
 
 type Source = { localKind?: string; text: string; url: string };
-function boundReports<T extends Source>(ledger: readonly LedgerEntry[], sources: readonly T[]) {
+function boundOriginals<T extends Source>(ledger: readonly LedgerEntry[], sources: readonly T[]) {
   return ledger.flatMap(row => {
-    if (!row.url || row.source_quote.trim().length < 24) return [];
-    return sources.flatMap(source => {
-      if (source.localKind !== 'research' || source.url !== row.url || !source.text.includes(row.source_quote)) return [];
-      const header = reportHeader(source.text);
-      return header ? [{ ...header, row, source }] : [];
-    });
+    if (!row.url || !row.source_quote.trim()) return [];
+    return sources.flatMap(source => source.localKind === 'research' && source.url === row.url && source.text.includes(row.source_quote)
+      ? [{ row, source }] : []);
+  });
+}
+
+function boundReports<T extends Source>(originals: ReturnType<typeof boundOriginals<T>>) {
+  return originals.flatMap(({ row, source }) => {
+    const header = row.source_quote.trim().length >= 24 && reportHeader(source.text);
+    return header ? [{ ...header, row, source }] : [];
   });
 }
 
@@ -40,12 +45,13 @@ function locate<T extends Source>(quote: string, reports: ReturnType<typeof boun
 
 export function reportedFact<T extends Source>(quote: string, ledger: readonly LedgerEntry[], sources: readonly T[]) {
   if (uncertain.test(quote) || !/(?:今年|去年|前年|明年|后年|\d|》报道|》记者)/u.test(quote)) return;
-  return locate(quote, boundReports(ledger, sources));
+  return locate(quote, boundReports(boundOriginals(ledger, sources)));
 }
 
 export function reportCorrections(body: string, ledger: readonly LedgerEntry[], sources: readonly Source[], today: string) {
-  const findings: Omit<FactClaim, 'claimId'>[] = [];
-  const reports = boundReports(ledger, sources);
+  const originals = boundOriginals(ledger, sources);
+  const findings: Omit<FactClaim, 'claimId'>[] = durationCorrections(body, originals);
+  const reports = boundReports(originals);
   if (!reports.length) return findings;
   const sentences = body.split(/(?<=[。！？；\n])/u);
   for (const [index, sentence] of sentences.entries()) {
