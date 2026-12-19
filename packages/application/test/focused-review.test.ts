@@ -1,11 +1,92 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeSectionEdits, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
+
+test('the editor can locate a retold opening across a section break without deleting a callback', () => {
+  const lead = ['# 码头的最后一夜', '天刚亮，老张就骑车穿过隧道，赶到江边码头。为了搬运货物，他每天清晨练习举重。',
+    '那天的货船晚了两小时。', '天已经大亮。', '## 从岸边到船上'].join('\n\n');
+  const retold = ['老张骑车赶到江边码头，路上要穿过隧道。', '每天清晨他都练习举重，好在船上搬运货物。'];
+  const next = '到了码头，老张发现新船撤掉了吊车，四箱货还在岸边。';
+  const check = (...parts: string[]) => openingReplay(articleParagraphs(parts.join('\n\n')));
+  assert.deepEqual(check(lead, ...retold, next)?.later.map(c => c.quote), retold);
+  assert.equal(check(lead, next, '## 上船之后', ...retold), undefined);
+  assert.equal(check(lead, next, '~~~', ...retold, '~~~'), undefined);
+  assert.equal(check('只有一个段落。', ...retold), undefined);
+});
+
+test('final language review gets the repeated sentence even when the two times are reversed', () => {
+  const intro = '下午4点，安娜还在库房装车。她要赶的轮渡5点半开船。';
+  const repeat = '轮渡5点半就要开船，下午4点安娜却还在库房装车。';
+  const next = '船长在电话里告诉她，货运码头开了新通道。';
+  const body = ['# 赶船的人', intro, '## 后来的路', repeat + next].join('\n\n');
+  const sent = (scope?: { id: string; text: string }[]) => {
+    const { userMessage } = finalLintMessages(body, 'draft', false, [], undefined, undefined, scope);
+    return JSON.parse(userMessage.split('COLLABORATION_STATE=')[1]!).openingRepeat;
+  };
+  assert.deepEqual(sent().later, [{ paragraphId: 'p4', quote: repeat }]);
+  assert.equal(sent([{ id: 'p4', text: repeat + next }]), undefined);
+  assert.equal(openingReplay(articleParagraphs(body.replace(repeat, ''))), undefined);
+});
+
+test('a quote repeating the intro is a cue, not a reason to cut the rest of the scene', () => {
+  const repeat = '刘师傅说：“原来搬一趟木箱，得在山路上走四十分钟。”';
+  const next = '索道架好后，他第一次把当天采的果子送进了城。';
+  const body = ['以前刘师傅搬一趟木箱，要在山路上走四十分钟。', '## 第一车果子', repeat + next].join('\n\n');
+  const pair = openingReplay(articleParagraphs(body));
+  assert.equal(pair?.earlier[0]?.paragraphId, 'p1');
+  assert.deepEqual(pair?.later, [{ paragraphId: 'p3', quote: repeat }]);
+  assert.equal(openingReplay(articleParagraphs(body.replace(repeat, ''))), undefined);
+  assert.doesNotMatch(finalLintMessages(body, 'draft', true).userMessage, /openingRepeat/u);
+});
+
+test('when the scene starts after a brief lead, flag the retelling but leave new events alone', () => {
+  const initial = '周师傅穿过海底隧道，骑车去老码头卸货。为了搬动木箱，他每晚练习举重。';
+  const repeat = '穿过海底隧道是周师傅的日常，每晚练习举重则是为了搬动木箱。';
+  const next = '傍晚，船来得比往常早，他第一次遇到了接班的儿子。';
+  const body = ['# 卸货的人', '第一次见面，他们聊了什么？', '## 码头的一天', initial, repeat, next];
+  const pair = openingReplay(articleParagraphs(body.join('\n\n')));
+  assert.equal(pair?.earlier[0]?.paragraphId, 'p4');
+  assert.deepEqual(pair?.later, [{ paragraphId: 'p5', quote: repeat }]);
+  assert.equal(openingReplay(articleParagraphs(body.filter(s => s !== repeat).join('\n\n'))), undefined);
+});
+
+test('a bridge that just restates the first heading is a cue, a related question advancing it is not', () => {
+  const body = ['# 等潮的人', '开船的人最关心的是，去哪装货、几点返航？', '## 开船之后，去哪装货、几点返航', '凌晨，老杨在路边拦下第一辆货车。'].join('\n\n');
+  const echo = openingReplay(articleParagraphs(body));
+  assert.equal(echo?.headingEcho, true);
+  assert.equal(echo?.later[0]?.paragraphId, 'p3');
+  assert.equal(openingReplay(articleParagraphs(body.replace('去哪装货、几点返航？', '钱够不够用？'))), undefined);
+});
+
+test('a paragraph separator copied with a deletion is harmless, but the next heading is never part of it', () => {
+  const repeated = '只剩一个问题：轮渡到底几点开？';
+  const heading = '## 轮渡到底几点开';
+  const body = ['# 赶船', '码头上有十来个人。', repeated, heading, '江面起了雾，船长打来了电话。'].join('\n\n');
+  const check = (quote: string) => {
+    const raw = { baseBodyVersionId: 'draft', edits: [{ kind: 'context', quote, replacement: '', reason: '重复提问' }] };
+    const normalized = normalizeFinalLintResponse({ lintEdits: raw });
+    assert.deepEqual(normalized, normalizeFinalLintResponse(raw));
+    return applyLintEdits(body, 'draft', normalized.lintEdits, []);
+  };
+  assert.equal(check('\r\n' + repeated + '\r\n\r\n').content, body.replace(repeated + '\n\n', ''));
+  assert.equal(check(repeated + '\n\n' + heading).content, body);
+  assert.equal(check('轮渡到底几点开？\n\n').content, body);
+  assert.equal(check(heading + '\n\n').content, body);
+});
+
+test('prefer the firsthand account when the intro gives away the same two figures', () => {
+  const intro = '刘师傅开着新船出港，原来卸货要40分钟，现在只花了12分钟。';
+  const quote = '到岸后，刘师傅说：“原来卸货要40分钟，现在只花了12分钟。”';
+  const check = (line: string) => ['# 江上的船', intro, '## 新船第一天', line].join('\n\n');
+  assert.equal(openingReplay(articleParagraphs(check(quote)))?.retoldBeforeQuote, 'p2');
+  assert.match(finalLintMessages(check(quote), 'body', false).userMessage, /context 缩短前面的 p2，留下人物和起因，不添新动作/u);
+  assert.equal(openingReplay(articleParagraphs(check(quote.replace('12分钟', '25分钟'))))?.retoldBeforeQuote, undefined);
+});
 
 test('only an explicit merge with an authorized finding can reuse the section issue name', () => {
   const input = (findingId: string, replacement: string, extra = {}) => ({ reviewEdits: { baseBodyVersionId: 'v1',

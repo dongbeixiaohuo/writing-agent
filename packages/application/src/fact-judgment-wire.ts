@@ -11,6 +11,8 @@ export type Group = {
   claimId: string;
   articleQuote: string;
   attributionContext?: string;
+  sequenceObject?: string;
+  groupObservation?: string;
   bodyQuote?: string;
   titleClaim?: true;
   claimText: string;

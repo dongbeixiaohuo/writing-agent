@@ -297,6 +297,64 @@ test('a retry keeps the bound dateline and its clipped continuation, even withou
   assert.match(saved.payload.claims[0]!.recommendedAction, /2024年9月7日/u);
 });
 
+test('a group observation is checked against the named individual and preserves the speaker in the proposed correction', async t => {
+  const detail = '出发前，叶宁把车钥匙交给前台。';
+  const receipt = '叶宁说今年第一次来。记者在门口看到，车钥匙大多交给前台。';
+  const { storage, input, evidenceVersionId } = fixture(t, '# 办理入住\n\n' + detail + '她说今年第一次来。', { claims: [{
+    evidence_id: 'E042', claim_type: 'other', claim_text: '登记方式', source_quote: receipt,
+    source_title: '到店登记', source_publisher: '报社', accessed_at: '2026-11-28', reliability: 'high',
+    verification_status: '待核实', use_boundary: '现场', source_url: 'https://example.org/hotel',
+  }] });
+  bindResearch(storage, evidenceVersionId, receipt);
+  const provider = new FixedFactProvider({ claims: [],
+    judge: ({ claims }) => claims.map(c => verdict(c, 'SUPPORTED', c.evidence.map(e => e.id))) });
+  const result = await new WritingApplicationService({ storage, provider }).runFactCheck(input());
+  assert.ok(result.ok);
+  assert.equal(result.publicationReady, false);
+  assert.equal(provider.verification[0]!.claims[0]!.articleQuote, detail);
+  const saved = storage.getFactCheckStatus(projectId).assessment!;
+  assert.deepEqual(saved.blockers, ['C001']);
+  const claim = saved.payload.claims[0]!;
+  assert.equal(claim.matchedEvidenceId, 'E042');
+  assert.equal(claim.status, 'UNSUPPORTED');
+  assert.match(claim.evidenceSummary, /车钥匙大多交给前台.*叶宁/u);
+  assert.match(claim.recommendedAction, /代词.*人名/u);
+});
+
+for (const extraction of ['missed', 'partial'] as const) test('a ' + extraction + ' recap cannot borrow a successful reservation from a different event', async t => {
+  const lead = '记者走访了多家售票点。林女士成功买到了“周末音乐会”的票。';
+  const recap = '林女士在买到票之后又退掉了门票';
+  const body = '# 一次出行\n\n好几位观众改了行程；' + recap + '；另一位带着家人来了。';
+  const receipt = lead + '当天场馆排起了长队。'.repeat(150) + '林女士本来还想预订“夏季舞剧”，但行程冲突，最终作罢。';
+  const { storage, input, evidenceVersionId } = fixture(t, body, { claims: [{
+    evidence_id: 'E042', claim_type: 'other', claim_text: '观众购票', source_quote: lead,
+    source_title: '剧场开放购票', source_publisher: '剧场', accessed_at: '2026-11-28', reliability: 'high',
+    verification_status: '待核实', use_boundary: '采访', source_url: 'https://example.org/registration',
+  }] });
+  bindResearch(storage, evidenceVersionId, receipt);
+  // Even with a mistaken "verified" from the judge, no cited sentence says
+  // she obtained the second ticket. Re-read the saved assessment, not a mock.
+  const firstStep = '林女士在买到票之后';
+  const provider = new FixedFactProvider({ claims: extraction === 'missed' ? [] : [
+    { ...publicClaim, articleQuote: firstStep, claimText: firstStep, matchedEvidenceIds: ['E042'] },
+  ],
+    judge: ({ claims }) => claims.map(c => verdict(c, 'SUPPORTED', c.evidence.map(e => e.id))) });
+  const result = await new WritingApplicationService({ storage, provider }).runFactCheck(input());
+  assert.ok(result.ok, JSON.stringify({ result, failures: failures(storage, result.runId), steps: toolRequests(storage, result.runId) }));
+  assert.equal(result.publicationReady, false);
+  assert.equal(provider.verification[0]!.claims.length, 1);
+  const sent = provider.verification[0]!.claims[0]!;
+  assert.equal(sent.articleQuote, recap);
+  assert.match(JSON.stringify(sent.evidence), /周末音乐会.*夏季舞剧/u);
+  const saved = storage.getFactCheckStatus(projectId).assessment!;
+  assert.deepEqual(saved.blockers, ['C001']);
+  const claim = saved.payload.claims[0]!;
+  assert.equal(claim.matchedEvidenceId, 'E042');
+  assert.equal(claim.status, 'UNSUPPORTED');
+  assert.match(claim.evidenceSummary, /夏季舞剧/u);
+  assert.deepEqual(claim.verificationRecordIds, ['local-only']);
+});
+
 test('citing only a later passage still points to the original ledger entry and its search receipt', async t => {
   const text = '城市书房开始试行夜间借阅，每人可以外借图书12册。';
   const lead = '发稿时间：2024-10-28 08:30 来源：港城晚报\n图书馆这次还开辟了亲子共读区。';

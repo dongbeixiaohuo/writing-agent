@@ -14,6 +14,7 @@ import { conflictingLedgerDates, factValues, ledgerEntries, ledgerIndex, matches
 import { eventProgressCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { writingDate } from './intake-research.js';
 import { reportCorrections, reportedFact, reportHeader } from './report-attribution.js';
+import { groupAttribution, reportedAction, mentionsAcquisition } from './fact-action-sequence.js';
 import { selectLedgerCase } from './fact-case-scope.js';
 import { additionalTitlePassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, boundLocalFactSources, interviewTurns, ledgerScopeAnchor, localFactPassage, precedingStudy, translatedStudyPassage, matchesLocalPassage, quoteAttribution, type ReadingBookmarks } from './local-fact-passages.js';
 import { fixedFactSearchReceipts, independentQueryKey, type createFactSearchTools } from './fact-search.js';
@@ -128,7 +129,7 @@ const LEGACY_PART_CONTRACT = '\n当前输入是完整稿件的一段，按 part 
 const PART_CONTRACT = '\n段号以本次输入为准。只提取本批正文和实际提供的标题、配文，按重要程度从高到低。程序会从全稿候选中选最多八条。';
 function extractionPrompts(legacy: boolean, source?: RolePromptOverrides, projectId?: string, titleAware = !legacy) {
   const role = rolePrompt(source, legacy ? LEGACY_EXTRACTION_PROMPT : EXTRACTION_PROMPT, projectId) +
-    '\n原句里的意图、尝试和实际结果要分开。待核断言和搜索词保留“试图、尝试”等限定，别把想做写成做了。优先提取有归属的直接引语，保留说话人和场合。同一研究里的不同人或案例分别定位。';
+    '\n原句里的意图、尝试和实际结果要分开。待核断言和搜索词保留“试图、尝试”等限定，别把想做写成做了。优先提取有归属的直接引语，保留说话人和场合。同一研究里的不同人或案例分别定位。后文回顾时若多写了一步，也要提取，保留同一人对同一对象的完整动作。';
   const compact = role + (legacy ? LEGACY_COMPACT_EXTRACTION_CONTRACT : titleAware ? TITLE_LOCATORS + TITLE_EXTRACTION : COMPACT_EXTRACTION_CONTRACT);
   const full = legacy ? role + LEGACY_EXTRACTION_CONTRACT : compact + (titleAware ? TITLE_LOCATOR_DETAIL : EXTRACTION_DETAIL);
   // Keep existing compact runs' part offsets when adding locator guidance.
@@ -344,6 +345,7 @@ function ledgerMatchesFor(claim: Pick<Prepared, 'articleQuote'|'claimText'|'sugg
   const strict: NonNullable<Prepared['ledgerMatches']> = verifyLedgerCandidates(claim.articleQuote, claim.claimText, claim.matchedEvidenceIds, ledger);
   const candidates = ledger.filter(row => claim.matchedEvidenceIds.includes(row.ledgerId));
   const report = reportedFact(claim.articleQuote, candidates, sources);
+  const reported = reportedAction(claim.articleQuote, candidates, sources);
   const conflict = conflictingLedgerDates(claim.articleQuote, claim.claimText, candidates);
   for (const { row, date } of conflict ?? []) {
     if (!strict.some(m => m.ledgerId === row.ledgerId)) strict.push({ ledgerId: row.ledgerId, anchor: date.text });
@@ -360,7 +362,7 @@ function ledgerMatchesFor(claim: Pick<Prepared, 'articleQuote'|'claimText'|'sugg
     if (strict.some(m => m.ledgerId === row.ledgerId)) continue;
     const bound = hasBoundLedgerReceipt(row, sources);
     const name = bound && pendingProposal(claim.articleQuote);
-    const anchor = report?.row === row ? report.anchor : name && claim.claimText.includes(name) && namesProposal(name, row) ? name
+    const anchor = reported?.row === row ? reported.object : report?.row === row ? report.anchor : name && claim.claimText.includes(name) && namesProposal(name, row) ? name
       : ledgerScopeAnchor(claim, row) ?? bilingualLedgerAnchor(claim, row, bound);
     if (anchor) strict.push({ ledgerId: row.ledgerId, anchor });
   }
@@ -381,6 +383,11 @@ function prepareWithLocalSources(claim: ResolvedExtraction['claims'][number], in
   sources: ReturnType<typeof boundLocalFactSources>): Prepared {
   const prepared = prepareClaim(claim, index, ledger);
   if (!sources.length || prepared.ledgerMatches?.some(match => match.caseKey)) return prepared;
+  const reported = reportedAction(claim.articleQuote, ledger, sources);
+  if (reported) {
+    const ledgerId = reported.row.ledgerId;
+    return { ...prepared, matchedEvidenceIds: [ledgerId], ledgerMatches: [{ ledgerId, anchor: reported.object }] };
+  }
   const name = pendingProposal(claim.articleQuote);
   if (name && claim.claimText.includes(name)) {
     const matches = ledger.filter(row => namesProposal(name, row) && hasBoundLedgerReceipt(row, sources));
@@ -451,6 +458,16 @@ export function quotedReadingClaims(body: string, bookmarks: ReadingBookmarks, l
 export function eventFactRisks(body: string, ledger: readonly LedgerEntry[],
   sources: readonly Pick<ReturnType<typeof boundLocalFactSources>[number], 'url' | 'text' | 'localKind'>[] = []) {
   const checks: ResolvedExtraction['claims'] = [];
+  // A factual recap is easy to miss in a paragraph otherwise made of opinion.
+  for (const part of body.split(/[；;\n]|(?<=[。！？])/u)) {
+    const quote = part.trim();
+    if (!quote || quote.length > 220 || quote.startsWith('#')) continue;
+    const reported = reportedAction(quote, ledger, sources);
+    if (!reported || body.indexOf(quote) !== body.lastIndexOf(quote)) continue;
+    checks.push({ location: 'body', articleQuote: quote, claimText: quote,
+      matchedEvidenceIds: [reported.row.ledgerId], suggestedQuery: reported.actor + ' ' + reported.object });
+    if (checks.length === 2) return checks;
+  }
   const reports = ledger.filter(row => /^https?:\/\//iu.test(row.url) && /\d{1,2}月\d{1,2}[日号]/u.test(row.source_quote))
     .map(row => {
       const original = sources.find(s => s.localKind === 'research' && s.url === row.url && s.text.includes(row.source_quote));
@@ -490,6 +507,7 @@ export function eventFactRisks(body: string, ledger: readonly LedgerEntry[],
       checks.push({ location: 'body', articleQuote: quote, claimText: fact,
         matchedEvidenceIds: matches.slice(0, 3).map(row => row.ledgerId),
         suggestedQuery: (matches[0]!.claim_text.slice(0, 45) + ' ' + fact).trim().slice(0, 96) });
+      if (checks.length === 2) break;
     }
     if (checks.length === 2) break;
   }
@@ -801,6 +819,27 @@ export function pairVerdicts(groups: readonly Group[], raw: unknown): Evaluated[
     if (ledgerComparison) {
       if (!cited.length) fault('FACT_EVIDENCE_REQUIRED', '台账判断须引用本条用于比对的证据编号。', evidenceDetails);
     }
+    if (group.groupObservation && verdict.status === 'SUPPORTED') {
+      const attribution = groupAttribution(group.articleQuote, cited.map(row => isLedger(row) ? row.source_quote : row.text));
+      if (attribution?.observation === group.groupObservation) return { group, cited, limitations: group.searchLimitations, verdict: {
+        claimId: verdict.claimId, status: 'UNSUPPORTED', important: true, evidenceIds: verdict.evidenceIds,
+        summary: '原文写的是“' + attribution.observation + '”，没有单独说明' + attribution.actor + '做了这个动作。',
+        action: '保留原报道对现场的描述，或删掉未经证实的个人动作。',
+      } };
+    }
+    const object = group.sequenceObject;
+    if (object && verdict.status !== 'CONTRADICTED' &&
+        !cited.some(row => mentionsAcquisition(isLedger(row) ? row.source_quote : row.text, object, group.articleQuote))) {
+      // A reason such as "not yet registered" is just as speculative as
+      // "already registered". Do not let the explanation introduce either.
+      const summary = '原文提到当事人考虑过“' + object + '”，后来作罢。没有查到此前已经办成这一项的明确记录。';
+      const action = '写清原来的打算和后来的决定，删去未经证实的中间一步。不要推断成败。';
+      if (verdict.status === 'SUPPORTED') return { group, cited, limitations: group.searchLimitations, verdict: {
+        claimId: verdict.claimId, status: 'UNSUPPORTED', important: true, evidenceIds: verdict.evidenceIds, summary, action,
+      } };
+      verdict.summary = summary;
+      verdict.action = action;
+    }
     const transcript = speakerCheck(group);
     if (transcript) {
       const { contextSpeaker, quoteSpeaker } = quoteAttribution(isLedger(transcript) ? transcript.source_quote : transcript.text,
@@ -940,6 +979,11 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
     const checkedIds = ledgerMatchesFor(prepared, ledger, localSources).map(m => m.ledgerId);
     for (const part of saved.ledgerPart ? [saved.ledgerPart, saved] : [saved]) {
       if (part.group.titleClaim !== prepared.requireTitleSupport) fault('FACT_EVIDENCE_GROUP_INVALID', '判断输入中的标题核查范围与已绑定的事实不一致。');
+      if (part.group.sequenceObject || part.group.groupObservation) {
+        const action = reportedAction(prepared.articleQuote, ledger, localSources);
+        if (part.group.groupObservation !== action?.observation || part.group.sequenceObject !== (action?.observation ? undefined : action?.object))
+          fault('FACT_EVIDENCE_GROUP_INVALID', '核查的动作与原报道中的对象不一致。');
+      }
       if (part.group.route && part.group.route !== 'gap' && (part.group.articleQuote !== prepared.articleQuote || part.group.bodyQuote !== prepared.bodyQuote || part.group.claimText !== prepared.claimText || part.group.route === 'ledger' !== Boolean(checkedIds.length))) fault('FACT_EVIDENCE_GROUP_INVALID', '判断输入与待核点的已核实来源不一致。');
       for (const w of part.cited) {
         if (w.claimId !== c.claimId || !part.verdict.evidenceIds.includes(w.id)) fault('FACT_EVIDENCE_GROUP_INVALID', '该摘录属于另一条事实。');
@@ -1096,7 +1140,7 @@ function asClaim(p: Prepared, item: Evaluated): FactClaim {
     ...(p.bodyQuote ? { bodyQuote: p.bodyQuote } : {}),
     claimType: 'other',
     status: v.status,
-    risk: unsupportedTitle || v.status === 'CONTRADICTED' || p.requireCorrectionSupport && v.status !== 'SUPPORTED'
+    risk: unsupportedTitle || v.status === 'CONTRADICTED' || (p.requireCorrectionSupport || item.group.sequenceObject || item.group.groupObservation) && v.status !== 'SUPPORTED'
       ? 'red' : v.status === 'SUPPORTED' ? 'green' : 'yellow',
     supportScope: v.status === 'SUPPORTED' ? 'full' : item.ledgerPart || v.partial ? 'partial' : 'none',
     matchedEvidenceId: ledger?.ledgerId ?? null,
@@ -1125,7 +1169,10 @@ function asClaim(p: Prepared, item: Evaluated): FactClaim {
     } : {}),
     checkReason: 'key_fact',
     evidenceSummary: gap ? `${ledgerIds.length ? '台账 ' + ledgerIds.join('、') : '本地原文'}只覆盖了一部分：${comparison!.verdict.summary.replace(/[。！？]+$/u, '')}。补核「${gap.replace(/[。]+$/u, '')}」：${gapSummary}` : summary,
-    recommendedAction: unsupportedTitle ? `换一个不依赖这条说法的标题，或补足能核实原标题的直接依据。${v.action}` : v.action
+    recommendedAction: unsupportedTitle ? `换一个不依赖这条说法的标题，或补足能核实原标题的直接依据。${v.action}`
+      : item.group.groupObservation && v.status !== 'SUPPORTED'
+        ? '把现场情况还给群体；前文已写过就删去重复描述。保留有出处的个人说法，若后文的代词因此没了指向，在那句点明原来的人名。'
+        : v.action
   };
 }
 // Prefer a whole, already-authorized alternative for this fact over cutting a
@@ -1298,14 +1345,27 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
     const slots = remaining - prioritizedTitles.length;
     const localSources = boundLocalFactSources(storage, projectId, b.evidence.id, b.body.id);
     const risks = plan?.legacy ? [] : eventFactRisks(b.body.content, ledger, localSources);
-    const covered = (risk: typeof risks[number], claim: {articleQuote: string; bodyQuote?: string}) =>
-      [claim.articleQuote, claim.bodyQuote].some(quote => quote && (quote.includes(risk.articleQuote) ||
+    const actionRisks = new Map(risks.map(r => [r, reportedAction(r.articleQuote, ledger, localSources)]));
+    const covered = (risk: typeof risks[number], claim: {articleQuote: string; bodyQuote?: string}) => {
+      const reported = actionRisks.get(risk);
+      // A locator for just the first verb cannot cover the later withdrawal.
+      if (reported) return (claim.articleQuote.includes(risk.articleQuote) || risk.articleQuote.includes(claim.articleQuote)) &&
+        reportedAction(claim.articleQuote, ledger, localSources)?.object === reported.object;
+      return [claim.articleQuote, claim.bodyQuote].some(quote => quote && (quote.includes(risk.articleQuote) ||
         quote.includes(risk.claimText) || quote.length >= 8 && risk.claimText.includes(quote)));
+    };
     const priority = risks.filter(risk => ![...carried, ...rechecks, ...prioritizedTitles].some(claim => covered(risk, claim))).slice(0, slots);
     const selected = selectFromParts(other.map(part => ({ ...part, claims: part.claims.filter(c =>
       !rechecks.some(r => c.location === 'body' && c.articleQuote.includes(r.claimText))) })), slots, blockers);
     for (const risk of priority) {
       if (selected.some(claim => covered(risk, claim))) continue;
+      if (actionRisks.get(risk)) {
+        const partial = selected.findIndex(c => c.location === 'body' && risk.articleQuote.includes(c.articleQuote));
+        if (partial >= 0) {
+          selected[partial] = risk;
+          continue;
+        }
+      }
       if (selected.length >= slots) {
         const at = selected.findLastIndex(c => !priority.some(r => covered(r, c)));
         if (at < 0) continue;
@@ -1546,11 +1606,13 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       const previous = first?.items.get(preparedClaim.claimId);
       const gap = gaps.find(c => c.claimId === preparedClaim.claimId);
       const c = gap ?? preparedClaim;
+      const reported = reportedAction(preparedClaim.articleQuote, ledger, localSources);
       const context = attributionContext(b.body.content,
         preparedClaim.location === 'body' ? preparedClaim.articleQuote : preparedClaim.bodyQuote ?? '');
       const identity = {
         claimId: c.claimId,
         articleQuote: c.articleQuote,
+        ...(reported?.observation ? { groupObservation: reported.observation } : reported ? { sequenceObject: reported.object } : {}),
         ...(context ? { attributionContext: context } : {}),
         claimText: c.claimText,
         ...(!gap && c.bodyQuote ? { bodyQuote: c.bodyQuote } : {}),
@@ -1590,11 +1652,12 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
             located.resultNumber === original.resultNumber ? located : undefined;
           const locatedEnd = related ? related.start + related.text.length : 0;
           const overlapsEnd = related && related.start >= begin && related.start < end && locatedEnd > end;
-          const continuation = report?.source === original && report.start >= end;
-          if (!continuation && !overlapsEnd && entry.source_quote.length !== SELECTED_RESEARCH_EXCERPT_LIMIT) continue;
-          const start = continuation ? report.start
+          const continuation = reported?.source === original && reported.row.ledgerId === entry.ledgerId && !entry.source_quote.includes(reported.passage)
+            ? reported.start : report?.source === original && report.start >= end ? report.start : undefined;
+          if (continuation === undefined && !overlapsEnd && entry.source_quote.length !== SELECTED_RESEARCH_EXCERPT_LIMIT) continue;
+          const start = continuation !== undefined ? continuation
             : related && related.start > end ? related.start : Math.max(0, end - 40);
-          const text = original.text.slice(start, Math.min(original.text.length, Math.max(end + 720, locatedEnd), start + 760));
+          const text = original.text.slice(start, continuation !== undefined ? start + 760 : Math.min(Math.max(end + 720, locatedEnd), start + 760));
           // This passage has its own citation id, but belongs to the same
           // saved source even if the model cites only the continuation.
           evidence.push({ ...original, ledgerId: entry.ledgerId, claimId: c.claimId,
@@ -1767,6 +1830,8 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         (checking.some(group => group.priorSources?.length) ? '\npriorSources 是本条先前查到的原始出处，用来认准报道、对象与时间。补查不能拿同题其他报道替换原报道。仅用本轮 evidence 的编号举证新增部分。' : '') +
         (checking.some(speakerCheck) ? '\nattributionContext 是代词指向的稿件前文。多人访谈中的此类引语，先独立查找前文开头事件（发生了什么），再查引语（说了什么），两者可能来自不同人。该条判断必须另填 attribution={"contextQuote":"准确对应前文具体事件的连续原文短句","reportedQuote":"准确对应引语的另一处连续原文短句"}。逐字复制原语言，不含编号或外引号，找不到填 null。不能用相似处境代替具体事件。明确分属不同人却用代词接成一人，判 CONTRADICTED 并写清两人归属。归属不明用 UNSUPPORTED。' : '') +
         (checking.some(group => group.sameDocument) ? '\nsameDocument 表示本条新证据与前一次引用的原句来自同一份 PDF 的不同片段。仅用本轮 evidence 核对缺口，priorQuote 用于辨认案例，不作新证据。' : '') +
+        (checking.some(g => g.groupObservation) ? '\ngroupObservation 是对现场多人或部分人的描述。只有原文另有个人依据时才能把动作归到具体的人，否则判 UNSUPPORTED，说明缺哪一步。' : '') +
+        (checking.some(g => g.sequenceObject) ? '\nsequenceObject 是原文提过又作罢的项目。逐项核对，先取得再放弃须有同一人对同一项目的两步原文。另一项成功、这一项只想过又取消，不能合成先成功又放弃。原文未说明是否取得就判 UNSUPPORTED，说明各自对象，保留出处，不反推失败。' : '') +
         (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。' : '') +
         (checking.some(g => g.titleClaim) ? '核对标题问句预设的事实。若只问某种人为什么也做这件事，须在本条来源中找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题依据只复制足以支持本条事实的一段连续原文，不能加省略号拼接。' : '') +
         validationFeedback(storage, events, key, 'record_fact_judgment', input);

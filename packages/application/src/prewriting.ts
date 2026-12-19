@@ -122,7 +122,7 @@ export const READING_SELECTION_JSON_SCHEMA = selectionDefinition;
 const columnPlan = z.strictObject({
   readerPayoff: selectionSchema.shape.readerPayoff.describe('说清读者原来可能怎么想，哪一笔让他多懂了什么。别承诺读者的情绪。'),
   narrativePlan: NarrativePlanSchema.omit({ sceneContrast: true }).extend({
-    openingSituation: NarrativePlanSchema.shape.openingSituation.describe('从值得追问的一句话、一件事或一个发现进入。先看到人和处境，有意外就留给经过揭开。'),
+    openingSituation: NarrativePlanSchema.shape.openingSituation.describe('从值得追问的一句话、一件事或一个发现进入。只安排起笔那一刻，后续变化留到正文揭开。'),
     demonstration: DemonstrationSchema.required({ alternative: true }).nullable().describe('只有需要具体展开的细节才填。真实经过必须能在书签定位，不虚构另一种做法。没有就填 null。'),
     analysisSections: z.array(z.strictObject({
       heading: text(80),
@@ -685,7 +685,7 @@ export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   'openingSituation 选最能带出本题问题的入口。先想读者会在哪个动作上认出自己。大众观点稿从一个小到能看清的动作起笔。用日常例子时，把人眼前要解决的那件事点明。论文留到能解开疑问时。作者指定或专讲该研究时依题意安排。写人的困境时，开头安排谁正为哪一步犯难、做了又要付什么代价。读者即使不懂这个行业，也能感到这件事和自己有关。把这件事写明白就停，别评说这段有吸引力。一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。群体比较仍写样本和条件，不能给某个人安上整组数字、补造经历和时长。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
   EVIDENCE_SELECTION,
-  'readerGain、readerPayoff 和 ending.focus 只写读者能看出的变化、原因或感受。小标题写清谁在做什么，比较时两边说的是同一件事。材料的检索、限制与待补处留在书签或 researchGaps。观点稿里，上一节讲完，读者还有什么想不通，这节又多看懂了什么？开头有人在犹豫，中段就沿着同一件事推进。别把几篇研究各排成一节。',
+  'readerGain、readerPayoff 和 ending.focus 只写读者能看出的变化、原因或感受。小标题写清谁在做什么，比较时两边说的是同一件事。材料的检索、限制与待补处留在书签或 researchGaps。观点稿里，上一节讲完，读者还有什么想不通，这节又多看懂了什么？开头和首节共用一个人时，分开安排两步。开头写到他碰上的难处，首节从他实际做了什么、付了什么代价或改变了什么接上。别把开头的细节再列作首节内容。别把几篇研究各排成一节。',
   'ending.focus 写清怎样接回作者的主问题。结尾涉及人物能做什么时，核对前文给他的选择空间；前文讲的是受限处境，收在这个限制怎样影响结果，或回到有铺垫的动作。只有确实要讲结构性困境时才选 structural_critique。风险由谁承担只在它直接帮助回答原题且有具体材料支持时才写。作者希望读者作决定时才用 actionable_heuristic，给一个有材料支撑的判断标准。也可省略 mode，自然收束。',
   '同一套判断或动作步骤只在最能回答原题的一节完整展开。分情况写时，各段分别写新动作、新限制或后果。正文已交代判断标准，结尾回到它改变的处境，别另开“一个简单的分辨方法”重述一遍。',
   '当已有材料足以写好原题，researchGaps留空。只有缺某个具体场景、动作、回应或后果时，才在researchGaps提出最直接的公开检索词（event事件、rule规则、counterexample反例）。找不到就沿原题写。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
@@ -723,7 +723,7 @@ export const GUIDE_MATERIAL_GUIDANCE =
 
 export const READING_DRAFT_INSTRUCTIONS = [
   '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，个案只能说明一面时，沿作者的原问题往下写。问人在限制下怎样达到目的时，让读者看见同一个人换了做法，眼前的事才可能怎么往前走，实际进展和推演分清。谈人的取舍时，把最难的一步放慢。写出让人改主意的那个细节，别只说他发现了问题。日常推演用“比如”自然引入，人物的念头留在假设里。保留作者自己的观察、取舍和节奏。同一个判断讲清一次，后面只接新细节、关系或后果。',
-  'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。前后报道有进展，写清当时与后来。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，直接用能说清事情的那一条。预计和已经发生分开，别把不同时间的名单拼起来。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
+  'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。前后报道有进展，写清当时与后来。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，直接用能说清事情的那一条。预计和已经发生分开，别把不同时间的名单拼起来。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。同一个人办几件事，结果要分清。即使到结尾也别把甲办成、乙打算办又作罢，串成乙办成后又撤销。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 
 export const DRAFT_SCENE_CONTRAST_GUIDANCE = '按 sceneContrast 写同一个任务和两人都要核对的那条判断或承诺。依次写清两人各自先做了什么、在哪一步卡住、已有的后续动作，保留具体差异。framing=hypothetical 时，用自然的假设语境引入；framing=documented 时，按材料或作者提供的实际经过写。';

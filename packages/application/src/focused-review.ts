@@ -99,6 +99,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const paragraphs = articleParagraphs(body);
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
   const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
+  const openingRepeat = scope || practicalGuide ? undefined : openingReplay(paragraphs);
   const revisionEchoes = !scope && revisionGroups.length ? nearbyRevisionEchoes(paragraphs, revisionGroups) : [];
   const adjacent = findAdjacentRepeatCandidates(paragraphs).filter(pair => pair.strong &&
     (!scope || [pair.earlier, pair.later].every(item => scope.some(p => p.id === item.paragraphId))))
@@ -125,13 +126,23 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
-  return { systemPrompt, userMessage: `${scope ? '请润色本次返工涉及的句段。' : '请通读这篇稿件。'}\nCOLLABORATION_STATE=${JSON.stringify({
+  const task = scope ? '请润色本次返工涉及的句段。' : openingRepeat
+    ? '请先用前几条 edits 处理 openingRepeat，再润色全文。把 earlier 和 later 对照着读，同一动作和结果只讲一次。' +
+      (openingRepeat.headingEcho
+        ? '引子末句和紧跟的小标题若只是重复提问，保留小标题，删掉前一句的重复部分。保留新事实和作者指定原句。'
+        : openingRepeat.retoldBeforeQuote
+        ? '当事人原话里的数字在前面已经讲过。若说的是同一件事，第一条用 context 缩短前面的 ' + openingRepeat.retoldBeforeQuote + '，留下人物和起因，不添新动作。让原话第一次说出这些数字。'
+        : '通常保留第一处，删去后面换句话重讲的经过和解释。后面有更完整的原话或现场，则删去前面的复述。') +
+      '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
+    : '请通读这篇稿件。';
+  return { systemPrompt, userMessage: `${task}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
     ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
     ...(repeatedQuotes.length ? { repeatedQuotes } : {}),
     ...(repeatedExamples.length ? { repeatedExamples } : {}),
+    ...(openingRepeat ? { openingRepeat } : {}),
     ...(adjacent.length ? { adjacent } : {}),
     ...(revisionEchoes.length ? { revisionEchoes } : {}),
     ...(proseFindings.length ? { proseFindings } : {}),
@@ -226,9 +237,68 @@ function repeatedList(earlier: string, later: string) {
   return false;
 }
 
+// A scene can recur across several paragraphs, reordered or in a quotation.
+// Find short shared phrases independent of word segmentation. These hints
+// only direct a reader to the text; they never authorize a deletion.
+export function openingReplay(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const heading = paragraphs.findIndex(p => !p.protected && /^ {0,3}##\s/u.test(p.text));
+  if (heading < 1) return;
+  const prose = (p: typeof paragraphs[number], i: number) =>
+    isArticleBodyBlock(p, i) && !p.listItem && !p.text.includes('`');
+  const lead = paragraphs.slice(0, heading).filter(prose).slice(0, 4);
+  const section = [];
+  for (let i = heading + 1; i <= heading + 3 && i < paragraphs.length; i++) {
+    const p = paragraphs[i]!;
+    if (isArticleHeading(p, i)) break;
+    if (prose(p, i)) section.push(p);
+  }
+  if (!lead.length || !section.length) return;
+  const lines = (blocks: typeof paragraphs) => blocks.flatMap(p =>
+    Array.from(p.text.slice(0, 480).matchAll(/[^。！？!?\n]+[。！？!?]*[”」』]?/gu),
+      ([quote]) => ({ paragraphId: p.id, quote: quote.trim(), text: normalizedSentence(quote) })));
+  const compare = (before: typeof paragraphs, after: typeof paragraphs, headingEcho = false) => {
+    const earlier = lines(before);
+    const prior = earlier.map(s => s.text).join('\n');
+    const details = new Set<string>();
+    const later: { paragraphId: string; quote: string }[] = [];
+    for (const { text, quote, paragraphId } of lines(after)) {
+      const shared = new Set<string>();
+      let covered = 0, last = 0;
+      for (let j = 0; j + 3 <= text.length; j++) {
+        const phrase = text.slice(j, j + 3);
+        if (!prior.includes(phrase)) continue;
+        shared.add(phrase);
+        covered += j + 3 - Math.max(j, last);
+        last = j + 3;
+      }
+      // A name or a place by itself is often just a necessary callback.
+      const continuation = later.at(-1)?.paragraphId === paragraphId && shared.size >= 2;
+      if (headingEcho ? covered < 8 || covered < text.length * 0.6 :
+          !continuation && (covered < 6 || covered < text.length * 0.28)) continue;
+      shared.forEach(phrase => details.add(phrase));
+      later.push({ paragraphId, quote: quote.slice(0, 120) });
+    }
+    if (details.size < (headingEcho ? 5 : 7)) return;
+    const phrases = [...details];
+    const first = earlier.filter(s => phrases.some(phrase => s.text.includes(phrase)))
+      .slice(0, 4).map(({ paragraphId, quote }) => ({ paragraphId, quote: quote.slice(0, 120) }));
+    const second = later.slice(0, 4);
+    const retold = first.find(line => {
+      const numbers = new Set(line.quote.match(/\d+(?:\.\d+)?/gu));
+      return numbers.size >= 2 && second.some(other => [...other.quote.matchAll(/[“「]([^”」]+)[”」]/gu)]
+        .some(m => new Set(m[1]!.match(/\d+(?:\.\d+)?/gu)?.filter(n => numbers.has(n))).size >= 2));
+    });
+    return { earlier: first, later: second, headingEcho, ...(retold ? { retoldBeforeQuote: retold.paragraphId } : {}) };
+  };
+  // A scene may start after the heading and be retold as an explanation.
+  return compare(lead, section) ?? compare(section.slice(0, 1), section.slice(1)) ??
+    compare(lead.slice(-1), [paragraphs[heading]!], true);
+}
+
+const exampleWords = new Intl.Segmenter('zh', { granularity: 'word' });
+
 // A heading often separates an example from a paraphrase. Only cue the
 // humanizer; shared objects do not justify deleting a paragraph.
-const exampleWords = new Intl.Segmenter('zh', { granularity: 'word' });
 function examplesAcrossHeadings(paragraphs: ReturnType<typeof articleParagraphs>) {
   const pairs: string[][] = [];
   const clauses = (text: string) => plainSentences(text.slice(0, 480)).slice(0, 4).filter(s =>
@@ -599,10 +669,19 @@ export const LINT_SUBMISSION_SCHEMA = lintSubmissionSchema;
 export function normalizeFinalLintResponse(submitted: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
   // Some models omit only the outer field. Keep the original version and edit data;
   // the save handler still checks the version, item format, and exact anchors.
-  if (Object.keys(submitted).length === 2 && typeof submitted.baseBodyVersionId === 'string' && Array.isArray(submitted.edits)) {
-    return { lintEdits: submitted };
-  }
-  return submitted;
+  const wrapped = Object.keys(submitted).length === 2 && typeof submitted.baseBodyVersionId === 'string' && Array.isArray(submitted.edits)
+    ? { lintEdits: submitted } : submitted;
+  const patch = wrapped.lintEdits;
+  if (!patch || typeof patch !== 'object' || !('edits' in patch) || !Array.isArray(patch.edits)) return wrapped;
+  // Some deletions include the blank line separating the paragraph from
+  // the next heading. Strip only outer line breaks before recording the
+  // tool call. Validation still requires one exact, editable paragraph.
+  const edits = patch.edits.map((item: JsonValue) => {
+    if (!item || typeof item !== 'object' || !('kind' in item) || item.kind !== 'context' ||
+        item.replacement !== '' || typeof item.quote !== 'string') return item;
+    return { ...item, quote: item.quote.replace(/^[\r\n]+|[\r\n]+$/gu, '') };
+  });
+  return { ...wrapped, lintEdits: { ...patch, edits } };
 }
 
 export interface LintSource {
