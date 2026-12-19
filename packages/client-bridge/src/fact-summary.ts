@@ -1,4 +1,4 @@
-import { countFactFindings, factFindingClass } from '../../writing-core/src/fact-findings.js';
+import { blocksPublication, countFactFindings, factFindingClass } from '../../writing-core/src/fact-findings.js';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
 
@@ -67,10 +67,6 @@ function verificationKind(claim: UnknownRecord): 'external_source' | 'material_c
   return 'unknown';
 }
 
-function isProblem(claim: UnknownRecord): boolean {
-  return claim.risk === 'red';
-}
-
 /**
  * Builds author-facing copy exclusively from the persisted fact assessment.
  * The function is deliberately deterministic: refreshes reconstruct the same
@@ -95,7 +91,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
   }
 
   const coverage = record(payload.coverage);
-  const problems = claims.filter(isProblem);
+  const problems = claims.filter(blocksPublication);
   const blocked = assessmentRecord.status === 'blocked' || problems.length > 0;
   const counts = countFactFindings(claims);
   const unverified = counts.unverified + counts.partial;
@@ -108,7 +104,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
     blocked ? '事实核查已完成，仍有问题需要处理，暂不能正式导出。' : '这版文章已完成事实核查，可以导出。',
     `核查范围：${coverageLabels.length === 3 ? `${coverageLabels[0]}、${coverageLabels[1]}和${coverageLabels[2]}` : coverageLabels.length > 0 ? coverageLabels.join('、') : '旧记录没有保存具体范围'}`,
   ];
-  if (claims.some(claim => claim.risk === 'green' || claim.risk === 'yellow')) {
+  if (claims.some(claim => !blocksPublication(claim) && (claim.risk === 'green' || claim.risk === 'yellow'))) {
     lines.push('中低风险记录不阻断交付，不要求逐条补出处；详细记录仅供参考。');
   }
   if (blocked && problems.length === 0) {
@@ -140,7 +136,7 @@ export function factCheckCompletionSummary(assessment: unknown): string {
       ...(quote ? [`  - 新依据：${bounded(quote, 400)}${source ? `（${bounded(source)}）` : ''}`] : [])].join('\n');
   });
   if (followUps.length) lines.push('此前阻断项复核：\n\n' + followUps.join('\n'));
-  const keyFacts = claims.filter(claim => !isProblem(claim) && (claim.checkReason === 'key_fact' || claim.checkReason === 'suspected_error'));
+  const keyFacts = claims.filter(claim => !blocksPublication(claim) && (claim.checkReason === 'key_fact' || claim.checkReason === 'suspected_error'));
   if (keyFacts.length) {
     lines.push('重点条目：\n\n' + keyFacts.slice(0, MAX_KEY_FACTS).map(claim =>
       `- ${bounded(text(claim.articleQuote) ?? text(claim.claimText) ?? '未保存主张原文', 160)} — ${statusLabel(claim)}`

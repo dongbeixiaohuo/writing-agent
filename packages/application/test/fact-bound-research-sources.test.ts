@@ -59,7 +59,8 @@ test('checks the speaker of a quotation against the preceding event before accep
   const run = await app.runFactCheck({ projectId, expectedProjectRevision: ledger.projectRevision, model: 'mock', parameters: {} });
   assert.ok(run.ok, JSON.stringify(storage.listRunEvents(run.runId).filter(e => e.type === 'tool.failed').map(e => e.payload)));
   const facts = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
-  assert.deepEqual(facts.map(c => c.status), ['UNSUPPORTED', 'SUPPORTED', 'UNSUPPORTED']);
+  assert.deepEqual(facts.map(c => c.status), ['CONTRADICTED', 'SUPPORTED', 'UNSUPPORTED']);
+  assert.deepEqual(storage.getFactCheckStatus(projectId).assessment!.blockers, [facts[0]!.claimId]);
   assert.match(facts[0]!.evidenceSummary, /受访者甲.*受访者乙/u);
   assert.match(facts[2]!.evidenceSummary, /未能确认/u);
   assert.equal(facts[1]!.matchedEvidenceId, 'E042');

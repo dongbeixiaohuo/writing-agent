@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { Lexer, type Token } from "marked";
 import { ReaderGroupIdSchema, type ReaderGroup } from './reader-group.js';
-import { countFactFindings, factFindingClass, factFindingLabel } from './fact-findings.js';
+import { blocksPublication, countFactFindings, factFindingClass, factFindingLabel } from './fact-findings.js';
+export { blocksPublication };
 
 const NonEmptyIdSchema = z.string().trim().min(1);
 
@@ -1296,7 +1297,7 @@ export function evaluateFactCheck(
       (claim) =>
         snapshot.policyVersion === LEGACY_FACT_CHECK_POLICY_VERSION
           ? claim.status !== "SUPPORTED" || claim.risk === "red" || claim.supportScope !== "full"
-          : claim.risk === "red",
+          : blocksPublication(claim),
     )
     .map((claim) => claim.claimId);
   const status = blockers.length === 0 ? "passed" : "blocked";
@@ -1314,7 +1315,7 @@ export function evaluateFactCheck(
     "",
     snapshot.policyVersion === LEGACY_FACT_CHECK_POLICY_VERSION
       ? "历史严格策略：未完整支持的条目阻断。"
-      : "仅高风险事实问题阻断；中低风险记录不要求补证，不等于事实已经联网证实。",
+      : "与证据明确相反的内容须修正并重新核查。其他中低风险的未核实项不阻断导出。",
     "",
   ];
   for (const claim of parsedClaims.data) {
@@ -1435,6 +1436,7 @@ export function validatePublicationGate(
   if (
     assessment.status !== "passed" ||
     assessment.blockers.length > 0 ||
+    assessment.payload.claims.some(blocksPublication) ||
     assessment.payload.snapshotId !== factSnapshotId ||
     assessment.payload.bodyVersionId !== body.id ||
     assessment.payload.titleVersionId !== title.id

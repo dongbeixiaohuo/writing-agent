@@ -564,6 +564,22 @@ for (const allowance of [{ maxModelRequests: 2, maxToolCalls: 20 }, { maxModelRe
   });
 }
 
+test('an action observed across a group is not a personal action without an individual source', () => {
+  const articleQuote = '离开码头前，林青把票根放进手包。';
+  const source_quote = '林青告诉记者这是他第一次坐船。记者注意到，乘客排队上船，票根大多放进手包。';
+  const row = { ledgerId: 'E042', url: 'https://example.org/travel', source_quote, claim_text: '旅客登船', use_boundary: '' };
+  const risks = (text: string, source = source_quote) => eventFactRisks(text, [{ ...row, source_quote: source }]);
+  assert.equal(risks(articleQuote)[0]?.articleQuote, articleQuote);
+  for (const other of ['乘客的票根大多放进手包。', '林青把车票放进手包。', '林青把票根放进信封。', '另一位把票根放进手包。',
+    '如果林青把票根放进手包。', '“林青把票根放进手包。”', '林青没有把票根放进手包。']) assert.deepEqual(risks(other), [], other);
+  assert.deepEqual(risks(articleQuote, source_quote + articleQuote), []);
+  const group = { claimId: 'C004', route: 'ledger' as const, articleQuote, claimText: articleQuote,
+    groupObservation: '票根大多放进手包', searchLimitations: [], evidence: [{ ...row, id: 'E042', claimId: 'C004' }] };
+  const raw = [{ claimId: 'C004', status: 'SUPPORTED', important: false, evidenceIds: ['E042'], summary: '相符', action: '无需修改' }];
+  assert.equal(pairVerdicts([group], raw)[0]!.verdict.status, 'UNSUPPORTED');
+  assert.equal(pairVerdicts([{ ...group, evidence: [{ ...group.evidence[0]!, source_quote: source_quote + articleQuote }] }], raw)[0]!.verdict.status, 'SUPPORTED');
+});
+
 test('an existing ledger number sent only to another claim is rejected at judgment', replayOptions, async t => {
   const { inputs, ledger, events, submissions, queries } = await run(t, { ids: ['C005', 'C012'], tamper: true });
   assertLedgerGroup(inputs[1]!.claims![0]!, ledger, 'E011');
@@ -574,6 +590,33 @@ test('an existing ledger number sent only to another claim is rejected at judgme
   assert.deepEqual(submissions, []);
   assert.deepEqual(queries, []);
 });
+
+test('distinguishes an abandoned plan from a confirmed result and from another person’s or project’s outcome', () => {
+  const articleQuote = '陈女士在拿到名额后又放弃了。';
+  const source_quote = '陈女士拿到了“青年公寓”的名额。她本来想申请“人才公寓”，考虑通勤距离，最后作罢。';
+  const row = { ledgerId: 'E042', url: 'https://example.org/housing', source_quote, claim_text: '住房选择', use_boundary: '' };
+  const risks = (text: string, source = source_quote) => eventFactRisks(text, [{ ...row, source_quote: source }]);
+  assert.deepEqual(risks(articleQuote).map(c => c.articleQuote), [articleQuote]);
+  for (const other of ['陈女士本来想申请，最终作罢。', '陈女士没能拿到名额，随后放弃。', '陈女士拿到名额后没有放弃。',
+    '如果陈女士拿到名额又放弃呢？', '陈女士拿到“青年公寓”名额后放弃了“人才公寓”。',
+    '陈女士拿到名额后放弃了另一项申请。', '李女士拿到名额后又放弃。', '“陈女士在拿到名额后又放弃了。”',
+    '陈女士拿到青年公寓的名额后又放弃了。', '陈女士报上名后，李女士又放弃了。']) {
+    assert.deepEqual(risks(other), [], other);
+  }
+  assert.deepEqual(risks(articleQuote, source_quote.replace('她本来', '张女士本来')), []);
+  assert.equal(risks('最后陈女士拿到人才公寓的名额后又放弃了。').length, 1);
+  const judge = (text: string) => pairVerdicts([{ claimId: 'C005', route: 'ledger', articleQuote, claimText: articleQuote,
+    sequenceObject: '人才公寓', searchLimitations: [],
+    evidence: [{ ...row, claimId: 'C005', id: 'E042', source_quote: text }] }],
+  [{ claimId: 'C005', status: 'SUPPORTED', important: true, evidenceIds: ['E042'], summary: '相符', action: '无需修改' }])[0]!.verdict;
+  for (const other of ['陈女士没拿到“人才公寓”的名额。', '李女士拿到了“人才公寓”的名额。', '她打算拿到“人才公寓”的名额。',
+    '陈女士在拿到“青年公寓”后还想申请“人才公寓”但最终放弃了。', '李女士搬家了。她成功拿到了“人才公寓”名额。']) {
+    assert.equal(judge(source_quote + other).status, 'UNSUPPORTED');
+  }
+  assert.equal(judge('陈女士拿到了“人才公寓”的名额，后来确实放弃了。').status, 'SUPPORTED');
+  assert.equal(judge('陈女士本来想申请“人才公寓”，后来确实拿到了名额，又退回了。').status, 'SUPPORTED');
+});
+
 test('dated news prioritizes a counterexample, changed participant and forecast without inventing a verdict', () => {
   const rows = ['4月2日，家长发起联署，要求公开录取程序。', '他打算在4月3日和母亲、儿子团聚。',
     '4月2日，志愿者准备把收到的补助金交给家人。'].map((source_quote, index) => ({

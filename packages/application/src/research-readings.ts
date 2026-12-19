@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, MaterialRecord, StoragePort } from '../../writing-core/src/index.js';
 import { resolveSavedNumberedSearchResult, savedNumberedSearchResults, searchDayHint } from './fact-search.js';
 import { intakeSearchReceipts } from './intake-research.js';
-import { reportHeader } from './report-attribution.js';
+import { dateReportSummary, reportHeader, reportTime } from './report-time.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
 
@@ -34,6 +34,7 @@ export interface ResearchReading {
   /** A short verbatim byline outside the bookmark. Never part of its quote. */
   citationHeader?: string;
   publishedDate?: string;
+  relativeYears?: Record<string, number>;
   useBoundary?: string;
   candidateOnly?: true;
   supplementEvidence?: { kind: 'documented_rule' | 'calculation_example' | 'reported_context'; useBoundary: string };
@@ -56,7 +57,9 @@ export function writingSourceBoundary(value: string): string {
 
 export function writingSourceReading(reading: ResearchReading): ResearchReading {
   const { useBoundary, ...source } = reading;
-  if (source.sourceType === 'search_excerpt' && !searchDayHint(source.publishedDate)) delete source.publishedDate;
+  const time = reportTime([source.citationHeader, source.text].filter(Boolean).join('\n'));
+  if (time) Object.assign(source, time);
+  else if (source.sourceType === 'search_excerpt' && !searchDayHint(source.publishedDate)) delete source.publishedDate;
   const boundary = writingSourceBoundary(useBoundary ?? '');
   return boundary ? { ...source, useBoundary: boundary } : source;
 }
@@ -413,10 +416,11 @@ export function draftStudyBookmarks(
     if (!reading || reading.sourceType !== 'search_excerpt' || reading.candidateOnly || reading.supplementEvidence ||
         !reading.sourceTitle || !/研究|实验|论文|调查|问卷|学术|实证|\b(?:study|survey|experiment)\b/iu.test(
           [reading.sourceTitle, reading.useBoundary, reading.text].join(' '))) return;
-    const { sourceTitleZh, citationHeader, useBoundary, publishedDate, instructionAuthority, text } = writingSourceReading(reading);
+    const { sourceTitleZh, citationHeader, useBoundary, publishedDate, relativeYears, instructionAuthority, text } = writingSourceReading(reading);
     const title = workTitle(reading.sourceTitle);
     used.add(reading);
-    const card = { quote, supportedClaim, instructionAuthority, useBoundary, citationHeader, publishedDate,
+    const card = { quote, supportedClaim: supportedClaim && dateReportSummary(supportedClaim, [citationHeader, text].join('\n')),
+      instructionAuthority, useBoundary, citationHeader, publishedDate, ...(relativeYears ? { relativeYears } : {}),
       ...(title ? { sourceTitle: title, sourceTitleZh } : {}),
       ...(namesPublisherOnly([citationHeader, text].join('\n'), title, sourceTitleZh) ? {
         attribution: '只标注了出版机构。引用这篇研究就用已有题名或署名作者，不写刊名，也不用机构名称代替作者。' } : {}),

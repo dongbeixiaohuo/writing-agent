@@ -7,7 +7,7 @@ import type {
   WritingProjectProjection,
 } from "../../application/src/index.js";
 import type { MutationResult, RevisionEdit } from "../../writing-core/src/index.js";
-import { withoutFirstMarkdownHeading, withoutPrivatePostscript } from '../../writing-core/src/index.js';
+import { blocksPublication, withoutFirstMarkdownHeading, withoutPrivatePostscript } from '../../writing-core/src/index.js';
 import { agentPersonas, personaForActor } from '../../writing-core/src/agent-personas.js';
 import { ReaderGroupIdSchema, type ReaderLibraryCommand } from '../../writing-core/src/reader-group.js';
 import { needsResearchTranslation, readResearchDisplayTranslation, RESEARCH_DISPLAY_SOURCE_MAX } from '../../writing-core/src/research-display-language.js';
@@ -2944,7 +2944,7 @@ export class ApplicationClientBridge implements ClientBridge {
                     ...(claim.priorBlocker ? { priorBlocker: claim.priorBlocker } : {}),
                     location: claim.location,
                     status: claim.status,
-                    risk: claim.risk,
+                    risk: blocksPublication(claim) ? 'red' : claim.risk,
                     supportScope: claim.supportScope,
                     evidenceId: claim.matchedEvidenceId,
                     sourceReference: claim.sourceReference,

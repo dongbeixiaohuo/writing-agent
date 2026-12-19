@@ -71,7 +71,10 @@ test('publication fields inherit their own blockers only while that field text s
   assert.deepEqual(blockingLocations(binding), ['body', 'title', 'distributionCopy']);
   assert.deepEqual(blockingLocations({ ...binding, finalTitle: `${finalTitle}。新版标题仅保留这段原文字面` }), ['body', 'distributionCopy']);
   assert.deepEqual(blockingLocations({ ...binding, distributionCopy: '重写后的配文' }), ['body', 'title']);
-  assert.deepEqual(blockingLocations({ ...binding, body: { ...body, content: '# 新正文\n\n全文重写。' } }), []);
+  assert.deepEqual(blockingLocations({ ...binding, body: { ...body, content: body.content + '\n\n只改了别处。' } }), ['body', 'title', 'distributionCopy']);
+  assert.deepEqual(blockingLocations({ ...binding, body: { ...body, content: '# 新正文\n\n全文重写。' } }), ['title', 'distributionCopy']);
+  assert.deepEqual(blockingLocations({ ...binding, finalTitle: '新标题', distributionCopy: '新配文',
+    body: { ...body, content: '# 新正文\n\n全文重写。' } }), []);
 });
 
 test('same-input blocker lineage survives omitted extraction, shortcut judgments and a new ledger version', async t => {

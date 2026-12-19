@@ -152,6 +152,40 @@ function fixture(titleText = '安全发布标题', distributionText = '安全摘
 }
 
 describe("working-copy and publication export contracts", () => {
+  it('blocks a confirmed error even in a previously passed report, but not a missing detail', () => {
+    const source = fixture();
+    const { assessment, snapshot } = source.factCheck;
+    const claim = {
+      claimId: 'C042', location: 'body', claimType: 'number', claimText: '活动始于2019年',
+      status: 'CONTRADICTED', risk: 'yellow', supportScope: 'none', matchedEvidenceId: null,
+      sourceReference: '原始公告', evidenceSummary: '公告写的是2018年。', recommendedAction: '修正年份。',
+    } as const;
+    const payload = { ...assessment.payload, claims: [claim], noFactualClaimsReason: '' };
+    const contents = { bodyContent: source.body.content, titleContent: source.title.content, evidenceContent: source.evidence.content };
+    const evaluation = writingCore.evaluateFactCheck(snapshot, contents, payload);
+    assert.equal(evaluation.status, 'blocked');
+    assert.deepEqual(evaluation.blockers, ['C042']);
+    for (const comparison of [
+      { ledgerComparison: { status: 'CONTRADICTED', verificationMethod: 'material_comparison', evidenceIds: ['E042'], summary: claim.evidenceSummary } },
+      { externalGap: { status: 'CONTRADICTED', point: '活动年份', articleQuote: claim.claimText,
+        summary: claim.evidenceSummary, verificationRecordIds: ['supplement'] } },
+    ] satisfies Pick<writingCore.FactClaim, 'ledgerComparison' | 'externalGap'>[]) {
+      assert.equal(writingCore.evaluateFactCheck(snapshot, contents, {
+        ...payload, claims: [{ ...claim, status: 'UNSUPPORTED', ...comparison }],
+      }).status, 'blocked');
+    }
+    assert.equal(writingCore.evaluateFactCheck(snapshot, contents, {
+      ...payload, claims: [{ ...claim, status: 'UNSUPPORTED', evidenceSummary: '公告未写明年份。' }],
+    }).status, 'passed');
+    const old = { ...assessment, payload, claimsHash: writingCore.contentHash(writingCore.canonicalJson(payload)) };
+    const factCheck = { ...source.factCheck, assessment: old };
+    for (const format of ['txt', 'html'] as const) {
+      assert.throws(() => writingCore.preparePublicationContent({
+        ...source, factCheck, factSnapshotId: snapshot.snapshotId, format,
+      }), /FACT_ASSESSMENT_NOT_PASSED/u);
+    }
+  });
+
   it('preserves colons inside the selected title and hashes the entire selected distribution copy', () => {
     const source = fixture('明天：写下一件小事', '提醒：没有打卡，也没有承诺。');
     const txt = requireExportApi().preparePublicationContent({ ...source, factSnapshotId: source.factCheck.currentSnapshotId, format: 'txt' });
