@@ -832,6 +832,7 @@
 
 .checkpointGuide {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 10px;
   margin: 0;
@@ -908,6 +909,11 @@
   justify-content: space-between;
   gap: 12px;
   margin-top: 16px;
+}
+
+.checkpointActions > button {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .checkpointActions > div {
@@ -2852,6 +2858,7 @@ label.searchProviderCard, .searchProviderToggle { grid-template-columns: minmax(
   background: var(--dsw-specific-popover);
 }
 .conversationExport[data-ready='true'] { border-color: var(--dsw-alias-state-business-primary); }
+.olderRevision > summary { margin: 12px 0; color: var(--dsw-alias-label-secondary); font-size: 13px; cursor: pointer; }
 .manuscriptLink { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 20px; margin: 20px 0; border: 1px solid var(--dsw-alias-border-l3); border-radius: 12px; }
 .manuscriptLink p { margin: 6px 0 0; color: var(--dsw-alias-label-secondary); font-size: 13px; }
 .manuscriptLink button { flex-shrink: 0; }

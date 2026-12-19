@@ -882,14 +882,16 @@ function timelineForSession(
       if (reason === 'CO_CREATION_CHECKPOINT') {
         const researchVersionId = stage === 'research' ? textPayload(event.payload, 'artifactVersionId') : null;
         if (researchVersionId) appendSavedStage(event, event.runId, 'research', researchVersionId, createdAt);
-        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？还有哪一处需要补查，也可以直接说。'
+        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？想重点写哪件事，也可以直接告诉我。'
           : stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
           : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后${textPayload(event.payload, 'nextStage') === 'review_publish' ? '交给发布审校专家' : '由读者三人组试读'}。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整，再继续。'
           : stage === 'review_reader' ? '试读结束。你可以直接继续，也可以说说你想改哪里。'
           : stage === 'central_revision' ? '集中修订后的全文这样可以吗？确认后交给终审 Agent 复核问题是否解决，并打磨文字；也可以直接提出修改。'
-          : stage === 'language_review' ? '终审后的这一版你认可吗？确认后再继续标题与事实核查；需要调整可以直接说。'
+          : stage === 'language_review' && textPayload(event.payload, 'nextStage') === 'review_publish'
+            ? '这一版文字你认可吗？确认后交给陆把关检查前后矛盾和语病。'
+          : stage === 'language_review' ? '这一版文字你认可吗？确认后继续下一步，也可以直接说想改哪里。'
           : '这一阶段的结果可以吗？确认后我继续下一步，也可以直接告诉我怎么改。';
         const row = stageMessageRows.get(`${event.runId}:${stage}`);
         const message = row === undefined ? undefined : items[row];

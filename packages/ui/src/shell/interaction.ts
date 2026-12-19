@@ -108,10 +108,16 @@ export function checkpointCopy(
   const activeStage = run?.stages.findLast(stage => stage.status === 'running' || stage.status === 'failed')?.id
   const persona = personaForActor(recovery.interruption?.actorLabel) ?? personaForActor(recentActor)
     ?? personaForActor(activeStage ?? recovery.checkpointStage ?? recovery.nextStage) ?? 'assistant'
+  const completedStage = recovery.checkpointStage ?? run?.stages
+    .filter(stage => stage.countsTowardsProgress !== false && stage.status === 'completed')
+    .at(-1)?.id ?? null
+  const nextStage = recovery.nextStage ?? run?.stages
+    .find(stage => stage.countsTowardsProgress !== false && (stage.status === 'pending' || stage.status === 'running'))?.id ?? null
+  const titleBeforeFacts = nextStage === 'fact_check' && (completedStage === 'language_review' || completedStage === 'review_publish')
 
   if (recovery.checkpointStage === 'research' && recovery.stopReason === 'CO_CREATION_CHECKPOINT') return {
     persona: 'research', eyebrow: '资料已保存 · 等待你的确认', title: '确认这版写作资料',
-    description: '确认后，提纲师段小纲会用这版资料做提纲。需要补查的内容也可以直接在对话里说。',
+    description: '确认后，段小纲会按选定的方向做提纲。想调整写作重点，可以直接在对话里说。',
     feedbackPlaceholder: '', primaryAction: '确认资料，开始提纲',
   }
   if (recovery.stopReason === 'TOOL_NO_PROGRESS') return {
@@ -134,10 +140,10 @@ export function checkpointCopy(
   }
   if (recovery.stopReason === 'TOOL_FAILURE_LOOP' && recovery.checkpointApproval) return {
     persona, eyebrow: '当前成果已保存 · 需要确认', title: '请确认这一版是否可以继续',
-    description: `认可当前成果后，点击下方按钮继续；需要修改，也可以在对话中说明。${recovery.checkpointStage === 'language_review'
+    description: `认可当前成果后，点击下方按钮继续；需要修改，也可以在对话中说明。${titleBeforeFacts
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。'
       : recovery.nextStage ? `下一步由${agentPersonas[personaForActor(recovery.nextStage) ?? 'assistant']}${stageRoleCopy(recovery.nextStage).action}。` : ''}`,
-    feedbackPlaceholder: '', primaryAction: recovery.checkpointStage === 'language_review' ? '认可当前阶段，交给标题策划'
+    feedbackPlaceholder: '', primaryAction: titleBeforeFacts ? '认可当前阶段，交给标题策划'
       : recovery.nextStage ? `认可当前阶段，交给${stageRoleCopy(recovery.nextStage).role}` : '认可当前阶段，继续',
   }
   if (recovery.stopReason === 'STAGE_OUTPUT_NOT_SAVED') return {
@@ -187,11 +193,6 @@ export function checkpointCopy(
       primaryAction: '补充并继续',
     }
   }
-  const completedStage = recovery.checkpointStage ?? run?.stages
-    .filter(stage => stage.countsTowardsProgress !== false && stage.status === 'completed')
-    .at(-1)?.id ?? null
-  const nextStage = recovery.nextStage ?? run?.stages
-    .find(stage => stage.countsTowardsProgress !== false && (stage.status === 'pending' || stage.status === 'running'))?.id ?? null
   const completed = completedStage === null ? null : stageRoleCopy(completedStage)
   const next = nextStage === null ? null : stageRoleCopy(nextStage)
 
@@ -246,7 +247,7 @@ export function checkpointCopy(
         : completedStage?.startsWith('review_')
           ? `${completed?.role}已经完成，先核对这一轮建议好吗？`
           : '当前阶段已经完成，是否继续？',
-    description: completedStage === 'language_review'
+    description: titleBeforeFacts
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。还想改哪里，可以告诉周一稿。'
       : completedStage === 'review_reader'
       ? '三位读者各自的原话在上面。你可以直接继续，也可以说说你想改哪里。'
@@ -260,7 +261,7 @@ export function checkpointCopy(
         : completedStage === 'review_reader'
           ? '有想改的地方，可以告诉我。'
         : '例如：优先处理事实边界和结构问题，保留现在的语气',
-    primaryAction: completedStage === 'language_review' ? '认可当前阶段，交给标题策划'
+    primaryAction: titleBeforeFacts ? '认可当前阶段，交给标题策划'
       : completedStage === 'review_reader' ? '继续下一步'
       : next ? `认可当前阶段，交给${next.role}` : '认可当前阶段，继续',
   }

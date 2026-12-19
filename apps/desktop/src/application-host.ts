@@ -67,6 +67,7 @@ import {
 
 import { failureAnalysisContext, parseFailureAnalysisTarget, requestFailureAnalysis } from "./failure-analysis.js";
 import { requestNextPrompt } from './next-prompt.js';
+import { NEXT_PROMPT } from '../../../packages/application/src/next-prompt-instruction.js';
 
 export interface DesktopProviderStatus extends DesktopProviderStatusView {
   readonly configured: boolean;
@@ -364,7 +365,8 @@ export class DesktopApplicationHost {
       const config = await this.#verifiedProviderConfig(selection, 'NEXT_PROMPT_MODEL_UNAVAILABLE');
       if (signal.aborted) return null;
       const rules = getApprovedAuthorPreferences(this.#storage).rules.map(rule => rule.text);
-      return requestNextPrompt(this.#providerFactory(config, this.#credentials), config.model, snapshot, signal, rules);
+      return requestNextPrompt(this.#providerFactory(config, this.#credentials), config.model, snapshot, signal, rules,
+        this.#storage.getRolePromptOverride(NEXT_PROMPT.id));
     };
     const result = Promise.race([predict(), cancelled]).catch(() => null);
     this.#nextPrompt = { turnId, controller, result };

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { setAuthorPreferenceFromUserText } from '../../../packages/application/src/author-preferences.js';
+import { NEXT_PROMPT } from '../../../packages/application/src/next-prompt-instruction.js';
 import { openWorkspaceStorage } from '../../../packages/storage/src/index.js';
 import { CredentialBroker } from '../../../packages/runtime/credentials/src/index.js';
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../../packages/runtime/llm/src/index.js';
@@ -30,7 +31,7 @@ async function fixture(t: TestContext) {
   const groups = { writing: selection('writer'), planning: selection('balanced'), review: selection('fast') };
   saveModelGroups(path, groups);
   const predictions: ModelRequest[] = [];
-  const state = { mode: 'normal' as 'normal' | 'stall' | 'fail' | 'empty' };
+  const state = { mode: 'normal' as 'normal' | 'stall' | 'fail' | 'empty', suggestion: hint };
   class Probe extends ModelProviderBase {
     constructor() { super('test', 'probe', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
     protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
@@ -39,7 +40,7 @@ async function fixture(t: TestContext) {
         if (state.mode === 'stall') await new Promise<void>(resolve => request.signal!.addEventListener('abort', () => resolve(), { once: true }));
         if (state.mode === 'fail') throw new Error('simulated disconnect');
         yield { type: 'text_delta', delta: '{"suggestion":' };
-        yield { type: 'text_delta', delta: JSON.stringify(state.mode === 'empty' ? null : hint) + '}' };
+        yield { type: 'text_delta', delta: JSON.stringify(state.mode === 'empty' ? null : state.suggestion) + '}' };
         yield { type: 'completed', finishReason: 'stop' };
         return;
       }
@@ -90,6 +91,7 @@ test('live turn uses balanced model once, has no tools, history, draft or workfl
   const request = predictions[0]!;
   assert.equal(request.model, 'balanced');
   assert.equal(request.tools, undefined);
+  assert.equal(request.messages[0]!.content, NEXT_PROMPT.text);
   const context = JSON.stringify(request.messages);
   assert.match(context, /开头别讲大道理/);
   assert.match(context, /先写看到的动作/);
@@ -190,17 +192,101 @@ test('context samples the saved manuscript, style and open issues without diagno
   }, ['用具体场景开头', '不要介绍背景', '保留口语', '避免排比', '不需要带入的第五条']);
   assert.deepEqual(context?.preferences.approved, ['用具体场景开头', '不要介绍背景', '保留口语', '避免排比']);
   const text = JSON.stringify(context);
-  for (const expected of ['生活随笔', '末班车来了', '他没上车', '线路晚十点停运', '核准末班时间', '看看这一版']) assert.ok(text.includes(expected));
-  assert.doesNotMatch(text, /sample\.test|private|诊断数据|未公开的来源/);
+  for (const expected of ['生活随笔', '末班车来了', '他没上车', '线路晚十点停运', '开头', '看看这一版']) assert.ok(text.includes(expected));
+  assert.doesNotMatch(text, /sample\.test|private|诊断数据|未公开的来源|核准末班时间/);
   assert.ok(text.length < 3000);
 });
 
 test('only one concise author instruction may be offered, never an echo, list or assistant answer', () => {
   const read = (suggestion: unknown) => readNextPrompt(JSON.stringify({ suggestion }), ['保留开头，重写第二段。']);
-  for (const bad of [null, ' ', '继续优化', '保留开头 重写第二段', '改开头\n改结尾', '我会继续写下去', '建议你看看下一段', '1. 改写 2. 修改', 'x'.repeat(73), ['甲', '乙']]) {
+  for (const bad of [null, ' ', '继续优化', '保留开头 重写第二段', '改开头\n改结尾', '我会继续写下去', '建议你看看下一段', '1. 改写 2. 修改', 'x'.repeat(241), ['甲', '乙']]) {
     assert.equal(read(bad), null);
   }
   assert.equal(readNextPrompt('{"suggestion":"改结尾","other":"内容"}', []), null);
   assert.equal(readNextPrompt('incomplete', []), null);
   assert.equal(read(hint), hint);
+  for (const length of [73, 239, 240]) assert.equal(read('写'.repeat(length)), '写'.repeat(length));
+  assert.equal(read('写'.repeat(239) + '🚌'), '写'.repeat(239) + '🚌');
+  assert.equal(read('写'.repeat(240) + '🚌'), null);
+});
+
+test('全知之眼 uses the active workspace set at prediction time, even for a session opened before switching', async t => {
+  const app = await fixture(t);
+  const api = app.host.bridge.rolePrompts!;
+  const book = (await api.listSets()).groups.find(group => group.group === NEXT_PROMPT.group)!;
+  assert.equal(book.group, '指令预测全知之眼');
+  assert.equal(book.sets[0]!.values[NEXT_PROMPT.id], NEXT_PROMPT.text);
+  const edited = '请沿用作者的口气。\n' + NEXT_PROMPT.text;
+  await api.saveSet({ group: book.group, name: '日常', id: book.defaultId, values: { [NEXT_PROMPT.id]: edited } });
+  const id = await app.turn();
+  const other = '多留意开头还有没有可以写活的动作。';
+  const newId = await api.saveSet({ group: book.group, name: '人物', values: { [NEXT_PROMPT.id]: other } });
+  await api.setDefaultSet({ group: book.group, id: newId });
+  app.state.suggestion = '按'.repeat(239) + '写';
+  assert.equal(await app.host.nextPromptSuggestion(id, 'predict'), app.state.suggestion);
+  assert.equal(app.predictions[0]!.messages[0]!.content, other);
+  assert.match(JSON.parse(app.predictions[0]!.messages[1]!.content).output, /240 个字符.*"suggestion"/);
+  app.reopen();
+  const library = app.host.bridge.rolePrompts!;
+  assert.equal((await library.listSets()).groups.find(group => group.group === book.group)!.defaultId, newId);
+  await library.setDefaultSet({ group: book.group, id: book.defaultId });
+  await app.host.nextPromptSuggestion(await app.turn(), 'predict');
+  assert.equal(app.predictions[1]!.messages[0]!.content, edited);
+});
+
+test('checkpoint boilerplate, past lookups and missing-source notes are not new writing requests', async t => {
+  const app = await fixture(t);
+  await app.turn();
+  const s = app.host.bridge.getSnapshot();
+  const messages = [
+    { kind: 'message', role: 'user', id: '1', createdAt: '', body: '先补查原始出处，再写清谁负责验收、结果何时公开。' },
+    { kind: 'message', role: 'user', id: '2', createdAt: '', body: '### 写作方向\n自动生成的方案' },
+    { kind: 'message', role: 'user', id: '3', createdAt: '', body: '认可当前阶段，继续下一步' },
+  ] as const;
+  const context = nextPromptContext({ ...s, timelineBySession: { [s.selectedSessionId]: [...messages,
+    { kind: 'message', role: 'assistant', id: '4', createdAt: '', body: '研究已保存', stage: 'research',
+      checkpointQuestion: '还有哪一处需要补查？', researchLedger: { versionId: '1', notes: '未找到原始验收表',
+        sources: [{ title: '表格', publisher: '', url: null, claims: [{ id: 'E042', point: '居民在门口等了一下午', quote: '原始引用', boundary: '使用条件' }] }] } },
+  ] } })!;
+  assert.equal(context.allowSourceFollowUp, false);
+  assert.match(JSON.stringify(context), /谁负责验收、结果何时公开/);
+  assert.match(JSON.stringify(context), /居民在门口等了一下午/);
+  assert.doesNotMatch(JSON.stringify(context), /补查|原始引用|验收表|认可当前阶段|自动生成的方案/);
+  const outline = nextPromptContext({ ...s, timelineBySession: { [s.selectedSessionId]: [...messages,
+    { kind: 'message', role: 'assistant', id: '5', createdAt: '', stage: 'outline',
+      body: '## 开头\n从排队写起。\n## 选用的原文片段\n这里的证据仍待核实。' },
+  ] } })!;
+  assert.equal(outline.latestResult.reply, '## 开头 从排队写起。');
+  const draft = nextPromptContext({ ...s, revisionWorkspace: { ...s.revisionWorkspace, bodyVersionId: 'v2',
+    proposals: ['v2', 'v1'].map(id => ({ id, baseBodyVersionId: id, instruction: '修改' + id, status: 'proposed' as const,
+      conflictCode: null, diff: [], createdAt: '' })) }, timelineBySession: { [s.selectedSessionId]: [
+    { kind: 'message', role: 'user', id: 'm1', createdAt: '', body: '按提纲写，标明两个案例的出处。' },
+    { kind: 'message', role: 'assistant', id: 'm2', createdAt: '', stage: 'draft', body: '初稿已保存。' },
+  ] } })!;
+  assert.equal(draft.allowSourceFollowUp, false);
+  assert.equal(draft.latestResult.pendingRevision, '修改v2');
+});
+
+test('source requests need explicit current author intent, while concrete writing suggestions stay available', async t => {
+  const app = await fixture(t);
+  await app.turn();
+  const s = app.host.bridge.getSnapshot();
+  const suggest = (user: string, suggestion: string) => {
+    const input = nextPromptContext({ ...s, timelineBySession: { [s.selectedSessionId]: [
+      { kind: 'message', role: 'user', id: 'm1', createdAt: '', body: user },
+      { kind: 'message', role: 'assistant', id: 'm2', createdAt: '', body: '这段你想从哪里接着写？' },
+    ] } })!;
+    return readNextPrompt(JSON.stringify({ suggestion }), input.recentAuthorRequests, input.allowSourceFollowUp);
+  };
+  const direction = '写清楚谁来验收，什么时候公开，别写成新闻通稿。';
+  for (const suggestion of ['再补查验收主体。', '先把验收责任查清楚再写。', '把三个例子的出处逐一标注。', '把这处标为待补出处。', '先核对参考信息，再写初稿。',
+    '先写清楚这项安排还没查到。', '仍没查到名单，先把这句补进提纲。', '把每个案例都加上出处。']) {
+    assert.equal(suggest(direction, suggestion), null, suggestion);
+  }
+  const followUp = '查一下官方公布的原始链接。';
+  assert.equal(suggest('帮我查一下这段话的出处。', followUp), followUp);
+  assert.equal(suggest('不用再补查出处了，照目前的写。', followUp), null);
+  for (const s of ['结尾再追问一句，谁在验收单上签字？', '别再查了，从等车那个人写起。', '把开头那串来源说明删掉，直接写他为什么下不了班。']) {
+    assert.equal(suggest(direction, s), s);
+  }
 });

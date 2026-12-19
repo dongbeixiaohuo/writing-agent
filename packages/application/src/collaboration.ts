@@ -30,8 +30,8 @@ import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } f
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
 import { borrowedVoiceCues, closingActionCues, untracedSpeechCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, narrativePurposeCues, simultaneousActionCues, storyOrderCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
-import { finalLintMessages, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_SUBMISSION_SCHEMA,
-  REVIEW_EXCERPT_SCHEMA, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay } from './focused-review.js';
+import { finalLintMessages, bindModelEdits, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_REPLY_SCHEMA,
+  REVIEW_EXCERPT_REPLY, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
 import { assertBusinessInputQuestions, bodyArticleBaseline, titleContext, titleFocusForBody, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type WritingWorkflowTools } from "./workflow-tools.js";
@@ -230,6 +230,7 @@ export function createWritingCollaboration(options: {
   authorReviewDiscussion?: JsonValue;
 }) {
   const { storage, projectId, workflow } = options;
+  const isStoredVersion = (id: string) => !!storage.getArtifactVersion(id);
   const workPrompt = (prompt: ReturnType<typeof defineRolePrompt>) => rolePrompt(storage, prompt, projectId);
   const readSavedOutline = createSavedOutlineReader(storage, projectId);
   const factSearch = createFactSearchTools({ storage, configuration: options.factSearchConfiguration ?? (() => ({ parallelEnabled: false, tavilyEnabled: false })) });
@@ -1048,7 +1049,7 @@ export function createWritingCollaboration(options: {
           ? `本轮复核上轮退回的 ${recheck.issues.length} 项，仅覆盖相关段落。` : null;
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
-          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 包含 baseBodyVersionId 和 edits，小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
+          systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 只填 edits 数组，稿件版本由程序绑定。小错在同一段内用 kind=wording、quote、replacement、reason。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
             (closingActions.length ? '先检查 closingActions 中的被动句。回执先写出开头实际被处置的人或物，再核对结尾“被”前的主语。若把物品写成地点、工具或错归他人，必须用 lintEdits 就地改正。意思准确的保留。' : '') +
             (purposes.length && references.length ? '把人物行动当作动机的证明是推理跳步。对照 purposes 和报道原句，保留意图时在回执引出交代意图的原话。只写了他做过什么，不能证明他为此而来。若后文依赖这层猜测，用 findings 把断言及相关设问一起交回主笔，否则用 lintEdits 局部收回。' : '') +
             (partialReceipt ? '\n这是局部返工复核。只依据 changedContext 中的当前原文，逐项说明上轮问题是否解决，给出原文依据。引文须来自当前原文，回执限于这些问题，全文结论留给全文审读。'
@@ -1071,13 +1072,13 @@ export function createWritingCollaboration(options: {
             ...(simultaneous.length ? { simultaneous, actionCheck: '重读 simultaneous 的句首。原意若为两种方式二选一，做法已被替代，句首却还说正用原来的方式做，就在 lintEdits 把时间状语换成共同目的，原意不变。一个人忙这件事，另一个人代办别的事，两件事能同时发生则照留。' } : {}),
             ...(recheck ? { recheckIssues: recheck.issues } : {}),
             reviewOutputSchema: { type: 'object', properties: { content: { type: 'string' },
-              findings: { ...COLD_FINDINGS_JSON_SCHEMA, maxItems: 3 }, lintEdits: LINT_SUBMISSION_SCHEMA },
+              findings: { ...COLD_FINDINGS_JSON_SCHEMA, maxItems: 3 }, lintEdits: LINT_REPLY_SCHEMA },
               required: ['content', 'findings', 'lintEdits'], additionalProperties: false },
           })}`,
           allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none', lightReasoning: true, disableConfiguredThinking: true,
           textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'review_publish' }, format: 'json_object',
-            ...(partialReceipt ? { completeArguments: (submitted: Readonly<Record<string, ModelJsonValue>>) => typeof submitted.content === 'string' && submitted.content.trim()
-              ? { ...submitted, content: `${partialReceipt}\n\n${submitted.content.trim()}` } : submitted } : {}),
+            completeArguments: submitted => bindModelEdits(partialReceipt && typeof submitted.content === 'string' && submitted.content.trim()
+              ? { ...submitted, content: `${partialReceipt}\n\n${submitted.content.trim()}` } : submitted, 'lintEdits', body.id, isStoredVersion),
           },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'findings', 'lintEdits'], required: ['content', 'findings', 'lintEdits'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'review_publish',
@@ -1165,12 +1166,12 @@ export function createWritingCollaboration(options: {
             finding: { id, quote, issue, severity,
               ...(isEditorialQualityKind(kind) && reviewVersionId === editorialReviewId ? { repairTarget: localEditorialTarget(repairTarget) } : {}) }, ...openingContext,
             revisionReviews,
-            revisionOutputSchema: { type: 'object', properties: { reviewEdits: { ...REVIEW_EXCERPT_SCHEMA,
-              properties: { ...REVIEW_EXCERPT_SCHEMA.properties, baseBodyVersionId: { const: repairBody.id } } } },
+            revisionOutputSchema: { type: 'object', properties: { reviewEdits: REVIEW_EXCERPT_REPLY },
             required: ['reviewEdits'], additionalProperties: false },
           })}`,
           allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
-          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'central_revision', content: repairBody.content }, format: 'json_object' },
+          textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'central_revision', content: repairBody.content }, format: 'json_object',
+            completeArguments: submitted => bindModelEdits(submitted, 'reviewEdits', repairBody.id, isStoredVersion) },
           roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'reviewEdits'], required: ['reviewEdits'], stringFields: ['content'] } },
           authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as {stage?:string}).stage === 'central_revision',
         };
@@ -1274,7 +1275,7 @@ export function createWritingCollaboration(options: {
               ...(originQuotes.has(id) ? { originQuote: originQuotes.get(id) } : {}) };
           }) : findings },
           ...(!focusedReview ? { revisionOutputSchema: { type: 'object',
-            properties: { [field]: paragraphEditsOutputSchema(repairBody.id, scope) }, required: [field], additionalProperties: false } } : {}),
+            properties: { [field]: paragraphEditsOutputSchema(scope) }, required: [field], additionalProperties: false } } : {}),
           ...(relatedEndingCandidates.length ? { relatedEndingCandidates } : {}),
           ...(revisionNeighbors.length ? { revisionNeighbors } : {}),
         })}`,
@@ -1282,10 +1283,10 @@ export function createWritingCollaboration(options: {
         ...(example?.framing === 'hypothetical' && findings.length <= 2 &&
           findings.every(f => f.kind === 'other' && !f.evidenceIds?.length) ? { lightReasoning: true } : {}),
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'central_revision', content: repairBody.content }, format: 'json_object',
-          ...(focusedReview ? { recoverJson: recoverReviewEdits,
-            ...(mergeTargets.size ? { completeArguments: (submitted: Readonly<Record<string, ModelJsonValue>>) =>
-              normalizeSectionEdits(submitted, new Set(mergeTargets.keys())) } : {}),
-            formatRepairInstruction: '仅修复上次回复的 JSON 语法。保留原改法、引文、段落编号和版本，返回完整的 {"reviewEdits":{"baseBodyVersionId":"…","edits":[…]}}。' } : {}) },
+          completeArguments: submitted => bindModelEdits(focusedReview && mergeTargets.size
+            ? normalizeSectionEdits(submitted, new Set(mergeTargets.keys())) : submitted, field, repairBody.id, isStoredVersion),
+          ...(focusedReview ? { recoverJson: (text: string) => recoverReviewEdits(text, repairBody.id),
+            formatRepairInstruction: '仅修复上次回复的 JSON 语法。保留原改法、引文和段落编号，返回完整的 {"reviewEdits":{"edits":[…]}}。' } : {}) },
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', field], required: [field], stringFields: ['content'] } },
         authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as {stage?:string}).stage === 'central_revision',
       };
@@ -1304,7 +1305,7 @@ export function createWritingCollaboration(options: {
           expertInstructions(storage, 'language_review', projectId), writingBrief?.audience, scope),
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object',
-          completeArguments: normalizeFinalLintResponse },
+          completeArguments: submitted => bindModelEdits(normalizeFinalLintResponse(submitted), 'lintEdits', body.id, isStoredVersion) },
         roleToolFields: { submit_writing_stage: { allowed: ['stage', 'content', 'lintEdits'], required: ['lintEdits'], stringFields: ['content'] } },
         authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'language_review',
       };
@@ -1662,11 +1663,52 @@ export function createWritingCollaboration(options: {
       },
     };
   };
+  // Older clients asked the language model to echo a UUID. If that was the
+  // only reason a completed reply failed, retry the same edits via the normal
+  // save tool. Never rebase a response onto another draft or another handoff.
+  function recoverLanguageReply(runId: string, current: ReturnType<typeof state>): AgentRequestPolicy | null {
+    const assignment = current.current;
+    const resume = current.events[current.resume];
+    if (assignment?.stage !== 'language_review' || !current.latest || !resume || !resume.payload.preservePendingAssignment ||
+        resume.projectSeq <= current.latest.projectSeq || current.nextStage !== assignment.stage ||
+        !assignment.expectedBodyVersionId || current.expectedBodyVersionId !== assignment.expectedBodyVersionId ||
+        JSON.stringify(assignment.inputVersionIds) !== JSON.stringify(current.inputs)) return null;
+    const prior = current.events.slice(0, current.resume);
+    const wait = prior.findLast(e => e.type === 'run.waiting_user');
+    if (wait?.payload.stopReason !== 'STAGE_OUTPUT_NOT_SAVED' || wait.payload.validationCode !== 'FINAL_LINT_INVALID' ||
+        wait.payload.actor !== assignment.actor || wait.projectSeq <= current.latest.projectSeq) return null;
+    const failure = prior.findLast(e => e.type === 'tool.failed');
+    const original = failure && prior.findLast(e => e.type === 'tool.requested' && e.operationId === failure.operationId);
+    if (!original || original.projectSeq <= current.latest.projectSeq || original.payload.origin !== 'harness_text_output' ||
+        original.payload.actor !== assignment.actor || original.payload.toolName !== 'submit_writing_stage' ||
+        current.events.some(e => e.type !== 'tool.requested' && e.payload.recoveryOfOperationId === original.operationId) ||
+        current.segment.some(e => e.type === 'tool.failed' ||
+          (e.type === 'request.dispatch_attempted' && e.payload.actor === assignment.actor))) return null;
+    const body = stageArtifact(storage, projectId, runId, 'central_revision');
+    const args = original.payload.arguments as Record<string, JsonValue> | undefined;
+    if (!body || body.id !== assignment.expectedBodyVersionId || !assignment.inputVersionIds.includes(body.id) ||
+        storage.inspectProject(projectId)?.latestBodyVersionId !== body.id || args?.stage !== assignment.stage ||
+        args.content !== body.content) return null;
+    const bound = bindModelEdits(args, 'lintEdits', body.id, isStoredVersion);
+    if (bound === args) return null;
+    if (!current.ready) {
+      if (workflow.unreadReadinessArtifactIds(runId).length || workflow.unreadReadinessMaterialIds(runId).length) return null;
+      return { scopeId: 'recheck-language-inputs:' + original.operationId, actor: 'director', expectedBodyVersionId: body.id,
+        systemPrompt: '', userMessage: '', modelTools: [], allowedTools: ['assess_writing_readiness'],
+        localTool: { name: 'assess_writing_readiness', arguments: { status: 'ready', reason: '已核对上次终审使用的稿件和输入，版本未变。', questions: [] } },
+        authorizeTool: call => call.name === 'assess_writing_readiness' && call.arguments.status === 'ready' };
+    }
+    return { scopeId: 'recover-language-reply:' + original.operationId, actor: assignment.actor, expectedBodyVersionId: body.id,
+      systemPrompt: '', userMessage: '', modelTools: [], allowedTools: ['submit_writing_stage'],
+      localTool: { name: 'submit_writing_stage', arguments: bound, recoveryOfOperationId: original.operationId },
+      authorizeTool: call => call.name === 'submit_writing_stage' && call.arguments.stage === assignment.stage };
+  }
+
   const requestPolicy = (runId: string, interruption?: ResearchInterruption): AgentRequestPolicy => {
     const recovery = workflow.draftSubmissionRecoveryPolicy(runId) ?? workflow.factSubmissionRecoveryPolicy(runId);
     if (recovery) return recovery;
     const current = state(runId);
-    const scoped = buildRequestPolicy(runId, current, interruption);
+    const scoped = recoverLanguageReply(runId, current) ?? buildRequestPolicy(runId, current, interruption);
     const policy = { ...scoped, pauseOnModelFailure: [...MODEL_SERVICE_PAUSE_CODES, ...(scoped.pauseOnModelFailure ?? [])],
       ...(scoped.actor === 'review_editor' ? { lightReasoning: true, disableConfiguredThinking: true } : {}) };
     if (policy.actor === 'outline') return { ...policy, lightReasoning: policy.lightReasoning ?? true,

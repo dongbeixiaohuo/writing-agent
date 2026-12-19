@@ -136,7 +136,7 @@ export function createConversationIntent(options: {
       toolChoice: 'required', allowedTools: [definition.name],
       systemPrompt: rolePrompt(storage, AUTHOR_INTENT_PROMPT, projectId) + AUTHOR_INTENT_CONTRACT,
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
-        ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '作者明确要求按具体缺口补查时选 revise_checkpoint。仅询问来源、方法或是否值得使用时选 discuss。只有明确同意用这版资料开始做提纲时才选 approve_checkpoint。' } : {}),
+        ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '明确要求继续找材料时才选 revise_checkpoint。作者说文章重点写什么、追问什么，不等于要求再查。只讨论写法、来源或取舍时选 discuss。明确同意用这版资料做提纲时选 approve_checkpoint，保留作者附带的写作重点。' } : {}),
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',
         ...(options.allowedIntents.includes('revise_body') ? {
           bodyRevisionPolicy: '已有正文。作者要局部改稿、改错或看修改对比，含先对照来源再改，选 revise_body，交主笔出预览。只要求正式核查用 fact_check。明确要求重新从头写一篇才用 full_writing。单独换标题用 generate_titles。拿不准或只讨论如何改用 discuss。',

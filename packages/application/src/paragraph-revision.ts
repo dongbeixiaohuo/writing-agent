@@ -102,9 +102,8 @@ const editSchema = z.strictObject({ baseBodyVersionId: z.string().min(1),
 const { $schema: _schema, ...definition } = z.toJSONSchema(editSchema, { target: 'draft-07' });
 export const PARAGRAPH_EDITS_SCHEMA = definition;
 
-export function paragraphEditsOutputSchema(bodyVersionId: string, scope: ReturnType<typeof paragraphRepairScope>) {
-  return { ...PARAGRAPH_EDITS_SCHEMA, properties: {
-    baseBodyVersionId: { type: 'string', const: bodyVersionId },
+export function paragraphEditsOutputSchema(scope: ReturnType<typeof paragraphRepairScope>) {
+  return { type: 'object', additionalProperties: false, required: ['edits'], properties: {
     edits: scope.editableParagraphIds.length ? { type: 'array', maxItems: Math.min(100, scope.editableParagraphIds.length), items: {
       type: 'object', properties: {
         paragraphId: { type: 'string', enum: scope.editableParagraphIds },

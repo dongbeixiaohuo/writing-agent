@@ -6,6 +6,7 @@ import { EXPERT_ROLE_PROMPTS } from './expert-role-prompts.js';
 import { FAILURE_ANALYSIS_INSTRUCTION } from './failure-analysis-instruction.js';
 import { FACT_ROLE_PROMPTS } from './fixed-fact-check.js';
 import { LIGHT_RESEARCH_PROMPTS } from './light-research.js';
+import { NEXT_PROMPT } from './next-prompt-instruction.js';
 import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 import { STYLE_ROLE_PROMPTS } from './style-analysis.js';
 import { SECTION_LAYOUT_PROMPT } from './workflow-tools.js';
@@ -16,6 +17,7 @@ const catalog = [
   ...WORKFLOW_ROLE_PROMPTS, SECTION_LAYOUT_PROMPT,
   ...LIGHT_RESEARCH_PROMPTS, ...FACT_ROLE_PROMPTS,
   ...EXPERT_ROLE_PROMPTS, ...STYLE_ROLE_PROMPTS,
+  NEXT_PROMPT,
   defineRolePrompt('desktop_failure_analysis', '报错分析助手', '应用工具', FAILURE_ANALYSIS_INSTRUCTION),
 ];
 

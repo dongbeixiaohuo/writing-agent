@@ -443,7 +443,7 @@ export function startAuthorConversation(options: {
       interpretationRule: '先理解对当前问题的回答。历史已处理的写作争论、假设的将来改主意、正文版本变化不否定本轮明确选择。版本变化由保存与核查层处理。否定、追问或要求改标题才是讨论/修改，不能把完整选定标题降级为仅表达倾向。',
     } : checkpoint ? {
       currentQuestion: checkpoint.stage === 'review_reader' ? '读者的原话已在对话显示。作者可以直接继续，或明确提出自己想改的地方。'
-        : savedResearch ? '是否认可用这版研究资料开始做提纲？作者也可以要求针对具体缺口补查。'
+        : savedResearch ? '是否认可用这版资料开始做提纲？区分作者想让文章追问什么和明确要求继续查什么。资料里列出的缺口不代表作者要求补查。'
         : '是否认可刚保存的当前阶段成果并继续？当前回复针对下面这个新成果；之前已经执行的修改不是本轮新要求。',
       currentCheckpoint: checkpoint,
       savedResult: savedResearch?.content ?? pendingReview?.artifact?.content ?? (checkpoint.stage === 'outline'

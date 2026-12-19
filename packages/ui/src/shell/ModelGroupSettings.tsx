@@ -32,7 +32,7 @@ export function NextPromptModelSettings({ status, busy, onChange }: {
           onChange={event => onChange({ ...settings, enabled: event.target.checked })} />
       </label>
     </div>
-    <p className={css.settingHint}>回复结束后，在空白输入框里提示你可能想说的话。按 Tab 填入，编辑后由你发送。</p>
+    <p className={css.settingHint}>全知之眼会在空白输入框里提示你可能想说的话。按 Tab 填入，编辑后由你发送。可在「角色提示词」里调整它的写法。</p>
     <label className={css.formField}><span>预测模型</span>
       <select aria-label="指令预测模型" value={selected} disabled={busy || (!choices.length && !selected)}
         onChange={event => {

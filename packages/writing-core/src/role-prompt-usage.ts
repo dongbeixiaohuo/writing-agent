@@ -83,6 +83,7 @@ export const rolePromptUsage: Readonly<Record<string, RolePromptUsage>> = {
   'style.analysis': workspaceUsage('样文与风格分析', '在风格库添加样文并点击“提取风格”时，用来把样文写法归纳为可复用的风格指南。'),
   'style.preview': workspaceUsage('风格试写', '在风格库输入新主题并点击“试写”时，用来按选定风格生成独立短文。'),
   desktop_failure_analysis: workspaceUsage('报错分析助手', '在桌面运行记录中点击“分析这次报错”或“重新分析”时，用来解释这次失败和可能原因。'),
+  desktop_next_prompt: workspaceUsage('下一步指令预测', '开启预测后，每轮回复结束、等你输入时，用当前默认组猜你想说的下一句话。按 Tab 填入，改好后由你发送。'),
   'reader.0': readerUsage('A', '一'),
   'reader.1': readerUsage('B', '二'),
   'reader.2': readerUsage('C', '三'),

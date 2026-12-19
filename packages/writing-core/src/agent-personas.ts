@@ -11,6 +11,7 @@ export const agentPersonas = {
   title: '标题策划何起名',
   'fact-check': '核查员查有据',
   style: '风格分析员苏小样',
+  'next-prompt': '指令预测全知之眼',
 } as const
 
 export type AgentPersona = keyof typeof agentPersonas
@@ -29,6 +30,7 @@ const actorPersonas: Readonly<Record<string, AgentPersona>> = {
   fact_check: 'fact-check', fact_extract: 'fact-check', fact_checker: 'fact-check',
   '事实核查': 'fact-check', '事实核查专员': 'fact-check', '提取待查事实': 'fact-check',
   style_modeler: 'style', '风格分析': 'style', '风格建模': 'style',
+  desktop_next_prompt: 'next-prompt',
 }
 
 export function personaForActor(actor: string | null | undefined): AgentPersona | undefined {
