@@ -224,6 +224,99 @@ function bindResearch(storage: TestStorage, evidenceVersionId: string, local: st
   }];
 }
 
+test('an explicit contradiction blocks even when the model calls it unimportant', async t => {
+  const { storage, input } = fixture(t);
+  fetchStub(t, async () => Response.json({ results: [source({ supporting: false })] }));
+  const provider = new FixedFactProvider({ judge: ({ claims: [claim] }) => [
+    { ...verdict(claim!, 'CONTRADICTED', [claim!.evidence[0]!.id]), important: false },
+  ] });
+  const result = await new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily }).runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.equal(result.publicationReady, false);
+  assert.deepEqual(storage.getFactCheckStatus(projectId).assessment?.blockers, ['C001']);
+  assert.equal(storage.getFactCheckStatus(projectId).assessment?.payload.claims[0]?.risk, 'red');
+});
+
+for (const [support, adjacent] of [['SUPPORTED', false], ['UNSUPPORTED', false], ['UNSUPPORTED', true]] as const) {
+  test('an omitted correction must be checked on the saved version: ' + support + (adjacent ? ' with adjoining edit' : ''), async t => {
+    const paragraph = articleQuote + (adjacent ? '新版本也同步上线。' : '');
+    const { storage, bodyVersionId, input } = fixture(t, paragraph);
+    fetchStub(t, async () => Response.json({ results: [source({ supporting: false })] }));
+    const run = (provider: FixedFactProvider) =>
+      new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily }).runFactCheck(input());
+    const first = await run(new FixedFactProvider({ judge: ({ claims: [claim] }) => [
+      verdict(claim!, 'CONTRADICTED', [claim!.evidence[0]!.id]),
+    ] }));
+    assert.equal(first.publicationReady, false);
+    const target = storage.getBodyDocument(bodyVersionId)!.blocks.find(b => b.content === paragraph)!;
+    const content = articleQuote.replace('2025', '2024');
+    const proposed = storage.proposeRevision({
+      ...input(), operationId: 'fix-year', proposalId: 'date-fix', baseBodyVersionId: bodyVersionId,
+      instruction: '修正错误日期', constraints: [], actor,
+      edits: [{ type: 'replace', targetBlockId: target.id, baseBlockHash: target.contentHash,
+        content: content + (adjacent ? '新版本稍后上线。' : '') }],
+    });
+    assert.ok(proposed.ok, JSON.stringify(proposed));
+    const applied = storage.acceptRevisionProposal({ ...input(), operationId: 'accept-date', proposalId: 'date-fix', actor });
+    assert.ok(applied.ok);
+    assert.equal(storage.getFactCheckStatus(projectId).status, 'stale');
+    const verifier = new FixedFactProvider({ claims: [], judge: ({ claims }) => claims.map(c =>
+      verdict(c, support, support === 'SUPPORTED' ? [c.evidence[0]!.id] : [])) });
+    const checked = await run(verifier);
+    assert.ok(checked.ok, JSON.stringify(failures(storage, checked.runId)));
+    assert.equal(verifier.verification[0]?.claims[0]?.articleQuote, content);
+    assert.equal(checked.publicationReady, support === 'SUPPORTED');
+    assert.equal(storage.getFactCheckStatus(projectId).snapshot?.bodyVersionId, applied.result.versionId);
+  });
+}
+
+test('a retry keeps the bound dateline and its clipped continuation, even without an extracted id', async t => {
+  const paragraph = '北港轮渡开始售票，成人票3分钟、儿童票4分钟、团体票5分钟售罄。这是2024年8月10日《海港日报》报道中的情形。';
+  const header = '渡口的夏天\n发稿时间：2024-09-07 06:00:00 来源：海港日报\n';
+  const receipt = header + '码头候船室有了新座椅。'.repeat(125) + '8月10日，北港轮渡开始售票，成人票3分钟售罄，儿童票4分钟售罄，团体票5分钟售罄。';
+  const { storage, input, evidenceVersionId } = fixture(t, paragraph + '\n\n' + articleQuote, { claims: [{
+    evidence_id: 'E042', claim_type: 'date', claim_text: '码头换上了新座椅', source_quote: receipt.slice(0, 900),
+    source_title: '渡口的夏天', source_publisher: '转载网站', accessed_at: '2026-11-28', reliability: 'high',
+    verification_status: '待核实', use_boundary: '码头报道', source_url: 'https://example.org/registration',
+  }] });
+  bindResearch(storage, evidenceVersionId, receipt);
+  const provider = new FixedFactProvider({ claims: [{ ...publicClaim, articleQuote: paragraph, claimText: paragraph,
+    matchedEvidenceIds: [] }, publicClaim], judge: ({ claims: [claim, sibling] }, round) =>
+    [verdict(claim!, 'SUPPORTED', [round === 1 ? 'C002.1' : 'E042']), ...(sibling ? [verdict(sibling)] : [])] });
+  const result = await new WritingApplicationService({ storage, provider }).runFactCheck(input());
+  assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
+  assert.equal(provider.verification.length, 2);
+  for (const request of provider.verification) {
+    assert.equal(request.claims[0]!.evidence[0]?.id, 'E042');
+    assert.match(JSON.stringify(request.claims[0]!.evidence), /2024-09-07/u);
+    assert.match(JSON.stringify(request.claims[0]!.evidence), /团体票5分钟售罄/u);
+  }
+  const saved = storage.getFactCheckStatus(projectId).assessment!;
+  assert.deepEqual(saved.blockers, ['C001']);
+  assert.equal(saved.payload.claims[0]!.matchedEvidenceId, 'E042');
+  assert.match(saved.payload.claims[0]!.recommendedAction, /2024年9月7日/u);
+});
+
+test('citing only a later passage still points to the original ledger entry and its search receipt', async t => {
+  const text = '城市书房开始试行夜间借阅，每人可以外借图书12册。';
+  const lead = '发稿时间：2024-10-28 08:30 来源：港城晚报\n图书馆这次还开辟了亲子共读区。';
+  const receipt = lead + '工作人员正在整理图书。'.repeat(110) + text;
+  const { storage, input, evidenceVersionId } = fixture(t, text, { claims: [{
+    evidence_id: 'E042', claim_type: 'number', claim_text: '图书馆新增共读区', source_quote: lead,
+    source_title: '借书更方便了', source_publisher: '转载网站', accessed_at: '2026-11-28', reliability: 'high',
+    verification_status: '待核实', use_boundary: '本市图书馆', source_url: 'https://example.org/registration',
+  }] });
+  bindResearch(storage, evidenceVersionId, receipt);
+  const provider = new FixedFactProvider({ claims: [{ ...publicClaim, articleQuote: text, claimText: text,
+    matchedEvidenceIds: [] }], judge: ({ claims: [claim] }) => [verdict(claim!, 'SUPPORTED', ['C001.1'])] });
+  const result = await new WritingApplicationService({ storage, provider }).runFactCheck(input());
+  assert.ok(result.ok, JSON.stringify(failures(storage, result.runId)));
+  const saved = storage.getFactCheckStatus(projectId).assessment!.payload.claims[0]!;
+  assert.equal(saved.matchedEvidenceId, 'E042');
+  assert.deepEqual(saved.ledgerComparison?.evidenceIds, ['E042']);
+  assert.deepEqual(saved.verificationRecordIds, ['local-only']);
+});
+
 test('a previous external blocker gets one fresh search despite a local hit, with no automatic clearance', async t => {
   const { storage, input, evidenceVersionId } = fixture(t);
   const prior = '示例项目原始发布公告说明，示例项目在2024年发布。';
@@ -340,11 +433,12 @@ test('an excerpt obtained for a sibling in the first round can settle a ledger g
   const datedQuote = articleQuote + '附件于3月1日提交。';
   const otherQuote = '法务另交了一份附件。';
   const filingQuery = 'Example filing March 1 affidavit';
-  const { storage, input } = fixture(t, [datedQuote, otherQuote].join('\n'), { claims: [
-    { evidence_id: 'E042', claim_type: 'date', claim_text: articleQuote, source_quote: articleQuote,
+  const ids = ['E042', 'E051', 'E063'];
+  const { storage, input } = fixture(t, [datedQuote, otherQuote].join('\n'), { claims: ids.map(evidence_id => ({
+      evidence_id, claim_type: 'date', claim_text: articleQuote, source_quote: articleQuote,
       source_title: '项目公告', source_publisher: '登记机构', accessed_at: '2026-11-28', reliability: 'high',
-      verification_status: '待核实', use_boundary: '只记录项目发布年份。', source_url: sourceURL },
-  ] });
+      verification_status: '待核实', use_boundary: '只记录项目发布年份。', source_url: sourceURL + '/' + evidence_id,
+  })) });
   const sent: string[] = [];
   fetchStub(t, async (_url, init) => {
     sent.push(JSON.parse(String(init?.body)).query);
@@ -352,13 +446,13 @@ test('an excerpt obtained for a sibling in the first round can settle a ledger g
       content: 'On March 1, 2025, Example filed its affidavit and attachment.' }] });
   });
   const provider = new FixedFactProvider({ claims: [
-    { ...publicClaim, articleQuote: datedQuote, claimText: datedQuote, matchedEvidenceIds: ['E042'] },
+    { ...publicClaim, articleQuote: datedQuote, claimText: datedQuote, matchedEvidenceIds: ids },
     { ...publicClaim, articleQuote: otherQuote, claimText: otherQuote, suggestedQuery: filingQuery },
   ], judge: ({ claims }, round) => {
     if (round === 1) {
-      assert.deepEqual(claims[0]!.evidence.map(row => row.id), ['E042']);
+      assert.deepEqual(claims[0]!.evidence.map(row => row.id), ids);
       return [
-        { ...verdict(claims[0]!, 'UNSUPPORTED', ['E042']), partial: true, summary: '台账只记载发布年份。',
+        { ...verdict(claims[0]!, 'UNSUPPORTED', ids), partial: true, summary: '台账只记载发布年份。',
           uncoveredPoint: '附件是否于3月1日提交', gapQuote: '3月1日提交', supplementQuery: filingQuery },
         verdict(claims[1]!, 'SUPPORTED', [claims[1]!.evidence[0]!.id]),
       ];
@@ -372,11 +466,16 @@ test('an excerpt obtained for a sibling in the first round can settle a ledger g
   assert.equal(result.ok, true, JSON.stringify(failures(storage, result.runId)));
   assert.deepEqual(sent, [filingQuery]);
   assert.equal(provider.verification.length, 2);
+  const wire = JSON.parse(provider.requests.at(-1)!.messages[1]!.content);
+  assert.deepEqual(wire.claims[0].priorSources, ids.map(ledgerId => ({ ledgerId, quote: articleQuote, useBoundary: '只记录项目发布年份。' })));
+  assert.ok(wire.claims[0].evidence.every((r: { id: string }) => !ids.includes(r.id)));
   const events = storage.listRunEvents(result.runId);
   assert.equal(events.filter(event => event.type === 'search.attempt_started').length, 1);
   const [mixed, external] = storage.getFactCheckStatus(projectId).assessment!.payload.claims;
   assert.equal(mixed!.externalGap?.status, 'SUPPORTED');
-  assert.equal(mixed!.ledgerComparison?.evidenceIds[0], 'E042');
+  assert.deepEqual(mixed!.ledgerComparison?.evidenceIds, ids);
+  for (const id of ids) assert.ok(mixed!.sourceReference?.includes(sourceURL + '/' + id));
+  assert.ok(mixed!.sourceReference?.includes('example.test/filing'));
   const receipt = events.find(e => e.type === 'tool.requested' && e.payload.toolName === 'import_fact_source_rows');
   assert.ok(receipt);
   assert.deepEqual(mixed!.verificationRecordIds, [receipt.payload.callId]);

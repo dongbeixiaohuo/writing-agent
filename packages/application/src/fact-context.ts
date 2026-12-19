@@ -68,6 +68,7 @@ type FactArtifact = { id: string; kind: string; content: string };
 export type FactBinding = { body: FactArtifact; evidence: FactArtifact; titleVersionId: string | null; finalTitle?: string | undefined; distributionCopy?: string | undefined;
   generatedTitleContent?: string | undefined };
 type PreparedClaim = { claimId: string; claimText: string; articleQuote: string; bodyQuote?: string; requireTitleSupport?: true;
+  requireCorrectionSupport?: true;
   location: 'body' | 'title' | 'distributionCopy'; matchedEvidenceIds: string[];
   ledgerMatches?: { ledgerId: string; anchor: string; caseKey?: string }[]; candidateEvidenceIds?: string[]; previousBlockerFinding?: string;
   suggestedQuery?: string; checkReason?: 'key_fact' | 'suspected_error'; risk?: 'red' | 'yellow' | 'green' };

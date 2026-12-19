@@ -1,9 +1,10 @@
 import { canonicalJson, contentHash, type JsonValue } from '../../writing-core/src/index.js';
 import type { FactWindow } from './fact-evidence-windows.js';
 import type { LedgerEntry } from './fact-ledger-comparison.js';
+import { reportTime } from './report-time.js';
 
 export type SearchEvidence = FactWindow & { id: string; callId: string };
-export type LedgerEvidence = LedgerEntry & { id: string; claimId: string };
+export type LedgerEvidence = LedgerEntry & { id: string; claimId: string; citationHeader?: string };
 export type Evidence = SearchEvidence | LedgerEvidence;
 export type Group = {
   route: 'ledger' | 'external' | 'gap';
@@ -17,6 +18,8 @@ export type Group = {
   searchLimitations: string[];
   omittedLedgerIds?: string[];
   previousBlockerFinding?: string;
+  /** Previously read context only. Its ids cannot be cited as new gap proof. */
+  priorSources?: { ledgerId?: string; sourceLabel?: string; citationHeader?: string; quote: string; useBoundary?: string }[];
   sameDocument?: { evidenceId: string; priorLedgerId: string; priorQuote: string };
 };
 
@@ -25,7 +28,7 @@ export function isLedger(row: Evidence): row is LedgerEvidence {
 }
 
 type Ref = { id: string; ref: string };
-type LedgerText = Pick<LedgerEntry, 'claim_text' | 'source_quote' | 'use_boundary'> & { sourceLabel?: string };
+type LedgerText = Pick<LedgerEvidence, 'claim_text' | 'source_quote' | 'use_boundary' | 'citationHeader'> & { sourceLabel?: string };
 type SourceText = Pick<SearchEvidence, 'text' | 'sourceLabel' | 'useBoundary' | 'localKind'>;
 type LedgerTrace = { ledgerId: string; url: string };
 type SearchTrace = Pick<SearchEvidence, 'url' | 'start' | 'resultNumber' | 'sourceCallId' | 'sourceRunId' | 'callId' | 'ledgerId'>;
@@ -52,14 +55,15 @@ export function projectFactJudgment(groups: readonly Group[]) {
       let source: LedgerText | SourceText;
       let location: LedgerTrace | SearchTrace;
       if (isLedger(row)) {
-        const { claim_text, source_quote, use_boundary, url, ledgerId } = row;
+        const { claim_text, source_quote, use_boundary, url, ledgerId, citationHeader } = row;
         const sourceLabel = labelFor(url);
-        source = { claim_text, source_quote, use_boundary, ...(sourceLabel ? { sourceLabel } : {}) };
+        source = { claim_text, source_quote, use_boundary, ...(citationHeader ? { citationHeader } : {}),
+          ...reportTime([citationHeader, source_quote].filter(Boolean).join('\n')), ...(sourceLabel ? { sourceLabel } : {}) };
         location = { ledgerId, url };
       } else {
         const { text, url, start, resultNumber, sourceCallId, sourceRunId, callId, ledgerId, useBoundary, localKind } = row;
         const sourceLabel = row.sourceLabel || labelFor(url);
-        source = { text, ...(sourceLabel ? { sourceLabel } : {}),
+        source = { text, ...reportTime(text), ...(sourceLabel ? { sourceLabel } : {}),
           ...(useBoundary ? { useBoundary } : {}), ...(localKind ? { localKind } : {}) };
         location = { url, start, resultNumber, sourceCallId, sourceRunId, callId, ...(ledgerId ? { ledgerId } : {}) };
       }
@@ -103,6 +107,7 @@ export function restoreFactJudgment(input: { claims: unknown[]; sources?: unknow
         if ('sourceCallId' in entry || typeof entry.ledgerId !== 'string' || entry.ledgerId !== pointer.id ||
             typeof source.claim_text !== 'string' || typeof source.source_quote !== 'string' || typeof source.use_boundary !== 'string') return null;
         evidence.push({ claim_text: source.claim_text, source_quote: source.source_quote, use_boundary: source.use_boundary,
+          ...(source.citationHeader ? { citationHeader: source.citationHeader } : {}),
           id: pointer.id, claimId: group.claimId, ledgerId: entry.ledgerId, url: entry.url });
       } else {
         if (!('sourceCallId' in entry) || typeof entry.sourceCallId !== 'string' || typeof entry.sourceRunId !== 'string' ||

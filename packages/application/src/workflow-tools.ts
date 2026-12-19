@@ -2802,11 +2802,7 @@ export function createWritingWorkflowTools(options: {
       }
       const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
       const claims = preparation?.flowVersion === 1
-        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding).map(claim => ({
-          ...claim, risk: claim.risk === 'red' && claim.priorBlocker?.status !== 'unresolved' &&
-            !preparation.claims.some(item => item.claimId === claim.claimId && item.requireTitleSupport) && !(claim.status === 'CONTRADICTED' &&
-            (claim.matchedEvidenceId || claim.verificationRecordIds?.length)) ? 'yellow' as const : claim.risk,
-        }))
+        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding)
         : normalizeFactVerification(runEvents, preparation, typedClaims);
       const validEvidenceIds = evidenceIdsFromLedger(evidence.content);
       const validEvidenceIdSet = new Set(validEvidenceIds);

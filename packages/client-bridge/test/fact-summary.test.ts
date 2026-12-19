@@ -22,6 +22,8 @@ describe('fact-check completion summary', () => {
       { status: 'CONTRADICTED', supportScope: 'none', risk: 'yellow' },
     ]));
     assert.match(summary, /已核实 1 条，部分核实 1 条，未核实 1 条，与证据有出入 1 条/u);
+    assert.match(summary, /暂不能正式导出/u);
+    assert.doesNotMatch(summary, /可以导出|中低风险记录不阻断/u);
   });
   it('does not turn medium/low unverified notes into author tasks', () => {
     const summary = factCheckCompletionSummary(passedAssessment([

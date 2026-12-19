@@ -1,5 +1,5 @@
 import type { SessionStore } from '../../runtime/session/src/index.js';
-import { contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
+import { blocksPublication, contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
 import type { FactBinding, FactPreparation } from './fact-context.js';
 import { restoreFactJudgment } from './fact-judgment-wire.js';
 import { ledgerEntries } from './fact-ledger-comparison.js';
@@ -57,6 +57,58 @@ export function isSpecificBlockerResolution(claim: FactClaim, quote: string, exp
   });
 }
 
+function changedRange(original: string, replacement: string, quote: string) {
+  const at = original.indexOf(quote);
+  if (at < 0 || at !== original.lastIndexOf(quote)) return;
+  const left = original.slice(Math.max(0, at - 24), at), right = original.slice(at + quote.length, at + quote.length + 24);
+  const start = left ? replacement.indexOf(left) : 0;
+  const end = right ? replacement.lastIndexOf(right) : replacement.length;
+  if (start >= 0 && end >= start + left.length && (!left || replacement.lastIndexOf(left) === start) &&
+      (!right || replacement.indexOf(right) === end)) return { start: start + left.length, end };
+
+  // Adjacent corrections can erase both anchors. Revisit a corresponding
+  // sentence only when the sentence boundaries and some wording survive.
+  const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+  const old = [...sentences.segment(original)], current = [...sentences.segment(replacement)];
+  if (old.length !== current.length) return;
+  const sentence = current[old.findIndex(s => s.segment.includes(quote))];
+  if (!sentence || ![...quote.matchAll(/(?=(\p{L}{4}))/gu)].some(m => sentence.segment.includes(m[1]!))) return;
+  return { start: sentence.index, end: sentence.index + sentence.segment.length };
+}
+
+// Recheck a replacement in the same saved block, even if extraction sampled
+// other facts this time. Do not revive a deleted sentence or a removed block.
+export function revisedFactChecks(storage: Store, projectId: string, binding: FactBinding) {
+  const { status, snapshot, assessment } = storage.getFactCheckStatus(projectId);
+  if (status !== 'stale' || !snapshot || !assessment?.payload.claims.some(blocksPublication) ||
+      snapshot.bodyVersionId === binding.body.id) return [];
+  const old = storage.getBodyDocument(snapshot.bodyVersionId);
+  const current = storage.getBodyDocument(binding.body.id);
+  if (!old || !current) return [];
+  const checks = [];
+  for (const claim of assessment.payload.claims) {
+    const quote = claim.articleQuote;
+    if (!quote || claim.location !== 'body' || !blocksPublication(claim) || binding.body.content.includes(quote)) continue;
+    const blocks = old.blocks.filter(block => block.content.includes(quote));
+    if (blocks.length !== 1) continue;
+    const block = blocks[0]!;
+    const replacement = current.blocks.find(b => b.id === block.id)?.content;
+    if (!replacement) continue;
+    const range = changedRange(block.content, replacement, quote);
+    if (!range) continue;
+    const { start, end } = range;
+    const amended = replacement.slice(start, end).trim();
+    if (!amended || amended.length > 600 || !binding.body.content.includes(amended)) continue;
+    const articleQuote = /^(?:这|上述|该|其中)/u.test(amended) && end <= 1200
+      ? replacement.slice(0, end).trim() : amended;
+    const matchedEvidenceIds = snapshot.evidenceVersionId === binding.evidence.id && claim.matchedEvidenceId
+      ? [claim.matchedEvidenceId] : [];
+    checks.push({ articleQuote, claimText: amended, location: 'body' as const, matchedEvidenceIds,
+      suggestedQuery: amended.slice(0, 128), requireCorrectionSupport: true as const });
+  }
+  return checks;
+}
+
 function historicalInput(storage: Store, assessment: PersistedFactAssessment, bodyId: string, titleId: string, evidenceId: string) {
   const actor = assessment.actor;
   const events = actor.kind === 'agent' && actor.runId ? storage.listRunEvents(actor.runId) : [];
@@ -91,8 +143,7 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
   return { preparation, groups };
 }
 
-/** New body text starts a new history. Within the same body, compare title and
- * distribution copy separately. A retry cannot inherit its own report. */
+/** Track each publication field independently. A retry cannot inherit its own report. */
 export function activeFactBlockers(storage: Store, projectId: string, runId: string, binding: FactBinding): FactBlocker[] {
   const bodyHash = contentHash(binding.body.content);
   const finalTitle = binding.finalTitle ?? finalLockedTitle(defaultFactTitleContent(binding.body.content));
@@ -107,15 +158,23 @@ export function activeFactBlockers(storage: Store, projectId: string, runId: str
     if (event.type !== 'fact.assessment_recorded' || typeof id !== 'string' ||
         (event.actor.kind === 'agent' && event.actor.runId === runId)) continue;
     const snapshot = storage.getFactCheckSnapshot(id);
-    if (snapshot?.projectId !== projectId || snapshot.bodyHash !== bodyHash) continue;
+    if (snapshot?.projectId !== projectId) continue;
+    const sameBody = snapshot.bodyHash === bodyHash;
     const title = storage.getArtifactVersion(snapshot.titleVersionId);
     const sameTitle = title?.projectId === projectId && finalLockedTitle(title.content) === finalTitle;
     const sameCopy = title?.projectId === projectId && (lockedDistributionCopy(title.content) ?? '') === copy;
     const assessment = storage.getFactCheckAssessment(id);
     if (assessment?.projectId !== projectId || assessment.createdEventSeq !== event.projectSeq || assessment.id !== event.payload.assessmentId ||
         (assessment.actor.kind === 'agent' && assessment.actor.runId === runId)) continue;
-    const comparable = assessment.payload.claims.filter(claim => claim.location === 'title' ? sameTitle : claim.location === 'distributionCopy' ? sameCopy : true);
-    const red = comparable.filter(claim => claim.risk === 'red' && assessment.blockers.includes(claim.claimId));
+    // Editing an unrelated paragraph must not clear a known error still
+    // quoted verbatim in the revised body. Never carry a removed assertion.
+    const comparable = assessment.payload.claims.filter(claim => {
+      if (claim.location === 'title') return sameTitle;
+      if (claim.location === 'distributionCopy') return sameCopy;
+      return sameBody || claim.location === 'body' && claim.articleQuote && binding.body.content.includes(claim.articleQuote) &&
+        (blocksPublication(claim) || claim.priorBlocker);
+    });
+    const red = comparable.filter(blocksPublication);
     for (const claim of comparable) {
       const followUp = claim.priorBlocker;
       if (followUp?.status !== 'resolved_by_evidence' || !followUp.evidence || claim.status !== 'SUPPORTED' || claim.risk !== 'green') continue;

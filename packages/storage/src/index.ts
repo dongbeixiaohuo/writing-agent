@@ -33,6 +33,7 @@ import {
   RenameProjectCommandSchema,
   DeleteProjectCommandSchema,
   evaluateFactCheck,
+  blocksPublication,
   EvaluateFactCheckSnapshotCommandSchema,
   ExportPublicationCommandSchema,
   FactCheckClaimsPayloadSchema,
@@ -5722,7 +5723,9 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           ? "stale"
           : assessment === null
             ? "checking"
-            : assessment.status;
+            : assessment.status === "passed" && assessment.payload.claims.some(blocksPublication)
+              ? "stale"
+              : assessment.status;
     return {
       status,
       currentSnapshotId: project.current_fact_snapshot_id,

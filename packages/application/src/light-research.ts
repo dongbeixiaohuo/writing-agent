@@ -12,6 +12,7 @@ import {
   type createFactSearchTools,
 } from './fact-search.js';
 import { createResearchSourceContext } from './research-source-context.js';
+import { dateReportSummary, reportTime } from './report-time.js';
 import { sourceReferenceMetadata } from '../../writing-core/src/source-reference.js';
 import { MAX_RESEARCH_BATCH_QUERIES } from '../../writing-core/src/search-limits.js';
 import { needsResearchTranslation, readResearchDisplayTranslation, RESEARCH_QUOTE_ZH_MAX, RESEARCH_TITLE_ZH_MAX, type ResearchDisplayTranslation } from '../../writing-core/src/research-display-language.js';
@@ -277,7 +278,7 @@ function buildLedger(
   const claims = [...rows.values()].map(({ passage: p, choice }, i) => ({
     evidence_id: 'E' + String(i + 1).padStart(3, '0'),
     claim_type: choice?.claim_type ?? 'other',
-    claim_text: choice?.point || p.text.slice(0, 220),
+    claim_text: choice?.point ? dateReportSummary(choice.point, p.text) : p.text.slice(0, 220),
     source_title: p.title,
     source_publisher: p.url ? new URL(p.url).hostname : p.title,
     source_url: p.url,
@@ -568,7 +569,8 @@ export function lightResearchPolicy(input: {
       ? '参考文章已经保存。仅复述这篇文章的转载、报道和相同引语均不选。coversReference 的结果只有包含独立数据、案例或另有归属的反方意见时才选，并用 independentQuote 逐字提交该新增内容，point 只写这段实际支持的要点。原文可以用来交代起点，优先选能检验文章判断的新材料。' : ''),
     {
       task: input.task,
-      passages: candidates.map(({ id, kind, title, text, publishedDate, coversReference }) => ({ id, kind, title, text, publishedDate: searchDayHint(publishedDate), ...(coversReference ? { coversReference } : {}),
+      passages: candidates.map(({ id, kind, title, text, publishedDate, coversReference }) => ({ id, kind, title, text,
+        ...(reportTime(text) ?? { publishedDate: searchDayHint(publishedDate) }), ...(coversReference ? { coversReference } : {}),
         ...(needsResearchTranslation(title) ? { translateTitle: true } : {}),
         ...(needsResearchTranslation(text) ? { translateQuote: true } : {}),
       })),
