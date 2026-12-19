@@ -1298,6 +1298,36 @@
   caret-color: var(--dsw-alias-state-business-primary);
 }
 
+/* Share a grid cell so even a narrow composer can show the entire suggestion.
+   The editable element stays empty and owns all pointer and keyboard input. */
+.promptLayer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.promptLayer > div { grid-area: 1 / 1; }
+.promptHint {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 8px 0 14px;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-caption);
+  pointer-events: none;
+  user-select: none;
+}
+.promptShortcut {
+  flex: none;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.promptShortcut kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 5px;
+  font: inherit;
+}
+
 .statusLine {
   height: 18px;
   color: var(--dsw-alias-label-caption);
@@ -2864,6 +2894,39 @@ label.searchProviderCard, .searchProviderToggle { grid-template-columns: minmax(
 
 .modelGroups { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border-color, #d8d3c8); border-radius: 12px; margin-bottom: 20px; }
 .modelGroupRow { display: grid; gap: 5px; }
+.modelGroups .providerTitleRow h3,
+.modelGroups > .settingHint { margin: 0; }
+.promptToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.promptToggle input {
+  appearance: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  padding: 3px;
+  background: var(--dsw-alias-label-caption);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.promptToggle input::before {
+  content: '';
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.promptToggle input:checked { background: var(--dsw-alias-brand-primary); }
+.promptToggle input:checked::before { transform: translateX(14px); }
+.promptToggle input:disabled { opacity: 0.6; cursor: default; }
+.promptToggle input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .modelGroupRow p { margin: 0; }
 .modelGroupRoles {
   display: grid;

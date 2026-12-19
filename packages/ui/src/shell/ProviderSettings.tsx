@@ -5,8 +5,8 @@ import { PROVIDER_PRESETS, PREFERRED_PROVIDER_PRESETS, PROVIDER_PROTOCOL_LABELS,
 import { commandErrorMessage, normalizeProviderSetup, providerConnectionMessage, setupErrorMessage } from './onboarding.ts'
 import { PlusIcon, TrashIcon } from './Icons.tsx'
 import css from './WritingAgentShell.module.css'
-import { ModelGroupSettings } from './ModelGroupSettings.tsx'
-import type { GroupModelSelection, ModelGroupSelections } from '../../../client-bridge/src/model-groups.ts'
+import { ModelGroupSettings, NextPromptModelSettings } from './ModelGroupSettings.tsx'
+import type { GroupModelSelection, ModelGroupSelections, NextPromptSettings } from '../../../client-bridge/src/model-groups.ts'
 import type { RecoverableRunSummary } from '../../../client-bridge/src/protocol.ts'
 
 const emptyForm = (): DesktopProviderSetupInput => ({ profileId: null, displayName: '',
@@ -38,6 +38,7 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
   const [choices, setChoices] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [promptError, setPromptError] = useState<string | null>(null)
   const [connectionResults, setConnectionResults] = useState<Record<string, DesktopProviderConnectionResultView>>({})
   const [checkingKey, setCheckingKey] = useState(false)
   const [changePreset, setChangePreset] = useState(false)
@@ -167,6 +168,16 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
     finally { setBusy(false) }
   }
 
+  const savePrediction = async (settings: NextPromptSettings) => {
+    if (!host?.configureNextPrompt) return
+    setBusy(true); setPromptError(null); setNotice(null); setError(null)
+    try {
+      const nextPrompt = await host.configureNextPrompt(settings)
+      setStatus(current => current && { ...current, nextPrompt })
+    } catch (reason) { setPromptError(commandErrorMessage(reason, '指令预测设置未保存，仍沿用原设置。请稍后重试。')) }
+    finally { setBusy(false) }
+  }
+
   const loadModels = async () => {
     if (!host) return
     setBusy(true); setError(null); setNotice(null)
@@ -201,6 +212,8 @@ export function ProviderSettings({ host, connectionTarget }: { host: DesktopHost
         : `刚才使用的模型是 ${connectionTarget.model}。请从当前配置中选择要验证的连接。`}</p>}
       {loading && <p role="status">正在读取模型配置…</p>}
       {status && host.configureModelGroups && <ModelGroupSettings status={status} busy={busy || loading} onChange={groups => void saveGroups(groups)} />}
+      {status && host.configureNextPrompt && <NextPromptModelSettings status={status} busy={busy || loading} onChange={settings => void savePrediction(settings)} />}
+      {promptError && <div className={css.editorError} role="alert">{promptError}</div>}
       <div className={css.providerList} aria-label="已保存的模型供应商">
         {profiles.map(profile => {
           const identity = PROVIDER_PRESETS.find(item => item.id === identifyProviderPreset(profile))

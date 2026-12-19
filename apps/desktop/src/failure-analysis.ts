@@ -1,25 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { FAILURE_ANALYSIS_INSTRUCTION } from '../../../packages/application/src/failure-analysis-instruction.js';
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { z } from 'zod';
 import type { BridgeSnapshot, RunDiagnosticTraceStep, RunTraceDetailInput } from '../../../packages/client-bridge/src/protocol.js';
 import { explainRunFailure } from '../../../packages/client-bridge/src/run-failure-explanation.js';
 import { toolPresentation } from '../../../packages/client-bridge/src/tool-presentation.js';
-import type { GroupModelSelection } from '../../../packages/client-bridge/src/model-groups.js';
 import type { ModelProvider, ModelRequest } from '../../../packages/runtime/llm/src/index.js';
 import { ModelRequestFailure } from '../../../packages/runtime/llm/src/model-service-failures.js';
-
-export function saveFailureAnalysisModel(path: string, selection: GroupModelSelection | null): void {
-  const temporary = path + '.tmp-' + randomUUID();
-  mkdirSync(dirname(path), { recursive: true });
-  try {
-    writeFileSync(temporary, JSON.stringify(selection) + '\n', { flag: 'wx', mode: 0o600 });
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
 
 const traceSelection = z.object({
   projectId: z.string().min(1).max(256),

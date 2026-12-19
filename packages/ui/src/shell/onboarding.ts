@@ -78,6 +78,8 @@ const COMMAND_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   PROVIDER_PROFILE_NOT_FOUND: '这项模型配置已变化，请重新打开模型设置。',
   PROVIDER_SETTINGS_BUSY: '正在保存模型配置，请稍后重试。',
   MODEL_GROUPS_INVALID: '分组模型配置无效，请重新选择。',
+  NEXT_PROMPT_SETTINGS_INVALID: '指令预测设置无效，请重新选择预测模型。',
+  NEXT_PROMPT_MODEL_UNAVAILABLE: '预测模型不可用。请先验证连接，或选择跟随均衡模型。',
   MODEL_GROUP_UNAVAILABLE: '角色所在档位需要选择已验证的模型。请在模型设置中重新验证或更换模型。',
   PROVIDER_CATALOG_UNAVAILABLE: '暂时无法获取模型目录，可以直接填写服务商提供的模型 ID。',
   INTAKE_PROPOSAL_CONFLICT: "写作方向已发生变化，请先看最新建议再确认。",

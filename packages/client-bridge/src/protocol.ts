@@ -536,6 +536,8 @@ export interface UiSettings {
 }
 
 export interface BridgeSnapshot {
+  /** Ephemeral eligibility for the just-finished interactive turn. Never restored from history. */
+  nextPromptTurnId?: string
   readonly startupNotices?: readonly string[]
   projectStyle?: { id: string; version: number; name: string } | null
   liveActivity?: { runId: string; requestId: string; actor: string; phase: 'waiting' | 'connected' | 'receiving'; startedAt: number; lastActivityAt: number | null; segmentStartedAt?: number; requestOrdinal?: number; workPreview?: { label: string; text: string }; lastEventKind?: 'reasoning' | 'content' | 'tool_arguments'; receivedEvents?: number; activeTool?: { name: string; startedAt: number } } | null

@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { draftKey, readDraft, saveDraft, removeProjectDrafts } from './draft-storage.ts'
 import { useConversationCreation } from './conversation-creation.js'
+import { useNextPrompt } from './useNextPrompt.ts'
 import { forgetMessage, messageDraftKey, messageRejectedBeforeSend, notifyMessageDelivered, readPendingMessage, reserveMessage, subscribeToMessageDelivery, type PendingMessage } from './message-submission.js'
 import { FailureAnalysisSettings } from './FailureAnalysisSettings.tsx'
 import { DesktopUpdateEntry, DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
@@ -567,10 +568,11 @@ interface ComposerSubmission {
   pendingDraft: string
 }
 
-function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration, readerLibrary, onOpenReaderLibrary }: {
+function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration, readerLibrary, onOpenReaderLibrary, settingsOpen }: {
   bridge: ClientBridge
   startConversation: ClientBridge['startConversation']
   hero?: boolean
+  settingsOpen?: boolean
   newConversation?: boolean
   initialDraft?: string
   focusRequest?: number
@@ -615,6 +617,8 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   const writable = snapshot.connection !== 'offline' && modelConfigured && (newConversation || !waitingForRecovery)
   const online = snapshot.connection !== 'offline'
   const trackMessage = snapshot.mode === 'application' && !createsConversation && !!bridge.findMessageReceipt
+  const suggestion = useNextPrompt(hostConfiguration, createsConversation || hero ? undefined : snapshot.nextPromptTurnId,
+    draftEmpty && writable && !composing && !running && !submitting && !checkingMessage && !pendingMessage && !error && !settingsOpen)
 
   function showDraft(text: string, notice: string | null) {
     draftRef.current = text
@@ -634,7 +638,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   }, [storageKey])
 
   useLayoutEffect(() => {
-    if (focusRequest > 0) editorRef.current?.focus()
+    if (focusRequest > 0 && document.activeElement === document.body) editorRef.current?.focus({ preventScroll: true })
     onHandoffConsumed?.()
   }, [focusRequest])
 
@@ -796,7 +800,21 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'Enter' && !event.shiftKey && !composing && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+    if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    if (suggestion.text && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'Escape') { suggestion.dismiss(); return }
+      if (event.key === 'Tab' && !draftRef.current && !event.currentTarget.textContent &&
+          bridge.getSnapshot().nextPromptTurnId === snapshot.nextPromptTurnId) {
+        event.preventDefault()
+        const text = suggestion.text
+        suggestion.dismiss()
+        showDraft(text, saveDraft(ownerRef.current.key, text) ?? '草稿已保存')
+        const editor = event.currentTarget
+        editor.ownerDocument.getSelection()?.collapse(editor, editor.childNodes.length)
+        return
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       void submit()
     }
@@ -823,19 +841,22 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
           </div>
         )}
         <div className={inputCss.scroll}>
-          <div className={inputCss.grow}>
+          <div className={clsx(inputCss.grow, suggestion.text && css.promptLayer)}>
             <div
               ref={editorRef}
               className={clsx(inputCss.input, css.composerInput)}
               contentEditable={writable}
               role="textbox"
               aria-label="写作指令"
+              data-hero-input={hero ? '' : undefined}
+              aria-describedby={suggestion.text ? 'next-prompt-hint' : undefined}
               aria-multiline="true"
               data-composer-composing={composing ? '' : undefined}
               suppressContentEditableWarning
               onCompositionStart={() => setComposing(true)}
               onCompositionEnd={() => setComposing(false)}
               onInput={event => {
+                suggestion.dismiss()
                 const nextDraft = event.currentTarget.textContent ?? ''
                 draftRef.current = nextDraft
                 setDraftStatus(saveDraft(ownerRef.current.key, nextDraft) ?? '草稿已保存')
@@ -844,7 +865,10 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
               }}
               onKeyDown={onKeyDown}
             />
-            {draftEmpty && <div className={inputCss.placeholder}>
+            {suggestion.text ? <div id="next-prompt-hint" className={css.promptHint}>
+              <span>{suggestion.text}</span>
+              <span className={css.promptShortcut}><kbd>Tab</kbd> 填入</span>
+            </div> : draftEmpty && <div className={inputCss.placeholder}>
               {!modelConfigured
                   ? '先为三档选择模型，再开始写作'
                   : !newConversation && waitingForRecovery
@@ -1572,7 +1596,15 @@ export function WritingAgentShell({
   useEffect(() => {
     // Desktop handshake arrives after the first render; do not hide a restored
     // waiting conversation behind the welcome screen with a disabled composer.
-    if (snapshot.selectedSessionId.length > 0) { setHero(false); setNewConversationIntent(false) }
+    if (snapshot.selectedSessionId.length > 0) {
+      // The session snapshot can replace the welcome editor before startConversation
+      // resolves. Preserve keyboard focus only if the user was still in that editor.
+      if (document.activeElement?.hasAttribute('data-hero-input')) {
+        setComposerHandoff(current => current ?? { id: 1, draft: '', restoreFocus: true })
+      }
+      setHero(false)
+      setNewConversationIntent(false)
+    }
   }, [snapshot.selectedSessionId])
   // A creation may have committed only its project, before the first session existed.
   useEffect(() => {
@@ -1875,6 +1907,7 @@ export function WritingAgentShell({
           {showJumpLatest && <button className={css.jumpLatest} type="button" onClick={forceFollowLatest}>回到最新进度 ↓</button>}
           {!viewingHistory && <div className={css.composerSeat}><Composer
             bridge={bridge}
+            settingsOpen={settingsOpen}
             startConversation={creation.start}
             initialDraft={composerHandoff?.draft ?? ''}
             focusRequest={composerHandoff?.restoreFocus ? composerHandoff.id : 0}

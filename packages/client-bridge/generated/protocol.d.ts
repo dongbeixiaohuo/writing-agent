@@ -555,6 +555,8 @@ export interface UiSettings {
     credentialReference: string | null;
 }
 export interface BridgeSnapshot {
+    /** Ephemeral eligibility for the just-finished interactive turn. Never restored from history. */
+    nextPromptTurnId?: string;
     readonly startupNotices?: readonly string[];
     projectStyle?: {
         id: string;

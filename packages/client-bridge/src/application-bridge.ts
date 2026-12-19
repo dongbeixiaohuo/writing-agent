@@ -114,6 +114,28 @@ const ACTIVE_STATUSES = new Set<RunRecord["status"]>([
   "paused",
 ]);
 
+// Only a live hand-back to the author creates a turn. Selecting a saved
+// conversation or receiving another copy of the same snapshot never does.
+function nextPromptTurn(previous: BridgeSnapshot, next: BridgeSnapshot): string | undefined {
+  if (next.connection !== 'ready' || next.activeRunId || next.lastError ||
+      !next.selectedSessionId || next.selectedSessionId !== previous.selectedSessionId ||
+      next.selectedProjectId !== previous.selectedProjectId || next.generation !== previous.generation) return;
+  if (!previous.activeRunId) {
+    if (previous.revisionWorkspace.projectRevision === next.revisionWorkspace.projectRevision &&
+        previous.previewDocument.id === next.previewDocument.id &&
+        previous.projectStyle?.id === next.projectStyle?.id && previous.projectStyle?.version === next.projectStyle?.version) {
+      return previous.nextPromptTurnId;
+    }
+    return;
+  }
+  const run = next.runRecords.find(record => record.id === previous.activeRunId);
+  if (!run || !(run.status === 'completed' || (run.status === 'waiting_user' &&
+      ['WRITING_INPUT_REQUIRED', 'CO_CREATION_CHECKPOINT', 'FACT_CHECK_BLOCKED'].includes(run.stopReason ?? '')))) return;
+  const last = next.timelineBySession[next.selectedSessionId]?.findLast(item =>
+    item.kind === 'message' && item.audience !== 'diagnostic');
+  if (last?.kind === 'message' && last.role === 'assistant' && !last.streaming) return globalThis.crypto.randomUUID();
+}
+
 function successfulToolResult(payload: Readonly<Record<string, unknown>>, toolName?: string): Readonly<Record<string, unknown>> | null {
   const envelope = payload.result;
   if (typeof envelope !== 'object' || envelope === null || Array.isArray(envelope)) return null;
@@ -2713,6 +2735,9 @@ export class ApplicationClientBridge implements ClientBridge {
   }
 
   #replace(next: BridgeSnapshot, force: boolean): void {
+    const turn = nextPromptTurn(this.#snapshot, next);
+    if (turn) next.nextPromptTurnId = turn;
+    else delete next.nextPromptTurnId;
     if (!force && JSON.stringify({ ...this.#snapshot, revision: 0 }) === JSON.stringify({ ...next, revision: 0 })) return;
     this.#snapshot = next;
     for (const listener of this.#listeners) listener();

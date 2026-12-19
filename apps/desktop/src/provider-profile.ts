@@ -117,6 +117,7 @@ export interface DesktopProviderCatalog {
 }
 
 const groupSelectionSchema = z.object({ profileId: z.string().min(1).max(128), model: z.string().min(1).max(256) }).strict().nullable();
+export const nextPromptSettingsSchema = z.object({ enabled: z.boolean(), selection: groupSelectionSchema }).strict();
 const modelGroupsSchema = z.object({ planning: groupSelectionSchema, writing: groupSelectionSchema, review: groupSelectionSchema }).strict();
 const catalogSchema = z.object({
   modelRouting: z.literal('groups').optional(),

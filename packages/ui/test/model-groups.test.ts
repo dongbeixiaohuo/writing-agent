@@ -13,7 +13,8 @@ test('three simple group selectors show advice and only verified choices, retain
     const output = join(root, 'render.cjs');
     buildSync({ stdin: { resolveDir: resolve('.'), sourcefile: 'model-groups-render.tsx', contents: `
       import React from 'react'; import { renderToStaticMarkup } from 'react-dom/server';
-      import { ModelGroupSettings } from './packages/ui/src/shell/ModelGroupSettings.tsx';
+      import { ModelGroupSettings, NextPromptModelSettings } from './packages/ui/src/shell/ModelGroupSettings.tsx';
+      export const prediction = status => renderToStaticMarkup(React.createElement(NextPromptModelSettings, { status, busy:false, onChange:()=>{} }));
       export const render = status => renderToStaticMarkup(React.createElement(ModelGroupSettings, { status, busy:false, onChange:()=>{} }));
       export const choose = (status, value) => {
         let changed;
@@ -44,5 +45,15 @@ test('three simple group selectors show advice and only verified choices, retain
     assert.match(invalid, /untested-model · 不可用，请重新验证或选择/);
     const missingKey = api.render({...status, profiles:status.profiles.map(p=>({...p,credentialChecked:true,configured:false}))});
     assert.ok(!missingKey.includes('测试供应商 / tested-model'));
+    const planning = { profileId:'p', model:'tested-model' };
+    const following = api.prediction({ ...status, modelGroups: { ...DEFAULT_MODEL_GROUPS, planning } });
+    assert.match(following, /role="switch"[^>]+checked=""/);
+    assert.match(following, /selected="">跟随均衡模型 · 测试供应商 \/ tested-model/);
+    assert.doesNotMatch(following, /untested-model/);
+    const custom = api.prediction({ ...status, nextPrompt: { enabled:false, selection:planning } });
+    assert.match(custom, /已关闭/);
+    assert.match(custom, /selected="">测试供应商 \/ tested-model/);
+    const removed = api.prediction({ ...status, profiles:[], nextPrompt: { enabled:true, selection:planning } });
+    assert.match(removed, /tested-model · 不可用，请重新验证或选择/);
   } finally { rmSync(root, {recursive:true,force:true}); }
 });

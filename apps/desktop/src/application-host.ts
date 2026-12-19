@@ -5,19 +5,20 @@ import { STYLE_SAMPLE_LIMIT, ensureStyleSampleCapacity, normalizeStyleUrl, Style
 import { evaluateStylePreview } from '../../../packages/writing-core/src/style-package.js';
 import { readStyleBatch, readStyleDocument, readStyleUrl } from './style-source.js';
 import { styleProviderConfig } from './style-provider.js';
-import { DEFAULT_MODEL_GROUPS, MODEL_GROUPS, modelGroupForActor, type GroupModelSelection, type ModelGroupSelections } from '../../../packages/client-bridge/src/model-groups.js';
+import { DEFAULT_MODEL_GROUPS, DEFAULT_NEXT_PROMPT_SETTINGS, MODEL_GROUPS, modelGroupForActor, type GroupModelSelection, type ModelGroupSelections, type NextPromptSettings } from '../../../packages/client-bridge/src/model-groups.js';
 import type { SearchSettingsInput } from '../../../packages/client-bridge/src/desktop-bridge.js';
 import type { SearchProvider } from '../../../packages/writing-core/src/search-providers.js';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 import { WritingApplicationService } from "../../../packages/application/src/index.js";
+import { getApprovedAuthorPreferences } from '../../../packages/application/src/author-preferences.js';
 import type { AuthorWebFetcher } from "../../../packages/application/src/author-web.js";
 import {
   createApplicationBridge,
 } from "../../../packages/client-bridge/src/application-bridge.js";
 import { createFileUiSettingsPersistence } from "../../../packages/client-bridge/src/ui-settings-persistence.js";
-import { LocalSettingsRecovery, readLocalSettings } from "../../../packages/client-bridge/src/local-settings-recovery.js";
+import { LocalSettingsRecovery, readLocalSettings, writeLocalSettings } from "../../../packages/client-bridge/src/local-settings-recovery.js";
 import type {
   BridgeSnapshot,
   ClientBridge,
@@ -53,6 +54,7 @@ import {
   configuredGroupProvider,
   type DesktopProviderCatalog,
   parseModelGroups,
+  nextPromptSettingsSchema,
   parseModelSelection,
   saveModelGroups,
   selectDesktopProvider,
@@ -63,7 +65,8 @@ import {
   type DesktopProviderProfileInput,
 } from "./provider-profile.js";
 
-import { failureAnalysisContext, parseFailureAnalysisTarget, requestFailureAnalysis, saveFailureAnalysisModel } from "./failure-analysis.js";
+import { failureAnalysisContext, parseFailureAnalysisTarget, requestFailureAnalysis } from "./failure-analysis.js";
+import { requestNextPrompt } from './next-prompt.js';
 
 export interface DesktopProviderStatus extends DesktopProviderStatusView {
   readonly configured: boolean;
@@ -102,6 +105,10 @@ export class DesktopApplicationHost {
   readonly #providerFactory: NonNullable<DesktopApplicationHostOptions["providerFactory"]>;
   readonly #applicationVersion: string;
   readonly #failureAnalysisModelPath: string;
+  readonly #nextPromptPath: string;
+  #nextPromptSettings: NextPromptSettings;
+  #nextPrompt: { turnId: string; controller: AbortController; result: Promise<string | null> } | null = null;
+  #dismissedPrompt: string | undefined;
   readonly #authorWebFetcher: AuthorWebFetcher | undefined;
   readonly #storage;
   readonly #listeners = new Set<(snapshot: BridgeSnapshot) => void>();
@@ -128,6 +135,9 @@ export class DesktopApplicationHost {
     this.#providerFactory = options.providerFactory ?? createConfiguredProvider;
     this.#applicationVersion = options.applicationVersion ?? "development";
     this.#failureAnalysisModelPath = join(dirname(this.#providerProfilePath), 'failure-analysis-model.json');
+    this.#nextPromptPath = join(dirname(this.#providerProfilePath), 'next-prompt.json');
+    this.#nextPromptSettings = readLocalSettings(this.#nextPromptPath, 'nextPrompt', DEFAULT_NEXT_PROMPT_SETTINGS,
+      value => nextPromptSettingsSchema.parse(value), this.#settingsRecovery, { enabled: false, selection: null });
     this.#authorWebFetcher = options.authorWebFetcher;
     this.#storage = openWorkspaceStorage({ workspacePath: this.#workspacePath });
     try {
@@ -243,6 +253,7 @@ export class DesktopApplicationHost {
     }));
     if (config === null) {
       return {
+        nextPrompt: this.#nextPromptSettings,
         activeProfileId: catalog.activeProfileId, profiles, modelGroups: catalog.modelGroups ?? DEFAULT_MODEL_GROUPS,
         configured: false,
         kind: null,
@@ -259,6 +270,7 @@ export class DesktopApplicationHost {
     }
     const credential = metadataById.get(catalog.activeProfileId ?? '');
     return {
+      nextPrompt: this.#nextPromptSettings,
       activeProfileId: catalog.activeProfileId, profiles, modelGroups: catalog.modelGroups ?? DEFAULT_MODEL_GROUPS,
       configured: credential?.configured ?? false,
       credentialChecked: credential !== undefined,
@@ -309,6 +321,56 @@ export class DesktopApplicationHost {
     });
   }
 
+  async configureNextPrompt(input: unknown): Promise<NextPromptSettings> {
+    const parsed = nextPromptSettingsSchema.safeParse(input);
+    if (!parsed.success) throw new Error('NEXT_PROMPT_SETTINGS_INVALID');
+    const settings = parsed.data;
+    this.#settingsRecovery.assertWritable(this.#nextPromptPath);
+    // A lost connection must never prevent turning off predictions.
+    const current = this.#nextPromptSettings.selection;
+    if (settings.selection && (settings.enabled || current?.profileId !== settings.selection.profileId || current.model !== settings.selection.model)) {
+      await this.#verifiedProviderConfig(settings.selection, 'NEXT_PROMPT_MODEL_UNAVAILABLE');
+    }
+    if (this.#closed) throw new Error('DESKTOP_HOST_CLOSED');
+    if (this.#providerChanging) throw new Error('PROVIDER_SETTINGS_BUSY');
+    writeLocalSettings(this.#nextPromptPath, settings);
+    this.#nextPromptSettings = settings;
+    this.#dismissPrompt(this.#bridge.getSnapshot().nextPromptTurnId);
+    return settings;
+  }
+
+  #dismissPrompt(turnId?: string): void {
+    this.#nextPrompt?.controller.abort();
+    this.#nextPrompt = null;
+    this.#dismissedPrompt = turnId;
+  }
+
+  // The renderer supplies only a live turn ID. A remount or repeated notification
+  // reuses the same request, including an empty answer. Never hold a writing lock.
+  async nextPromptSuggestion(turnId: unknown, action: unknown): Promise<string | null> {
+    if (this.#closed || this.#providerChanging || typeof turnId !== 'string') return null;
+    const snapshot = this.#bridge.getSnapshot();
+    if (turnId !== snapshot.nextPromptTurnId || turnId === this.#dismissedPrompt) return null;
+    if (action === 'dismiss') { this.#dismissPrompt(turnId); return null; }
+    if (action !== 'predict' || !this.#nextPromptSettings.enabled) return null;
+    if (this.#nextPrompt?.turnId === turnId) return this.#nextPrompt.result;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]);
+    const cancelled = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
+    const predict = async () => {
+      const selection = this.#nextPromptSettings.selection ??
+        loadDesktopProviderCatalog(this.#providerProfilePath).modelGroups?.planning;
+      if (!selection) return null;
+      const config = await this.#verifiedProviderConfig(selection, 'NEXT_PROMPT_MODEL_UNAVAILABLE');
+      if (signal.aborted) return null;
+      const rules = getApprovedAuthorPreferences(this.#storage).rules.map(rule => rule.text);
+      return requestNextPrompt(this.#providerFactory(config, this.#credentials), config.model, snapshot, signal, rules);
+    };
+    const result = Promise.race([predict(), cancelled]).catch(() => null);
+    this.#nextPrompt = { turnId, controller, result };
+    return result;
+  }
+
   async failureAnalysisStatus(): Promise<DesktopFailureAnalysisStatus> {
     const selection = this.#readFailureAnalysisModel();
     const status = await this.providerStatus();
@@ -326,9 +388,9 @@ export class DesktopApplicationHost {
     const selection = parseModelSelection(input);
     this.#readFailureAnalysisModel();
     this.#settingsRecovery.assertWritable(this.#failureAnalysisModelPath);
-    if (selection) await this.#analysisProviderConfig(selection);
+    if (selection) await this.#verifiedProviderConfig(selection, 'FAILURE_ANALYSIS_MODEL_UNAVAILABLE');
     if (this.#closed) throw new Error('DESKTOP_HOST_CLOSED');
-    saveFailureAnalysisModel(this.#failureAnalysisModelPath, selection);
+    writeLocalSettings(this.#failureAnalysisModelPath, selection);
     return this.failureAnalysisStatus();
   }
 
@@ -342,7 +404,7 @@ export class DesktopApplicationHost {
     const controller = new AbortController();
     this.#failureAnalysis = controller;
     try {
-      const config = await this.#analysisProviderConfig(selection);
+      const config = await this.#verifiedProviderConfig(selection, 'FAILURE_ANALYSIS_MODEL_UNAVAILABLE');
       if (controller.signal.aborted) throw controller.signal.reason;
       return await requestFailureAnalysis(this.#providerFactory(config, this.#credentials), config.model, context, controller.signal,
         this.#storage.getRolePromptOverride('desktop_failure_analysis'));
@@ -355,11 +417,11 @@ export class DesktopApplicationHost {
     return readLocalSettings(this.#failureAnalysisModelPath, 'failureAnalysis', null, parseModelSelection, this.#settingsRecovery);
   }
 
-  async #analysisProviderConfig(selection: GroupModelSelection): Promise<NormalizedProviderConfig> {
+  async #verifiedProviderConfig(selection: GroupModelSelection, unavailable: string): Promise<NormalizedProviderConfig> {
     const profile = loadDesktopProviderCatalog(this.#providerProfilePath, this.#settingsRecovery).profiles
       .find(candidate => candidate.id === selection.profileId);
     if (!profile || !Object.hasOwn(verifiedProviderModels(profile), selection.model) ||
-      !(await this.#credentials.inspect(profile.config.credentialRef)).configured) throw new Error('FAILURE_ANALYSIS_MODEL_UNAVAILABLE');
+      !(await this.#credentials.inspect(profile.config.credentialRef)).configured) throw new Error(unavailable);
     return { ...profile.config, model: selection.model };
   }
 
@@ -369,6 +431,7 @@ export class DesktopApplicationHost {
     if (this.#closed) throw new Error('DESKTOP_HOST_CLOSED');
     if (this.#providerChanging) throw new Error('PROVIDER_SETTINGS_BUSY');
     if (this.#hasExecutingRun()) throw new Error('ACTIVE_RUNS_PRESENT');
+    this.#dismissPrompt();
     this.#providerChanging = true;
     let runtime: { service: WritingApplicationService; bridge: ClientBridge } | undefined;
     try {
@@ -658,6 +721,7 @@ export class DesktopApplicationHost {
 
   close(): void {
     if (this.#closed) return;
+    this.#dismissPrompt();
     this.#styleOperation?.abort(new Error('STYLE_ANALYSIS_CANCELLED'));
     this.#failureAnalysis?.abort(new Error('DESKTOP_HOST_CLOSED'));
     this.#closed = true;
@@ -739,6 +803,7 @@ export class DesktopApplicationHost {
 
   #emit(): void {
     const snapshot = this.#bridge.getSnapshot();
+    if (this.#nextPrompt && this.#nextPrompt.turnId !== snapshot.nextPromptTurnId) this.#dismissPrompt();
     for (const listener of this.#listeners) listener(snapshot);
   }
 
