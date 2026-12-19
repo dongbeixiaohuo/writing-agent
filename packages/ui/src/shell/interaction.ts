@@ -95,6 +95,10 @@ export function isDirectionRetry(stopReason: RecoverableRunSummary['stopReason']
   return stopReason === 'INTAKE_SELECTION_INVALID' || stopReason === 'INTAKE_PROPOSAL_MISSING' || stopReason === 'INTAKE_REVISION_NOT_SAVED'
 }
 
+export function isConversationTurnRetry(stopReason: RecoverableRunSummary['stopReason']): boolean {
+  return stopReason === 'CONVERSATION_TURN_RETRY'
+}
+
 export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
@@ -116,6 +120,28 @@ export function checkpointCopy(
       persona: 'director', eyebrow: '选择写作方向', title: '写作方向还没保存',
       description: `${model ?? '模型'} 返回的选项编号无法识别。你的原话已保存，可以用原话重新生成方案，也可以在下方改选。`,
       feedbackPlaceholder: '', primaryAction: '用原话重试',
+    }
+  }
+  if (isConversationTurnRetry(recovery.stopReason)) {
+    const actor = recovery.modelFailure?.actorLabel
+    const retryPersona = personaForActor(actor) ?? (run?.purpose === 'writing-pack:intake' ? 'assistant' : 'director')
+    const diagnosis = modelServiceFailure(recovery.modelFailure?.errorCode ?? null, undefined, recovery.modelFailure?.evidence)
+    const snippet = recovery.preservedMessage
+      ? `你的原话「${recovery.preservedMessage.length > 48 ? `${recovery.preservedMessage.slice(0, 48)}…` : recovery.preservedMessage}」`
+      : '你的这条消息'
+    const preserved = `${snippet}、已保存的稿件和当前进度都还在，无需重新输入。`
+    return {
+      persona: retryPersona,
+      eyebrow: `${actor ? `${actor} · ` : ''}刚才这一步未完成`,
+      title: diagnosis?.title ?? '这一轮回复未能完成',
+      description: [
+        modelConnectionLabel(recovery.modelFailure?.connectionTarget),
+        diagnosis?.detail ?? '模型这次没有返回可用结果，App 未改动已有内容。',
+        preserved,
+        '点「重试这一步」可直接按原话重试，也可以在下方补充或改写要求。',
+      ].filter(Boolean).join(' '),
+      feedbackPlaceholder: '',
+      primaryAction: '重试这一步',
     }
   }
   if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',
@@ -181,7 +207,9 @@ export function checkpointCopy(
   }
   const serviceFailure = modelServiceFailure(recovery.stopReason, undefined, recovery.modelFailure?.evidence)
   if (serviceFailure) return {
-    persona, eyebrow: '模型请求 · 已保存内容保留', title: serviceFailure.title,
+    persona,
+    eyebrow: `${recovery.modelFailure?.actorLabel ? `${recovery.modelFailure.actorLabel} · ` : ''}模型请求 · 已保存内容保留`,
+    title: serviceFailure.title,
     description: [modelConnectionLabel(recovery.modelFailure?.connectionTarget), serviceFailure.detail,
       serviceFailure.remediation, '已保存的成果和确认仍会沿用。'].filter(Boolean).join(' '),
     feedbackPlaceholder: '', primaryAction: '重试这一步',
@@ -312,7 +340,8 @@ export function recoveryContinueAction(recovery: RecoverableRunSummary): Recover
 }
 
 export function composerRecoveryMode(runs: readonly RecoverableRunSummary[], sessionId: string): 'answer' | 'decision' | null {
-  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED' && !isDirectionRetry(run.stopReason))
+  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED' &&
+    !isDirectionRetry(run.stopReason) && !isConversationTurnRetry(run.stopReason))
   if (pending.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED' || run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)) return 'answer'
   return pending.length > 0 ? 'decision' : null
 }

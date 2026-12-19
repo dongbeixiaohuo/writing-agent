@@ -1,4 +1,4 @@
-import type { RunRecordView } from '../../../client-bridge/src/protocol.ts'
+import type { ModelFailureEvidence, RunRecordView } from '../../../client-bridge/src/protocol.ts'
 import { modelServiceFailure } from '../../../client-bridge/src/run-failure-explanation.ts'
 
 export function runStatusLabel(status: RunRecordView['status']): string {
@@ -16,8 +16,8 @@ export function runStatusLabel(status: RunRecordView['status']): string {
   return labels[status]
 }
 
-export function runStopReasonLabel(reason: string): string {
-  const service = modelServiceFailure(reason);
+export function runStopReasonLabel(reason: string, evidence?: ModelFailureEvidence): string {
+  const service = modelServiceFailure(reason, undefined, evidence);
   if (service) return `${service.title}。已保存的内容还在。${service.remediation}`;
   const labels: Readonly<Record<string, string>> = {
     CO_CREATION_CHECKPOINT: '等待你确认当前共创阶段',
@@ -47,13 +47,17 @@ export function runStopReasonLabel(reason: string): string {
 export function runProgressSummary(run: RunRecordView, { includeStageCounts = true } = {}): string {
   if (run.stopReason === 'current_body_fact_check_started' || run.stopReason === 'FACT_CHECK_BLOCKED') return runStopReasonLabel(run.stopReason);
   if (run.status === 'budget_exhausted') return runStopReasonLabel(run.stopReason ?? 'BUDGET_EXHAUSTED');
-  if (run.stopReason && modelServiceFailure(run.stopReason)) return runStopReasonLabel(run.stopReason);
+  const lastModelStep = run.diagnostics?.trace?.findLast(step => step.kind === 'model' && (step.status === 'failed' || step.status === 'outcome_unknown'));
+  if (run.stopReason && modelServiceFailure(run.stopReason, lastModelStep?.transport?.phase, lastModelStep?.modelFailureEvidence)) {
+    return runStopReasonLabel(run.stopReason, lastModelStep?.modelFailureEvidence);
+  }
   if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME') {
     const lastSegment = run.diagnostics?.segments.at(-1)?.id;
     const pending = run.diagnostics?.trace?.filter(step => step.status === 'outcome_unknown' && step.segmentId === lastSegment) ?? [];
     const step = pending.find(operation => operation.kind === 'tool') ?? pending.at(-1);
     if (step?.kind === 'model') {
-      const failure = modelServiceFailure(step.errorCode, step.transport?.phase);
+      const failure = modelServiceFailure(step.errorCode, step.transport?.phase, step.modelFailureEvidence,
+        step.stream ? step.stream.headersMs !== null : undefined);
       if (failure) return `${failure.title}。已保存的内容还在`;
     }
     return runStopReasonLabel(run.stopReason);

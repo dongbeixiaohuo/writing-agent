@@ -1,6 +1,12 @@
 import { directionRetryOperation, type WritingProjectProjection } from '../../application/src/index.js'
 import type { RunRecord } from '../../runtime/session/src/index.js'
 
+const AUTHOR_TURN_RETRY_PREFIX = 'author-turn-retry:'
+const INTAKE_TURN_RETRY_PREFIX = 'intake-turn-retry:'
+
+export const authorTurnRetryOperation = (runId: string) => AUTHOR_TURN_RETRY_PREFIX + runId
+export const intakeTurnRetryOperation = (runId: string) => INTAKE_TURN_RETRY_PREFIX + runId
+
 /** Reconnect attempts using the operation recorded on both sides of an authorized
  * retry. Two independent turns can have exactly the same user text. */
 export function conversationRetries(events: WritingProjectProjection['events'], runs: readonly RunRecord[]) {
@@ -17,6 +23,8 @@ export function conversationRetries(events: WritingProjectProjection['events'], 
     const p = event.payload
     if (event.type === 'run.failed') {
       pendingStarts.set(directionRetryOperation(id), id)
+      pendingStarts.set(authorTurnRetryOperation(id), id)
+      pendingStarts.set(intakeTurnRetryOperation(id), id)
     } else if (event.type === 'run.cancelled' && event.operationId.endsWith(':retire')) {
       const suffix = p.stopReason === 'conversation_retry_authorized' ? 'intake'
         : p.stopReason === 'author_retry_authorized' ? 'author-retry' : null

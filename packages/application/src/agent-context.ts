@@ -49,13 +49,20 @@ export function authorContext(state: AuthorContextState, mode: 'intent' | 'discu
     : mode === 'revision' ? { versionId: body.versionId, blocks: body.blocks.map(({ id, ordinal, kind, content }) => ({ id, ordinal, kind, content })) }
     : { versionId: body.versionId, content: body.content };
   const { factCheck, history, illustrationPlan, publicationCandidates, ...rest } = state;
-  return { ...rest, currentBody, history: focusedHistory(history, mode === 'intent' ? 1 : 2),
+  const historyView = focusedHistory(history, mode === 'intent' ? 1 : 2);
+  const hasOmittedHistory = Number(state.omittedHistory ?? 0) > 0 || historyView.some(item => 'contentAvailableVia' in item);
+  const accessParts = [
+    ...(mode !== 'intent' && body ? ['currentBody already contains the complete current manuscript; do not call read_artifact_version for it.'] : []),
+    ...(hasOmittedHistory ? ['Older conversation is readable by sequence via read_conversation_history.'] : ['All conversation history is already inline; do not call read_conversation_history.']),
+    'read_author_fact_check returns the full saved findings. Omitted data is not verified or supplied. Do not guess it.',
+  ];
+  return { ...rest, currentBody, history: historyView,
     factCheck: factStatusContext(factCheck, mode !== 'intent' && role !== 'illustrator'),
     ...(mode === 'intent' || role === 'title' || role === 'director' ? { publicationCandidates } : {}),
     ...(mode === 'intent' ? { illustrationPlan: Array.isArray(illustrationPlan) ? illustrationPlan.map(plan => {
       const p = plan as Record<string, unknown>; return { id: p.id, status: p.status, bodyVersionId: p.bodyVersionId };
     }) : [] } : role === 'illustrator' || role === 'director' ? { illustrationPlan } : {}),
-    contextAccess: 'Older conversation is readable by sequence; read_author_fact_check returns the full saved findings. Omitted data is not verified or supplied. Do not guess it.',
+    contextAccess: accessParts.join(' '),
   };
 }
 

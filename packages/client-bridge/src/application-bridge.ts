@@ -16,12 +16,12 @@ import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/src/index.js";
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
-import { conversationRetries } from './conversation-retries.js';
+import { authorTurnRetryOperation, conversationRetries, intakeTurnRetryOperation } from './conversation-retries.js';
 import { failedDirectionSelection, failedDirectionStep } from '../../application/src/index.js';
-import { explainRunFailure, modelServiceFailure } from './run-failure-explanation.js';
+import { explainRunFailure, extractModelFailureEvidence, modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
-import { toolPresentation } from './tool-presentation.js';
+import { recordedActorLabel, toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
 import { researchSearchesForLedger, researchSourceDisplayText, sourceWebAddress } from './research-searches.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
@@ -47,6 +47,7 @@ import {
   type ExportPublicationOptions,
   type MessageOwner,
   type MessageReceipt,
+  type ModelFailureEvidence,
   type ProjectSummary,
   type ResumeRunOptions,
   type ResearchLedgerView,
@@ -430,8 +431,14 @@ function nestedProviderDetail(payload: Readonly<Record<string, unknown>>): strin
   return typeof detail === "string" && detail.length > 0 ? detail : null;
 }
 
-function modelFailureDetail(code: string | null, providerDetail: string | null = null): string {
-  const service = modelServiceFailure(recordedModelFailureCode(code, providerDetail));
+function modelFailureDetail(
+  code: string | null,
+  providerDetail: string | null = null,
+  evidence?: ModelFailureEvidence,
+  phase?: 'first_response' | 'stream_idle',
+  receivedHeaders?: boolean,
+): string {
+  const service = modelServiceFailure(recordedModelFailureCode(code, providerDetail), phase, evidence, receivedHeaders);
   if (service) return `${service.detail}${service.remediation}${providerDetail === null ? '' : `（上游返回：${providerDetail}）`}`;
   const messages: Readonly<Record<string, string>> = {
     ABORTED: "写作已停止，已保存的内容仍在。",
@@ -540,6 +547,13 @@ function timelineForSession(
     successfulToolResult(event.payload)?.stage === 'fact_check' && typeof successfulToolResult(event.payload)?.snapshotId === 'string')
     .map(event => event.runId));
   const latestModelFailureCodes = new Map<string, string>();
+  const latestModelFailures = new Map<string, {
+    evidence?: ModelFailureEvidence;
+    phase?: 'first_response' | 'stream_idle';
+    receivedHeaders?: boolean;
+    actorLabel?: string;
+  }>();
+  const requestActors = new Map<string, string>();
   // Bound to the saved result's event boundary, so later rework never changes
   // the duration shown under an earlier result. Original events are durable.
   const timingEvents = new Map<string, WritingProjectProjection['events'][number][]>();
@@ -622,10 +636,29 @@ function timelineForSession(
     const createdAt = timeLabel(event.occurredAt);
     const intake = intakeRunIds.has(event.runId);
     if (event.type === 'tool.requested' && typeof event.payload.previewId === 'string') outputPreviewIds.set(event.operationId, event.payload.previewId);
-    if (event.type === 'run.resumed' || event.type === 'request.dispatch_attempted') latestModelFailureCodes.delete(event.runId);
-    if (event.type === 'request.failed') {
+    if (event.type === 'run.resumed' || event.type === 'request.dispatch_attempted') {
+      latestModelFailureCodes.delete(event.runId);
+      latestModelFailures.delete(event.runId);
+      if (event.type === 'request.dispatch_attempted') {
+        const label = recordedActorLabel(event.payload.actor);
+        if (label) requestActors.set(event.operationId, label);
+      }
+    }
+    if (event.type === 'request.failed' || event.type === 'request.outcome_unknown') {
       const code = recordedModelFailureCode(nestedErrorCode(event.payload), nestedProviderDetail(event.payload));
-      if (code !== null) latestModelFailureCodes.set(event.runId, code);
+      if (event.type === 'request.failed' && code !== null) latestModelFailureCodes.set(event.runId, code);
+      const rawPhase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
+      const phase = rawPhase === 'first_response' || rawPhase === 'stream_idle' ? rawPhase : undefined;
+      const stream = event.payload.stream as { headersMs?: unknown } | undefined;
+      const receivedHeaders = stream && Object.hasOwn(stream, 'headersMs') ? typeof stream.headersMs === 'number' : undefined;
+      const evidence = extractModelFailureEvidence(event.payload);
+      const actorLabel = requestActors.get(event.operationId);
+      latestModelFailures.set(event.runId, {
+        ...(evidence ? { evidence } : {}),
+        ...(phase ? { phase } : {}),
+        ...(receivedHeaders === undefined ? {} : { receivedHeaders }),
+        ...(actorLabel ? { actorLabel } : {}),
+      });
     }
     if (intake && event.type === 'run.completed') continue;
     if (event.type === 'tool.completed') {
@@ -752,10 +785,10 @@ function timelineForSession(
       event.type === "tool.outcome_unknown"
     ) {
       if (event.type === 'request.outcome_unknown') {
-        const phase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
-        const cause = modelServiceFailure(nestedErrorCode(event.payload), phase === 'first_response' || phase === 'stream_idle' ? phase : undefined);
+        const failureInfo = latestModelFailures.get(event.runId);
+        const cause = modelServiceFailure(nestedErrorCode(event.payload), failureInfo?.phase, failureInfo?.evidence, failureInfo?.receivedHeaders);
         if (cause && !retries.retired.has(event.runId)) items.push({ id: event.id, kind: 'tool', audience: 'conversation', recoveryRunId: event.runId, label: cause.title, state: 'failure',
-          detail: `${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
+          detail: `${failureInfo?.actorLabel ? `${failureInfo.actorLabel}：` : ''}${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
       }
       const row = operationRows.get(event.operationId);
       if (row !== undefined) {
@@ -771,6 +804,7 @@ function timelineForSession(
           const factNeedsWork = blockedFact && !independentFactRunIds.has(event.runId);
           const outputRecovery = event.type === 'request.failed' &&
             (event.payload.recovery as { kind?: string } | undefined)?.kind === 'output_truncation';
+          const failureInfo = event.type === 'request.failed' ? latestModelFailures.get(event.runId) : undefined;
           items[row] = {
             ...current,
             ...(webFailure ? { audience: 'conversation', label: webFailure.title } : {}),
@@ -781,7 +815,7 @@ function timelineForSession(
               : event.type.endsWith("outcome_unknown")
                 ? "外部结果未知，需要用户决定"
                 : event.type === "request.failed"
-                  ? modelFailureDetail(nestedErrorCode(event.payload), nestedProviderDetail(event.payload))
+                  ? modelFailureDetail(nestedErrorCode(event.payload), nestedProviderDetail(event.payload), failureInfo?.evidence, failureInfo?.phase, failureInfo?.receivedHeaders)
                   : toolFailureDetail(nestedErrorCode(event.payload)),
             state: outputRecovery ? 'pending' : !factNeedsWork && succeeded ? "success" : "failure",
           };
@@ -845,10 +879,11 @@ function timelineForSession(
       const reason = textPayload(event.payload, "stopReason");
       if (reason === 'UNKNOWN_EXTERNAL_OUTCOME' && retries.retired.has(event.runId)) continue;
       const stage = textPayload(event.payload, "stage");
-      const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason);
+      const waitingFailure = latestModelFailures.get(event.runId);
+      const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason, waitingFailure?.phase, waitingFailure?.evidence, waitingFailure?.receivedHeaders);
       if (service) {
         items.push({ id: event.id, kind: 'tool', audience: 'conversation', state: 'failure', label: service.title,
-          detail: `${service.detail}已保存的内容仍在。${reason === 'PROVIDER_RETRY_DEFERRED' ? '请按下方提示的时间重试。' : service.remediation}` });
+          detail: `${waitingFailure?.actorLabel ? `${waitingFailure.actorLabel}：` : ''}${service.detail}已保存的内容仍在。${reason === 'PROVIDER_RETRY_DEFERRED' ? '请按下方提示的时间重试。' : service.remediation}` });
         continue;
       }
       if (reason === 'TOOL_NO_PROGRESS' || reason === 'PROVIDER_RETRY_DEFERRED') {
@@ -931,14 +966,16 @@ function timelineForSession(
       if (event.type === 'run.cancelled' && retries.retired.has(event.runId)) continue;
       // The current failure has a retry card. Once the author moves on,
       // keep this failed attempt in run records without reviving the alert.
-      if (event.type === 'run.failed' && (event.runId === directionRetryId ||
+      if (event.type === 'run.failed' && (event.runId === directionRetryId || retries.retired.has(event.runId) ||
           (event.runId !== latestRunId && failedDirectionStep(recorded)))) continue;
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
       const modelCode = latestModelFailureCodes.get(event.runId);
       const failureCode = code === 'MODEL_RESPONSE_INVALID' && (modelCode === 'MODEL_OUTPUT_TRUNCATED' || modelCode === 'MODEL_CONTENT_FILTERED')
         ? modelCode : code;
-      const service = event.type === 'run.failed' ? modelServiceFailure(failureCode) : undefined;
+      const failureInfo = event.type === 'run.failed' ? latestModelFailures.get(event.runId) : undefined;
+      const service = event.type === 'run.failed'
+        ? modelServiceFailure(failureCode, failureInfo?.phase, failureInfo?.evidence, failureInfo?.receivedHeaders) : undefined;
       items.push({
         id: event.id,
         kind: "tool",
@@ -946,7 +983,7 @@ function timelineForSession(
         label: service?.title ?? (transferred ? '已转交核查' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label),
         detail:
           event.type === "run.failed"
-            ? modelFailureDetail(failureCode)
+            ? `${failureInfo?.actorLabel ? `${failureInfo.actorLabel}：` : ''}${modelFailureDetail(failureCode, null, failureInfo?.evidence, failureInfo?.phase, failureInfo?.receivedHeaders)}`
             : event.type === "run.budget_exhausted"
               ? intake
                 ? savedIntakeReplyRunIds.has(event.runId)
@@ -2005,9 +2042,10 @@ export class ApplicationClientBridge implements ClientBridge {
       this.#snapshot.revision + 1, this.#snapshot.settings, null), true);
   }
 
-  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string, retryDirectionRunId?: string): { runId: string } {
+  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string, retryDirectionRunId?: string, reuseLastUserTurn?: boolean): { runId: string } {
     const handle = this.#service.startConversationTurn({ projectId,
       ...(retryDirectionRunId ? { retryDirectionRunId } : {}),
+      ...(reuseLastUserTurn ? { reuseLastUserTurn: true } : {}),
       ...(sessionId === undefined ? {} : { sessionId }), model: this.#model.model, parameters: this.#model.parameters,
       userInstruction: body, operationId });
     this.#handoffError = null;
@@ -2240,11 +2278,44 @@ export class ApplicationClientBridge implements ClientBridge {
         if (run.status === 'failed' && start?.payload.purpose === 'writing-pack:intake') {
           const failed = failedDirectionSelection(projection.events, this.#snapshot.selectedSessionId,
             this.#service.getConversationIntake(projectId, projection), projection.project);
-          if (failed?.runId !== run.id || decision !== 'resume' || feedback || options.checkpointApproval || options.factSearchDecision) {
+          if (failed?.runId === run.id) {
+            if (decision !== 'resume' || feedback || options.checkpointApproval || options.factSearchDecision) {
+              throw new Error('RUN_NOT_RECOVERABLE');
+            }
+            this.#requireModelConfiguration();
+            this.#startIntake(projectId, run.sessionId, failed.message, operationId, run.id);
+            return;
+          }
+          const sessionRuns = projection.runs.filter(candidate => candidate.sessionId === run.sessionId);
+          const retries = conversationRetries(projection.events, sessionRuns);
+          const savedInstruction = textPayload(start.payload, 'displayInstruction')?.trim();
+          const hasSavedReply = projection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+            typeof successfulToolResult(event.payload)?.reply === 'string');
+          if (sessionRuns.at(-1)?.id !== run.id || retries.retired.has(run.id) || hasSavedReply || !savedInstruction ||
+              projection.brief?.brief.confirmationStatus === 'confirmed' ||
+              decision !== 'resume' || options.checkpointApproval || options.factSearchDecision) {
             throw new Error('RUN_NOT_RECOVERABLE');
           }
+          if (projection.runs.some(candidate => ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
           this.#requireModelConfiguration();
-          this.#startIntake(projectId, run.sessionId, failed.message, operationId, run.id);
+          await this.selectSession(projectId, run.sessionId);
+          this.#startIntake(projectId, run.sessionId, feedback || savedInstruction, intakeTurnRetryOperation(run.id), undefined, !feedback);
+          return;
+        }
+        if (run.status === 'failed' && start?.payload.purpose === 'writing-pack:author-conversation') {
+          const sessionRuns = projection.runs.filter(candidate => candidate.sessionId === run.sessionId);
+          const retries = conversationRetries(projection.events, sessionRuns);
+          const savedInstruction = textPayload(start.payload, 'displayInstruction')?.trim();
+          const hasSavedReply = projection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+            typeof successfulToolResult(event.payload)?.reply === 'string');
+          if (sessionRuns.at(-1)?.id !== run.id || retries.retired.has(run.id) || hasSavedReply || !savedInstruction ||
+              decision !== 'resume' || options.checkpointApproval || options.factSearchDecision) {
+            throw new Error('RUN_NOT_RECOVERABLE');
+          }
+          if (projection.runs.some(candidate => ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
+          this.#requireModelConfiguration();
+          await this.selectSession(projectId, run.sessionId);
+          this.#startAuthorReply(projectId, run.sessionId, feedback || savedInstruction, authorTurnRetryOperation(run.id));
           return;
         }
         if (!feedback && !options.checkpointApproval) {
@@ -3075,11 +3146,37 @@ export class ApplicationClientBridge implements ClientBridge {
               materialCount: selectedProjection.materials.length,
             },
       recoverableRuns: selectedRuns
-        .flatMap((run) => {
+        .flatMap((run): RecoverableRunSummary[] => {
+          const failureStep = runViews.get(run.id)?.diagnostics?.trace?.findLast(step => step.kind === 'model');
+          const modelFailure = failureStep?.status === 'failed' &&
+            (modelServiceFailure(failureStep.errorCode, failureStep.transport?.phase, failureStep.modelFailureEvidence) || failureStep.errorCode)
+            ? { ...(failureStep.connectionTarget ? { connectionTarget: failureStep.connectionTarget } : {}),
+                ...(failureStep.modelFailureEvidence ? { evidence: failureStep.modelFailureEvidence } : {}),
+                ...(failureStep.actorLabel ? { actorLabel: failureStep.actorLabel } : {}),
+                ...(failureStep.errorCode ? { errorCode: failureStep.errorCode } : {}) } : undefined;
           if (directionRetry?.runId === run.id) return [{
             runId: run.id, sessionId: run.sessionId, status: 'waiting_user' as const,
             stopReason: directionRetry.stopReason, checkpointStage: null, nextStage: null,
+            ...(modelFailure ? { modelFailure } : {}),
           }];
+          if (run.status === 'failed' && selectedRuns.at(-1)?.id === run.id && !retries.retired.has(run.id) && selectedProjection) {
+            const startEvent = selectedProjection.events.find(event => event.runId === run.id && event.type === 'run.started');
+            const purpose = startEvent?.payload.purpose;
+            const savedInstruction = textPayload(startEvent?.payload ?? {}, 'displayInstruction')?.trim();
+            const hasSavedReply = selectedProjection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+              typeof successfulToolResult(event.payload)?.reply === 'string');
+            const retryableConversation = (purpose === 'writing-pack:author-conversation' ||
+              (purpose === 'writing-pack:intake' && selectedProjection.brief?.brief.confirmationStatus !== 'confirmed')) &&
+              !hasSavedReply && Boolean(savedInstruction);
+            if (retryableConversation && savedInstruction) {
+              return [{
+                runId: run.id, sessionId: run.sessionId, status: 'waiting_user' as const,
+                stopReason: 'CONVERSATION_TURN_RETRY', checkpointStage: null, nextStage: null,
+                preservedMessage: savedInstruction,
+                ...(modelFailure ? { modelFailure } : {}),
+              }];
+            }
+          }
           const historicalFailure = retryableWritingFailure(run, run.status === 'failed'
             ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
           if (!(historicalFailure || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
@@ -3089,10 +3186,6 @@ export class ApplicationClientBridge implements ClientBridge {
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
-          const failureStep = runViews.get(run.id)?.diagnostics?.trace?.findLast(step => step.kind === 'model');
-          const modelFailure = failureStep?.status === 'failed' && modelServiceFailure(failureStep.errorCode)
-            ? { ...(failureStep.connectionTarget ? { connectionTarget: failureStep.connectionTarget } : {}),
-                ...(failureStep.modelFailureEvidence ? { evidence: failureStep.modelFailureEvidence } : {}) } : undefined;
           const emptyReplies = retries.emptyReplies.get(run.id) ?? 0;
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
           return [{

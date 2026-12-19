@@ -973,7 +973,9 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
                   providerRequestId,
                 );
               }
-              block.argumentsMode = "delta";
+              if (chunk.delta.partial_json.length > 0) {
+                block.argumentsMode = "delta";
+              }
               if (deadline.content(chunk.delta.partial_json)) {
                 yield { type: "response_activity", phase: "content" };
               }

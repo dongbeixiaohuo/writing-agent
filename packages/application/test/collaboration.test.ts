@@ -3317,14 +3317,14 @@ it('advertises combined readiness dispatch and separate gap assessment including
 
 it('continues a multi-confirmation workflow beyond its cumulative limit without regenerating saved stages', async () => {
   const f = setup(new CollaborationProvider(), 'co_creation');
-  const input = { ...f.input, budget: { ...f.input.budget, maxModelRequests: 15 } };
+  const input = { ...f.input, budget: { ...f.input.budget, maxModelRequests: 8 } };
   try {
     const run = await f.app.runDraft(input);
     for (let i = 0; i < 7; i++) {
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...input, runId: run.runId, operationId: 'segment-' + i, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       assert.equal(f.storage.getRun(run.runId)!.status, 'waiting_user');
     }
-    assert.ok(f.storage.getRun(run.runId)!.usage.modelRequests > 15);
+    assert.ok(f.storage.getRun(run.runId)!.usage.modelRequests > 8);
     assert.ok(getPublicationCandidates(f.storage, 'p'));
     for (const stage of ['research', 'outline', 'draft']) assert.equal(f.storage.listArtifactVersions('p', 'report', 'workflow:' + run.runId + ':' + stage).length, 1);
   } finally { f.close(); }

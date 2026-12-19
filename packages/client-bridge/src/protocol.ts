@@ -180,6 +180,7 @@ export interface RunDiagnosticModelRequest {
   }
   transport?: { phase: 'first_response' | 'stream_idle'; timeoutMs: number; elapsedMs: number; firstResponseMs: number | null; lastActivityMs: number | null }
   providerHttpStatus?: number
+  modelFailureEvidence?: ModelFailureEvidence
   id: string
   status: DiagnosticOperationStatus
   durationMs: number | null
@@ -243,6 +244,10 @@ export interface ModelFailureEvidence {
   httpStatus?: number
   connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused'
   retryAfterMs?: number
+  /** Safe structured classification for MODEL_RESPONSE_INVALID (no raw secrets or transcripts). */
+  responseIssue?: 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid'
+  toolName?: string
+  invalidFields?: readonly string[]
 }
 
 export interface RunDiagnosticTraceStep {
@@ -518,7 +523,8 @@ export interface RecoverableRunSummary {
   nextStage: WritingWorkflowStageId | null
   validationFailure?: { code: string; tool: string; explanation: string }
   retryNotBefore?: number
-  modelFailure?: { connectionTarget?: ModelConnectionTarget; evidence?: ModelFailureEvidence }
+  preservedMessage?: string
+  modelFailure?: { connectionTarget?: ModelConnectionTarget; evidence?: ModelFailureEvidence; actorLabel?: string; errorCode?: string }
   interruption?: { source: 'model' | 'tool'; cause: 'timeout' | 'network' | 'unknown'; replyAccepted: boolean; actorLabel?: string;
     timeoutPhase?: 'first_response' | 'stream_idle'; timeoutMs?: number; emptyReplies?: number; receivedText?: boolean; receivedHeaders?: boolean;
     connectionTarget?: ModelConnectionTarget; evidence?: ModelFailureEvidence }

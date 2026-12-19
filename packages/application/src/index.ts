@@ -246,6 +246,8 @@ export interface StartConversationTurnInput {
   readonly projectId: string;
   readonly sessionId?: string;
   readonly retryDirectionRunId?: string;
+  /** True when retrying an immediately preceding failed intake turn whose exact user message was already persisted. */
+  readonly reuseLastUserTurn?: boolean;
   readonly model: string;
   readonly parameters: ModelParameters;
   readonly userInstruction: string;
@@ -823,8 +825,10 @@ export class WritingApplicationService {
     }
     const retryId = input.retryDirectionRunId;
     const operationId = retryId ? directionRetryOperation(retryId) : input.operationId?.trim() || `intake-turn:${nextId()}`;
+    const alreadyPersistedTurn = !retryId && input.reuseLastUserTurn === true &&
+      getConversationIntakeState(this.#storage, projectId, sessionId).sourceTurns.at(-1)?.quote === userInstruction;
     try {
-      if (!retryId) saveConversationUserTurn({
+      if (!retryId && !alreadyPersistedTurn) saveConversationUserTurn({
         storage: this.#storage,
         projectId,
         userInstruction,

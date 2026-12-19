@@ -1252,7 +1252,7 @@ describe("WritingApplicationService draft closure", () => {
           maxRetriesPerRequest: 0,
           maxMajorRevisions: 1,
         },
-      })).result;
+      }, "revise_checkpoint")).result;
       assert.equal(resumed.ok, false);
       const failed = storage.listRunEvents(first.runId)
         .filter((event) => event.type === "tool.failed")
@@ -1457,7 +1457,7 @@ describe("WritingApplicationService draft closure", () => {
         model: "mock-writing-model",
         parameters: { temperature: 0, toolChoice: "auto" },
         budget,
-      })).result;
+      }, "revise_checkpoint")).result;
       assert.equal(resumed.ok, false);
       const failed = storage.listRunEvents(first.runId)
         .filter((event) => event.type === "tool.failed")

@@ -1,4 +1,64 @@
 import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RunDiagnosticTraceStep } from './protocol.js'
+import { toolPresentation } from './tool-presentation.js'
+import { EMPTY_TOOL_FINISH } from '../../runtime/llm/src/model-service-failures.js'
+
+const SAFE_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/u
+const SAFE_FIELD_PATH = /^\/?[A-Za-z0-9_./\[\]-]{1,80}$/u
+
+/** Extract safe, structured failure evidence from a persisted request.failed / request.outcome_unknown event payload. */
+export function extractModelFailureEvidence(payload: Readonly<Record<string, unknown>>): ModelFailureEvidence | undefined {
+  const status = typeof payload.providerHttpStatus === 'number' && Number.isSafeInteger(payload.providerHttpStatus) &&
+    payload.providerHttpStatus >= 100 && payload.providerHttpStatus <= 599 ? payload.providerHttpStatus : undefined
+  const issue = payload.connectionIssue === 'dns' || payload.connectionIssue === 'tls' ||
+    payload.connectionIssue === 'disconnected' || payload.connectionIssue === 'refused'
+    ? payload.connectionIssue : undefined
+  const retryAfterMs = typeof payload.retryAfterMs === 'number' && Number.isSafeInteger(payload.retryAfterMs) && payload.retryAfterMs > 0
+    ? payload.retryAfterMs : undefined
+
+  let responseIssue: ModelFailureEvidence['responseIssue']
+  let toolName: string | undefined
+  let invalidFields: string[] | undefined
+
+  const feedback = payload.toolSchemaFeedback
+  if (feedback !== null && typeof feedback === 'object' && !Array.isArray(feedback)) {
+    const fb = feedback as Record<string, unknown>
+    if (typeof fb.toolName === 'string' && SAFE_TOOL_NAME.test(fb.toolName)) toolName = fb.toolName
+    const rawIssues = Array.isArray(fb.issues) ? fb.issues : []
+    const rules = new Set<string>()
+    const fields: string[] = []
+    for (const item of rawIssues) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+      const record = item as Record<string, unknown>
+      if (typeof record.rule === 'string') rules.add(record.rule)
+      if (typeof record.path === 'string' && record.path.length > 0 && SAFE_FIELD_PATH.test(record.path)) {
+        const cleaned = record.path.replace(/^\//u, '')
+        if (cleaned && !fields.includes(cleaned) && fields.length < 4) fields.push(cleaned)
+      }
+    }
+    if (rules.has('allowed_tools')) responseIssue = 'tool_not_allowed'
+    else if (rules.has('json_syntax')) responseIssue = 'tool_json_syntax'
+    else if (rawIssues.length > 0 || toolName) {
+      responseIssue = 'tool_schema_invalid'
+      if (fields.length > 0) invalidFields = fields
+    }
+  } else {
+    const errObj = payload.error !== null && typeof payload.error === 'object' && !Array.isArray(payload.error)
+      ? payload.error as Record<string, unknown> : null
+    if (errObj?.code === 'MODEL_RESPONSE_INVALID' && errObj.message === EMPTY_TOOL_FINISH) {
+      responseIssue = 'empty_tool_finish'
+    }
+  }
+
+  if (status === undefined && !issue && !retryAfterMs && !responseIssue) return undefined
+  return {
+    ...(status === undefined ? {} : { httpStatus: status }),
+    ...(issue ? { connectionIssue: issue } : {}),
+    ...(retryAfterMs ? { retryAfterMs } : {}),
+    ...(responseIssue ? { responseIssue } : {}),
+    ...(toolName ? { toolName } : {}),
+    ...(invalidFields?.length ? { invalidFields } : {}),
+  }
+}
 
 export interface RunFailureExplanation {
   title: string
@@ -66,6 +126,29 @@ export function modelServiceFailure(code: string | null, phase?: RunFailureConte
       : 'App 没有收到服务回应。记录无法确定是哪一端断开。',
     remediation: '验证这个模型的连接，再决定是否重试。',
   };
+  if (code === 'MODEL_RESPONSE_INVALID' && evidence?.responseIssue) {
+    const toolLabel = evidence.toolName ? toolPresentation(evidence.toolName).label : null
+    if (evidence.responseIssue === 'empty_tool_finish') return {
+      title: '模型思考后没有发出下一步操作',
+      detail: '模型结束了本次思考，但没有提交这一步需要的结果，已保存的进度和稿件仍在。',
+      remediation: '点「重试这一步」直接重新请求，无需重新输入。',
+    }
+    if (evidence.responseIssue === 'tool_json_syntax') return {
+      title: '模型返回的参数格式不完整',
+      detail: `${toolLabel ? `提交「${toolLabel}」时，` : ''}返回的数据没有完整闭合，App 未写入稿件。`,
+      remediation: '点「重试这一步」重新生成即可，已保存内容不受影响。',
+    }
+    if (evidence.responseIssue === 'tool_not_allowed') return {
+      title: '模型尝试了当前步骤未开放的操作',
+      detail: `${toolLabel ? `模型尝试执行「${toolLabel}」，但` : ''}这一步不允许该操作，App 已拦截并保留现有内容。`,
+      remediation: '点「重试这一步」即可继续，或在对话中补充说明。',
+    }
+    if (evidence.responseIssue === 'tool_schema_invalid') return {
+      title: toolLabel ? `模型提交「${toolLabel}」时参数没对上` : '模型提交的参数不符合要求',
+      detail: `${evidence.invalidFields?.length ? `涉及字段：${evidence.invalidFields.join('、')}。` : ''}参数校验未通过，App 已拦截，未改动已保存的稿件和进度。`,
+      remediation: '点「重试这一步」可直接重试；反复出现时，可换用已验证的模型。',
+    }
+  }
   if (phase === 'first_response') return {
     title: '模型还没开始回复，等待超时', detail: '在规定时间内，App 没有收到可用的回复。',
     remediation: '稍后重试。反复出现时，在模型设置里测试连接。',

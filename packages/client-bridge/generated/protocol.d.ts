@@ -181,6 +181,7 @@ export interface RunDiagnosticModelRequest {
         lastActivityMs: number | null;
     };
     providerHttpStatus?: number;
+    modelFailureEvidence?: ModelFailureEvidence;
     id: string;
     status: DiagnosticOperationStatus;
     durationMs: number | null;
@@ -248,6 +249,10 @@ export interface ModelFailureEvidence {
     httpStatus?: number;
     connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused';
     retryAfterMs?: number;
+    /** Safe structured classification for MODEL_RESPONSE_INVALID (no raw secrets or transcripts). */
+    responseIssue?: 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
+    toolName?: string;
+    invalidFields?: readonly string[];
 }
 export interface RunDiagnosticTraceStep {
     id: string;
@@ -512,9 +517,12 @@ export interface RecoverableRunSummary {
         explanation: string;
     };
     retryNotBefore?: number;
+    preservedMessage?: string;
     modelFailure?: {
         connectionTarget?: ModelConnectionTarget;
         evidence?: ModelFailureEvidence;
+        actorLabel?: string;
+        errorCode?: string;
     };
     interruption?: {
         source: 'model' | 'tool';

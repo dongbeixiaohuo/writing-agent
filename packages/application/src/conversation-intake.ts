@@ -25,7 +25,7 @@ import {
   type ToolExecutionContext,
 } from "../../runtime/tools/src/index.js";
 import { DIRECTION_PICK_PROMPT, removeDuplicateDirectionOptions, showsDirectionOptions } from '../../writing-core/src/direction-options.js';
-import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_CONTRACT, INTAKE_IDEATION_GUIDANCE, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, resolveDirectionChoice,
+import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_CONTRACT, INTAKE_IDEATION_GUIDANCE, extractSemanticDirectionSupplement, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, resolveDirectionChoice,
   type ConversationIdeation, type IdeationInput } from './conversation-ideation.js';
 
 export const CONVERSATION_INTAKE_LOGICAL_KEY = "conversation-intake" as const;
@@ -1357,9 +1357,12 @@ export function createConversationIntakeTool(input: {
         const topicQuote = typeof fields.topicSourceQuote === 'string' ? fields.topicSourceQuote.trim() : proposedTopic;
         // Edits such as changing the opening need not repeat an already
         // selected topic. A different topic still needs the author's words.
+        const normalizeTopic = (value: string | undefined) => value?.trim().replace(/[。！!]+$/u, '') ?? '';
         const retainedTopic = input.interpretedIntent?.() === 'revise_direction' &&
-          proposedTopic === previous.invalidatedBrief?.topic && (!fields.topicSourceQuote || topicQuote === proposedTopic)
-          ? proposedTopic : undefined;
+          previous.invalidatedBrief?.topic &&
+          normalizeTopic(proposedTopic) === normalizeTopic(previous.invalidatedBrief.topic) &&
+          (!fields.topicSourceQuote || normalizeTopic(topicQuote) === normalizeTopic(proposedTopic))
+          ? previous.invalidatedBrief.topic : undefined;
         const authorDirection = choice ?? retainedTopic ?? (topicQuote && (choices.length
           ? input.currentUserMessage.includes(topicQuote) : turns.some(turn => turn.quote.includes(topicQuote))) ? topicQuote : undefined);
         if ((choices.length && isDirectionAcknowledgment(input.currentUserMessage)) ||
@@ -1382,7 +1385,11 @@ export function createConversationIntakeTool(input: {
             typeof value === 'string' && Boolean(value.trim()) && turns.some(turn => turn.quote.includes(value.trim())) &&
             fitsSourceArticleUse(value, sourceArticleUse))
           : fields.constraints;
-        const supplement = selection?.supplement ?? (retainedTopic ? input.currentUserMessage : undefined);
+        const supplement = selection !== undefined
+          ? (selection.supplement || undefined)
+          : choice
+            ? extractSemanticDirectionSupplement(input.currentUserMessage, choice)
+            : retainedTopic ? input.currentUserMessage : undefined;
         if (supplement && Array.isArray(constraints) && turns.at(-1)?.quote === input.currentUserMessage &&
             fitsSourceArticleUse(supplement, sourceArticleUse) && !constraints.some(value => value.includes(supplement))) {
           constraints = [...constraints.filter(value => !supplement.includes(value.trim())), supplement];

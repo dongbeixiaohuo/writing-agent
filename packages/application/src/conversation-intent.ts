@@ -9,10 +9,20 @@ import type { WritingWorkflowStage } from '../../writing-pack/src/index.js';
 import { isDirectionAcknowledgment, resolveDirectionChoice } from './conversation-ideation.js';
 
 export const AUTHOR_INTENTS = ['approve_checkpoint', 'revise_checkpoint', 'confirm_direction', 'revise_direction', 'propose_direction',
-  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
+  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'rollback_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
 export type AuthorIntent = typeof AUTHOR_INTENTS[number];
 export interface ReplyIntent { intent: AuthorIntent; sourceQuote?: string; selectionIndex?: number | null; reason: string }
 type IntentStorage = StoragePort & SessionStore;
+
+/** Whether a resolved intent should resume the pending workflow checkpoint directly. */
+export function isCheckpointTransitionIntent(
+  intent: AuthorIntent | string | null | undefined,
+  checkpoint: { nextStage?: unknown } | null | undefined,
+): boolean {
+  return intent === 'approve_checkpoint' ||
+    intent === 'revise_checkpoint' ||
+    (intent === 'revise_body' && checkpoint?.nextStage === 'central_revision');
+}
 
 function factReplyCommand(message: string): 'revise_fact_check' | 'fact_check' | 'discuss' | null {
   const text = message.trim().toLowerCase().replace(/[\s。.!！]+$/gu, '');
@@ -32,9 +42,13 @@ function factReplyCommand(message: string): 'revise_fact_check' | 'fact_check' |
 // A request for a patch cannot authorize an expensive new workflow. Keep
 // ambiguous requests in conversation, and never read quoted prose as consent.
 function manuscriptIntent(message: string, intent: AuthorIntent): AuthorIntent {
-  if (!['revise_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
+  if (!['revise_body', 'rollback_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
   const text = message.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|《[^》]*》/gu, '').trim();
   if (!text || /^(?:假如|假设|如果|讨论一下|能否解释)|(?:只|仅)(?:讨论|分析|解释)|(?:吗|么)[？?]?$/u.test(text)) return 'discuss';
+  if (intent === 'rollback_body') {
+    if (/(?:别|不要|不用|先不|暂不|不)(?:恢复|回退|回滚|撤销|退回)/u.test(text)) return 'discuss';
+    return 'rollback_body';
+  }
   if (/(?:只|仅)(?:修改?|改动?|修正|换)(?:一下)?(?:主)?标题/u.test(text)) return 'discuss';
   const checkOnly = /(?:只|仅)(?:做)?(?:重新)?(?:事实)?(?:核查|核对|检查|查证|复核)/u.test(text);
   const preserve = /(?:^|[，。；,\s])(?:请)?(?:先|暂时)?(?:正文|原稿|稿件)?(?:不要|不用|别|不)(?:直接)?(?:修改|改动?|动|重写)(?:正文|原稿|稿件|文章)?(?:$|[，。；,\s])/u.test(text);
@@ -74,6 +88,7 @@ const AUTHOR_INTENT_CONTRACT = 'sourceQuote可以省略，程序会绑定当前�
 export function createConversationIntent(options: {
   storage: IntentStorage; projectId: string; sessionId: string | undefined; userMessage: string;
   context: unknown; allowedIntents: readonly AuthorIntent[]; directionCandidates?: readonly string[];
+  bodyVersionCount?: number;
   /** Canonical, non-authorizing decision already committed for this exact author turn. */
   retryDecision?: { intent: 'propose_direction'; selectionIndex: number } | { intent: 'revise_direction' };
   decisionSource?: 'explicit_checkpoint_button';
@@ -85,6 +100,7 @@ export function createConversationIntent(options: {
   const choice = resolveDirectionChoice(userMessage, directions);
   const localDecision = options.retryDecision ?? (choice ? { intent: 'propose_direction' as const, selectionIndex: choice.index } : null);
   let resolved: (ReplyIntent & { artifactVersionId: string }) | null = null;
+  const maxSelection = Math.max(6, options.bodyVersionCount ?? 6);
   const definition = {
     name: 'interpret_author_reply', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:intent'],
     description: 'Interpret the latest author reply in its displayed conversation context. Record one intent, never perform writing or grant external permissions.',
@@ -95,7 +111,7 @@ export function createConversationIntent(options: {
         description: '明确选中已展示方向时填写从1开始的编号，例如选第一条填数字 1。另提方向或讨论时省略。',
         anyOf: [{ type: ['integer', 'null'], minimum: 1, maximum: directions.length },
           { type: 'string', enum: directions.map((_, i) => String(i + 1)) }],
-      } : { type: ['integer', 'null'], minimum: 1, maximum: 6, description: '选标题时填写从1开始的编号。没有明确选择时省略。' },
+      } : { type: ['integer', 'null'], minimum: 1, maximum: maxSelection, description: '选标题或指定恢复第几版正文时填写从1开始的编号；恢复上一版或无明确选择时省略。' },
       reason: { type: 'string', minLength: 1, maxLength: 1200 },
     }, required: ['intent', 'reason'], additionalProperties: false },
     execute(args, context) {
@@ -116,7 +132,7 @@ export function createConversationIntent(options: {
         const command = factReplyCommand(userMessage);
         if (command) args = { ...args, intent: command, selectionIndex: null };
       }
-      if (options.allowedIntents.includes('revise_body')) {
+      if (options.allowedIntents.includes('revise_body') || options.allowedIntents.includes('rollback_body')) {
         const intent = manuscriptIntent(userMessage, args.intent);
         if (intent !== args.intent) args = { ...args, intent, selectionIndex: null };
       }
@@ -124,8 +140,11 @@ export function createConversationIntent(options: {
       if (!options.allowedIntents.includes(args.intent))
         throw new ToolExecutionFault('INTENT_NOT_ALLOWED', 'The interpreted intent is not allowed in the current conversation state');
       if (args.intent === 'select_title' ? args.selectionIndex === null
-        : args.selectionIndex !== null && (args.intent !== 'propose_direction' || !directions[args.selectionIndex! - 1]))
-        throw new ToolExecutionFault('INTENT_SELECTION_INVALID', '只有明确选中一条已显示的标题或方向时才填写对应编号。');
+        : args.selectionIndex !== null && (
+          args.intent === 'propose_direction' ? !directions[args.selectionIndex! - 1]
+            : args.intent === 'rollback_body' ? !(options.bodyVersionCount && args.selectionIndex! >= 1 && args.selectionIndex! <= options.bodyVersionCount)
+            : true))
+        throw new ToolExecutionFault('INTENT_SELECTION_INVALID', '只有明确选中一条已显示的标题、方向或已保存的正文版本时才填写对应编号。');
       const current = storage.inspectProject(projectId)!;
       if (current.latestBodyVersionId !== project.latestBodyVersionId || current.currentBriefVersionId !== project.currentBriefVersionId ||
         JSON.stringify(pendingCheckpoint(storage, projectId, options.sessionId)) !== JSON.stringify(checkpoint))
@@ -143,6 +162,7 @@ export function createConversationIntent(options: {
       return { ...resolved, checkpoint } as unknown as JsonValue;
     },
   } satisfies ToolDefinition<ReplyIntent, JsonValue>;
+  const readerToRevisionCheckpoint = checkpoint?.stage === 'review_reader' && checkpoint.nextStage === 'central_revision';
   return { definition: definition as ToolDefinition<ReplyIntent, JsonValue>, record: definition.execute, checkpoint, result: () => resolved,
     policy: (runId: string): AgentRequestPolicy => ({ scopeId: `author-intent:${runId}`, actor: 'director',
       toolChoice: 'required', allowedTools: [definition.name],
@@ -152,9 +172,13 @@ export function createConversationIntent(options: {
       systemPrompt: rolePrompt(storage, AUTHOR_INTENT_PROMPT, projectId) + AUTHOR_INTENT_CONTRACT,
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
         ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '明确要求继续找材料时才选 revise_checkpoint。作者说文章重点写什么、追问什么，不等于要求再查。只讨论写法、来源或取舍时选 discuss。明确同意用这版资料做提纲时选 approve_checkpoint，保留作者附带的写作重点。' } : {}),
+        ...(readerToRevisionCheckpoint ? { readerCheckpointPolicy: '读者试读结果已在对话中展示。读者反馈不会自动改稿，完全按作者本轮真实意思处理：(1) 作者说继续/就这样往下写，或表示不同意读者意见、按原思路继续 -> 选 approve_checkpoint（不按读者意见改稿）；(2) 作者明确要求按全部或部分读者意见改稿，或提出具体修改/保留要求（如“按试读意见改……”“第二个人说得有道理，其他两个人的意见不用管”“开头改短一点，第三节不要动”） -> 选 revise_body，系统会把完整要求直接交给集中修订主笔；(3) 只有作者明确要求重新找模拟读者再试读一遍 -> 选 revise_checkpoint；(4) 追问原因、对比方案、暂不改稿，或点名让某位专家先看某节但不改稿（如“挑刺姐再看看第三节，其他部分先不动”） -> 选 discuss。' } : {}),
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',
-        ...(options.allowedIntents.includes('revise_body') ? {
+        ...(!checkpoint && options.allowedIntents.includes('revise_body') ? {
           bodyRevisionPolicy: '已有正文。作者要局部改稿、改错或看修改对比，含先对照来源再改，选 revise_body，交主笔出预览。只要求正式核查用 fact_check。明确要求重新从头写一篇才用 full_writing。单独换标题用 generate_titles。拿不准或只讨论如何改用 discuss。',
+        } : {}),
+        ...(options.allowedIntents.includes('rollback_body') ? {
+          rollbackPolicy: '仅当作者明确要求恢复、回退或撤回到之前的正文版本（如“刚才改得不好，恢复前一个版本”“退回上一版”“恢复到第2版”）时选 rollback_body；指定版本序号时填 selectionIndex，否则省略（默认上一版）。仅询问版本差异、犹豫或反对回退时选 discuss。',
         } : {}),
         ...(options.allowedIntents.includes('revise_fact_check') ? {
           factRevisionPolicy: '当前稿有已保存的事实核查阻断。作者明确要求按该报告修改，包括“改吧”“按你的意见修改”或“修完再查”，选 revise_fact_check。先提交可预览提案，作者接受后复核新稿。明确只检查现稿时用 fact_check。仅认可、询问或反对意见用 discuss。',
@@ -179,7 +203,7 @@ export function checkpointIntentReceipt(storage: IntentStorage, projectId: strin
     if (!artifact || artifact.projectId !== projectId || artifact.reason !== 'contextual-author-intent') continue;
     const data = JSON.parse(artifact.content);
     const sourceRun = storage.getRun(data.sourceRunId);
-    if (['approve_checkpoint', 'revise_checkpoint'].includes(data.intent) && data.checkpoint?.runId === runId &&
+    if (isCheckpointTransitionIntent(data.intent, data.checkpoint) && data.checkpoint?.runId === runId &&
       data.checkpoint.eventSeq === wait?.projectSeq && data.sessionId === run?.sessionId &&
       data.userMessage === userMessage && data.bodyVersionId === project?.latestBodyVersionId && data.briefVersionId === project?.currentBriefVersionId &&
       sourceRun?.projectId === projectId && sourceRun.sessionId === run?.sessionId && sourceRun.status === 'completed')

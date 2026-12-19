@@ -13,6 +13,11 @@ import type {
 } from "./types.js";
 import { isConnectionProbeRequest } from "./connection-probe-guard.js";
 import { EMPTY_TOOL_FINISH } from "./model-service-failures.js";
+import {
+  normalizeToolArguments,
+  parseToolRawArguments,
+  valueTypeAtPointer,
+} from "./tool-argument-normalization.js";
 
 export interface ProviderTokenUsage {
   readonly inputTokens: number | null;
@@ -64,6 +69,7 @@ interface ToolCallBuffer {
 
 interface CompiledTool {
   readonly validate: ValidateFunction;
+  readonly schema: Readonly<Record<string, unknown>>;
 }
 
 function terminalError(
@@ -116,7 +122,10 @@ function compileTools(request: ModelRequest):
       };
     }
     try {
-      compiled.set(tool.name, { validate: ajv.compile(tool.inputSchema) });
+      compiled.set(tool.name, {
+        validate: ajv.compile(tool.inputSchema),
+        schema: tool.inputSchema,
+      });
     } catch {
       return {
         ok: false,
@@ -154,10 +163,8 @@ function asExecutableToolCall(
     };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(buffer.rawArguments);
-  } catch {
+  const parsedRaw = parseToolRawArguments(buffer.rawArguments, tool.schema);
+  if (!parsedRaw.ok) {
     return {
       ok: false,
       error: {
@@ -174,25 +181,56 @@ function asExecutableToolCall(
       },
     };
   }
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    Array.isArray(parsed) ||
-    !tool.validate(parsed)
-  ) {
-    return {
-      ok: false,
-      error: {
-        ...invalidResponse(`工具 ${buffer.name} 的参数未通过 JSON Schema 校验`),
-        toolSchemaFeedback: {
-          toolName: buffer.name,
-          issues: (tool.validate.errors ?? []).slice(0, 12).map((issue) => ({
-            path: issue.instancePath, rule: issue.keyword, message: issue.message ?? "Schema mismatch",
+  const rawValue = parsedRaw.value;
+  // 先按原始解析结果直通，仅在未通过或已被安全解包时做 Schema 驱动的无语义猜测归一化
+  let candidate: unknown = rawValue;
+  let normalizedApplied = parsedRaw.unwrapped;
+  const rawValid =
+    typeof rawValue === "object" &&
+    rawValue !== null &&
+    !Array.isArray(rawValue) &&
+    tool.validate(rawValue);
+  if (!rawValid) {
+    const normalized = normalizeToolArguments(rawValue, tool.schema);
+    if (
+      typeof normalized === "object" &&
+      normalized !== null &&
+      !Array.isArray(normalized) &&
+      tool.validate(normalized)
+    ) {
+      candidate = normalized;
+      normalizedApplied = true;
+    } else {
+      const rootNotObject =
+        typeof normalized !== "object" ||
+        normalized === null ||
+        Array.isArray(normalized);
+      const issues = rootNotObject
+        ? [{
+            path: "",
+            rule: "type",
+            message: "Arguments must be a JSON object matching the tool schema.",
+            expected: { type: "object" } as JsonValue,
+            receivedType: valueTypeAtPointer(normalized, ""),
+          }]
+        : (tool.validate.errors ?? []).slice(0, 12).map((issue) => ({
+            path: issue.instancePath,
+            rule: issue.keyword,
+            message: issue.message ?? "Schema mismatch",
             expected: JSON.parse(JSON.stringify(issue.params)) as JsonValue,
-          })),
+            receivedType: valueTypeAtPointer(normalized, issue.instancePath),
+          }));
+      return {
+        ok: false,
+        error: {
+          ...invalidResponse(`工具 ${buffer.name} 的参数未通过 JSON Schema 校验`),
+          toolSchemaFeedback: {
+            toolName: buffer.name,
+            issues,
+          },
         },
-      },
-    };
+      };
+    }
   }
 
   return {
@@ -200,8 +238,8 @@ function asExecutableToolCall(
     call: {
       id: buffer.id,
       name: buffer.name,
-      arguments: parsed as Readonly<Record<string, JsonValue>>,
-      rawArguments: buffer.rawArguments,
+      arguments: candidate as Readonly<Record<string, JsonValue>>,
+      rawArguments: normalizedApplied ? JSON.stringify(candidate) : buffer.rawArguments,
     },
   };
 }

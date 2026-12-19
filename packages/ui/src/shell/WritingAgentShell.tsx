@@ -86,7 +86,7 @@ import css from './WritingAgentShell.module.css'
 import { ABOUT_DATA_DESCRIPTION, ABOUT_PRODUCT_DESCRIPTION, aboutVersionView } from './about.ts'
 import { conversationFollowTarget, isNearConversationBottom } from './conversation-follow.ts'
 import { ConversationNavigator } from './ConversationNavigator.tsx'
-import { checkpointCopy, composerRecoveryMode, isDirectionRetry, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
+import { checkpointCopy, composerRecoveryMode, isConversationTurnRetry, isDirectionRetry, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
 import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
@@ -446,6 +446,7 @@ export function CheckpointDecisionCard({
   const isCheckpoint = recovery.stopReason === 'CO_CREATION_CHECKPOINT' || !!recovery.checkpointApproval
   const needsInput = recovery.stopReason === 'WRITING_INPUT_REQUIRED'
   const directionRetry = isDirectionRetry(recovery.stopReason)
+  const conversationRetry = directionRetry || isConversationTurnRetry(recovery.stopReason)
   const isTitleDiscussion = recovery.inputRequest?.kind === 'publication_selection'
   const searchRecovery = recovery.inputRequest?.kind === 'search_recovery' ? recovery.inputRequest.searchRecovery : undefined
 
@@ -519,14 +520,14 @@ export function CheckpointDecisionCard({
     </p>}
     {error !== null && <p className={css.checkpointError} role="alert">{error}</p>}
     <div className={css.checkpointActions}>
-      {!directionRetry && <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>}
+      {!conversationRetry && <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>}
       <div>
         {(modelInterrupted || recovery.modelFailure) && onVerifyConnection
           ? <button className={preferVerify ? css.primaryAction : css.secondaryAction} type="button" disabled={busy} onClick={onVerifyConnection}>验证模型连接</button>
-          : !directionRetry && (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
+          : !conversationRetry && (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
           <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch(searchRecovery.kind === 'limit' ? 'extend' : 'retry')}>{searchRecovery.kind === 'limit' ? '追加3次搜索' : '重试本次搜索'}</button></>}
-        {!searchRecovery && !isCheckpoint && !needsInput && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
+        {!searchRecovery && !isCheckpoint && !needsInput && !isTitleDiscussion && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
           {busy ? '正在继续…' : copy.primaryAction}
         </button>}
       </div>

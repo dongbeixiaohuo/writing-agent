@@ -81,6 +81,39 @@ export function resolveDirectionChoice(input: string, directions: readonly strin
   return { index, direction, supplement };
 }
 
+/** Extract verbatim extra writing requirements from a semantic direction selection
+ * that did not match the rigid leading-number pattern, without inventing constraints
+ * for pure selection replies such as “就按刚才你说的夜班那条。”. */
+export function extractSemanticDirectionSupplement(input: string, direction: string): string | undefined {
+  const text = input.trim();
+  const stripped = text.replace(/[。！!]+$/u, '').trim();
+  if (!stripped || stripped === direction.replace(/[。！!]+$/u, '').trim()) return undefined;
+  const hasConstraintCue = /(?:开头|结尾|第一屏|首段|末段|收尾|文体|风格|语气|篇幅|字数|重点|不要|别|不用|禁止|保留|删掉?|避免|写成|改从|从.+写起|侧重|多写|少写|加上|去掉)/u;
+  const split = /^([^，,。！!；;：:\n]+)[，,。！!；;：:\n]\s*([\s\S]+)$/u.exec(text);
+  if (split) {
+    const head = split[1]!.trim();
+    const tail = split[2]!.trim();
+    if (!tail) return undefined;
+    const headStripped = head.replace(/[。！!]+$/u, '').trim();
+    const label = direction.split(/[：:｜|]/u, 1)[0]!.trim();
+    const headIsPureSelection = headStripped.length <= 24 && !hasConstraintCue.test(headStripped) && (
+      /(?:第\s*[1-5１-５一二三四五]|[1-5１-５一二三四五]\s*(?:个|项|条|种)|那[条个项]|这个|那个|方向|切口|角度|就[选按用写]|喜欢|看中|可以|挺好|不错)/u.test(headStripped) ||
+      (label.length >= 2 && headStripped.includes(label))
+    );
+    if (headIsPureSelection) {
+      // Remove optional echoed direction prefix at the start of tail as well.
+      const tailLabel = tail.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
+      if (label.length >= 2 && tailLabel === label) {
+        const rest = tail.slice(tailLabel.length).replace(/^[，,。！!；;：:\s]+/u, '').trim();
+        return rest || undefined;
+      }
+      return tail;
+    }
+    return text;
+  }
+  return hasConstraintCue.test(stripped) ? text : undefined;
+}
+
 export function isDirectionAcknowledgment(input: string): boolean {
   return /^(?:继续|继续吧|认可|可以|好的|好|都可以|都行|ok)[。！!；;\s]*$/iu.test(input.trim());
 }
