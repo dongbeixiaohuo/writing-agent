@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { NEXT_PROMPT, NEXT_PROMPT_LIMIT } from '../../../packages/application/src/next-prompt-instruction.js';
-import type { BridgeSnapshot, ChatMessage } from '../../../packages/client-bridge/src/protocol.js';
+import { NEXT_PROMPT_BUDGET, type NextPromptOutcome, type NextPromptUsage } from '../../../packages/client-bridge/src/model-groups.js';
+import { WORKFLOW_STAGE_LABELS, type BridgeSnapshot, type ChatMessage } from '../../../packages/client-bridge/src/protocol.js';
 import type { ModelProvider } from '../../../packages/runtime/llm/src/index.js';
 
 const privateText = /(?:\b(?:api[_-]?key|authorization|password|token|secret)\s*[:=]\s*\S+|\bbearer\s+\S+|\b(?:sk|tvly)-[a-z0-9_-]{8,}|(?:[a-z]:[\\/]|\\\\|\/(?:Users|home|private|tmp)\/)\S+|https?:\/\/\S+)/giu;
@@ -35,6 +36,7 @@ const automaticTurn = /^(?:### 写作方向\s|认可当前阶段，继续下一�
 function writingReply(last: ChatMessage) {
   // Checkpoint controls and the outline's source appendix are UI, not author intent.
   let body = last.body;
+  if (last.stage === 'fact_check') body = body.split('\n', 1)[0]!;
   if (last.stage === 'outline') body = body.split(/^## 选用的原文片段\s*$/mu, 1)[0]!;
   if (body.startsWith('待你确认的写作方案')) body = body.split(/^### 配合方式与材料边界\s*$/mu, 1)[0]!;
   if (last.stage) body = body.replace(/\n+\*\*[^*\n]*[吗？][^*\n]*\*\*\s*$/u, '');
@@ -50,14 +52,33 @@ function draftExcerpt(body: string) {
     .map(part => excerpt(part, 420)).join(' … ');
 }
 
+function predictionTurn(snapshot: BridgeSnapshot) {
+  const messages = (snapshot.timelineBySession[snapshot.selectedSessionId] ?? []).filter(
+    (item): item is ChatMessage => item.kind === 'message' && item.audience !== 'diagnostic' && !item.streaming);
+  const tail = messages.at(-1);
+  const previous = messages.at(-2);
+  // A trailing director receipt can follow the actual deliverable. Never look
+  // back across a user message or use an unrelated earlier stage.
+  const last = tail?.role === 'assistant' && tail.id.endsWith(':director') && previous?.role === 'assistant' &&
+    (previous.stage || previous.publicationBatch) ? previous : tail;
+  const pending = snapshot.recoverableRuns.findLast(run => run.sessionId === snapshot.selectedSessionId && run.status === 'waiting_user');
+  return { messages, last, pending };
+}
+
+export function predictionStage(snapshot: BridgeSnapshot): string {
+  const { last, pending } = predictionTurn(snapshot);
+  if (last?.publicationBatch || pending?.inputRequest?.kind === 'publication_selection') return '标题与导语';
+  if (last?.stage) return WORKFLOW_STAGE_LABELS[last.stage];
+  if (last?.id.endsWith(':saved') || pending?.stopReason === 'FACT_CHECK_BLOCKED') return WORKFLOW_STAGE_LABELS.fact_check;
+  if (pending?.checkpointStage) return WORKFLOW_STAGE_LABELS[pending.checkpointStage];
+  return snapshot.brief ? '改稿与讨论' : '需求交流';
+}
+
 // Only include the current session and explicitly approved writing preferences.
 export function nextPromptContext(snapshot: BridgeSnapshot, approvedRules: readonly string[] = []) {
   const { brief, previewDocument: document, factCheckWorkspace: facts } = snapshot;
-  const messages = (snapshot.timelineBySession[snapshot.selectedSessionId] ?? []).filter(
-    (item): item is ChatMessage => item.kind === 'message' && item.audience !== 'diagnostic' && !item.streaming);
-  const last = messages.at(-1);
+  const { messages, last, pending } = predictionTurn(snapshot);
   if (last?.role !== 'assistant') return null;
-  const pending = snapshot.recoverableRuns.findLast(run => run.sessionId === snapshot.selectedSessionId && run.status === 'waiting_user');
   if (pending?.inputRequest?.kind === 'search_recovery') return null;
   const requests = messages.filter(item => item.role === 'user');
   const latest = requests.at(-1)?.body.trim() ?? '';
@@ -93,6 +114,8 @@ export function nextPromptContext(snapshot: BridgeSnapshot, approvedRules: reado
     } : undefined,
     latestResult: {
       stage: last.stage ?? pending?.checkpointStage ?? snapshot.conversationIntake?.phase,
+      availableAction: pending?.stopReason === 'CO_CREATION_CHECKPOINT' ? '认可当前阶段，继续下一步'
+        : pending?.inputRequest?.kind === 'publication_selection' ? '选择标题' : undefined,
       reply: writingReply(last),
       titles: (last.publicationBatch?.candidates ?? pending?.inputRequest?.candidates)?.slice(0, 6).map(item => excerpt(item.title, 55)),
       storyDetails: last.researchLedger?.sources.slice(0, 2).map(source => excerpt(source.claims[0]?.point, 110)),
@@ -110,41 +133,97 @@ export function nextPromptContext(snapshot: BridgeSnapshot, approvedRules: reado
 const response = z.object({ suggestion: z.string().trim().min(2).refine(s => Array.from(s).length <= NEXT_PROMPT_LIMIT).nullable() }).strict();
 const normalized = (text: string) => text.toLowerCase().replace(/[\p{P}\s]/gu, '');
 
-export function readNextPrompt(raw: string, recent: readonly string[], allowSourceFollowUp = false): string | null {
+type Answer = { outcome: 'suggested'; text: string } | { outcome: Exclude<NextPromptOutcome, 'suggested'> };
+
+function decodeNextPrompt(raw: string, recent: readonly string[], allowSourceFollowUp: boolean): Answer {
   let value: unknown;
   try { value = JSON.parse(raw.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/iu, '$1')); }
-  catch { return null; }
+  catch { return { outcome: 'invalid' }; }
   const parsed = response.safeParse(value);
-  const text = parsed.success && parsed.data.suggestion;
-  if (!text || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|^[#>*•\-]|\d+[、.)]\s*.+\d+[、.)]|^(?:我可以|我会|建议你|你可以|是否需要|下一步[：:])/u.test(text) ||
-      text.match(privateText) || !/[\p{L}]/u.test(text)) return null;
+  if (!parsed.success) return { outcome: 'invalid' };
+  const text = parsed.data.suggestion;
+  if (text === null) return { outcome: 'empty' };
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|^[#>*•\-]|\d+[、.)]\s*.+\d+[、.)]|^(?:我可以|我会|建议你|你可以|是否需要|下一步[：:])/u.test(text) ||
+      text.match(privateText) || !/[\p{L}]/u.test(text)) return { outcome: 'filtered' };
   const key = normalized(text);
-  if (!allowSourceFollowUp && (asksForResearch(text) || repeatsSourceGap(text))) return null;
-  if (/^(?:继续|继续优化|继续写作|确认|好的|没有|无|none|null|下一步|再优化一下)$/u.test(key) ||
-      recent.some(item => normalized(item) === key)) return null;
-  return text;
+  if (!allowSourceFollowUp && (asksForResearch(text) || repeatsSourceGap(text))) return { outcome: 'filtered' };
+  if (/^(?:继续|继续优化|继续写作|确认|好的|没有|无|none|null|下一步|继续下一步|认可当前阶段继续下一步|再优化一下)$/u.test(key) ||
+      recent.some(item => normalized(item) === key)) return { outcome: 'filtered' };
+  return { outcome: 'suggested', text };
+}
+
+export function readNextPrompt(raw: string, recent: readonly string[], allowSourceFollowUp = false): string | null {
+  const answer = decodeNextPrompt(raw, recent, allowSourceFollowUp);
+  return answer.outcome === 'suggested' ? answer.text : null;
+}
+
+type Context = NonNullable<ReturnType<typeof nextPromptContext>>;
+
+function compactContext({ goal, preferences, recentAuthorRequests, allowSourceFollowUp, article, latestResult }: Context) {
+  return {
+    goal, allowSourceFollowUp,
+    preferences: { audience: preferences.audience, style: preferences.style, approved: preferences.approved },
+    recentAuthorRequests: recentAuthorRequests.slice(-1),
+    article: article && { title: article.title, headings: article.headings },
+    latestResult: {
+      stage: latestResult.stage, availableAction: latestResult.availableAction, reply: excerpt(latestResult.reply, NEXT_PROMPT_LIMIT),
+      questions: latestResult.questions, pendingRevision: latestResult.pendingRevision, factCheck: latestResult.factCheck,
+    },
+  };
 }
 
 export async function requestNextPrompt(provider: ModelProvider, model: string, snapshot: BridgeSnapshot, signal: AbortSignal,
-  approvedRules: readonly string[], instructions = NEXT_PROMPT.text) {
+  approvedRules: readonly string[], instructions = NEXT_PROMPT.text, attempts: NextPromptUsage[] = []): Promise<Answer> {
   const context = nextPromptContext(snapshot, approvedRules);
-  if (!context || signal.aborted) return null;
+  if (!context) return { outcome: 'skipped' };
+  const run = async (compact: boolean): Promise<Answer> => {
+    if (signal.aborted) return { outcome: 'cancelled' };
+    const usage: NextPromptUsage = { outputTokens: null, totalTokens: null };
+    attempts.push(usage);
+    return predict(provider, model, signal, instructions, context, compact, usage);
+  };
+  const first = await run(false);
+  return first.outcome === 'truncated' ? run(true) : first;
+}
+
+async function predict(provider: ModelProvider, model: string, signal: AbortSignal, instructions: string,
+  context: Context, compact: boolean, usage: NextPromptUsage): Promise<Answer> {
   let text = '';
+  let oversized = false;
   for await (const event of provider.stream({
     requestId: 'desktop-next-prompt-' + randomUUID(), model, signal,
-    parameters: { maxOutputTokens: 768, disableConfiguredThinking: true, lightReasoning: true },
+    parameters: { maxOutputTokens: NEXT_PROMPT_BUDGET.maxOutputTokens, disableConfiguredThinking: true, lightReasoning: true },
     // Keep the wire protocol independent of the author's editable instructions.
     messages: [{ role: 'system', content: instructions }, { role: 'user', content: JSON.stringify({
-      ...context, output: `最多 ${NEXT_PROMPT_LIMIT} 个字符。只输出 JSON 对象 {"suggestion":"指令"}，留空时输出 {"suggestion":null}。不附解释。`,
+      ...(compact ? compactContext(context) : context),
+      output: `最多 ${NEXT_PROMPT_LIMIT} 个字符。只输出 JSON 对象 {"suggestion":"指令"}，留空时输出 {"suggestion":null}。不附解释。`,
     }) }],
   })) {
-    if (signal.aborted || event.type === 'error' || event.type === 'tool_call_delta' || event.type === 'tool_call_complete') return null;
-    if (event.type === 'text_delta') {
-      text += event.delta;
-      if (text.length > NEXT_PROMPT_LIMIT * 12 + 128) return null; // An escaped surrogate pair uses 12 JSON characters.
+    if (signal.aborted) return { outcome: 'cancelled' };
+    if (event.type === 'usage' && !event.usage.estimated) {
+      usage.outputTokens = event.usage.outputTokens;
+      usage.totalTokens = event.usage.totalTokens;
     }
-    if (event.type === 'completed') return event.finishReason === 'stop'
-      ? readNextPrompt(text, context.recentAuthorRequests, context.allowSourceFollowUp) : null;
+    if (event.type === 'error') {
+      switch (event.error.code) {
+        case 'MODEL_OUTPUT_TRUNCATED': return { outcome: 'truncated' };
+        case 'TIMEOUT': return { outcome: 'timeout' };
+        case 'ABORTED': return { outcome: 'cancelled' };
+        case 'MODEL_RESPONSE_INVALID': return { outcome: 'invalid' };
+        default: return { outcome: 'failed' };
+      }
+    }
+    if (event.type === 'tool_call_delta' || event.type === 'tool_call_complete') return { outcome: 'invalid' };
+    if (event.type === 'text_delta' && !oversized) {
+      // Keep the original JSON bound, but still read the actual finish reason and usage.
+      oversized = text.length + event.delta.length > NEXT_PROMPT_LIMIT * 12 + 128;
+      if (!oversized) text += event.delta;
+    }
+    if (event.type === 'completed') {
+      if (event.finishReason === 'max_tokens') return { outcome: 'truncated' };
+      if (oversized || event.finishReason !== 'stop') return { outcome: 'invalid' };
+      return decodeNextPrompt(text, context.recentAuthorRequests, context.allowSourceFollowUp);
+    }
   }
-  return null;
+  return { outcome: 'failed' };
 }

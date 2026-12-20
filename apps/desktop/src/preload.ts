@@ -146,6 +146,10 @@ const api: DesktopHostApi = {
     const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'nextPromptSuggestion', args: [turnId, action] });
     return response.ok && typeof response.result === 'string' ? response.result : null;
   },
+  async nextPromptHistory(projectId, sessionId) {
+    const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'nextPromptHistory', args: [projectId, sessionId] });
+    return response.ok && Array.isArray(response.result) ? response.result : [];
+  },
   async testProviderConnection(target?: import('../../../packages/client-bridge/src/model-groups.js').GroupModelSelection): Promise<DesktopProviderConnectionResultView> {
     const response = await invoke({
       protocolVersion: UI_BRIDGE_PROTOCOL_VERSION,

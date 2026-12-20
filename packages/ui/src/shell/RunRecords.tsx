@@ -1,5 +1,8 @@
-import React, { useId, useState } from 'react'
-import type { RunRecordView } from '../../../client-bridge/src/protocol.ts'
+import React, { useEffect, useId, useState } from 'react'
+import type { BridgeSnapshot, RunRecordView } from '../../../client-bridge/src/protocol.ts'
+import type { DesktopHostConfiguration } from '../../../client-bridge/src/desktop-bridge.ts'
+import type { NextPromptOutcome, NextPromptRecord } from '../../../client-bridge/src/model-groups.ts'
+import { nextPromptSettled } from './useNextPrompt.ts'
 import { RunDiagnostics } from './RunDiagnostics.tsx'
 import { liveTraceLabel, RunTrace, traceActorName, traceDuration, type RunTraceProps } from './RunTrace.tsx'
 import { runDisplayStatus, runProgressSummary, runStopReasonLabel } from './run-records.ts'
@@ -157,9 +160,56 @@ function AggregateUsage({ history, traceProps }: { history: TaskHistory; tracePr
   </section>
 }
 
-export function RunRecords({ records, taskName, workflowContext, ...traceProps }: RunRecordProps & Pick<RunTraceProps, 'records'> & {
+const predictionStatus: Record<NextPromptOutcome, string> = {
+  suggested: '已生成建议', empty: '模型主动留空', filtered: '建议未通过显示检查', invalid: '模型回复格式不符合要求',
+  truncated: '达到输出上限，回复被截断', timeout: '等待回复超时', cancelled: '已取消预测',
+  failed: '预测请求失败', unavailable: '预测模型不可用', skipped: '本轮无需预测',
+}
+
+function PredictionHistory({ projectId, sessionId, load }: {
+  projectId: string; sessionId: string; load: NonNullable<DesktopHostConfiguration['nextPromptHistory']>
+}) {
+  const [records, setRecords] = useState<readonly NextPromptRecord[]>([])
+  useEffect(() => {
+    let revision = 0
+    const refresh = () => {
+      const request = ++revision
+      void load(projectId, sessionId).then(rows => {
+        if (request === revision) setRecords(rows)
+      }).catch(() => { /* Optional diagnostics never block writing history. */ })
+    }
+    window.addEventListener(nextPromptSettled, refresh)
+    refresh()
+    return () => { revision++; window.removeEventListener(nextPromptSettled, refresh) }
+  }, [projectId, sessionId, load])
+
+  const latest = records[0]
+  if (!latest) return null
+  return <details className="run-usage run-predictions">
+    <summary><strong>全知之眼 · 指令预测</strong>最近一次 · {latest.stage} · {predictionStatus[latest.outcome]}</summary>
+    <p>按时间从新到旧排列。预测用量单列，不计入上方写作用量。这里只记录结果和用量，不保存建议原文。</p>
+    {records.map(({ startedAt, elapsedMs, stage, model, outcome, attempts }, index) => <article className="run-record-other" key={startedAt + index}>
+      <div className="run-record-other-heading">
+        <div><strong>{stage}</strong>{predictionStatus[outcome]}</div>
+        <time dateTime={startedAt}>{displayTime(startedAt)}</time>
+      </div>
+      <div className="run-usage-metrics">
+        {model && <span>{model}</span>}<span>用时 {traceDuration(elapsedMs)}</span>
+        {attempts.length === 2 && <span>首次截断，已精简上下文重试 1 次</span>}
+      </div>
+      {attempts.map(({ outputTokens, totalTokens }, i) => <div className="run-usage-metrics" key={i}>
+        {attempts.length > 1 && <span>{i ? '重试' : '首次'}</span>}
+        <span>{totalTokens === null ? '未报告总用量' : '合计 ' + count(totalTokens) + ' Token'}</span>
+        {outputTokens !== null && <span>输出 {count(outputTokens)} Token</span>}
+      </div>)}
+    </article>)}
+  </details>
+}
+
+export function RunRecords({ records, taskName, workflowContext, loadPredictions, ...traceProps }: RunRecordProps & Pick<RunTraceProps, 'records'> & {
   taskName?: string | undefined
-  workflowContext?: Partial<TaskWorkflowContext>
+  workflowContext?: Partial<TaskWorkflowContext & Pick<BridgeSnapshot, 'selectedProjectId' | 'selectedSessionId'>>
+  loadPredictions?: DesktopHostConfiguration['nextPromptHistory']
 }) {
   const [expandedStage, setExpandedStage] = useState<string | null>(null)
   if (records.length === 0 && !workflowContext?.brief) return <div className="run-records-empty"><strong>还没有运行记录</strong><span>提交写作指令后，这里会显示各环节的进度、用量和结果。</span></div>
@@ -189,6 +239,8 @@ export function RunRecords({ records, taskName, workflowContext, ...traceProps }
           toggle={() => setExpandedStage(previous => previous === row.id ? null : row.id)} />)}</tbody>
       </table>
       <AggregateUsage history={history} traceProps={traceProps} />
+      {loadPredictions && workflowContext?.selectedProjectId && workflowContext.selectedSessionId &&
+        <PredictionHistory projectId={workflowContext.selectedProjectId} sessionId={workflowContext.selectedSessionId} load={loadPredictions} />}
     </section>
   </div>
 }

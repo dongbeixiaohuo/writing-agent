@@ -232,6 +232,16 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.run-predictions {
+  border-top: 1px solid var(--dsw-alias-border-l3);
+  padding-top: 10px;
+  overflow-wrap: anywhere;
+}
+
+.run-predictions summary { cursor: pointer; line-height: 1.8; }
+.run-predictions summary strong { color: var(--dsw-alias-label-primary); margin-inline-end: 12px; }
+.run-predictions summary:hover { color: var(--dsw-alias-state-business-primary); }
+
 .run-usage-metrics .run-stage-missing {
   display: inline;
   margin-inline-start: 4px;

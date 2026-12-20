@@ -47,6 +47,8 @@ test('three simple group selectors show advice and only verified choices, retain
     assert.ok(!missingKey.includes('测试供应商 / tested-model'));
     const planning = { profileId:'p', model:'tested-model' };
     const following = api.prediction({ ...status, modelGroups: { ...DEFAULT_MODEL_GROUPS, planning } });
+    assert.match(following, /4096 Token.*60 秒.*被截断.*重试 1 次.*计费/);
+    assert.doesNotMatch(following, /最多额外调用一次/);
     assert.match(following, /role="switch"[^>]+checked=""/);
     assert.match(following, /selected="">跟随均衡模型 · 测试供应商 \/ tested-model/);
     assert.doesNotMatch(following, /untested-model/);

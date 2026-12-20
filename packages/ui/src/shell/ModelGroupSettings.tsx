@@ -1,5 +1,5 @@
 import type { DesktopProviderStatusView } from '../../../client-bridge/src/desktop-bridge.ts'
-import { DEFAULT_MODEL_GROUPS, DEFAULT_NEXT_PROMPT_SETTINGS, MODEL_GROUPS, type GroupModelSelection, type ModelGroupSelections, type NextPromptSettings } from '../../../client-bridge/src/model-groups.ts'
+import { DEFAULT_MODEL_GROUPS, DEFAULT_NEXT_PROMPT_SETTINGS, MODEL_GROUPS, NEXT_PROMPT_BUDGET, type GroupModelSelection, type ModelGroupSelections, type NextPromptSettings } from '../../../client-bridge/src/model-groups.ts'
 import css from './WritingAgentShell.module.css'
 
 const selectionKey = (selection: GroupModelSelection | null) => selection ? JSON.stringify([selection.profileId, selection.model]) : ''
@@ -44,7 +44,7 @@ export function NextPromptModelSettings({ status, busy, onChange }: {
         {choices.map(choice => <option key={selectionKey(choice.value)} value={selectionKey(choice.value)}>{choice.label}</option>)}
       </select>
     </label>
-    <p className={css.settingHint}>开启后，每轮最多额外调用一次模型，使用本篇的近期对话、写作偏好和稿件片段，可能产生费用。</p>
+    <p className={css.settingHint}>预测会使用本篇的近期对话、写作偏好和稿件片段。每次最多输出 {NEXT_PROMPT_BUDGET.maxOutputTokens} Token，整轮最多等待 {NEXT_PROMPT_BUDGET.timeoutMs / 1000} 秒。仅在回复被截断时精简内容重试 1 次，两次请求都可能计费。可在「运行记录」查看结果和用量。</p>
   </section>
 }
 

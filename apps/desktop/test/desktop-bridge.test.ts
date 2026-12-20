@@ -132,6 +132,7 @@ describe("Desktop renderer bridge", () => {
       "runFactCheck",
       "configureNextPrompt",
       "nextPromptSuggestion",
+      "nextPromptHistory",
       "failureAnalysisStatus",
       "configureFailureAnalysisModel",
       "analyzeRunFailure",
