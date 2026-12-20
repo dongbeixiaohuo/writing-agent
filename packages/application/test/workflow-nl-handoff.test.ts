@@ -12,7 +12,7 @@ import { pendingWorkflowHandoffs } from '../src/workflow-handoff.js';
 import { stageArtifact, stageMarker } from '../src/workflow-tools.js';
 import { collaborationState, readerSimulationFixtureEvents } from './collaboration-fixture.js';
 import { withCheckpointIntent } from './intent-fixture.js';
-import type { AuthorIntent } from '../src/conversation-intent.js';
+import { bodyRollbackTarget, type AuthorIntent } from '../src/conversation-intent.js';
 
 /** Controlled semantic provider for testing all 13 natural-language workflow categories end-to-end. */
 class NaturalLanguageWorkflowProvider extends ImmediateWorkflowProvider {
@@ -22,6 +22,7 @@ class NaturalLanguageWorkflowProvider extends ImmediateWorkflowProvider {
   nextRevisedMarkdown = '# 哈尔滨病猪事件\n\n同一名检疫员连续签发合格证，而随机抽检的下水却检出疫病。\n\n## 第二节 监管链条的漏洞\n\n保留必要细节，删去猎奇与血腥渲染。\n\n## 第三节 制度追问\n\n第三节原样保留。';
 
   readerRound = 0;
+  draftMarkdown?: string;
 
   constructor() {
     super('nl-workflow-handoff');
@@ -47,6 +48,11 @@ class NaturalLanguageWorkflowProvider extends ImmediateWorkflowProvider {
       return;
     }
     const state = collaborationState(request) as unknown as Record<string, unknown> | null;
+    if (this.draftMarkdown && state?.actor === 'draft' && state.stage === 'draft') {
+      yield { type: 'text_delta', delta: this.draftMarkdown };
+      yield { type: 'completed', finishReason: 'stop' };
+      return;
+    }
     if (state?.actor === 'central_revision' && state.revisionMode === 'author_directed') {
       yield { type: 'text_delta', delta: this.nextRevisedMarkdown };
       yield { type: 'completed', finishReason: 'stop' };
@@ -177,6 +183,20 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
 
     for (const scenario of scenarios) {
       const provider = new NaturalLanguageWorkflowProvider();
+      // A protected third section must actually exist in the draft.
+      if (scenario.label === '局部改动加禁止改第三节') {
+        provider.draftMarkdown = '# 渡口\n\n原来的开头太长。\n\n## 一\n\n第一段。\n\n## 二\n\n第二段。\n\n## 三\n\n这里不能换。';
+        provider.nextRevisedMarkdown = provider.draftMarkdown.replace('原来的开头太长。', '开船了。')
+          .replace('第一段。', '越界的中段。').replace('这里不能换。', '越界。');
+      }
+      if (scenario.label === '保留标题重写结尾') {
+        provider.draftMarkdown = '# 夜班\n\n钟响了。\n\n厂门开了。\n\n原来的收尾。';
+        provider.nextRevisedMarkdown = '# 日班\n\n改了开头。\n\n改了中间。\n\n灯灭了。';
+      }
+      if (scenario.label === '指代前文内容') {
+        provider.draftMarkdown = '# 账期\n\n原来的开头。\n\n后文保持不变。';
+        provider.nextRevisedMarkdown = '# 账期\n\n催款电话在清晨响起。\n\n后文被换了。';
+      }
       const f = await setupAtReaderCheckpoint(provider);
       try {
         const draftBodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
@@ -232,7 +252,14 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
 
         // 验证新正文已保存且停在 central_revision 共创确认点，不跳过语言终审与事实核查
         const newBodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
-        assert.notEqual(newBodyId, draftBodyId);
+        assert.notEqual(newBodyId, draftBodyId, scenario.label);
+        if (provider.draftMarkdown) {
+          const original = f.storage.getArtifactVersion(draftBodyId)!.content;
+          assert.equal(original, provider.draftMarkdown);
+          assert.equal(f.storage.getArtifactVersion(newBodyId)!.content,
+            original.replace('原来的开头太长。', '开船了。').replace('原来的开头。', '催款电话在清晨响起。')
+              .replace('原来的收尾。', '灯灭了。'));
+        }
         const marker = stageMarker(f.storage, 'p', f.runId, 'central_revision');
         assert.ok(marker);
         assert.equal(JSON.parse(marker.content).revisionMode, 'author_directed');
@@ -545,6 +572,19 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
     }
   });
 
+  it('A2: 当前是第三版时，相对版本按实际历史定位，不能被模型填错的数字带偏', () => {
+    assert.equal(bodyRollbackTarget('把正文恢复到上一版。', 3, 1), 2);
+    assert.equal(bodyRollbackTarget('还原到上上版。', 3), 1);
+    assert.equal(bodyRollbackTarget('恢复到最早的那一版。', 3), 1);
+    assert.equal(bodyRollbackTarget('我要恢复第一版，保留当前历史。', 3), 1);
+    assert.equal(bodyRollbackTarget('恢复到第一版。', 3, 2), null);
+    for (const message of ['退回第0版。', '恢复第一二版。', '回到第999999版。', '恢复上一版会影响标题吗？',
+      '只恢复最后一句到上一版。', '先对比一下，等我确认再恢复到第一版。', '不要恢复到第一版。',
+      '恢复第一版里关于他母亲的描写。', '只把上一版中的采访内容恢复回来。', '还原到第一版之前给我看对比。']) {
+      assert.equal(bodyRollbackTarget(message, 3), null, message);
+    }
+  });
+
   it('A2: 无效目标、引用、讨论、否定和局部恢复均不触发整篇回退；有效回退上一版与指定版正常生效', async () => {
     const provider = new NaturalLanguageWorkflowProvider();
     const f = await setupAtReaderCheckpoint(provider);
@@ -605,6 +645,50 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
     } finally {
       f.close();
     }
+  });
+
+  it('A3: 句、段和小节按原文定位，换序时不把另一章贴过来，无法确认范围时不改稿', async () => {
+    const { enforceScopedBodyRevision } = await import('../src/scoped-body-revision.js');
+    const old = '# 港口\r\n\r\n渡船停了。雨更大了。\r\n\r\n两个人改签。\r\n\r\n## 等候\r\n\r\n售票处没人。\r\n\r\n### 潮水\r\n\r\n水退了。\r\n\r\n## 靠岸\r\n\r\n灯亮了。工人下船。';
+    const changed = old.replace('渡船停了。雨更大了。', '停航了。风很大。').replace('两个人改签。', '母女改签了。')
+      .replace('水退了。', '水位落了两尺。').replace('灯亮了。工人下船。', '远处亮了灯。他说，到家了。');
+    for (const [instruction, before, after] of [
+      ['不要全文重写，只改第一句，其余原样保留。', '渡船停了。', '停航了。'],
+      ['只改第二段。', '两个人改签。', '母女改签了。'],
+      ['就把第二段收紧一些就行。', '两个人改签。', '母女改签了。'],
+      ['只针对第二段改改。', '两个人改签。', '母女改签了。'],
+      ['只改最后一句，其他别动。', '工人下船。', '他说，到家了。'],
+      ['只改「潮水」这一小节，其余原样保留。', '水退了。', '水位落了两尺。'],
+      ['只改第二节，其他不动。', '灯亮了。工人下船。', '远处亮了灯。他说，到家了。'],
+      ['保留标题并重写结尾。', '灯亮了。工人下船。', '远处亮了灯。他说，到家了。'],
+      ['麻烦把第二段改短一些。', '两个人改签。', '母女改签了。'],
+    ] as const) {
+      const result = enforceScopedBodyRevision(old, changed, instruction);
+      assert.equal(result.status, 'scoped_applied', instruction);
+      assert.equal(result.content, old.replace(before, after));
+    }
+    const moved = changed.replace(/(## 等候[\s\S]+?)(## 靠岸[\s\S]+)/u, '$2\r\n\r\n$1');
+    const fixed = enforceScopedBodyRevision(old, moved, '只改第二节。');
+    assert.equal(fixed.status, 'scoped_applied');
+    assert.equal(fixed.content, old.replace('灯亮了。工人下船。', '远处亮了灯。他说，到家了。'));
+    assert.equal(enforceScopedBodyRevision(old, changed, '只改第三节').status, 'cannot_split');
+    assert.equal(enforceScopedBodyRevision('一段。\n\n二段。', '二段。\n\n一段。', '只改第一段').status, 'cannot_split');
+    const original = '# 回家\n\n开场。\n\n中段。';
+    const lead = enforceScopedBodyRevision(original, '# 改题\n\n新开场。\n\n## 另起一节\n\n多写了。', '改开头。');
+    assert.equal(lead.status, 'scoped_applied');
+    assert.equal(lead.content, '# 回家\n\n新开场。\n\n中段。');
+    for (const wrong of ['## 另起一节\n\n没有导语。', '中段。\n\n## 另起一节\n\n开场。', '甲。\n\n乙。\n\n## 另起一节\n\n丙。']) {
+      assert.equal(enforceScopedBodyRevision(original, wrong, '改开头。').status, 'cannot_split');
+    }
+    const compressed = enforceScopedBodyRevision('# 旧题\n\n开头。\n\n铺垫。\n\n## 现场\n\n正文。', '新开场。\n\n## 现场\n\n越界。\n\n## 多余\n\n新增。', '收紧开头。');
+    assert.equal(compressed.status, 'scoped_applied');
+    assert.equal(compressed.content, '# 旧题\n\n新开场。\n\n## 现场\n\n正文。');
+    const limited = enforceScopedBodyRevision('甲。乙。\n\n丙。丁。', '一。二。\n\n三。四。', '只修改第二段的第一句。');
+    assert.equal(limited.status, 'scoped_applied');
+    assert.equal(limited.content, '甲。乙。\n\n三。丁。');
+    assert.equal(enforceScopedBodyRevision(old, changed, '不要只改第一段，全文都要改。').status, 'unrestricted');
+    assert.equal(enforceScopedBodyRevision(old, changed, '全文都要改，尤其要收紧第二段。').status, 'unrestricted');
+    assert.equal(enforceScopedBodyRevision(old, changed, '就改吧。').status, 'unrestricted');
   });
 
   it('A3: 局部修改实际写入严格限权（含第一句/结尾/保留标题/无小标题/重复小标题拒绝/整稿放行/流式预览抑制与重启持久化）', async () => {
@@ -713,7 +797,7 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
       }
 
       // 断言：流式 preview 事件未泄露越权文本
-      const previewEvents = f.storage.listRunEvents(f.runId).filter(e => e.type === 'tool.requested' && typeof e.payload.previewId === 'string' && e.payload.stage === 'central_revision');
+      const previewEvents = f.storage.listRunEvents(f.runId).filter(e => e.type === 'tool.requested' && typeof e.payload.previewId === 'string' && e.payload.actor === 'central_revision');
       assert.equal(previewEvents.length, 0, '严格限权修改不得在校验前发送流式 outputPreview');
 
       // 断言：落库正文第一句确已收紧，且第三节与未点名段落逐字不变
@@ -744,6 +828,16 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
 
     const onlyB = selectAuthorizedReaderFeedback('只采用第二位读者的意见改一下，其他两位别管', rawReport);
     assert.ok(onlyB?.includes('TOKEN_READER_B') && !onlyB.includes('TOKEN_READER_A') && !onlyB.includes('TOKEN_READER_C'));
+    for (const msg of [
+      '按读者 B 的意见改，不要采纳 A 和 C 的意见。',
+      '按第二位读者的意见修改，第一位和第三位先放一放。',
+      '按第二位说的改一下，别按另外两位的意见改。',
+    ]) assert.equal(selectAuthorizedReaderFeedback(msg, rawReport), onlyB, msg);
+    assert.equal(selectAuthorizedReaderFeedback('只改开头，写得让普通读者看得懂。', rawReport), undefined);
+    for (const words of ['把第一个案例写得让普通读者有共鸣。', '保留第一个问题，把第二个例子改短。',
+      '读者的反馈先不采纳，帮我把第一段改短。', '不要采纳试读的意见，先改第一段。']) {
+      assert.equal(selectAuthorizedReaderFeedback(words, rawReport), undefined, words);
+    }
 
     const exclA = selectAuthorizedReaderFeedback('把第一位读者的意见排除掉，按另外两位改', rawReport);
     assert.ok(exclA?.includes('TOKEN_READER_B') && exclA.includes('TOKEN_READER_C') && !exclA.includes('TOKEN_READER_A'));
@@ -793,6 +887,12 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
       { msg: '暂时不要修改正文，先解释一下。', injectedIntent: 'revise_body', expectStop: true },
       { msg: '第二位说得有道理。', injectedIntent: 'revise_body', expectStop: true },
       { msg: '先给我看改稿对比，等我确认再动正文。', injectedIntent: 'revise_body', expectStop: false, expectPreview: true },
+      { msg: '先给我看改稿对比，等我确认再动正文。', injectedIntent: 'approve_checkpoint', expectStop: false, expectPreview: true },
+      { msg: '先给我看改稿对比，等我确认再动正文。', injectedIntent: 'revise_checkpoint', expectStop: false, expectPreview: true },
+      { msg: '停在试读这步，等我说可以了再往下走。', injectedIntent: 'approve_checkpoint', expectStop: true },
+      { msg: '读者说得有道理，我只是赞同他的看法。', injectedIntent: 'revise_checkpoint', expectStop: true },
+      { msg: '不要继续下一步，只改第一句，其他都保留。', injectedIntent: 'approve_checkpoint', expectStop: false, expectPreview: true },
+      { msg: '只改语气，别的都不变。', injectedIntent: 'revise_body', expectStop: false, expectPreview: true },
     ];
 
     for (let i = 0; i < scenarios.length; i++) {

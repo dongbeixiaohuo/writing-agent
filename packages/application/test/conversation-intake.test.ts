@@ -1495,6 +1495,20 @@ describe("conversation intake", () => {
     }
   });
 
+  it("A5: a change of mind or undecided answer cannot be consumed by a leading-number shortcut", async () => {
+    const { defersDirectionDecision, resolveDirectionChoice } = await import("../src/conversation-ideation.js");
+    const options = ["投诉热线", "催款电话", "行业账期"];
+    for (const text of ["第一条，不对，就选 2。", "第一条，不，选二。", "第一条，改主意了，写催款电话。"]) {
+      assert.equal(resolveDirectionChoice(text, options), undefined);
+      assert.equal(defersDirectionDecision(text), false);
+    }
+    for (const text of ["第二条，先跟我讲讲它的利弊，我还没决定。", "第二条，先分析可行性，别生成方案。"]) {
+      assert.equal(resolveDirectionChoice(text, options), undefined);
+      assert.equal(defersDirectionDecision(text), true);
+    }
+    assert.equal(resolveDirectionChoice("第二条，先分析背景，再写案例。", options)?.index, 2);
+  });
+
   it("A5: preserves leading, trailing, space-separated and audience requirements across reload into research, outline and draft", async () => {
     const { extractSemanticDirectionSupplement } = await import("../src/conversation-ideation.js");
     const { ImmediateWorkflowProvider } = await import("../../client-bridge/test/helpers/workflow-provider.js");
@@ -1521,6 +1535,7 @@ describe("conversation intake", () => {
       { msg: "第二条用第一人称写，最后落在电话挂断的那一刻。", mustContain: ["第一人称", "最后落在电话挂断的那一刻"] },
       { msg: "我想让夜班护士听得懂的那种就第二条", mustContain: ["夜班护士"] },
       { msg: "我就看中催款电话那个角度 全篇第一人称", mustContain: ["全篇第一人称"] },
+      { msg: "第一条，不对，就选 2，开头用第一人称。", mustContain: ["第一人称"] },
     ]) {
       const workspaceDir = mkdtempSync(join(tmpdir(), "wa-a5-e2e-"));
       let storage = openWorkspaceStorage({ workspacePath: workspaceDir });

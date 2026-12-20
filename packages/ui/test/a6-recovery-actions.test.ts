@@ -245,6 +245,8 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
     assert.ok(JSON.stringify(centralReqs[0]!.messages).includes(instruction), '主笔请求必须携带作者完整原话');
     const revisedBody = cloneRetry.storage.getArtifactVersion(cloneRetry.storage.inspectProject('p')!.latestBodyVersionId!)!.content;
     assert.ok(revisedBody.includes('大雾封了渡口'), '重试后应保存新稿');
+    assert.equal(revisedBody, cloneRetry.originalBodyContent.replace('快速项目已成功生成初稿。', '大雾封了渡口，第一屏直接落到停航矛盾。'),
+      '仅改第一屏，不能捎带模型擅自替换的标题或多写的章节');
 
     const afterRetrySnap = cloneRetry.bridge.getSnapshot();
     assert.equal(afterRetrySnap.recoverableRuns.some(r => r.stopReason === 'CONVERSATION_TURN_RETRY'), false, '重试成功后失败卡必须消失');
@@ -288,6 +290,13 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
     await waitUntil(() => cloneSkip.storage.getRun(failed.runId)?.status === 'failed');
     await cloneSkip.bridge.refresh();
 
+    // A failed retry must not leave its predecessor in the next model request.
+    await cloneSkip.bridge.resumeRun(failed.runId, 'resume');
+    await waitUntil(() => {
+      const newest = cloneSkip.storage.listRuns('p', cloneSkip.sessionId).at(-1);
+      return newest?.id !== failed.runId && newest?.status === 'failed';
+    });
+    await cloneSkip.bridge.refresh();
     const snapFailed = cloneSkip.bridge.getSnapshot();
     const visible = resolveVisibleSessionRecoveries(
       snapFailed.recoverableRuns.filter(r => r.sessionId === cloneSkip.sessionId),
@@ -320,6 +329,11 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
       '跳过本次修改不得把失败的修改指令带入后续修订请求',
     );
     const afterSkipSnap = cloneSkip.bridge.getSnapshot();
+    const { authorConversationHistory } = await import('../../application/src/author-conversation.js');
+    assert.equal(afterSkipSnap.timelineBySession[cloneSkip.sessionId]!.filter(m => m.kind === 'message' &&
+      m.role === 'user' && m.body === failedInstruction).length, 1, '作者可以在界面回看原话，重试不重复显示');
+    assert.equal(authorConversationHistory(cloneSkip.storage, 'p', cloneSkip.sessionId)
+      .some(item => item.content.includes(failedInstruction)), false, '跳过的整条重试链都不进入下一轮模型历史');
     assert.equal(afterSkipSnap.recoverableRuns.some(r => r.stopReason === 'CONVERSATION_TURN_RETRY'), false, '跳过继续后旧失败卡必须退役');
     const afterSkipHtml = renderer.renderShell(cloneSkip.bridge);
     assert.doesNotMatch(afterSkipHtml, /按刚才的要求重试/u);

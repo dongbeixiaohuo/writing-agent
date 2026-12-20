@@ -71,7 +71,10 @@ export function resolveDirectionChoice(input: string, directions: readonly strin
   if (supplement) {
     // Leave comparisons, questions, changes of mind and numbered lists to the interpreter.
     const instruction = supplement.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, '');
-    if ((!match[1] && !match[2]) || /[?？]|第\s*[一二三四五1-5１-５]\s*(?:个|项|条|种|方向|切口|角度)|(?:改选|换成|换个方向|算了|还是选)/u.test(instruction) ||
+    // A leading number is only a shortcut. Leave corrections and competing
+    // references in the full message for contextual interpretation.
+    if ((!match[1] && !match[2]) || defersDirectionDecision(instruction) ||
+        /[?？]|第\s*[一二三四五1-5１-５]\s*(?:个|项|条|种|方向|切口|角度)|(?:改选|换成|换个方向|算了|还是选|不对|说错|改主意|换主意|等等|更正|重新选|选另一|(?:不|算了)[，,\s]+|(?:就|再)?选\s*[一二三四五1-5１-５](?!人称))/u.test(instruction) ||
         /(?:别|不要|不急着|暂不)(?:写(?!成|得)|定|选|开始|动笔)|(?:怎么选|合适吗|怎么样|比较一下|再推荐|先讨论|先聊聊)/u.test(instruction)) return;
     const label = supplement.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
     const named = directions.find(item => item.split(/[：:｜|]/u, 1)[0]!.trim() === label);
@@ -162,6 +165,12 @@ export function extractSemanticDirectionSupplement(input: string, direction: str
     return text;
   }
   return text;
+}
+
+export function defersDirectionDecision(input: string): boolean {
+  const text = input.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, '');
+  return /(?:还没|没有|暂不|先不|尚未|并未)(?:想好|决定|选定|确定|定下|选|定方向)|(?:先|暂时)?(?:别|不要|不必|不用|暂不|先不)(?:急着|替我|帮我|直接)?(?:定方向|代选|生成方案|出方案|做方案|提交方案|锁定|确认方向)/u.test(text)
+    || /(?:只是|只想)(?:比较|讨论|聊聊|分析|解释)|先(?:跟我|帮我|给我)?(?:比较|讨论|聊聊|分析|解释|看看|讲讲).{0,12}(?:方向|选项|哪个|写哪|好坏|利弊|优缺点|区别|可行性|怎么选)/u.test(text);
 }
 
 export function isDirectionAcknowledgment(input: string): boolean {

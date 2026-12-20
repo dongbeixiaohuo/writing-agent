@@ -6,7 +6,7 @@ import type { JsonValue, StoragePort } from '../../writing-core/src/index.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { stageArtifact, stageMarker } from './workflow-tools.js';
 import type { WritingWorkflowStage } from '../../writing-pack/src/index.js';
-import { isDirectionAcknowledgment, resolveDirectionChoice } from './conversation-ideation.js';
+import { defersDirectionDecision, isDirectionAcknowledgment, resolveDirectionChoice } from './conversation-ideation.js';
 
 export const AUTHOR_INTENTS = ['approve_checkpoint', 'revise_checkpoint', 'confirm_direction', 'revise_direction', 'propose_direction',
   'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'rollback_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
@@ -28,7 +28,7 @@ export function parseChineseOrArabicOrdinal(raw: string): number | null {
     return Number.isSafeInteger(n) && n >= 1 && n <= 999 ? n : null;
   }
   const digits: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-  if (/^[一二两三四五六七八九十百零〇]+$/u.test(normalized)) {
+  if (/^(?:[一二两三四五六七八九]百(?:[零〇][一二三四五六七八九]|[一二三四五六七八九]十[一二三四五六七八九]?)?|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])$/u.test(normalized)) {
     let total = 0;
     let current = 0;
     for (const ch of normalized) {
@@ -50,42 +50,20 @@ export function parseChineseOrArabicOrdinal(raw: string): number | null {
   return null;
 }
 
-/**
- * Extract an explicit numbered body-version reference outside quotes (e.g. "第八版", "第2版", "v3").
- * Relative references like "上一版" or "前一版" return null.
- */
-export function parseExplicitBodyVersionOrdinal(message: string): number | null {
-  const text = stripQuotedSpans(message);
-  if (!text) return null;
-  const match = /(?:第\s*([一二两三四五六七八九十百零〇\d]+)\s*(?:个)?版(?:本)?|版本\s*([一二两三四五六七八九十百零〇\d]+)|\bv\s*(\d+)\b)/iu.exec(text);
-  if (!match) return null;
-  return parseChineseOrArabicOrdinal(match[1] ?? match[2] ?? match[3] ?? '');
-}
-
-/** Whether the author explicitly asks to preview a diff/comparison before any body write is applied. */
+/** Preview/diff is a request for a proposal. It never authorizes a checkpoint transition. */
 export function isPreviewOnlyRevisionRequest(message: string): boolean {
   const text = stripQuotedSpans(message);
-  if (!text) return false;
-  const asksComparison = /(?:先|只)(?:给我|让我)?(?:看|出|给|展示|生成|列出).{0,10}(?:修改|改稿|修订|改动)?(?:对比|差异|预览|方案|diff)/iu.test(text);
-  const waitsForConfirm = /(?:等我|先|未)确认(?:以?前|之?前|以?后|之?后|再).{0,10}(?:动|改|写|替换|覆盖|应用|保存|更新)/u.test(text) ||
-    /(?:确认|同意)前.{0,8}(?:不|别|不要|不许|勿)(?:动|改|写|替换|覆盖)/u.test(text);
-  return asksComparison || waitsForConfirm;
+  // A local edit while holding the workflow is still useful as a proposal.
+  return (isPauseOrHoldIntent(text) && /(?:只|仅)(?:想|请|要|需)?(?:修改?|改动?|重写|调整|润色|收紧|精简)/u.test(text))
+    || /(?:先|只|仅)(?:给我|让我|做个|出个)?(?:看|出|给|展示|生成|列出|做).{0,12}(?:对比|差异|预览|方案|diff)/iu.test(text)
+    || /(?:等我|先|待我)(?:确认|同意|点头|看过|认可).{0,10}(?:动|改|写|替换|覆盖|应用|保存|更新)/u.test(text)
+    || /(?:确认|同意|点头)前.{0,8}(?:不|别|勿)(?:要)?(?:动|改|写|替换|覆盖)/u.test(text)
+    || /(?:给我看|先看|让我看).{0,10}(?:打算|准备|计划|想)(?:怎么|如何)改/u.test(text);
 }
 
-/** Whether the author scopes a rollback request only to a sub-part (section/paragraph/opening/ending) rather than the full manuscript. */
-export function isPartialScopeRollbackRequest(message: string): boolean {
-  const text = stripQuotedSpans(message);
-  if (!text) return false;
-  const partPattern = /(?:第\s*[一二两三四五六七八九十百\d]+\s*[节段章部分屏]|开头|结尾|首段|末段|第一[句段屏]|最后一句|这一[段节句]|标题|导语)/u;
-  const keepRestPattern = /(?:其余|其他(?:部分|段落|地方|内容|章节)?)(?:原封不动|原样保留|保留|不动|不要动|别动|照旧)/u;
-  return partPattern.test(text) || keepRestPattern.test(text);
-}
-
-/** Whether the author explicitly pauses advancement, asks not to edit/write yet, or only asks a hypothetical/discussion question. */
 function isPauseOrHoldIntent(text: string): boolean {
-  return /(?:暂时|先|暂)(?:不|别|不要|不用)(?:往下|继续|推进|交接|进入下一|走下一步)/u.test(text) ||
-    /(?:别|不要|不许)(?:往下走|继续推进|急着往下|急着推进|急着继续)/u.test(text) ||
-    /(?:先停一下|先暂停|暂缓推进|先沟通|先别交接)/u.test(text);
+  return /(?:暂时|先|暂)?(?:不|别|不要|不许)(?:急着|再)?(?:往下|继续|推进|交接|进入下一|走下一步)/u.test(text)
+    || /(?:先停|暂停|停在|暂缓推进|先沟通|让我想想|(?:等|待)我(?:确认|看过|点头|同意)|等我.{0,10}再(?:继续|往下|走|推进))/u.test(text);
 }
 
 function isRejectRetestIntent(text: string): boolean {
@@ -93,28 +71,61 @@ function isRejectRetestIntent(text: string): boolean {
 }
 
 function isNoWriteYetIntent(text: string): boolean {
-  // Global no-writing / hold directives (not scoped to a specific kept section like "第三节别动").
-  if (/(?:先|暂时|暂)?(?:别|不要|不用|不许|切勿)(?:替我|帮我|直接)?(?:动笔|动手改|写稿|改稿|动稿|动正文)/u.test(text)) return true;
-  if (/(?:^|[，。；,;\s])(?:请)?(?:先|暂时)?(?:正文|原稿|稿件)?(?:不要|不用|别|不许)(?:直接)?(?:修改|改动?|动|重写)(?:正文|原稿|稿件|文章)?(?:$|[，。；,;\s])/u.test(text)) return true;
-  if (/(?:正文|当前稿|原稿)(?:保持现在|保持原样|先不动|暂不动|别动|不要动)/u.test(text)) return true;
-  if (/(?:确认|同意)前.{0,8}(?:不|别|不要|不许|勿)(?:动|改|写|替换)/u.test(text)) return true;
-  return false;
+  // A restriction on one passage ("第三节别动") is not a request to stop work elsewhere.
+  return /(?:别|不要|不用|不许|切勿|先不|暂不)(?:替我|帮我|直接)?(?:动笔|动手改|写稿|改稿|动稿|动正文|替换原文|替换稿件)/u.test(text)
+    || /(?:^|[，。；,;！!\s])(?:请)?(?:这次|本次|现在|这轮|先|暂时|暂)*(?:正文|原稿|稿件|当前稿)?(?:先|暂时)?(?:不要|不用|别|不许|不)(?:直接)?(?:修改|改动?|动|重写|替换)(?:正文|原稿|稿件|文章|原文)?(?:$|[，。；,;！!\s])/u.test(text)
+    || /(?:正文|当前稿|原稿)(?:保持现在|保持原样|先不动|暂不动|别动|不要动)/u.test(text);
 }
 
 function isAnalysisOrHypotheticalOnlyIntent(text: string): boolean {
-  if (/^(?:假如|假设|如果|讨论一下|能否解释|只想听听|先听听|先聊聊|先了解一下|先解释一下|先比较)/u.test(text)) return true;
-  if (/(?:只|仅)(?:讨论|分析|解释|听听|聊聊|问问|了解)/u.test(text)) return true;
-  if (/(?:比较|对比).{0,14}(?:得失|利弊|优缺点|区别|影响)/u.test(text)) return true;
-  if (/(?:如果|假如|要是).{0,24}(?:会影响|会怎样|怎么样|会破坏|好不好)/u.test(text)) return true;
-  if (/(?:吗|么|哪一段|为什么|怎么看)[？?]$/u.test(text) && !/(?:请|帮我|直接|按|把).{0,16}(?:改|修|删|加|换|重写|收紧|缩短|恢复|回退)/u.test(text)) return true;
-  return false;
+  return /^(?:假如|假设|如果|讨论一下|能否解释|只想听听|先听听|先聊聊|先了解一下|先解释一下|先比较|先对比|只对比)/u.test(text)
+    || /(?:只|仅|先)(?:想|给我|跟我|请你)?(?:讨论|分析|解释|说明|听听|聊聊|问问|了解|比较|谈谈)|(?:我想知道|我想了解|能否|可不可以).{0,20}(?:回退|恢复|还原|撤销|影响)/u.test(text)
+    || /(?:比较|对比).{0,14}(?:得失|利弊|优缺点|区别|影响)/u.test(text)
+    || /(?:如果|假如|要是).{0,24}(?:会影响|会怎样|怎么样|会破坏|好不好)/u.test(text)
+    || (/(?:吗|么|哪一段|为什么|怎么看)[？?]$/u.test(text) && !/(?:请|帮我|直接|按|把).{0,16}(?:改|修|删|加|换|重写|收紧|缩短|恢复|回退)/u.test(text));
 }
 
-/** Whether a checkpoint/body reply is passive agreement only (e.g. "第二位说得有道理") without any edit or selective-adoption directive. */
+/** Unrelated discussion can be retried across title changes. For a bare
+ * number, a quoted title, or an unclear request, keep the original binding. */
+export function independentOfPublicationChoice(message: string): boolean {
+  if (/(?:标题|题目|拟题|起名|候选|配文|导语|文案|选[定用择]?|第.{1,4}[个条项])/u.test(message)) return false;
+  const text = stripQuotedSpans(message);
+  return isAnalysisOrHypotheticalOnlyIntent(text) && /(?:正文|措辞|语气|段落|句子|开头|结尾|读者|论证|叙事|人物|结构)/u.test(text);
+}
+
 function isPassiveAgreementWithoutEditDirective(text: string): boolean {
-  const hasEditOrSelectionDirective = /(?:改|修|删|减|加|补|换|重写|收紧|缩短|扩写|拉长|调整|落到|放到|挪到|去掉|保留|采用|采纳|照着?|按(?:照)?|只用|只看|不用管|别管|忽略|排除|不要管|处理|动笔)/u.test(text);
-  const looksLikePraiseOnly = /(?:说得有道理|有道理|说得对|说得挺好|挺准的|有启发|有意思|挺有道理)/u.test(text);
-  return looksLikePraiseOnly && !hasEditOrSelectionDirective;
+  const action = /(?:改|修|删|减|加|补|换|重写|收紧|缩短|扩写|拉长|调整|落到|放到|挪到|去掉|保留|采用|采纳|照着?|按(?:照)?|只用|只看|不用管|别管|忽略|排除|不要管|处理|动笔|继续|往下)/u;
+  return /(?:说得有道理|有道理|说得对|说得挺好|挺准的|有启发|有意思|只是赞同|仅仅认同)/u.test(text) && !action.test(text);
+}
+
+/** Reconstruct the whole-manuscript target from the author's words and bound
+ * history. An invalid ordinal, partial restore or question never means "previous". */
+export function bodyRollbackTarget(message: string, count: number, modelIndex?: number | null): number | null {
+  const text = stripQuotedSpans(message).normalize('NFKC').replace(/\s+/gu, '');
+  if (count < 2 || !/(?:恢复|回退|回滚|撤销|退回|还原|切回|改回|回到|换回)/u.test(text)) return null;
+  if (isPreviewOnlyRevisionRequest(text) || isNoWriteYetIntent(text) || isAnalysisOrHypotheticalOnlyIntent(text)
+    || isPauseOrHoldIntent(text) || /[?？]|(?:不要?|不用|别|不许|切勿|不想|并非|不希望|不打算|不需要|无须|禁止|勿)[^，,。；;]{0,14}(?:恢复|回退|回滚|撤销|退回|还原|切回|改回|回到|换回)|(?:保留|保持|就用)(?:当前|现在|现有|这[一份]?[篇版稿])(?!的?(?:版本)?历史)|(?:先|暂时)?(?:不|别)(?:要)?(?:执行|操作|替换|应用)|(?:得失|有何影响|会影响|能不能|会不会|后果|是否)/u.test(text)) return null;
+  if (/(?:第[一二两三四五六七八九十百\d]+(?:节|段|章|部分|屏|句|行)|开头|结尾|开篇|收尾|首段|末段|[这那几首尾末一两]个?[句段节处行]|局部|片段|标题|导语|其余|其他部分|剩下|几句话)/u.test(text)) return null;
+  // “恢复第一版里关于某人的描写” asks for content *from* an old
+  // draft. An ordinal in that request does not authorize replacing this draft.
+  if (/(?:版(?:本)?|初稿)(?:里|中|当中|里面|之中|的(?:那|这|部分|某|相关))|(?:回退|恢复|还原|退回|撤销).{0,12}(?:之前|以前|前先)|(?:先|想|只|让我|给我看)(?:比较|对比|看差异)/u.test(text)) return null;
+
+  const numbered = [...text.matchAll(/(?:第([一二两三四五六七八九十百千零〇\d]+)个?版|版本([一二两三四五六七八九十百千零〇\d]+)|v(\d+))/giu)];
+  if (numbered.length) {
+    if (numbered.length !== 1 || /(?:上上?|前一)个?版/u.test(text)) return null;
+    const m = numbered[0]!;
+    const index = parseChineseOrArabicOrdinal(m[1] ?? m[2] ?? m[3]!);
+    return index && index < count && (modelIndex == null || modelIndex === index) ? index : null;
+  }
+  // A relative reference takes precedence over a spurious tool index.
+  const earlier = /上上(?:一|个|一个)?版|前(?:两|二|2)个?版/u.test(text);
+  const first = /(?:最早|最初|初始|原始|起初)(?:的)?(?:那)?(?:一|个|一个)?版|初稿/u.test(text);
+  const previous = !earlier && /(?:上(?:一|1)?|前[一1])个?版/u.test(text);
+  if (Number(first) + Number(previous) + Number(earlier) > 1) return null;
+  if (first) return 1;
+  if (earlier) return count > 2 ? count - 2 : null;
+  if (previous || /^(?:麻烦|请|帮我|直接)*(?:撤销|回退|回滚)(?:(?:我|刚才|刚刚|刚|上一[步次]|这次|最后一次|的|修改|改动|修订|改稿|操作|吧|一下)*)[。！!]*$/u.test(text)) return count - 1;
+  return null;
 }
 
 /** Whether a resolved intent should resume the pending workflow checkpoint directly. */
@@ -123,7 +134,7 @@ export function isCheckpointTransitionIntent(
   checkpoint: { nextStage?: unknown } | null | undefined,
   userMessage?: string,
 ): boolean {
-  if (intent === 'revise_body' && userMessage && isPreviewOnlyRevisionRequest(userMessage)) return false;
+  if (userMessage && isPreviewOnlyRevisionRequest(userMessage)) return false;
   return intent === 'approve_checkpoint' ||
     intent === 'revise_checkpoint' ||
     (intent === 'revise_body' && checkpoint?.nextStage === 'central_revision');
@@ -157,57 +168,28 @@ function guardAuthorIntent(
   const text = stripQuotedSpans(message);
   if (!text) return 'discuss';
 
-  // 1. Explicit pause/hold overrides advancement, revision, retest and full writing.
-  if (
-    ['approve_checkpoint', 'revise_checkpoint', 'revise_body', 'rollback_body', 'full_writing'].includes(intent) &&
-    isPauseOrHoldIntent(text)
-  ) {
-    return 'discuss';
+  if (!['approve_checkpoint', 'revise_checkpoint', 'revise_body', 'revise_fact_check', 'rollback_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
+  if (intent === 'rollback_body') return bodyRollbackTarget(message, bodyVersionCount ?? 0) === null ? 'discuss' : intent;
+
+  // Apply the author's restrictions before choosing a handoff. Each of the
+  // approve/rework/edit routes can otherwise turn the same preview into a write.
+  if (isPreviewOnlyRevisionRequest(message)) {
+    return !checkpoint || checkpoint.nextStage === 'central_revision' ? 'revise_body' : 'discuss';
   }
-
-  // 2. Explicit reject-retest overrides reader checkpoint rework.
-  if (intent === 'revise_checkpoint' && checkpoint?.stage === 'review_reader' && isRejectRetestIntent(text)) {
-    return 'discuss';
+  const advanceUnchanged = /(?:继续|往下走|进入下一步|接着来|照原思路|按原(?:来|有)?(?:的)?思路)/u.test(text);
+  const readOnly = isNoWriteYetIntent(text);
+  if (intent === 'fact_check' && readOnly && /(?:核查|复核)/u.test(text)) return intent;
+  if (isAnalysisOrHypotheticalOnlyIntent(text) || isPassiveAgreementWithoutEditDirective(text)) return 'discuss';
+  if (checkpoint?.stage === 'review_reader' && isRejectRetestIntent(text) && intent !== 'revise_body') {
+    return advanceUnchanged && !isPauseOrHoldIntent(text) ? 'approve_checkpoint' : 'discuss';
   }
+  if (isPauseOrHoldIntent(text)) return 'discuss';
+  if (readOnly) return checkpoint && advanceUnchanged ? 'approve_checkpoint' : 'discuss';
+  if (intent === 'approve_checkpoint' || intent === 'revise_checkpoint' || intent === 'revise_fact_check') return intent;
 
-  // 3. Explicit rollback safety: require non-quoted rollback verb, reject negation,
-  //    analysis/comparison, partial-section rollback, and non-existent target ordinals.
-  if (intent === 'rollback_body') {
-    const hasRollbackVerb = /(?:恢复|回退|回滚|撤销|退回|还原|切回|改回)/u.test(text);
-    if (!hasRollbackVerb) return 'discuss';
-    if (/(?:别|不要|不用|先不|暂不|不许|切勿|不是要|并不是要|并非要|不想|不打算|不是想|并不是想)(?:恢复|回退|回滚|撤销|退回|还原|切回)/u.test(text)) return 'discuss';
-    if (isNoWriteYetIntent(text) || isAnalysisOrHypotheticalOnlyIntent(text)) return 'discuss';
-    if (isPartialScopeRollbackRequest(message)) return 'discuss';
-    const explicitOrdinal = parseExplicitBodyVersionOrdinal(message);
-    if (explicitOrdinal !== null && bodyVersionCount !== undefined && (explicitOrdinal < 1 || explicitOrdinal >= bodyVersionCount)) {
-      return 'discuss';
-    }
-    return 'rollback_body';
-  }
-
-  // 4. Approve checkpoint safety: note that "不用改，按原思路继续" negates editing, NOT continuing.
-  if (intent === 'approve_checkpoint') {
-    if (isAnalysisOrHypotheticalOnlyIntent(text) && !/(?:继续|往下|下一步|按原(?:来|有)?(?:的)?思路)/u.test(text)) {
-      return 'discuss';
-    }
-    return 'approve_checkpoint';
-  }
-
-  // 5. Manuscript-mutating / heavy-workflow intents (revise_body, fact_check, full_writing).
-  if (!['revise_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
-
-  // Preview-only requests at a checkpoint must stay non-mutating (preview proposal or discuss),
-  // never replaced directly by central_revision. Keep revise_body so author-conversation routes
-  // it to propose_author_revision (preview diff) instead of resume_checkpoint!
-  if (intent === 'revise_body' && isPreviewOnlyRevisionRequest(message)) {
-    return 'revise_body';
-  }
-
-  if (isAnalysisOrHypotheticalOnlyIntent(text)) return 'discuss';
   if (/(?:只|仅)(?:修改?|改动?|修正|换)(?:一下)?(?:主)?标题/u.test(text)) return 'discuss';
   const checkOnly = /(?:只|仅)(?:做)?(?:重新)?(?:事实)?(?:核查|核对|检查|查证|复核)/u.test(text);
-  if (isNoWriteYetIntent(text) || checkOnly) return intent === 'fact_check' ? intent : 'discuss';
-  if (intent === 'revise_body' && isPassiveAgreementWithoutEditDirective(text)) return 'discuss';
+  if (checkOnly) return intent === 'fact_check' ? intent : 'discuss';
   const patch = /(?:只|仅)(?:做)?(?:局部(?:改|修|事实纠错)|修改|修正|改动?|修订|纠正)|(?:出|看|给|生成).{0,10}(?:修改|改稿|修订)对比|(?:直接|请)(?:修改|修订|改动)正文/u.test(text);
   if (patch) return 'revise_body';
   if (intent === 'full_writing' && !/(?:重写|重新写|从头|写一篇|再写|重跑|重新创作|整篇|全文|完整(?:稿|文章|写作|流程))/u.test(text)) return 'discuss';
@@ -244,6 +226,7 @@ export function createConversationIntent(options: {
   storage: IntentStorage; projectId: string; sessionId: string | undefined; userMessage: string;
   context: unknown; allowedIntents: readonly AuthorIntent[]; directionCandidates?: readonly string[];
   bodyVersionCount?: number;
+  uncertainScope?: boolean;
   /** Canonical, non-authorizing decision already committed for this exact author turn. */
   retryDecision?: { intent: 'propose_direction'; selectionIndex: number } | { intent: 'revise_direction' };
   decisionSource?: 'explicit_checkpoint_button';
@@ -280,7 +263,7 @@ export function createConversationIntent(options: {
       if (localDecision) {
         args = { ...args, intent: localDecision.intent,
           selectionIndex: localDecision.intent === 'propose_direction' ? localDecision.selectionIndex : null };
-      } else if (directions.length && isDirectionAcknowledgment(userMessage)) {
+      } else if (directions.length && (isDirectionAcknowledgment(userMessage) || defersDirectionDecision(userMessage))) {
         args = { ...args, intent: 'discuss', selectionIndex: null };
       }
       if (options.allowedIntents.includes('revise_fact_check') && ['fact_check', 'revise_body', 'revise_fact_check', 'full_writing', 'discuss'].includes(args.intent)) {
@@ -289,19 +272,14 @@ export function createConversationIntent(options: {
       }
       if (options.allowedIntents.some(item => ['approve_checkpoint', 'revise_checkpoint', 'revise_body', 'rollback_body', 'fact_check', 'full_writing'].includes(item))) {
         const guarded = guardAuthorIntent(userMessage, args.intent, checkpoint, options.bodyVersionCount);
-        if (guarded !== args.intent) args = { ...args, intent: guarded, selectionIndex: null };
+        if (guarded !== args.intent) args = { ...args, intent: options.allowedIntents.includes(guarded) ? guarded : 'discuss', selectionIndex: null };
       }
       if (args.intent === 'rollback_body') {
-        const explicitOrdinal = parseExplicitBodyVersionOrdinal(userMessage);
-        if (explicitOrdinal !== null) {
-          if (args.selectionIndex !== null && args.selectionIndex !== explicitOrdinal) {
-            args = { ...args, intent: 'discuss', selectionIndex: null };
-          } else if (options.bodyVersionCount !== undefined && explicitOrdinal >= 1 && explicitOrdinal < options.bodyVersionCount) {
-            args = { ...args, selectionIndex: explicitOrdinal };
-          } else {
-            args = { ...args, intent: 'discuss', selectionIndex: null };
-          }
-        }
+        const target = bodyRollbackTarget(userMessage, options.bodyVersionCount ?? 0, args.selectionIndex);
+        args = { ...args, intent: target === null ? 'discuss' : 'rollback_body', selectionIndex: target };
+      }
+      if (options.uncertainScope && ['approve_checkpoint', 'revise_checkpoint', 'revise_body'].includes(args.intent)) {
+        args = { ...args, intent: 'revise_body', selectionIndex: null };
       }
       if (resolved) throw new ToolExecutionFault('INTENT_ALREADY_RESOLVED', 'One interpretation per author reply');
       if (!options.allowedIntents.includes(args.intent))
@@ -319,6 +297,7 @@ export function createConversationIntent(options: {
       if (['approve_checkpoint', 'revise_checkpoint'].includes(args.intent) && !checkpoint)
         throw new ToolExecutionFault('INTENT_CONTEXT_INVALID', 'No pending stage to approve or revise');
       const data = { ...args, ...(args.intent !== modelIntent ? { modelIntent } : {}),
+        ...(options.uncertainScope ? { previewOnly: true } : {}),
         ...(options.decisionSource ? { decisionSource: options.decisionSource } : {}), checkpoint, sessionId: storage.getRun(context.runId)?.sessionId, bodyVersionId: project.latestBodyVersionId,
         briefVersionId: project.currentBriefVersionId, userMessage, sourceRunId: context.runId };
       const saved = storage.commitArtifactVersion({ projectId, operationId: context.operationId, expectedProjectRevision: current.revision,
@@ -370,7 +349,7 @@ export function checkpointIntentReceipt(storage: IntentStorage, projectId: strin
     if (!artifact || artifact.projectId !== projectId || artifact.reason !== 'contextual-author-intent') continue;
     const data = JSON.parse(artifact.content);
     const sourceRun = storage.getRun(data.sourceRunId);
-    if (isCheckpointTransitionIntent(data.intent, data.checkpoint, data.userMessage) && data.checkpoint?.runId === runId &&
+    if (!data.previewOnly && isCheckpointTransitionIntent(data.intent, data.checkpoint, data.userMessage) && data.checkpoint?.runId === runId &&
       data.checkpoint.eventSeq === wait?.projectSeq && data.sessionId === run?.sessionId &&
       data.userMessage === userMessage && data.bodyVersionId === project?.latestBodyVersionId && data.briefVersionId === project?.currentBriefVersionId &&
       sourceRun?.projectId === projectId && sourceRun.sessionId === run?.sessionId && sourceRun.status === 'completed')

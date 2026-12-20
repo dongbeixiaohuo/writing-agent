@@ -83,6 +83,11 @@ function stripQuoted(text: string): string {
 
 function mentionedReaderIds(clause: string, reactions: readonly ParsedReaderReaction[]): Set<'a' | 'b' | 'c'> {
   const hits = new Set<'a' | 'b' | 'c'>();
+  // Count people, not numbered examples, details or sentences in the article.
+  clause = clause.replace(/第\s*[一二两三123]\s*(?:个|位|名)(?!(?:人|读者|试读|的?(?:意[见思]|建议|反馈|说|提|反应|看法)|和|与|先|[、，,]|$))/gu, '');
+  if (/读者|试读|意见|建议|反馈|说的|采纳|采用|(?:按|听|参考|忽略|排除)\s*[abc]/iu.test(clause)) {
+    for (const m of clause.matchAll(/(?<![a-z0-9])([abc])(?![a-z0-9])/giu)) hits.add(m[1]!.toLowerCase() as 'a' | 'b' | 'c');
+  }
   if (/(?:第\s*[一1](?:\s*[位个名]|[、,，和与]\s*[二三23])|(?:模拟)?读者\s*[A1](?![a-z0-9])|(?:最|头)一[位个](?:读者)?)/iu.test(clause)) hits.add('a');
   if (/(?:第\s*[二两2](?:\s*[位个名]|[、,，和与]\s*[一三13])|第\s*[一1]\s*[、,，和与]\s*[二2]\s*[位个名]|(?:模拟)?读者\s*[B2](?![a-z0-9]))/iu.test(clause)) hits.add('b');
   if (/(?:第\s*[三3]\s*[位个名]|第\s*[一二12]\s*[、,，和与]\s*[三3]\s*[位个名]|(?:模拟)?读者\s*[C3](?![a-z0-9])|最后一[位个](?:读者)?)/iu.test(clause)) hits.add('c');
@@ -118,7 +123,7 @@ export function selectAuthorizedReaderFeedback(instruction: string, rawReport: s
   if (!text) return undefined;
 
   // Explicit rejection of all reader feedback
-  if (/(?:三[个位名]?|全部|所有)?(?:读者|试读)?(?:的)?(?:意见|反馈|建议)?(?:全都?|都)(?:不用管|别管|不管|不要管|不采纳|不采用|忽略|跳过|不用)/u.test(text)) {
+  if (/(?:^|[，,。；;])\s*(?:这次|这轮)?(?:三[个位名]?|全部|所有)?(?:读者|试读)?(?:的)?(?:意见|反馈|建议)?(?:全都?|都)(?:不用管|别管|不管|不要管|不采纳|不采用|忽略|跳过|不用)/u.test(text)) {
     return undefined;
   }
 
@@ -128,7 +133,7 @@ export function selectAuthorizedReaderFeedback(instruction: string, rawReport: s
   let exclusiveInclude = false;
 
   const isExclusionClause = (clause: string) =>
-    /(?:排除|忽略|不用管|别管|不管|不要管|一概别管|不采纳|不采用|不用|别按|不要按|别听|不用听|去掉|撇开|跳过)/u.test(clause);
+    /(?:排除|忽略|不用管|别管|不管|不要管|一概别管|(?:不要?|别)(?:采纳|采用|参考)|不用|别按|不要按|别听|不用听|去掉|撇开|跳过|放一?放|放在一?边|搁置|暂缓|先不考虑|(?:意见|建议|反馈)(?:先|暂时)?不要$)/u.test(clause);
   const isOnlyQualifier = (clause: string) =>
     /(?:^|[^不])(?:只|仅)(?:采用|采纳|按|照|听|保留|参考|用|管)/u.test(clause);
 
@@ -138,7 +143,10 @@ export function selectAuthorizedReaderFeedback(instruction: string, rawReport: s
       continue;
     }
     const hits = mentionedReaderIds(clause, reactions);
-    if (hits.size === 0) continue;
+    if (hits.size === 0) {
+      if (isExclusionClause(clause) && /(?:试读|读者)(?:们)?(?:的)?(?:意见|反馈|建议|反应)/u.test(clause)) return undefined;
+      continue;
+    }
     if (isExclusionClause(clause) && !isOnlyQualifier(clause)) {
       for (const id of hits) excluded.add(id);
     } else {
@@ -157,8 +165,9 @@ export function selectAuthorizedReaderFeedback(instruction: string, rawReport: s
   }
   if (exclusiveInclude) return undefined;
 
-  // Only include all three reactions when the author actually refers to trial reading / reader opinions.
-  const refersToReaders = /(?:试读|读者|他们(?:说|提|的)|三[个位名](?:人|读者)|反馈|综合(?:他们|大家|意见|反馈)|按(?:上述|上面|刚才|这批)?(?:意见|反馈)改)/u.test(text);
+  // A target audience is not permission to copy a trial report into a revision.
+  const refersToReaders = /(?:按|参考|综合|采纳|结合|听|照着?|根据|吸收|采用)(?:照|一下|刚才|上面|上述|这轮|本轮|这批|全部|所有|他们|大家|这|的|三[个位名])*(?:试读|读者(?:的|们|说|提|给|意见|反馈|建议)|意见|反馈|建议)/u.test(text)
+    || /(?:试读|读者)(?:们)?(?:提出|给出)?的?(?:意见|反馈|建议|反应).{0,8}(?:采纳|采用|参考|综合|修改|改一下|处理)|(?:按|听|照)他们(?:说|提|的)/u.test(text);
   return refersToReaders ? reactions.map(r => r.block).join('\n\n') : undefined;
 }
 

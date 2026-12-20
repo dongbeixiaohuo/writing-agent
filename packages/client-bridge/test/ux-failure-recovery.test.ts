@@ -8,6 +8,7 @@ import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '
 import { EMPTY_TOOL_FINISH } from '../../runtime/llm/src/model-service-failures.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../../application/src/index.js';
+import { savePublicationCandidates } from '../../application/src/publication-choice.js';
 import { createApplicationBridge } from '../src/application-bridge.js';
 import { explainRunFailure, extractModelFailureEvidence, modelServiceFailure } from '../src/run-failure-explanation.js';
 import { checkpointCopy, composerRecoveryMode, isConversationTurnRetry } from '../../ui/src/shell/interaction.js';
@@ -468,6 +469,86 @@ describe('异常诊断与一键重试体验（不笼统归类、不丢原话、�
     }
   });
 
+  for (const fault of ['changed-list', 'unchanged-list', 'receipt'] as const) {
+    it('A1/A7: 标题选择以作者看到的列表为准，回执失败后整笔撤销并可恢复 ' + fault, async () => {
+      const { DatabaseSync } = await import('node:sqlite');
+      const dir = mkdtempSync(join(tmpdir(), 'wa-title-retry-'));
+      const storage = openWorkspaceStorage({ workspacePath: dir });
+      let empty = fault !== 'receipt';
+      class TitleProvider extends ModelProviderBase {
+        constructor() {
+          super('title-retry', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'reported' });
+        }
+        protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+          const intent = request.tools?.[0]?.name === 'interpret_author_reply';
+          if (empty) yield { type: 'response_activity', phase: 'reasoning' };
+          else yield { type: 'tool_call_delta', index: 0, id: request.requestId + '-select',
+            name: intent ? 'interpret_author_reply' : 'choose_publication',
+            argumentsDelta: JSON.stringify(intent
+              ? { intent: 'select_title', selectionIndex: 1, reason: '作者已选第一条' } : { index: 1 }) };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        }
+      }
+      const service = new WritingApplicationService({ storage, provider: new TitleProvider() });
+      const bridge = createApplicationBridge({ service, model: MODEL, workspaceId: 'title-retry' });
+      const actor = { kind: 'user', id: 'author' } as const;
+      const trigger = (sql: string) => {
+        const db = new DatabaseSync(join(dir, '.writing-agent', 'workspace.sqlite3'));
+        try { db.exec(sql); } finally { db.close(); }
+      };
+      try {
+        service.createProject({ projectId: 'p1', operationId: 'create', name: '渡船', mode: 'quick', actor });
+        service.saveWritingBrief({
+          projectId: 'p1', operationId: 'brief', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+          baseVersionId: null, actor,
+          brief: {
+            schemaVersion: 1, topic: '末班渡船', genre: 'narrative_observation', audience: '普通读者',
+            lengthTarget: { targetCharacters: 1200 }, materialIds: [], constraints: [], interactionMode: 'co_creation',
+            authorAuthorization: { voice: null, styleReference: null, styleDecision: 'unspecified', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+            platform: null, publicationGoal: 'not_applicable', confirmationStatus: 'confirmed',
+          },
+        });
+        const body = storage.commitArtifactVersion({ projectId: 'p1', operationId: 'draft',
+          expectedProjectRevision: storage.inspectProject('p1')!.revision, kind: 'body', logicalKey: 'main', baseVersionId: null,
+          content: '# 渡口\n\n夜班工人走到渡口，船刚走。', reason: 'draft', actor });
+        assert.ok(body.ok);
+        storage.createSession({ projectId: 'p1', sessionId: 's1', purpose: 'writing-pack:author-conversation' });
+        const propose = (title: string, operation: string) => savePublicationCandidates(storage, 'p1', operation,
+          body.result.versionId, [{ title, opening: null, distributionCopy: null, rationale: '具体场景' }]);
+        const titles = () => storage.listArtifactVersions('p1', 'title', 'main');
+        propose('下了夜班，船刚走', 'list-one');
+        await bridge.selectSession('p1', 's1');
+        if (fault === 'receipt') trigger("CREATE TRIGGER reject_reply BEFORE INSERT ON artifact_versions WHEN NEW.kind='report' AND NEW.reason='author-conversation' BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END");
+        const first = await bridge.sendMessage('就选第1个标题。');
+        await waitUntil(() => ['failed', 'waiting_user'].includes(storage.getRun(first.runId)?.status ?? ''));
+        assert.equal(titles().length, 0);
+        assert.equal(storage.inspectProject('p1')!.currentTitleVersionId, null);
+        if (fault === 'receipt') {
+          assert.ok(storage.listRunEvents(first.runId).some(e => e.type === 'tool.failed' && JSON.stringify(e.payload).includes('STORAGE_WRITE_FAILED')));
+          trigger('DROP TRIGGER reject_reply');
+        }
+        empty = false;
+        if (fault === 'changed-list') propose('谁能赶上末班渡船', 'list-two');
+        await bridge.refresh();
+        assert.equal(bridge.getSnapshot().recoverableRuns.some(r => r.runId === first.runId), fault !== 'changed-list');
+        if (fault === 'changed-list') {
+          await assert.rejects(bridge.resumeRun(first.runId, 'resume'), { code: 'STALE_RETRY_CONTEXT' });
+          assert.equal(titles().length, 0);
+        } else {
+          await bridge.resumeRun(first.runId, 'resume');
+          await waitUntil(() => storage.listRuns('p1', 's1').at(-1)?.status === 'completed');
+          assert.equal(titles().length, 1);
+          assert.match(titles()[0]!.content, /下了夜班，船刚走/u);
+        }
+        assert.equal(storage.inspectProject('p1')!.latestBodyVersionId, body.result.versionId);
+      } finally {
+        bridge.dispose();
+        storage.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   it('S2: 同一次失败对话重试在界面、意图识别与后续历史中均只出现一次，但两次独立相同输入保留两条', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wa-s2-history-'));
     const storage = openWorkspaceStorage({ workspacePath: dir });
@@ -555,6 +636,42 @@ describe('异常诊断与一键重试体验（不笼统归类、不丢原话、�
       assert.equal(snap.timelineBySession.s1!.filter(m => m.kind === 'message' && m.role === 'user' && m.body === dupText).length, 2,
         '两次独立相同指令不得被全局去重合并');
       assert.ok(snap.runRecords.length >= 4, '运行记录与真实用量审计链完整保留');
+
+      // Changing only a publication title cannot invalidate prose discussion.
+      // The retry may be edited; only the updated instruction should survive.
+      const original = '只讨论第二段的语气，不改正文。';
+      const edited = original + '再看看第一句读起来顺不顺。';
+      failAttemptsRemaining = 2;
+      const failed = await bridge.sendMessage(original);
+      await waitUntil(() => storage.getRun(failed.runId)?.status === 'failed');
+      const savedTitle = storage.commitArtifactVersion({ operationId: 'change-title', projectId: 'p1', actor,
+        expectedProjectRevision: storage.inspectProject('p1')!.revision, kind: 'title', logicalKey: 'main',
+        baseVersionId: null, content: '港口换班的那一小时', reason: 'manual' });
+      assert.ok(savedTitle.ok);
+      await bridge.refresh();
+      assert.ok(bridge.getSnapshot().recoverableRuns.some(r => r.runId === failed.runId));
+      const beforeRetry = capturedRequests.length;
+      await bridge.resumeRun(failed.runId, 'resume', { feedback: edited });
+      await waitUntil(() => storage.listRuns('p1', 's1').at(-1)?.status === 'completed');
+      const beforeNext = capturedRequests.length;
+      assert.ok(beforeNext > beforeRetry);
+      for (const request of capturedRequests.slice(beforeRetry)) {
+        const text = JSON.stringify(request.messages);
+        assert.equal(text.split(original).length - 1, 1, '第一次重试发给模型时不得同时包含修改前的旧要求');
+        assert.ok(text.includes(edited));
+      }
+      const followup = await bridge.sendMessage('还有什么要注意的？');
+      await waitUntil(() => storage.getRun(followup.runId)?.status === 'completed');
+      await bridge.refresh();
+      const visible = bridge.getSnapshot().timelineBySession.s1!.filter(m => m.kind === 'message' && m.role === 'user');
+      assert.equal(visible.filter(m => m.kind === 'message' && m.body === original).length, 0);
+      assert.equal(visible.filter(m => m.kind === 'message' && m.body === edited).length, 1);
+      assert.ok(capturedRequests.length > beforeNext);
+      for (const request of capturedRequests.slice(beforeNext)) {
+        const text = JSON.stringify(request.messages);
+        assert.equal(text.split(original).length - 1, 1);
+        assert.ok(text.includes(edited));
+      }
     } finally {
       bridge.dispose();
       storage.close();

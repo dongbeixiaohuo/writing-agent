@@ -11,8 +11,8 @@ export interface ConversationRetryLinks {
   readonly retired: Set<string>;
   /** Map from a superseded run ID to its direct authorized retry successor run ID. */
   readonly successors: Map<string, string>;
-  /** Retry runs whose run.started repeats the exact same user instruction as their parent attempt. */
-  readonly repeatedStarts: Set<string>;
+  /** The current attempt owns the visible instruction, including any edits made before retry. */
+  readonly supersededStarts: Set<string>;
   /** Consecutive empty/no-content unknown-outcome retries per run ID. */
   readonly emptyReplies: Map<string, number>;
 }
@@ -32,12 +32,13 @@ export interface RetryLinkEvent {
 export function resolveConversationRetryLinks(
   events: readonly RetryLinkEvent[],
   runIds?: ReadonlySet<string>,
+  startingOperationId?: string,
 ): ConversationRetryLinks {
   const pendingStarts = new Map<string, string>();
   const instructions = new Map<string, unknown>();
   const retired = new Set<string>();
   const successors = new Map<string, string>();
-  const repeatedStarts = new Set<string>();
+  const supersededStarts = new Set<string>();
   const emptyReplies = new Map<string, number>();
 
   for (const event of events) {
@@ -55,11 +56,11 @@ export function resolveConversationRetryLinks(
     } else if (event.type === 'run.started') {
       instructions.set(id, p.displayInstruction);
       const parent = pendingStarts.get(event.operationId);
-      if (parent) {
+      if (parent && parent !== id) {
         retired.add(parent);
+        if (typeof p.displayInstruction === 'string' && p.displayInstruction.trim()) supersededStarts.add(parent);
         if (typeof p.displayInstruction === 'string' && instructions.get(parent) === p.displayInstruction) {
           successors.set(parent, id);
-          repeatedStarts.add(id);
           emptyReplies.set(id, emptyReplies.get(parent) ?? 0);
         }
       }
@@ -79,5 +80,9 @@ export function resolveConversationRetryLinks(
       emptyReplies.delete(id);
     }
   }
-  return { retired, repeatedStarts, emptyReplies, successors };
+  // The retry's model context is built *before* run.started is appended.
+  // Its current instruction already carries the latest (possibly edited) text.
+  const replacing = startingOperationId && pendingStarts.get(startingOperationId);
+  if (replacing) supersededStarts.add(replacing);
+  return { retired, supersededStarts, emptyReplies, successors };
 }

@@ -12,7 +12,8 @@ import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissio
 import { listLegacyStyles, getLegacyStyle, getLegacyStyleMethodology } from '../../writing-pack/src/style-library.js';
 import { getApprovedAuthorPreferences, setAuthorPreferenceFromUserText } from './author-preferences.js';
 import { pendingReviewCheckpoint } from './review-checkpoint.js';
-import { createConversationIntent, isCheckpointTransitionIntent, isPreviewOnlyRevisionRequest, parseExplicitBodyVersionOrdinal, pendingCheckpoint } from './conversation-intent.js';
+import { bodyRollbackTarget, createConversationIntent, isCheckpointTransitionIntent, isPreviewOnlyRevisionRequest, pendingCheckpoint } from './conversation-intent.js';
+import { needsScopedPreview } from './scoped-body-revision.js';
 import { resolveConversationRetryLinks } from './conversation-retry-links.js';
 import { authorContext, focusedHistory, readership } from './agent-context.js';
 import { bodyArticleBaseline, stageArtifact, titleContext, titleFocusForBody } from './workflow-tools.js';
@@ -46,29 +47,24 @@ function value<T>(result: MutationResult<T>): T {
   return result.result;
 }
 
-export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true) {
+export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true, startingOperationId?: string) {
   const readOutline = createSavedOutlineReader(storage, projectId);
   const runList = storage.listRuns(projectId, sessionId);
   const runs = new Map(runList.map(run => [run.id, run.sessionId]));
   const runById = new Map(runList.map(run => [run.id, run]));
   const events = storage.listEvents(projectId);
-  const retries = resolveConversationRetryLinks(events, new Set(runs.keys()));
-  // Failed or cancelled author-conversation turns that never saved a reply and were
-  // never retried (e.g. skipped via "跳过本次修改，按原稿继续") must not leak into
-  // downstream review/revision context as accepted author instructions.
+  const retries = resolveConversationRetryLinks(events, new Set(runs.keys()), startingOperationId);
+  // Project only the last attempt of each operation into model history. When
+  // that attempt was skipped, no ancestor may reintroduce the abandoned request.
   const abandonedFailedTurns = new Set<string>();
-  const latestSeqBySession = new Map<string, number>();
-  for (const event of events) {
-    if (!event.runId || !runs.has(event.runId)) continue;
-    const session = runs.get(event.runId)!;
-    if (event.projectSeq > (latestSeqBySession.get(session) ?? 0)) {
-      latestSeqBySession.set(session, event.projectSeq);
-    }
-  }
+  const latestTurn = new Map<string, { seq: number; id: string }>();
   const runsWithReply = new Set<string>();
   const authorStartSeq = new Map<string, number>();
   for (const event of events) {
     if (!event.runId || !runs.has(event.runId)) continue;
+    if (event.type === 'run.started' || event.type === 'run.resumed') {
+      latestTurn.set(runs.get(event.runId)!, { seq: event.projectSeq, id: event.runId });
+    }
     if (event.type === 'run.started' && event.payload.purpose === AUTHOR_CONVERSATION_PURPOSE) {
       authorStartSeq.set(event.runId, event.projectSeq);
     }
@@ -82,10 +78,8 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
     if (!run || (run.status !== 'failed' && run.status !== 'cancelled')) continue;
     if (retries.retired.has(runId) || runsWithReply.has(runId)) continue;
     const session = runs.get(runId)!;
-    const hasLaterNonRetryEvent = events.some(e =>
-      e.projectSeq > startSeq && e.runId !== runId && e.runId !== undefined && e.runId !== null && runs.get(e.runId) === session &&
-      (e.type === 'run.started' || e.type === 'run.resumed'));
-    if (hasLaterNonRetryEvent) abandonedFailedTurns.add(runId);
+    const later = latestTurn.get(session);
+    if (later && later.id !== runId && later.seq > startSeq) abandonedFailedTurns.add(runId);
   }
   const pendingQuestions = new Map<string, string[]>();
   return events.flatMap(event => {
@@ -99,7 +93,7 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
       return [];
     }
     if (event.type === 'run.started' || event.type === 'run.resumed') {
-      if (event.type === 'run.started' && (retries.repeatedStarts.has(event.runId) || abandonedFailedTurns.has(event.runId))) return [];
+      if (event.type === 'run.started' && (retries.supersededStarts.has(event.runId) || abandonedFailedTurns.has(event.runId))) return [];
       const content = event.payload.displayInstruction;
       if (typeof content !== 'string' || event.payload.preservePendingAssignment === true || event.payload.decision === 'retry_unknown') return [];
       const inReplyTo = session ? pendingQuestions.get(session) : undefined;
@@ -121,7 +115,10 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
 }
 
 export function recentAuthorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true) {
-  const history = authorConversationHistory(storage, projectId, sessionId, includeReaderReactions);
+  return recentEntries(authorConversationHistory(storage, projectId, sessionId, includeReaderReactions));
+}
+
+function recentEntries(history: ReturnType<typeof authorConversationHistory>) {
   const recent: typeof history = [];
   let remaining = 60_000;
   for (const item of [...history].reverse().slice(0, 30)) {
@@ -156,9 +153,9 @@ export function startAuthorConversation(options: {
   const savedReaderReview = checkpoint?.stage === 'review_reader' ? stageArtifact(storage, project.id, checkpoint.runId, 'review_reader') : null;
   const currentFactStatus = storage.getFactCheckStatus(project.id);
   const factRevision = checkpoint ? null : authorFactRevision(storage, body, currentFactStatus);
-  const history = authorConversationHistory(storage, project.id, input.sessionId)
+  const history = authorConversationHistory(storage, project.id, input.sessionId, true, input.operationId)
     .filter(item => !pendingReview || item.sequence > pendingReview.eventSeq);
-  const recentHistory = pendingReview ? history.slice(-30) : recentAuthorConversationHistory(storage, project.id, input.sessionId);
+  const recentHistory = pendingReview ? history.slice(-30) : recentEntries(history);
   const pendingPublicationSelection = storage.listRuns(project.id, input.sessionId).some(run => run.status === 'waiting_user' &&
     isPublicationSelectionWait(storage.listRunEvents(run.id).filter(event => event.type === 'run.waiting_user').at(-1)?.payload));
   let assignment: { role: string; task: string; id: string } | null = pendingReview ? {
@@ -229,6 +226,21 @@ export function startAuthorConversation(options: {
   const webTool = createAuthorWebTool({ storage, projectId: project.id, authorizedUrls,
     ...(options.authorWebFetcher ? { fetcher: options.authorWebFetcher } : {}) });
   const definition = <T>(tool: ToolDefinition<T, JsonValue>) => tool as ToolDefinition<never, JsonValue>;
+  // These tools write a result and its visible receipt in the same turn.
+  // Revert their in-memory state too, so a retry cannot claim a rolled-back save.
+  const withReceipt = <T extends JsonValue>(write: () => T): T => {
+    const prior = { response, titleSelected, candidatesSaved, illustrationSaved, illustrationConfirmed, count: proposals.length };
+    try {
+      return storage.withAuthorReceipt(write);
+    } catch (error) {
+      ({ response, titleSelected, candidatesSaved, illustrationSaved, illustrationConfirmed } = prior);
+      proposals.length = prior.count;
+      throw error;
+    }
+  };
+  const receiptTool = <T>(tool: Omit<ToolDefinition<T, JsonValue>, 'execute'> & {
+    execute: (args: T, context: ToolExecutionContext) => JsonValue;
+  }) => definition<T>({ ...tool, execute: (args, context) => withReceipt(() => tool.execute(args, context)) });
   const definitions = [
     ...createBuiltinReadTools({ materials: storage, versions: storage }),
     definition<Record<string, never>>({
@@ -264,7 +276,7 @@ export function startAuthorConversation(options: {
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execute() { return getLegacyStyleMethodology() as unknown as JsonValue; },
     }),
-    definition<{ items: { placement: string; purpose: string; description: string; altText: string }[] }>({
+    receiptTool<{ items: { placement: string; purpose: string; description: string; altText: string }[] }>({
       name: 'propose_illustration_plan', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:propose'],
       description: 'Save concise copyable drawing prompts with placements, purpose and alt text. Normally 1 cover plus up to 2 useful inline images. description is the complete drawing prompt, not a design manual. No image API is configured. The application displays all saved prompts and next actions directly; do not repeat them in another reply.',
       inputSchema: { type: 'object', properties: { items: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: {
@@ -285,7 +297,7 @@ export function startAuthorConversation(options: {
         return { ...saveReply(reply, { ...context, operationId: `${context.operationId}:reply` }), planVersionId: saved.versionId, status: 'proposed', generationAvailable: false, imageFiles: [] };
       },
     }),
-    definition<{ planVersionId: string }>({
+    receiptTool<{ planVersionId: string }>({
       name: 'confirm_illustration_plan', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:propose'],
       description: 'Confirm the displayed plan after contextual author approval. Saves planning approval only, never activates a paid service.',
       inputSchema: { type: 'object', properties: { planVersionId: { type: 'string' } }, required: ['planVersionId'], additionalProperties: false },
@@ -310,7 +322,7 @@ export function startAuthorConversation(options: {
       }
       return result;
     } }),
-    definition<PublicationCandidateSubmission>({
+    receiptTool<PublicationCandidateSubmission>({
       name: 'propose_publication_choices', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:propose'],
       description: 'Save 1–6 title/opening/distribution alternatives for this article. Not a user selection. In a title request the application presents the saved list. Opening text requires a separate revision proposal to apply.',
       inputSchema: publicationCandidateSubmissionSchema,
@@ -332,7 +344,7 @@ export function startAuthorConversation(options: {
         return { ...saved, status: 'awaiting_user_selection' } as unknown as JsonValue;
       },
     }),
-    definition<{ candidateVersionId?: string; index: number; includeDistributionCopy?: boolean }>({
+    receiptTool<{ candidateVersionId?: string; index: number; includeDistributionCopy?: boolean }>({
       name: 'choose_publication', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:propose'],
       description: 'Confirm a previously displayed publication candidate only when the actual user explicitly selects its number or complete title. The tool independently validates the original user message and current article version. Cannot change article paragraphs.',
       inputSchema: { type: 'object', properties: { candidateVersionId: { type: 'string', description: '可省略：省略时使用当前 publicationCandidates.id。不要填写正文 id；正文 id 会被拒绝并返回正确值。' }, index: { type: 'integer', minimum: 1, maximum: 6 }, includeDistributionCopy: { type: 'boolean', description: '兼容旧请求，可省略。程序根据作者本轮原话决定是否一并保存配文。' } }, required: ['index'], additionalProperties: false },
@@ -405,7 +417,7 @@ export function startAuthorConversation(options: {
         return { items, earlierAvailable: items.length > 0 && history.some(item => item.sequence < items[0]!.sequence) };
       },
     }),
-    definition<{ edits: { blockId: string; content: string | null }[]; unresolved?: { claimId: string; reason: string }[] }>({
+    receiptTool<{ edits: { blockId: string; content: string | null }[]; unresolved?: { claimId: string; reason: string }[] }>({
       name: 'propose_author_revision', version: '1.0.0', effect: 'local_idempotent', permissions: ['author:propose'],
       description: 'Save replacements/deletions for existing blocks so the author can preview and accept. For fact-check revision, list unresolved blocker IDs and reasons when no safe edit is available.',
       inputSchema: { type: 'object', properties: { edits: { type: 'array', minItems: factRevision ? 0 : 1, maxItems: 50, items: { type: 'object', properties: {
@@ -473,7 +485,10 @@ export function startAuthorConversation(options: {
     illustrationPlan: storage.listArtifactVersions(project.id, 'report', 'author-illustration-plan').slice(-1).map(plan => ({ id: plan.id, ...JSON.parse(plan.content) })),
     selectedPublication: project.currentTitleVersionId ? storage.getArtifactVersion(project.currentTitleVersionId)?.content : null,
     locks: storage.listBodyBlockLocks(project.id) };
-  const intent = createConversationIntent({ storage, projectId: project.id, sessionId: input.sessionId,
+  const uncertainScope = checkpoint?.nextStage === 'central_revision' && !!body && needsScopedPreview(input.userInstruction, body.content);
+  const previewOnlyRevision = uncertainScope || isPreviewOnlyRevisionRequest(input.userInstruction);
+  const mayResume = (decision: string) => !previewOnlyRevision && isCheckpointTransitionIntent(decision, checkpoint);
+  const intent = createConversationIntent({ storage, projectId: project.id, sessionId: input.sessionId, uncertainScope,
     bodyVersionCount: bodyVersions.length,
     userMessage: input.userInstruction, context: factRevision ? {
       ...authorContext(state, 'intent'),
@@ -530,17 +545,8 @@ export function startAuthorConversation(options: {
       if (!body || !current || current.latestBodyVersionId !== body.versionId) {
         throw new ToolExecutionFault('REVISION_CONFLICT', '当前正文已变化，未执行回退；请查看当前版本后再决定是否恢复。');
       }
-      const explicitOrdinal = parseExplicitBodyVersionOrdinal(input.userInstruction);
-      const requestedIndex = explicitOrdinal ?? intent.result()?.selectionIndex ?? null;
-      if (requestedIndex !== null && (requestedIndex < 1 || requestedIndex >= bodyVersions.length)) {
-        return saveReply(
-          `当前共有 ${bodyVersions.length} 个已保存正文版本，没有第 ${requestedIndex} 版（正在使用的是第 ${bodyVersions.length} 版）。已保留当前正文未作改动，你可以指定第 1 到第 ${bodyVersions.length - 1} 版中的某一版。`,
-          { ...context, operationId: `${context.operationId}:rollback-clarify` },
-        );
-      }
-      const target = requestedIndex !== null
-        ? bodyVersions[requestedIndex - 1]
-        : [...bodyVersions.slice(0, -1)].reverse().find(version => version.content !== body.content) ?? bodyVersions.at(-2);
+      const requestedIndex = bodyRollbackTarget(input.userInstruction, bodyVersions.length, intent.result()?.selectionIndex);
+      const target = requestedIndex === null ? undefined : bodyVersions[requestedIndex - 1];
       if (!target || target.id === body.versionId) {
         return saveReply(
           `当前共有 ${bodyVersions.length} 个已保存正文版本，正在使用的是第 ${bodyVersions.length} 版。请告诉我需要恢复到第 1 到第 ${bodyVersions.length - 1} 版中的哪一版，正文暂未改动。`,
@@ -560,46 +566,15 @@ export function startAuthorConversation(options: {
         reason: 'author-conversation-rollback',
         actor: { kind: 'user' as const, id: 'conversation-user' },
       };
-      if (storage.rollbackArtifactVersionWithReceipt) {
-        const atomic = value(storage.rollbackArtifactVersionWithReceipt(rollbackCommand, {
-          operationId: `${context.operationId}:rollback-reply`,
-          logicalKey: `author-turn:${context.runId}`,
-          reason: 'author-conversation',
-          actor: { kind: 'agent', id: assignment?.role ?? 'director', runId: context.runId },
-          buildContent: (rolledBack) => JSON.stringify({
-            reply: rollbackReply,
-            role: assignment?.role ?? 'director',
-            task: assignment?.task ?? input.userInstruction,
-            requestedAction: null,
-            intentReceiptId: intent.result()?.artifactVersionId ?? null,
-            checkpoint,
-            proposalIds: proposals,
-            bodyVersionId: rolledBack.versionId,
-          }),
-        }));
-        response = { reply: rollbackReply, artifactVersionId: atomic.receipt.versionId };
+      return withReceipt(() => {
+        const rolledBack = value(storage.rollbackArtifactVersion(rollbackCommand));
         return {
-          ...response,
-          requestedAction: null,
-          intentReceiptId: intent.result()?.artifactVersionId ?? null,
-          checkpointRunId: checkpoint?.runId ?? null,
-          bodyVersionId: atomic.rollback.versionId,
-          role: assignment?.role ?? 'director',
+          ...saveReply(rollbackReply, { ...context, operationId: `${context.operationId}:rollback-reply` }, null, rolledBack.versionId),
           restoredVersionOrdinal: targetOrdinal,
         };
-      }
-      const rolledBack = value(storage.rollbackArtifactVersion(rollbackCommand));
-      return {
-        ...saveReply(
-          rollbackReply,
-          { ...context, operationId: `${context.operationId}:rollback-reply` },
-          null,
-          rolledBack.versionId,
-        ),
-        restoredVersionOrdinal: targetOrdinal,
-      };
+      });
     }
-    if (checkpoint && isCheckpointTransitionIntent(resolvedIntent, checkpoint, input.userInstruction)) {
+    if (checkpoint && mayResume(resolvedIntent)) {
       return saveReply(checkpointHandoffReply(resolvedIntent),
         { ...context, operationId: `${context.operationId}:handoff` }, 'resume_checkpoint');
     }
@@ -610,7 +585,7 @@ export function startAuthorConversation(options: {
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     execute(_args, context) {
       const resolvedIntent = intent.result()?.intent ?? '';
-      if (!checkpoint || !isCheckpointTransitionIntent(resolvedIntent, checkpoint, input.userInstruction))
+      if (!checkpoint || !mayResume(resolvedIntent))
         throw new ToolExecutionFault('CHECKPOINT_DECISION_REQUIRED', 'Discuss the unresolved question first');
       const current = pendingCheckpoint(storage, project.id, input.sessionId);
       if (current?.eventSeq !== checkpoint.eventSeq || storage.inspectProject(project.id)?.latestBodyVersionId !== project.latestBodyVersionId)
@@ -619,10 +594,9 @@ export function startAuthorConversation(options: {
     },
   }));
   let preferenceSaved = false;
-  const previewOnlyRevision = isPreviewOnlyRevisionRequest(input.userInstruction);
   const requiredCommand = () => !intent.result() ? 'interpret_author_reply'
     : !preferenceSaved && ['remember_preference', 'forget_preferences'].includes(intent.result()!.intent) ? 'save_author_preference'
-    : checkpoint && !response && isCheckpointTransitionIntent(intent.result()!.intent, checkpoint, input.userInstruction) ? 'resume_author_checkpoint'
+    : checkpoint && !response && mayResume(intent.result()!.intent) ? 'resume_author_checkpoint'
     : pendingReview ? null : selectionIndex !== null && !titleSelected ? 'choose_publication'
     : body && factCheckAuthorized && !response ? 'request_author_fact_check'
     : fullWritingAuthorized && !response ? 'request_author_full_writing' : null;

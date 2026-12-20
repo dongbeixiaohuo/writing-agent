@@ -186,7 +186,7 @@ export interface WritingApplicationStorage extends StoragePort, SessionStore {
   resolveFactCheckHandoff: WorkspaceStorage['resolveFactCheckHandoff'];
   settleFactCheckHandoffs: WorkspaceStorage['settleFactCheckHandoffs'];
   recordFactSubmissionRecovery: WorkspaceStorage['recordFactSubmissionRecovery'];
-  rollbackArtifactVersionWithReceipt?: WorkspaceStorage['rollbackArtifactVersionWithReceipt'];
+  withAuthorReceipt: WorkspaceStorage['withAuthorReceipt'];
 }
 
 export interface WritingApplicationServiceOptions {

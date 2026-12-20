@@ -27,6 +27,7 @@ import { researchSearchesForLedger, researchSourceDisplayText, sourceWebAddress 
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
+import { independentOfPublicationChoice } from '../../application/src/conversation-intent.js';
 import { formatIntakeReply } from '../../application/src/conversation-intake.js';
 import { intakeSearchSources } from '../../application/src/intake-search.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
@@ -728,7 +729,7 @@ function timelineForSession(
       if (event.type === 'run.started' && event.payload.purpose === 'writing-pack:author-conversation') {
         displayedAuthorTurns.set(event.runId, instruction);
       }
-      if (event.type === 'run.started' && retries.repeatedStarts.has(event.runId)) continue;
+      if (event.type === 'run.started' && retries.supersededStarts.has(event.runId)) continue;
       if (event.type === 'run.resumed') {
         const receipt = event.payload.checkpointDecision;
         if (receipt && typeof receipt === 'object' && 'receiptId' in receipt && typeof receipt.receiptId === 'string' &&
@@ -1233,14 +1234,18 @@ function conversationRetryStaleness(
         message: '写作简报在本次失败后已更新，已拦截旧重试。原指令仍保留在对话中，请按最新简报重新确认。',
       };
     }
-    const titleChangedLater = projection.events.some(event =>
-      event.projectSeq > startSeq && event.runId !== run.id &&
-      (event.type === 'artifact.version_committed' || event.type === 'artifact.rolled_back') &&
-      event.payload.kind === 'title');
-    if (titleChangedLater) {
+    const publicationChange = !independentOfPublicationChoice(textPayload(start.payload, 'displayInstruction') ?? '') &&
+      projection.events.findLast(event =>
+        event.projectSeq > startSeq && event.runId !== run.id &&
+        (event.type === 'artifact.version_committed' || event.type === 'artifact.rolled_back') &&
+        (event.payload.kind === 'title' ||
+          (event.payload.kind === 'report' && event.payload.logicalKey === 'author-publication-candidates')));
+    if (publicationChange) {
       return {
         stale: true,
-        message: '发布标题已在本次失败后变更，已拦截旧重试。请按当前标题状态重新操作。',
+        message: publicationChange.payload.kind === 'title'
+          ? '发布标题已在本次失败后变更，已拦截旧重试。请按当前标题状态重新操作。'
+          : '候选标题已换成新的一组，原来的序号可能指向另一条标题。请从新列表里重新选择。',
       };
     }
     const sessionRuns = new Set(projection.runs.filter(candidate => candidate.sessionId === run.sessionId).map(candidate => candidate.id));

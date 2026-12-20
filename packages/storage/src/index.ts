@@ -2776,14 +2776,19 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     }
     const inputHash = contentHash(canonicalJson(command));
     const now = this.clock();
+    // Author actions group two existing commands. Keep each command's
+    // idempotency check and rollback local to its own savepoint.
+    const nested = this.authorReceiptOpen;
+    const commit = nested ? "RELEASE author_command" : "COMMIT";
+    const rollback = nested ? "ROLLBACK TO author_command; RELEASE author_command" : "ROLLBACK";
     try {
-      this.database.exec("BEGIN IMMEDIATE");
+      this.database.exec(nested ? "SAVEPOINT author_command" : "BEGIN IMMEDIATE");
       // A cancelled run permanently loses write authority, including delayed
       // asynchronous tools. Check inside the transaction before idempotency or
       // any mutation so even a stale retry cannot publish a result.
       const actor = (command as { actor?: Actor }).actor;
       if (actor?.kind === 'agent' && actor.runId && this.getRun(actor.runId)?.status === 'cancelled') {
-        this.database.exec('ROLLBACK');
+        this.database.exec(rollback);
         return failure(operationId, 'RUN_CANCELLED', 'Cancelled run cannot modify the workspace');
       }
       const prior = this.database
@@ -2793,7 +2798,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         )
         .get(operationId) as OperationRow | undefined;
       if (prior !== undefined) {
-        this.database.exec("ROLLBACK");
+        this.database.exec(rollback);
         if (prior.input_hash !== inputHash) {
           return failure(
             operationId,
@@ -2838,10 +2843,10 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             )
             .run(canonicalJson(response), now, operationId);
           this.faultInjector?.("before_transaction_commit");
-          this.database.exec("COMMIT");
+          this.database.exec(commit);
           return response;
         }
-        this.database.exec("ROLLBACK");
+        this.database.exec(rollback);
         return response;
       }
 
@@ -2859,7 +2864,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         )
         .run(canonicalJson(response), now, operationId);
       this.faultInjector?.("before_transaction_commit");
-      this.database.exec("COMMIT");
+      this.database.exec(commit);
       return response;
     } catch (error) {
       this.rollbackQuietly();
@@ -3487,113 +3492,28 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     );
   }
 
-  /**
-   * Atomically roll back an artifact version and persist its conversation/turn
-   * receipt report in a single SQLite transaction. If writing either record
-   * fails, both changes roll back together so a subsequent retry never applies
-   * the rollback twice.
-   */
-  rollbackArtifactVersionWithReceipt(
-    commandInput: RollbackArtifactVersionCommand,
-    receiptInput: {
-      readonly operationId: string;
-      readonly logicalKey: string;
-      readonly reason: string;
-      readonly actor: Actor;
-      readonly buildContent: (rolledBack: ArtifactVersionCommitResult) => string;
-    },
-  ): MutationResult<{
-    readonly rollback: ArtifactVersionCommitResult;
-    readonly receipt: ArtifactVersionCommitResult;
-  }> {
-    const parsed = RollbackArtifactVersionCommandSchema.safeParse(commandInput);
-    if (!parsed.success) {
-      return failure(
-        commandInput.operationId,
-        "INVALID_COMMAND",
-        "Rollback artifact version command is invalid",
-        false,
-        { issues: parsed.error.issues },
-      );
+  // A user action and its chat receipt must either both survive a restart or
+  // both disappear. Only synchronous, local writes belong in this transaction.
+  private authorReceiptOpen = false;
+
+  withAuthorReceipt<T extends JsonValue>(write: () => T): T {
+    if (this.readOnly) throw new SessionStoreError("STORAGE_READ_ONLY", "Workspace storage was opened in read-only mode");
+    if (this.authorReceiptOpen) throw new Error("Nested author actions are not supported");
+    this.database.exec("BEGIN IMMEDIATE");
+    this.authorReceiptOpen = true;
+    try {
+      const result = write();
+      if (result && typeof result === "object" && "then" in result && typeof result.then === "function") {
+        throw new Error("An author action must finish synchronously");
+      }
+      this.database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.rollbackQuietly();
+      throw error;
+    } finally {
+      this.authorReceiptOpen = false;
     }
-    const command = parsed.data;
-    return this.runMutation(
-      command.operationId,
-      command.projectId,
-      "rollback_artifact_version_with_receipt",
-      {
-        rollback: command,
-        receipt: {
-          operationId: receiptInput.operationId,
-          logicalKey: receiptInput.logicalKey,
-          reason: receiptInput.reason,
-          actor: receiptInput.actor,
-        },
-      },
-      (now) => {
-        if (command.targetVersionId === command.baseVersionId) {
-          return actionFailure(
-            "INVALID_ROLLBACK_TARGET",
-            "Rollback target is already the current version",
-          );
-        }
-        const target = this.database
-          .prepare(
-            `SELECT * FROM artifact_versions
-              WHERE id = ? AND project_id = ? AND kind = ? AND logical_key = ?`,
-          )
-          .get(
-            command.targetVersionId,
-            command.projectId,
-            command.kind,
-            command.logicalKey,
-          ) as ArtifactVersionRow | undefined;
-        if (target === undefined) {
-          return actionFailure(
-            "ROLLBACK_TARGET_NOT_FOUND",
-            "Rollback target does not belong to this artifact",
-          );
-        }
-        const rollbackOutcome = this.commitVersionInTransaction(
-          {
-            ...command,
-            content: target.content,
-            eventType: "artifact.rolled_back",
-            parentVersionIds: [command.baseVersionId, command.targetVersionId],
-            allowSameContent: true,
-          },
-          now,
-        );
-        if (!rollbackOutcome.ok) return rollbackOutcome;
-        const receiptOutcome = this.commitVersionInTransaction(
-          {
-            operationId: receiptInput.operationId,
-            projectId: command.projectId,
-            expectedProjectRevision: rollbackOutcome.projectRevision,
-            kind: "report",
-            logicalKey: receiptInput.logicalKey,
-            baseVersionId: null,
-            content: receiptInput.buildContent(rollbackOutcome.result),
-            reason: receiptInput.reason,
-            requestSnapshotId: null,
-            actor: receiptInput.actor,
-            eventType: "artifact.version_committed",
-            parentVersionIds: [],
-            allowSameContent: false,
-          },
-          now,
-        );
-        if (!receiptOutcome.ok) return receiptOutcome;
-        return {
-          ok: true,
-          projectRevision: receiptOutcome.projectRevision,
-          result: {
-            rollback: rollbackOutcome.result,
-            receipt: receiptOutcome.result,
-          },
-        };
-      },
-    );
   }
 
   saveBody(
