@@ -556,10 +556,13 @@ describe("Application Service client bridge", () => {
       await waitUntil(() => bridge.getSnapshot().recoverableRuns.length === 1);
       const sessionId = bridge.getSnapshot().selectedSessionId;
       assert.equal(storage.getRun(started.runId)?.stopReason, 'WRITING_INPUT_REQUIRED');
+      const waitingTurn = bridge.getSnapshot().nextPromptTurnId;
+      assert.ok(waitingTurn, 'a live question hands control back to the author');
       assert.equal(storage.inspectProject('project-input')?.latestBodyVersionId, null);
       bridge.dispose();
       bridge = bridgeFor(service);
       await bridge.selectSession('project-input', sessionId);
+      assert.equal(bridge.getSnapshot().nextPromptTurnId, undefined, 'reopening a question is not a new turn');
       const pending = bridge.getSnapshot().recoverableRuns[0];
       assert.deepEqual(pending?.inputRequest?.questions, ['具体想写什么主题？', '有哪些可以使用的事实材料？']);
       assert.ok(JSON.stringify(bridge.getSnapshot().timelineBySession[sessionId]).includes('具体想写什么主题'));
@@ -571,6 +574,10 @@ describe("Application Service client bridge", () => {
       assert.deepEqual(await bridge.sendMessage(answer, { operationId: 'answer-missing-input' }), resumed);
       await waitUntil(() => storage.getRun(started.runId)?.status === 'completed');
       await bridge.refresh();
+      const completedTurn = bridge.getSnapshot().nextPromptTurnId;
+      assert.ok(completedTurn && completedTurn !== waitingTurn, 'a resumed writing result creates a fresh turn');
+      await bridge.refresh();
+      assert.equal(bridge.getSnapshot().nextPromptTurnId, completedTurn);
       const timeline = bridge.getSnapshot().timelineBySession[sessionId] ?? [];
       const answerIndex = timeline.findIndex(item => item.kind === 'message' && item.body === answer);
       assert.ok(answerIndex >= 0);

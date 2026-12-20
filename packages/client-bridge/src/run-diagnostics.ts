@@ -2,7 +2,7 @@ import type { WritingProjectProjection } from '../../application/src/index.js'
 import type { RunRecord } from '../../runtime/session/src/index.js'
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js'
 import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RecoverableRunSummary, RunDiagnosticDecision, RunDiagnosticModelRequest, RunDiagnosticToolGroup, RunDiagnosticToolTarget, RunDiagnosticTraceStep, RunDiagnosticsView } from './protocol.js'
-import { explainRunFailure } from './run-failure-explanation.js'
+import { explainRunFailure, extractModelFailureEvidence } from './run-failure-explanation.js'
 import { searchReceiptDetails } from './research-searches.js'
 import { recordedActorLabel, toolPresentation } from './tool-presentation.js'
 import { isSearchProvider, searchProviderName } from '../../writing-core/src/search-providers.js'
@@ -83,15 +83,7 @@ function modelConnection(payload: Readonly<Record<string, unknown>>): ModelConne
 }
 
 function modelFailureEvidence(payload: Readonly<Record<string, unknown>>): ModelFailureEvidence | undefined {
-  const status = count(payload.providerHttpStatus)
-  const httpStatus = status !== null && status >= 100 && status <= 599 ? status : undefined
-  const { connectionIssue } = payload
-  const retryAfterMs = count(payload.retryAfterMs)
-  const issue = connectionIssue === 'dns' || connectionIssue === 'tls' || connectionIssue === 'disconnected' || connectionIssue === 'refused'
-    ? connectionIssue : undefined
-  if (httpStatus === undefined && !issue && !retryAfterMs) return undefined
-  return { ...(httpStatus === undefined ? {} : { httpStatus }), ...(issue ? { connectionIssue: issue } : {}),
-    ...(retryAfterMs ? { retryAfterMs } : {}) }
+  return extractModelFailureEvidence(payload)
 }
 
 function sourceHttpStatus(payload: Readonly<Record<string, unknown>>): number | undefined {
@@ -320,7 +312,13 @@ function toolCallOutput(toolNames: readonly string[]): string {
 function modelOutput(payload: Readonly<Record<string, unknown>>, status: DiagnosticOperationStatus, toolNames: readonly string[] = []): string | null {
   if (status === 'failed' || status === 'outcome_unknown') {
     const transport = transportTiming(payload.transport)
-    const explanation = explainRunFailure({ kind: 'model', status, errorCode: errorCode(payload), transportPhase: transport?.phase })
+    const stream = object(payload.stream)
+    const receivedHeaders = stream && Object.hasOwn(stream, 'headersMs') ? count(stream.headersMs) !== null : undefined
+    const evidence = modelFailureEvidence(payload)
+    const explanation = explainRunFailure({
+      kind: 'model', status, errorCode: errorCode(payload), transportPhase: transport?.phase,
+      httpStatus: evidence?.httpStatus, modelFailureEvidence: evidence, receivedHeaders,
+    })
     const code = errorCode(payload)
     return `${explanation.title}：${explanation.detail}${code ? ` · 技术代码：${code}` : ''}`
   }
@@ -592,6 +590,6 @@ export function runDiagnostics(projection: WritingProjectProjection, run: RunRec
     modelRequests: segment.modelRequests.map(({ order: _order, startedAt: _startedAt, completedAt: _completedAt, segmentId: _segmentId,
       requestId: _requestId, actorLabel: _actorLabel, terminalToolCallIds: _terminalToolCallIds, toolNames: _toolNames,
       inputPreview: _inputPreview, outputPreview: _outputPreview, connectionTarget: _connectionTarget,
-      modelFailureEvidence: _modelFailureEvidence, providerRequestId: _providerRequestId, ...request }) => request),
+      providerRequestId: _providerRequestId, ...request }) => request),
     toolGroups: toolGroups(segment.tools, projection), decisions: segment.decisions })), trace }
 }

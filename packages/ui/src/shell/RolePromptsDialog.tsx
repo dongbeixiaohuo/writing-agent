@@ -35,6 +35,7 @@ const portraits: { persona: AgentPersona; name: string; job: string }[] = [
   { persona: 'title', name: '何起名', job: '标题策划' },
   { persona: 'fact-check', name: '查有据', job: '核查员' },
   { persona: 'style', name: '苏小样', job: '风格分析员' },
+  { persona: 'next-prompt', name: '全知之眼', job: '指令预测' },
 ]
 const portraitByGroup = new Map<string, typeof portraits[number]>(portraits.map(person => [agentPersonas[person.persona], person]))
 const portraitOrder = new Map([...portraitByGroup.keys()].map((group, index) => [group, index]))
@@ -398,7 +399,8 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, usageCo
 
   const displayedSetId = shownSet?.id
   const controlsLocked = transitionPending || !ready
-  const fieldsLocked = transitionPending && status.kind !== 'saving'
+  // Until the first save returns its id, another edit could create a second group.
+  const fieldsLocked = status.kind === 'saving' ? !shownSet?.id : transitionPending
   const readerLoadError = isReaders && !ready ? readerLibrary?.error : undefined
   const mainUses = role?.uses.filter(use => !isWriter || Object.hasOwn(writerMainUses, use.id)) ?? []
   const otherUses = isWriter ? role?.uses.filter(use => !Object.hasOwn(writerMainUses, use.id)) ?? [] : []
@@ -408,6 +410,9 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, usageCo
     ? '新项目创建时采用届时保存的默认写作提示词。切换默认只影响之后新建的项目。'
     : '把这套设为默认后，之后新建的项目会采用这套写作提示词。'
   if (isReaders) activation = '已选用这套的项目会在下次试读或重测时读取保存后的内容。设为默认用于之后的新创作。'
+  else if (group === agentPersonas['next-prompt']) activation = isDefaultSet
+    ? '保存后，从下一次预测开始使用。已打开的会话也会生效。'
+    : '设为默认后，从下一次预测开始使用。已打开的会话也会生效。'
   else if (workspaceOnly) activation = isDefaultSet
     ? '下次调用此工具时会读取保存后的默认组。'
     : '把这套设为默认后，下次调用此工具时会使用。'
@@ -429,7 +434,8 @@ export function RolePromptsDialog({ api, readerLibrary, readerSelection, usageCo
         {usage.scope === 'workspace' && !workspaceOnly && ' 下次调用时读取当前默认组的内容。'}
       </p>}
       <textarea id={fieldId} aria-describedby={describedBy} value={shownSet.values[use.id] ?? use.text} disabled={fieldsLocked} spellCheck={false}
-        rows={compact ? 2 : use.text.length > 200 ? 4 : 3} maxLength={isReaders ? 12_000 : rolePromptTextLimit(use.id)}
+        rows={compact ? 2 : workspaceOnly && role?.uses.length === 1 && use.text.length > 200 ? 10 : use.text.length > 200 ? 4 : 3}
+        maxLength={isReaders ? 12_000 : rolePromptTextLimit(use.id)}
         onChange={event => {
           const current = draftRef.current ?? shownSet
           changeDraft({ ...current, values: { ...current.values, [use.id]: event.target.value } })

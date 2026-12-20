@@ -498,7 +498,7 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
       if (interrupted && state?.stage === 'review_publish' && state.baseBodyVersionId) {
         this.requests.push(request);
         yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'review_publish', content: '已校正一个用词。',
-          findings: [], lintEdits: { baseBodyVersionId: state.baseBodyVersionId,
+          findings: [], lintEdits: {
             edits: [{ kind: 'wording', quote: '这样的安静', replacement: '这份安静', reason: '局部修正。' }] } })!;
         return;
       }
@@ -3317,28 +3317,35 @@ it('advertises combined readiness dispatch and separate gap assessment including
 
 it('continues a multi-confirmation workflow beyond its cumulative limit without regenerating saved stages', async () => {
   const f = setup(new CollaborationProvider(), 'co_creation');
-  const input = { ...f.input, budget: { ...f.input.budget, maxModelRequests: 15 } };
+  const input = { ...f.input, budget: { ...f.input.budget, maxModelRequests: 8 } };
   try {
     const run = await f.app.runDraft(input);
     for (let i = 0; i < 7; i++) {
       await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...input, runId: run.runId, operationId: 'segment-' + i, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
       assert.equal(f.storage.getRun(run.runId)!.status, 'waiting_user');
     }
-    assert.ok(f.storage.getRun(run.runId)!.usage.modelRequests > 15);
+    assert.ok(f.storage.getRun(run.runId)!.usage.modelRequests > 8);
     assert.ok(getPublicationCandidates(f.storage, 'p'));
     for (const stage of ['research', 'outline', 'draft']) assert.equal(f.storage.listArtifactVersions('p', 'report', 'workflow:' + run.runId + ':' + stage).length, 1);
   } finally { f.close(); }
 });
 
-it('asks for each co-creation confirmation once at the end of the saved result, including after refresh', async () => {
-  const f = setup(new CollaborationProvider(), 'co_creation');
+for (const finalPublication of [false, true]) it(`asks for each co-creation confirmation once at the end of the saved result, including after refresh (finalPublication=${finalPublication})`, async () => {
+  const f = setup(new CollaborationProvider(), 'co_creation', 0, 'quick', undefined, 'pasted_text', 'conversation', finalPublication);
   const bridge = createApplicationBridge({ service: f.app, workspaceId: 'checkpoint-copy', model: { model: 'mock', providerLabel: 'test', credentialReference: null, parameters: {}, budget: f.input.budget } });
   try {
     const result = await f.app.runDraft(f.input);
     await bridge.selectSession('p', result.sessionId);
-    for (const [index, phrase] of ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？', '发布审校的建议你认可吗？', '试读结束。你可以直接继续', '集中修订后的全文这样可以吗？', '终审后的这一版你认可吗？'].entries()) {
+    const languageQuestion = '这一版文字你认可吗？';
+    const prompts = ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？',
+      ...(finalPublication ? [] : ['发布审校的建议你认可吗？']),
+      '试读结束。你可以直接继续', '集中修订后的全文这样可以吗？', languageQuestion];
+    for (const [index, phrase] of prompts.entries()) {
       if (index > 0) await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: result.runId, operationId: `inline-confirm-${index}`, decision: 'resume', userInstruction: '继续', expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
-      if (index === 6) {
+      if (phrase === languageQuestion) {
+        const checkpoint = f.storage.listRunEvents(result.runId).findLast(e => e.type === 'run.waiting_user');
+        assert.equal(checkpoint?.payload.stage, 'language_review');
+        assert.equal(checkpoint?.payload.nextStage, finalPublication ? 'review_publish' : 'fact_check');
         const listEvents = f.storage.listEvents.bind(f.storage);
         const terminal = listEvents('p').find(event => event.runId === result.runId && event.type === 'tool.completed' &&
           (event.payload.result as { result?: { stage?: string } })?.result?.stage === 'language_review');
@@ -3353,11 +3360,13 @@ it('asks for each co-creation confirmation once at the end of the saved result, 
           (item.body.includes(phrase) || item.checkpointQuestion?.includes(phrase)));
         assert.equal(questions.length, 1, JSON.stringify({ phrase, run: f.storage.getRun(result.runId)?.stopReason, waiting: f.storage.listRunEvents(result.runId).filter(e => e.type === 'run.waiting_user').map(e => e.payload) }));
         assert.ok(questions[0]?.kind === 'message' && questions[0].body.startsWith('**') && questions[0].body.includes('已保存**'), 'question belongs to the saved result, not an extra card or message');
-        if (index === 6) {
+        if (phrase === languageQuestion) {
           const comparisons = timeline.filter(item => item.kind === 'message' && item.body.startsWith('**修订对照**'));
-          assert.equal(comparisons.length, 1);
-          assert.ok(questions[0]?.kind === 'message' && questions[0].body.endsWith('**' + phrase + '确认后再继续标题与事实核查；需要调整可以直接说。**'));
-          assert.equal(timeline.indexOf(comparisons[0]!), timeline.indexOf(questions[0]!) + 1);
+          // Only the archived full-draft audit produces a comparison. Current language review submits local edits.
+          assert.equal(comparisons.length, finalPublication ? 0 : 1);
+          const followUp = finalPublication ? '确认后交给陆把关检查前后矛盾和语病。' : '确认后继续下一步，也可以直接说想改哪里。';
+          assert.ok(questions[0]?.kind === 'message' && questions[0].body.endsWith(`**${phrase}${followUp}**`));
+          if (!finalPublication) assert.equal(timeline.indexOf(comparisons[0]!), timeline.indexOf(questions[0]!) + 1);
         }
 
         assert.equal(timeline.filter(item => item.kind === 'tool' && item.audience === 'conversation' && item.label === '等待你的确认').length, 0);
@@ -3648,6 +3657,46 @@ for (const cancel of [false, true]) it(`desktop recovers a protected expert with
     assert.equal(events.filter(e => e.type === 'tool.completed' && (e.payload.result as any)?.result?.collaboration?.actor === 'outline').length, 1);
     assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:research`).length, 1);
   } finally { bridge.dispose(); f.close(); }
+});
+
+it('retry saves an already completed language reply with a single mistyped UUID, without requesting another polish', async () => {
+  class LegacyLanguage extends CollaborationProvider {
+    replies = 0;
+    typo = '';
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.actor === 'language_review') {
+        this.replies++;
+        const id = state.baseBodyVersionId!;
+        this.typo = id.slice(0, -1) + (id.endsWith('1') ? '2' : '1');
+        yield { type: 'text_delta', delta: JSON.stringify({ lintEdits: { baseBodyVersionId: this.typo,
+          edits: [{ kind: 'wording', quote: '这样的安静', replacement: '这份安静', reason: '局部修正。' }] } }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new LegacyLanguage();
+  const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  try {
+    // Make the misspelling non-repairable on the initial run to reproduce a pre-upgrade pause.
+    const read = f.storage.getArtifactVersion.bind(f.storage);
+    f.storage.getArtifactVersion = id => id === provider.typo ? read(f.storage.inspectProject('p')!.latestBodyVersionId!) : read(id);
+    const first = await f.app.runDraft(f.input);
+    f.storage.getArtifactVersion = read;
+    assert.equal(f.storage.getRun(first.runId)?.stopReason, 'STAGE_OUTPUT_NOT_SAVED');
+    const failed = f.storage.listRunEvents(first.runId).findLast(e => e.type === 'tool.failed')!;
+    assert.equal(provider.replies, 2);
+    const result = await f.app.resumeDraft({ ...f.input, runId: first.runId, decision: 'resume', operationId: 'retry-language',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision }).result;
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.equal(provider.replies, 2, 'retry must not ask for the same edits a third time');
+    const recovered = f.storage.listRunEvents(first.runId).filter(e => e.type === 'tool.requested' &&
+      e.payload.recoveryOfOperationId === failed.operationId);
+    assert.equal(recovered.length, 1);
+    assert.match(read(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content, /我喜欢这份安静/u);
+  } finally { f.close(); }
 });
 
 it('stops invalid language JSON after bounded recovery and retries only that expert, keeping saved stages', async () => {

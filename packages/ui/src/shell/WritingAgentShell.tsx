@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { draftKey, readDraft, saveDraft, removeProjectDrafts } from './draft-storage.ts'
 import { useConversationCreation } from './conversation-creation.js'
+import { useNextPrompt } from './useNextPrompt.ts'
 import { forgetMessage, messageDraftKey, messageRejectedBeforeSend, notifyMessageDelivered, readPendingMessage, reserveMessage, subscribeToMessageDelivery, type PendingMessage } from './message-submission.js'
 import { FailureAnalysisSettings } from './FailureAnalysisSettings.tsx'
 import { DesktopUpdateEntry, DesktopUpdates, useDesktopUpdates } from './DesktopUpdates.tsx'
@@ -85,7 +86,7 @@ import css from './WritingAgentShell.module.css'
 import { ABOUT_DATA_DESCRIPTION, ABOUT_PRODUCT_DESCRIPTION, aboutVersionView } from './about.ts'
 import { conversationFollowTarget, isNearConversationBottom } from './conversation-follow.ts'
 import { ConversationNavigator } from './ConversationNavigator.tsx'
-import { checkpointCopy, composerRecoveryMode, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
+import { checkpointCopy, composerRecoveryMode, isConversationTurnRetry, isDirectionRetry, recoveryContinueAction, resolveVisibleSessionRecoveries, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
 import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
@@ -425,6 +426,7 @@ export function CheckpointDecisionCard({
   runActive,
   inlineTitle = false,
   canApproveCheckpoint,
+  skipCheckpoint,
 }: {
   bridge: ClientBridge
   recovery: RecoverableRunSummary
@@ -436,14 +438,18 @@ export function CheckpointDecisionCard({
   runActive: boolean
   inlineTitle?: boolean
   canApproveCheckpoint: boolean
+  skipCheckpoint?: RecoverableRunSummary | undefined
 }) {
-  const copy = checkpointCopy(recovery, run, saved)
+  const effectiveSkip = canApproveCheckpoint ? skipCheckpoint : undefined
+  const copy = checkpointCopy(recovery, run, saved, { coexistingCheckpoint: effectiveSkip })
   const modelInterrupted = recovery.interruption?.source === 'model'
   const preferVerify = modelInterrupted && !!onVerifyConnection && (recovery.interruption?.emptyReplies ?? 0) >= 3
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const isCheckpoint = recovery.stopReason === 'CO_CREATION_CHECKPOINT' || !!recovery.checkpointApproval
   const needsInput = recovery.stopReason === 'WRITING_INPUT_REQUIRED'
+  const directionRetry = isDirectionRetry(recovery.stopReason)
+  const conversationRetry = directionRetry || isConversationTurnRetry(recovery.stopReason)
   const isTitleDiscussion = recovery.inputRequest?.kind === 'publication_selection'
   const searchRecovery = recovery.inputRequest?.kind === 'search_recovery' ? recovery.inputRequest.searchRecovery : undefined
 
@@ -469,6 +475,23 @@ export function CheckpointDecisionCard({
       onContinued()
     } catch (reason) {
       setError(commandErrorMessage(reason, '继续运行失败，请重试。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const skipAndContinue = async (): Promise<void> => {
+    if (busy || !effectiveSkip) return
+    try {
+      setBusy(true)
+      setError(null)
+      const action = recoveryContinueAction(effectiveSkip)
+      if (effectiveSkip.checkpointApproval) await bridge.resumeRun(effectiveSkip.runId, 'resume', { checkpointApproval: effectiveSkip.checkpointApproval })
+      else if (action.kind === 'message') await bridge.sendMessage(action.text)
+      else await bridge.resumeRun(effectiveSkip.runId, action.decision)
+      onContinued()
+    } catch (reason) {
+      setError(commandErrorMessage(reason, '跳过并继续失败，请重试。'))
     } finally {
       setBusy(false)
     }
@@ -517,14 +540,17 @@ export function CheckpointDecisionCard({
     </p>}
     {error !== null && <p className={css.checkpointError} role="alert">{error}</p>}
     <div className={css.checkpointActions}>
-      <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>
+      {!conversationRetry && <button className={css.textActionNeutral} type="button" disabled={busy || runActive} onClick={() => void stop()}>结束本轮</button>}
       <div>
         {(modelInterrupted || recovery.modelFailure) && onVerifyConnection
           ? <button className={preferVerify ? css.primaryAction : css.secondaryAction} type="button" disabled={busy} onClick={onVerifyConnection}>验证模型连接</button>
-          : (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
+          : !conversationRetry && (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
           <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch(searchRecovery.kind === 'limit' ? 'extend' : 'retry')}>{searchRecovery.kind === 'limit' ? '追加3次搜索' : '重试本次搜索'}</button></>}
-        {!searchRecovery && !isCheckpoint && !needsInput && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
+        {!searchRecovery && !isCheckpoint && !needsInput && !isTitleDiscussion && effectiveSkip && <button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void skipAndContinue()}>
+          跳过本次修改，按原稿继续
+        </button>}
+        {!searchRecovery && !isCheckpoint && !needsInput && !isTitleDiscussion && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
           {busy ? '正在继续…' : copy.primaryAction}
         </button>}
       </div>
@@ -567,10 +593,11 @@ interface ComposerSubmission {
   pendingDraft: string
 }
 
-function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration, readerLibrary, onOpenReaderLibrary }: {
+function Composer({ bridge, startConversation, hero = false, newConversation = false, initialDraft = '', focusRequest = 0, contextChips, onSubmitted, onHandoffConsumed, onConfigureModel, onOpenStyleLibrary, styleInsertion, onStyleInserted, styleLibraryOpen, hostConfiguration, readerLibrary, onOpenReaderLibrary, settingsOpen }: {
   bridge: ClientBridge
   startConversation: ClientBridge['startConversation']
   hero?: boolean
+  settingsOpen?: boolean
   newConversation?: boolean
   initialDraft?: string
   focusRequest?: number
@@ -615,6 +642,8 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   const writable = snapshot.connection !== 'offline' && modelConfigured && (newConversation || !waitingForRecovery)
   const online = snapshot.connection !== 'offline'
   const trackMessage = snapshot.mode === 'application' && !createsConversation && !!bridge.findMessageReceipt
+  const suggestion = useNextPrompt(hostConfiguration, createsConversation || hero ? undefined : snapshot.nextPromptTurnId,
+    draftEmpty && writable && !composing && !running && !submitting && !checkingMessage && !pendingMessage && !error && !settingsOpen)
 
   function showDraft(text: string, notice: string | null) {
     draftRef.current = text
@@ -634,7 +663,7 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   }, [storageKey])
 
   useLayoutEffect(() => {
-    if (focusRequest > 0) editorRef.current?.focus()
+    if (focusRequest > 0 && document.activeElement === document.body) editorRef.current?.focus({ preventScroll: true })
     onHandoffConsumed?.()
   }, [focusRequest])
 
@@ -796,7 +825,21 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'Enter' && !event.shiftKey && !composing && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+    if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    if (suggestion.text && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'Escape') { suggestion.dismiss(); return }
+      if (event.key === 'Tab' && !draftRef.current && !event.currentTarget.textContent &&
+          bridge.getSnapshot().nextPromptTurnId === snapshot.nextPromptTurnId) {
+        event.preventDefault()
+        const text = suggestion.text
+        suggestion.dismiss()
+        showDraft(text, saveDraft(ownerRef.current.key, text) ?? '草稿已保存')
+        const editor = event.currentTarget
+        editor.ownerDocument.getSelection()?.collapse(editor, editor.childNodes.length)
+        return
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       void submit()
     }
@@ -823,19 +866,22 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
           </div>
         )}
         <div className={inputCss.scroll}>
-          <div className={inputCss.grow}>
+          <div className={clsx(inputCss.grow, suggestion.text && css.promptLayer)}>
             <div
               ref={editorRef}
               className={clsx(inputCss.input, css.composerInput)}
               contentEditable={writable}
               role="textbox"
               aria-label="写作指令"
+              data-hero-input={hero ? '' : undefined}
+              aria-describedby={suggestion.text ? 'next-prompt-hint' : undefined}
               aria-multiline="true"
               data-composer-composing={composing ? '' : undefined}
               suppressContentEditableWarning
               onCompositionStart={() => setComposing(true)}
               onCompositionEnd={() => setComposing(false)}
               onInput={event => {
+                suggestion.dismiss()
                 const nextDraft = event.currentTarget.textContent ?? ''
                 draftRef.current = nextDraft
                 setDraftStatus(saveDraft(ownerRef.current.key, nextDraft) ?? '草稿已保存')
@@ -844,7 +890,10 @@ function Composer({ bridge, startConversation, hero = false, newConversation = f
               }}
               onKeyDown={onKeyDown}
             />
-            {draftEmpty && <div className={inputCss.placeholder}>
+            {suggestion.text ? <div id="next-prompt-hint" className={css.promptHint}>
+              <span>{suggestion.text}</span>
+              <span className={css.promptShortcut}><kbd>Tab</kbd> 填入</span>
+            </div> : draftEmpty && <div className={inputCss.placeholder}>
               {!modelConfigured
                   ? '先为三档选择模型，再开始写作'
                   : !newConversation && waitingForRecovery
@@ -1425,8 +1474,11 @@ export function WritingAgentShell({
   const otherRunningSession = snapshot.sessions.find(session => session.projectId === snapshot.selectedProjectId &&
     session.id !== snapshot.selectedSessionId && session.status === 'running')
   const timeline = conversationWithPreview(snapshot.timelineBySession[snapshot.selectedSessionId] ?? [], snapshot.liveReply, snapshot.activeRunId)
+  const latestMessage = snapshot.conversationIntake?.phase === 'proposal'
+    ? timeline.findLast(item => item.kind === 'message' && item.audience !== 'diagnostic') : undefined
   if (snapshot.liveReply?.id && snapshot.liveReply.runId === snapshot.activeRunId) streamedMessageIdRef.current = snapshot.liveReply.id
   const selectedRecoveries = snapshot.recoverableRuns.filter(run => run.sessionId === snapshot.selectedSessionId)
+  const visibleRecoveries = resolveVisibleSessionRecoveries(selectedRecoveries)
   const selectedRecoveryKey = selectedRecoveries.map(run => `${run.runId}:${run.status}:${run.stopReason ?? ''}:${run.inputRequest?.candidateVersionId ?? ''}`).join('|')
   const titleWait = selectedRecoveries.findLast(run => run.inputRequest?.kind === 'publication_selection')
   const batchId = titleWait?.inputRequest?.candidateVersionId
@@ -1572,7 +1624,15 @@ export function WritingAgentShell({
   useEffect(() => {
     // Desktop handshake arrives after the first render; do not hide a restored
     // waiting conversation behind the welcome screen with a disabled composer.
-    if (snapshot.selectedSessionId.length > 0) { setHero(false); setNewConversationIntent(false) }
+    if (snapshot.selectedSessionId.length > 0) {
+      // The session snapshot can replace the welcome editor before startConversation
+      // resolves. Preserve keyboard focus only if the user was still in that editor.
+      if (document.activeElement?.hasAttribute('data-hero-input')) {
+        setComposerHandoff(current => current ?? { id: 1, draft: '', restoreFocus: true })
+      }
+      setHero(false)
+      setNewConversationIntent(false)
+    }
   }, [snapshot.selectedSessionId])
   // A creation may have committed only its project, before the first session existed.
   useEffect(() => {
@@ -1616,12 +1676,13 @@ export function WritingAgentShell({
   }, [hero, activeTab, replyToShow, snapshot.selectedSessionId, lastMessage?.id, lastMessage?.kind === 'message' && lastMessage.body,
     snapshot.liveReply?.phase, snapshot.activeRunId, snapshot.connection, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
 
-  const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false) => <CheckpointDecisionCard
+  const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false, skipCheckpoint?: RecoverableRunSummary) => <CheckpointDecisionCard
     saved={{ body: !!snapshot.deliveryWorkspace.bodyVersionId, brief: !!snapshot.brief }}
     key={recovery.runId} bridge={bridge} recovery={recovery} inlineTitle={inlineTitle}
+    skipCheckpoint={skipCheckpoint}
     onVerifyConnection={hostConfiguration?.testProviderConnection ? () => openSettings('models', recovery.interruption?.connectionTarget ?? recovery.modelFailure?.connectionTarget) : undefined}
     run={snapshot.runRecords.find(run => run.id === recovery.runId)} runActive={snapshot.activeRunId !== null}
-    canApproveCheckpoint={recovery.runId === checkpointApprovalRunId} onContinued={forceFollowLatest}
+    canApproveCheckpoint={recovery.runId === checkpointApprovalRunId || (skipCheckpoint !== undefined && skipCheckpoint.runId === checkpointApprovalRunId)} onContinued={forceFollowLatest}
     onInspect={() => {
       const launcher = extensions.listLaunchers('conversation.actions')[0]
       if (launcher !== undefined) openWritingPanel(launcher.panelId, 'process')
@@ -1847,11 +1908,13 @@ export function WritingAgentShell({
                 <p className={css.historyDraft}>{historyDraft.value}</p>
               </details>}
             </> : <>
-              {selectedRecoveries.filter(run => run.inputRequest?.kind !== 'publication_selection' ||
-                (run === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(run => renderDecision(run))}
+              {visibleRecoveries.filter(item => item.recovery.inputRequest?.kind !== 'publication_selection' ||
+                (item.recovery === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(item => renderDecision(item.recovery, false, item.skipCheckpoint))}
               {snapshot.connection === 'running' && <ConversationWorking snapshot={snapshot} bridge={bridge} />}
             {snapshot.conversationIntake?.phase === 'proposal' && <section className={css.intakeConfirmation} aria-label="确认写作方向">
-              <MarkdownContent content={snapshot.conversationIntake.summary} />
+              {!(latestMessage?.kind === 'message' && latestMessage.role === 'assistant' && !latestMessage.streaming &&
+                latestMessage.body.includes(snapshot.conversationIntake.summary)) &&
+                <MarkdownContent content={snapshot.conversationIntake.summary} />}
               <p>这个方向符合你的想法吗？也可以直接在下方告诉我怎么调整。</p>
               <button className={css.primaryAction} type="button" disabled={briefConfirming || snapshot.connection === 'running'} onClick={() => void confirmBrief()}>{briefConfirming ? '正在确认…' : '按这个方向继续'}</button>
               {briefConfirmationError !== null && <p role="alert">{briefConfirmationError}</p>}
@@ -1875,6 +1938,7 @@ export function WritingAgentShell({
           {showJumpLatest && <button className={css.jumpLatest} type="button" onClick={forceFollowLatest}>回到最新进度 ↓</button>}
           {!viewingHistory && <div className={css.composerSeat}><Composer
             bridge={bridge}
+            settingsOpen={settingsOpen}
             startConversation={creation.start}
             initialDraft={composerHandoff?.draft ?? ''}
             focusRequest={composerHandoff?.restoreFocus ? composerHandoff.id : 0}

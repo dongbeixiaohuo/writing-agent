@@ -2776,14 +2776,19 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     }
     const inputHash = contentHash(canonicalJson(command));
     const now = this.clock();
+    // Author actions group two existing commands. Keep each command's
+    // idempotency check and rollback local to its own savepoint.
+    const nested = this.authorReceiptOpen;
+    const commit = nested ? "RELEASE author_command" : "COMMIT";
+    const rollback = nested ? "ROLLBACK TO author_command; RELEASE author_command" : "ROLLBACK";
     try {
-      this.database.exec("BEGIN IMMEDIATE");
+      this.database.exec(nested ? "SAVEPOINT author_command" : "BEGIN IMMEDIATE");
       // A cancelled run permanently loses write authority, including delayed
       // asynchronous tools. Check inside the transaction before idempotency or
       // any mutation so even a stale retry cannot publish a result.
       const actor = (command as { actor?: Actor }).actor;
       if (actor?.kind === 'agent' && actor.runId && this.getRun(actor.runId)?.status === 'cancelled') {
-        this.database.exec('ROLLBACK');
+        this.database.exec(rollback);
         return failure(operationId, 'RUN_CANCELLED', 'Cancelled run cannot modify the workspace');
       }
       const prior = this.database
@@ -2793,7 +2798,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         )
         .get(operationId) as OperationRow | undefined;
       if (prior !== undefined) {
-        this.database.exec("ROLLBACK");
+        this.database.exec(rollback);
         if (prior.input_hash !== inputHash) {
           return failure(
             operationId,
@@ -2838,10 +2843,10 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             )
             .run(canonicalJson(response), now, operationId);
           this.faultInjector?.("before_transaction_commit");
-          this.database.exec("COMMIT");
+          this.database.exec(commit);
           return response;
         }
-        this.database.exec("ROLLBACK");
+        this.database.exec(rollback);
         return response;
       }
 
@@ -2859,7 +2864,7 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         )
         .run(canonicalJson(response), now, operationId);
       this.faultInjector?.("before_transaction_commit");
-      this.database.exec("COMMIT");
+      this.database.exec(commit);
       return response;
     } catch (error) {
       this.rollbackQuietly();
@@ -3485,6 +3490,30 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
         );
       },
     );
+  }
+
+  // A user action and its chat receipt must either both survive a restart or
+  // both disappear. Only synchronous, local writes belong in this transaction.
+  private authorReceiptOpen = false;
+
+  withAuthorReceipt<T extends JsonValue>(write: () => T): T {
+    if (this.readOnly) throw new SessionStoreError("STORAGE_READ_ONLY", "Workspace storage was opened in read-only mode");
+    if (this.authorReceiptOpen) throw new Error("Nested author actions are not supported");
+    this.database.exec("BEGIN IMMEDIATE");
+    this.authorReceiptOpen = true;
+    try {
+      const result = write();
+      if (result && typeof result === "object" && "then" in result && typeof result.then === "function") {
+        throw new Error("An author action must finish synchronously");
+      }
+      this.database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.rollbackQuietly();
+      throw error;
+    } finally {
+      this.authorReceiptOpen = false;
+    }
   }
 
   saveBody(

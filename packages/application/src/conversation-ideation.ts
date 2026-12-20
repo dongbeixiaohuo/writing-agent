@@ -53,14 +53,124 @@ export function formatDirectionOptions(directions: readonly string[]): string {
   return directions.map((direction, index) => `${index + 1}. ${direction}`).join('\n');
 }
 
-export function selectedDirection(input: string, directions: readonly string[]): string | undefined {
-  const text = input.trim().replace(/[。！!]+$/u, '');
-  const exact = directions.find(direction => direction.replace(/[。！!]+$/u, '') === text);
-  if (exact) return exact;
-  const ordinal = /^(?:我选|选|用|就选|就用)?\s*(?:第\s*)?([1-5一二三四五])\s*(?:个|项|条)?\s*(?:吧|就好)?$/u.exec(text);
-  if (!ordinal) return undefined;
-  const index = '一二三四五'.includes(ordinal[1]!) ? '一二三四五'.indexOf(ordinal[1]!) : Number(ordinal[1]) - 1;
-  return directions[index];
+/** Only bind an unambiguous answer to the actual options shown in this conversation.
+ * A choice requests a proposal, never approval to start writing. */
+export function resolveDirectionChoice(input: string, directions: readonly string[]) {
+  if (!directions.length) return;
+  const text = input.trim();
+  const exact = directions.findIndex(direction => direction.replace(/[。！!]+$/u, '') === text.replace(/[。！!]+$/u, ''));
+  if (exact >= 0) return { index: exact + 1, direction: directions[exact]!, supplement: '' };
+  const match = /^(我?就?先?(?:选择|选|用|写|按))?\s*(第\s*)?([1-5１-５一二三四五])\s*(?:个|项|条|种)?(?:方向|切口|角度)?\s*(?:吧|就好)?(?:$|[，,。！!；;：:\n]\s*([\s\S]*))$/u.exec(text);
+  if (!match) return;
+  if (!match[2] && match[1]?.endsWith('写') && match[3] === '一') return; // “写一个” can mean asking for one more option.
+  const digit = match[3]!.normalize('NFKC');
+  const index = '一二三四五'.indexOf(digit) + 1 || Number(digit);
+  const direction = directions[index - 1];
+  if (!direction) return;
+  let supplement = match[4]?.trim() ?? '';
+  if (supplement) {
+    // Leave comparisons, questions, changes of mind and numbered lists to the interpreter.
+    const instruction = supplement.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, '');
+    // A leading number is only a shortcut. Leave corrections and competing
+    // references in the full message for contextual interpretation.
+    if ((!match[1] && !match[2]) || defersDirectionDecision(instruction) ||
+        /[?？]|第\s*[一二三四五1-5１-５]\s*(?:个|项|条|种|方向|切口|角度)|(?:改选|换成|换个方向|算了|还是选|不对|说错|改主意|换主意|等等|更正|重新选|选另一|(?:不|算了)[，,\s]+|(?:就|再)?选\s*[一二三四五1-5１-５](?!人称))/u.test(instruction) ||
+        /(?:别|不要|不急着|暂不)(?:写(?!成|得)|定|选|开始|动笔)|(?:怎么选|合适吗|怎么样|比较一下|再推荐|先讨论|先聊聊)/u.test(instruction)) return;
+    const label = supplement.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
+    const named = directions.find(item => item.split(/[：:｜|]/u, 1)[0]!.trim() === label);
+    if (named && named !== direction) return;
+    if (named) supplement = supplement.slice(label.length).replace(/^[，,。！!；;：:\s]+/u, '');
+  }
+  return { index, direction, supplement };
+}
+
+/** Remove exact substrings already present in the chosen direction and closed-set
+ * option-pointer/acknowledgment tokens, keeping any substantive author requirement intact. */
+function residualAfterStrippingDirectionSelection(clause: string, direction: string): string {
+  let rest = clause.trim();
+  if (!rest) return '';
+  const dirClean = direction.replace(/[，,。！!？?；;：:｜|（）()「」『』“”"'\s]+/gu, '');
+
+  // Strip longest-first verbatim fragments (>= 2 chars) copied from the chosen direction,
+  // skipping inside quotes so quoted author constraints are never removed.
+  if (dirClean.length >= 2) {
+    let i = 0;
+    let out = '';
+    let inQuote: string | null = null;
+    while (i < rest.length) {
+      const ch = rest[i]!;
+      if (inQuote) {
+        out += ch;
+        if (ch === inQuote) inQuote = null;
+        i++;
+        continue;
+      }
+      if (ch === '“' || ch === '「' || ch === '『' || ch === '"') {
+        inQuote = ch === '“' ? '”' : ch === '「' ? '」' : ch === '『' ? '』' : '"';
+        out += ch;
+        i++;
+        continue;
+      }
+      let best = 0;
+      const maxLen = Math.min(dirClean.length, rest.length - i);
+      for (let len = maxLen; len >= 2; len--) {
+        const sub = rest.slice(i, i + len);
+        if (!/[，,。！!？?；;：:“”「」『』"'\s]/u.test(sub) && dirClean.includes(sub)) {
+          best = len;
+          break;
+        }
+      }
+      if (best >= 2) {
+        i += best;
+      } else {
+        out += ch;
+        i++;
+      }
+    }
+    rest = out;
+  }
+
+  return rest
+    .replace(/第\s*[1-5１-５一二三四五](?!人称|屏|次|时间|视角|现场|批|步|天|年)\s*(?:个|项|条|种)?/gu, '')
+    .replace(/(?:刚才|上面|前面|上文|你说的|你提的|你给的|提供的|推荐的|说的|提的)/gu, '')
+    .replace(/(?:方向|切口|角度|写法|选题|方案|选项|那条|那个|这个|这条|那项|这项|那种|这种|一条|一个)/gu, '')
+    .replace(/(?:我想写|我想选|我想用|我想按|我想|我就选|我就按|我就用|我就写|我就看中|我就|我先选|我先|我看中|我喜欢|我选|我用|我按|我写|就选|就按|就用|就写|先选|先按|先用|先写|选择|看中|喜欢|挺好|蛮好|很好|不错|可以|好的|就好|行|好|吧|了|呢|啊|呀|的|按|选|用|写|就|我|要|这|那|条|个|项|种)/gu, '')
+    .replace(/[，,。！!？?；;：:｜|、\s]+/gu, '');
+}
+
+/** Extract verbatim extra writing requirements from a semantic direction selection
+ * that did not match the rigid leading-number pattern, without inventing constraints
+ * for pure selection replies such as “就按刚才你说的夜班那条。”. */
+export function extractSemanticDirectionSupplement(input: string, direction: string): string | undefined {
+  const text = input.trim();
+  const stripped = text.replace(/[。！!]+$/u, '').trim();
+  if (!stripped || stripped === direction.replace(/[。！!]+$/u, '').trim()) return undefined;
+  if (!residualAfterStrippingDirectionSelection(stripped, direction)) return undefined;
+
+  const split = /^([^，,。！!；;：:\n\s]+)(?:[，,。！!；;：:\n]\s*|\s+)([\s\S]+)$/u.exec(text);
+  if (split) {
+    const head = split[1]!.trim();
+    const tail = split[2]!.trim();
+    if (!tail) return undefined;
+    if (!residualAfterStrippingDirectionSelection(head, direction)) {
+      if (!residualAfterStrippingDirectionSelection(tail, direction)) return undefined;
+      const label = direction.split(/[：:｜|]/u, 1)[0]!.trim();
+      const tailLabel = tail.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
+      if (label.length >= 2 && tailLabel === label) {
+        const rest = tail.slice(tailLabel.length).replace(/^[，,。！!；;：:\s]+/u, '').trim();
+        return rest || undefined;
+      }
+      return tail;
+    }
+    return text;
+  }
+  return text;
+}
+
+export function defersDirectionDecision(input: string): boolean {
+  const text = input.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, '');
+  return /(?:还没|没有|暂不|先不|尚未|并未)(?:想好|决定|选定|确定|定下|选|定方向)|(?:先|暂时)?(?:别|不要|不必|不用|暂不|先不)(?:急着|替我|帮我|直接)?(?:定方向|代选|生成方案|出方案|做方案|提交方案|锁定|确认方向)/u.test(text)
+    || /(?:只是|只想)(?:比较|讨论|聊聊|分析|解释)|先(?:跟我|帮我|给我)?(?:比较|讨论|聊聊|分析|解释|看看|讲讲).{0,12}(?:方向|选项|哪个|写哪|好坏|利弊|优缺点|区别|可行性|怎么选)/u.test(text);
 }
 
 export function isDirectionAcknowledgment(input: string): boolean {

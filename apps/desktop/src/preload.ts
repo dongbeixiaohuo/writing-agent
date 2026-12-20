@@ -137,6 +137,15 @@ const api: DesktopHostApi = {
     if (!response.ok) throw Object.assign(new Error(response.error.message), { code: response.error.code });
     return response.result as DesktopProviderStatusView;
   },
+  async configureNextPrompt(settings) {
+    const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'configureNextPrompt', args: [settings] });
+    if (!response.ok) throw new Error(response.error.code);
+    return response.result as import('../../../packages/client-bridge/src/model-groups.js').NextPromptSettings;
+  },
+  async nextPromptSuggestion(turnId, action) {
+    const response = await invoke({ protocolVersion: UI_BRIDGE_PROTOCOL_VERSION, method: 'nextPromptSuggestion', args: [turnId, action] });
+    return response.ok && typeof response.result === 'string' ? response.result : null;
+  },
   async testProviderConnection(target?: import('../../../packages/client-bridge/src/model-groups.js').GroupModelSelection): Promise<DesktopProviderConnectionResultView> {
     const response = await invoke({
       protocolVersion: UI_BRIDGE_PROTOCOL_VERSION,

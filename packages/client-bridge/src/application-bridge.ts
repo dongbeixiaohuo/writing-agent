@@ -16,16 +16,18 @@ import type { RunRecord } from "../../runtime/session/src/index.js";
 import { loopBudgetUsage, retryableWritingFailure } from "../../runtime/session/src/index.js";
 import { recordedModelFailureCode } from '../../runtime/llm/src/model-service-failures.js';
 import { recoveryInterruption, runDiagnostics } from './run-diagnostics.js';
-import { conversationRetries } from './conversation-retries.js';
-import { explainRunFailure, modelServiceFailure } from './run-failure-explanation.js';
+import { authorTurnRetryOperation, conversationRetries, intakeTurnRetryOperation } from './conversation-retries.js';
+import { failedDirectionSelection, failedDirectionStep } from '../../application/src/index.js';
+import { explainRunFailure, extractModelFailureEvidence, modelServiceFailure } from './run-failure-explanation.js';
 import { recordedActorStage, recordedWorkflowStage, stageActiveDurations } from './stage-timing.js';
 import { runStageActivity, submittedStage } from './run-stage-activity.js';
-import { toolPresentation } from './tool-presentation.js';
+import { recordedActorLabel, toolPresentation } from './tool-presentation.js';
 import { runTraceDetail } from './run-trace-detail.js';
 import { researchSearchesForLedger, researchSourceDisplayText, sourceWebAddress } from './research-searches.js';
 import { factCheckCompletionSummary } from './fact-summary.js';
 import { revisionComparisonMessage } from './revision-comparison-message.js';
 import { isPublicationSelectionWait, isUsablePublicationTitle } from '../../application/src/publication-choice.js';
+import { independentOfPublicationChoice } from '../../application/src/conversation-intent.js';
 import { formatIntakeReply } from '../../application/src/conversation-intake.js';
 import { intakeSearchSources } from '../../application/src/intake-search.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
@@ -46,6 +48,7 @@ import {
   type ExportPublicationOptions,
   type MessageOwner,
   type MessageReceipt,
+  type ModelFailureEvidence,
   type ProjectSummary,
   type ResumeRunOptions,
   type ResearchLedgerView,
@@ -113,6 +116,28 @@ const ACTIVE_STATUSES = new Set<RunRecord["status"]>([
   "running",
   "paused",
 ]);
+
+// Only a live hand-back to the author creates a turn. Selecting a saved
+// conversation or receiving another copy of the same snapshot never does.
+function nextPromptTurn(previous: BridgeSnapshot, next: BridgeSnapshot): string | undefined {
+  if (next.connection !== 'ready' || next.activeRunId || next.lastError ||
+      !next.selectedSessionId || next.selectedSessionId !== previous.selectedSessionId ||
+      next.selectedProjectId !== previous.selectedProjectId || next.generation !== previous.generation) return;
+  if (!previous.activeRunId) {
+    if (previous.revisionWorkspace.projectRevision === next.revisionWorkspace.projectRevision &&
+        previous.previewDocument.id === next.previewDocument.id &&
+        previous.projectStyle?.id === next.projectStyle?.id && previous.projectStyle?.version === next.projectStyle?.version) {
+      return previous.nextPromptTurnId;
+    }
+    return;
+  }
+  const run = next.runRecords.find(record => record.id === previous.activeRunId);
+  if (!run || !(run.status === 'completed' || (run.status === 'waiting_user' &&
+      ['WRITING_INPUT_REQUIRED', 'CO_CREATION_CHECKPOINT', 'FACT_CHECK_BLOCKED'].includes(run.stopReason ?? '')))) return;
+  const last = next.timelineBySession[next.selectedSessionId]?.findLast(item =>
+    item.kind === 'message' && item.audience !== 'diagnostic');
+  if (last?.kind === 'message' && last.role === 'assistant' && !last.streaming) return globalThis.crypto.randomUUID();
+}
 
 function successfulToolResult(payload: Readonly<Record<string, unknown>>, toolName?: string): Readonly<Record<string, unknown>> | null {
   const envelope = payload.result;
@@ -407,8 +432,14 @@ function nestedProviderDetail(payload: Readonly<Record<string, unknown>>): strin
   return typeof detail === "string" && detail.length > 0 ? detail : null;
 }
 
-function modelFailureDetail(code: string | null, providerDetail: string | null = null): string {
-  const service = modelServiceFailure(recordedModelFailureCode(code, providerDetail));
+function modelFailureDetail(
+  code: string | null,
+  providerDetail: string | null = null,
+  evidence?: ModelFailureEvidence,
+  phase?: 'first_response' | 'stream_idle',
+  receivedHeaders?: boolean,
+): string {
+  const service = modelServiceFailure(recordedModelFailureCode(code, providerDetail), phase, evidence, receivedHeaders);
   if (service) return `${service.detail}${service.remediation}${providerDetail === null ? '' : `（上游返回：${providerDetail}）`}`;
   const messages: Readonly<Record<string, string>> = {
     ABORTED: "写作已停止，已保存的内容仍在。",
@@ -484,7 +515,9 @@ function timelineForSession(
   projection: WritingProjectProjection,
   sessionId: string,
   retries: ReturnType<typeof conversationRetries>,
+  directionRetryId?: string,
 ): readonly TimelineItem[] {
+  const latestRunId = projection.runs.findLast(run => run.sessionId === sessionId)?.id;
   const runIds = new Set(
     projection.runs
       .filter((run) => run.sessionId === sessionId)
@@ -515,6 +548,13 @@ function timelineForSession(
     successfulToolResult(event.payload)?.stage === 'fact_check' && typeof successfulToolResult(event.payload)?.snapshotId === 'string')
     .map(event => event.runId));
   const latestModelFailureCodes = new Map<string, string>();
+  const latestModelFailures = new Map<string, {
+    evidence?: ModelFailureEvidence;
+    phase?: 'first_response' | 'stream_idle';
+    receivedHeaders?: boolean;
+    actorLabel?: string;
+  }>();
+  const requestActors = new Map<string, string>();
   // Bound to the saved result's event boundary, so later rework never changes
   // the duration shown under an earlier result. Original events are durable.
   const timingEvents = new Map<string, WritingProjectProjection['events'][number][]>();
@@ -597,10 +637,29 @@ function timelineForSession(
     const createdAt = timeLabel(event.occurredAt);
     const intake = intakeRunIds.has(event.runId);
     if (event.type === 'tool.requested' && typeof event.payload.previewId === 'string') outputPreviewIds.set(event.operationId, event.payload.previewId);
-    if (event.type === 'run.resumed' || event.type === 'request.dispatch_attempted') latestModelFailureCodes.delete(event.runId);
-    if (event.type === 'request.failed') {
+    if (event.type === 'run.resumed' || event.type === 'request.dispatch_attempted') {
+      latestModelFailureCodes.delete(event.runId);
+      latestModelFailures.delete(event.runId);
+      if (event.type === 'request.dispatch_attempted') {
+        const label = recordedActorLabel(event.payload.actor);
+        if (label) requestActors.set(event.operationId, label);
+      }
+    }
+    if (event.type === 'request.failed' || event.type === 'request.outcome_unknown') {
       const code = recordedModelFailureCode(nestedErrorCode(event.payload), nestedProviderDetail(event.payload));
-      if (code !== null) latestModelFailureCodes.set(event.runId, code);
+      if (event.type === 'request.failed' && code !== null) latestModelFailureCodes.set(event.runId, code);
+      const rawPhase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
+      const phase = rawPhase === 'first_response' || rawPhase === 'stream_idle' ? rawPhase : undefined;
+      const stream = event.payload.stream as { headersMs?: unknown } | undefined;
+      const receivedHeaders = stream && Object.hasOwn(stream, 'headersMs') ? typeof stream.headersMs === 'number' : undefined;
+      const evidence = extractModelFailureEvidence(event.payload);
+      const actorLabel = requestActors.get(event.operationId);
+      latestModelFailures.set(event.runId, {
+        ...(evidence ? { evidence } : {}),
+        ...(phase ? { phase } : {}),
+        ...(receivedHeaders === undefined ? {} : { receivedHeaders }),
+        ...(actorLabel ? { actorLabel } : {}),
+      });
     }
     if (intake && event.type === 'run.completed') continue;
     if (event.type === 'tool.completed') {
@@ -670,7 +729,7 @@ function timelineForSession(
       if (event.type === 'run.started' && event.payload.purpose === 'writing-pack:author-conversation') {
         displayedAuthorTurns.set(event.runId, instruction);
       }
-      if (event.type === 'run.started' && retries.repeatedStarts.has(event.runId)) continue;
+      if (event.type === 'run.started' && retries.supersededStarts.has(event.runId)) continue;
       if (event.type === 'run.resumed') {
         const receipt = event.payload.checkpointDecision;
         if (receipt && typeof receipt === 'object' && 'receiptId' in receipt && typeof receipt.receiptId === 'string' &&
@@ -727,10 +786,10 @@ function timelineForSession(
       event.type === "tool.outcome_unknown"
     ) {
       if (event.type === 'request.outcome_unknown') {
-        const phase = (event.payload.transport as { phase?: unknown } | undefined)?.phase;
-        const cause = modelServiceFailure(nestedErrorCode(event.payload), phase === 'first_response' || phase === 'stream_idle' ? phase : undefined);
+        const failureInfo = latestModelFailures.get(event.runId);
+        const cause = modelServiceFailure(nestedErrorCode(event.payload), failureInfo?.phase, failureInfo?.evidence, failureInfo?.receivedHeaders);
         if (cause && !retries.retired.has(event.runId)) items.push({ id: event.id, kind: 'tool', audience: 'conversation', recoveryRunId: event.runId, label: cause.title, state: 'failure',
-          detail: `${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
+          detail: `${failureInfo?.actorLabel ? `${failureInfo.actorLabel}：` : ''}${cause.detail}已保存的内容仍在。重试会重新请求模型，可能再次计费。` });
       }
       const row = operationRows.get(event.operationId);
       if (row !== undefined) {
@@ -746,6 +805,7 @@ function timelineForSession(
           const factNeedsWork = blockedFact && !independentFactRunIds.has(event.runId);
           const outputRecovery = event.type === 'request.failed' &&
             (event.payload.recovery as { kind?: string } | undefined)?.kind === 'output_truncation';
+          const failureInfo = event.type === 'request.failed' ? latestModelFailures.get(event.runId) : undefined;
           items[row] = {
             ...current,
             ...(webFailure ? { audience: 'conversation', label: webFailure.title } : {}),
@@ -756,7 +816,7 @@ function timelineForSession(
               : event.type.endsWith("outcome_unknown")
                 ? "外部结果未知，需要用户决定"
                 : event.type === "request.failed"
-                  ? modelFailureDetail(nestedErrorCode(event.payload), nestedProviderDetail(event.payload))
+                  ? modelFailureDetail(nestedErrorCode(event.payload), nestedProviderDetail(event.payload), failureInfo?.evidence, failureInfo?.phase, failureInfo?.receivedHeaders)
                   : toolFailureDetail(nestedErrorCode(event.payload)),
             state: outputRecovery ? 'pending' : !factNeedsWork && succeeded ? "success" : "failure",
           };
@@ -820,10 +880,11 @@ function timelineForSession(
       const reason = textPayload(event.payload, "stopReason");
       if (reason === 'UNKNOWN_EXTERNAL_OUTCOME' && retries.retired.has(event.runId)) continue;
       const stage = textPayload(event.payload, "stage");
-      const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason);
+      const waitingFailure = latestModelFailures.get(event.runId);
+      const service = modelServiceFailure(reason === 'PROVIDER_RETRY_DEFERRED' ? textPayload(event.payload, 'providerCode') : reason, waitingFailure?.phase, waitingFailure?.evidence, waitingFailure?.receivedHeaders);
       if (service) {
         items.push({ id: event.id, kind: 'tool', audience: 'conversation', state: 'failure', label: service.title,
-          detail: `${service.detail}已保存的内容仍在。${reason === 'PROVIDER_RETRY_DEFERRED' ? '请按下方提示的时间重试。' : service.remediation}` });
+          detail: `${waitingFailure?.actorLabel ? `${waitingFailure.actorLabel}：` : ''}${service.detail}已保存的内容仍在。${reason === 'PROVIDER_RETRY_DEFERRED' ? '请按下方提示的时间重试。' : service.remediation}` });
         continue;
       }
       if (reason === 'TOOL_NO_PROGRESS' || reason === 'PROVIDER_RETRY_DEFERRED') {
@@ -860,14 +921,16 @@ function timelineForSession(
       if (reason === 'CO_CREATION_CHECKPOINT') {
         const researchVersionId = stage === 'research' ? textPayload(event.payload, 'artifactVersionId') : null;
         if (researchVersionId) appendSavedStage(event, event.runId, 'research', researchVersionId, createdAt);
-        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？还有哪一处需要补查，也可以直接说。'
+        const question = stage === 'research' ? '可以用这版资料开始做提纲吗？想重点写哪件事，也可以直接告诉我。'
           : stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
           : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后${textPayload(event.payload, 'nextStage') === 'review_publish' ? '交给发布审校专家' : '由读者三人组试读'}。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整，再继续。'
           : stage === 'review_reader' ? '试读结束。你可以直接继续，也可以说说你想改哪里。'
           : stage === 'central_revision' ? '集中修订后的全文这样可以吗？确认后交给终审 Agent 复核问题是否解决，并打磨文字；也可以直接提出修改。'
-          : stage === 'language_review' ? '终审后的这一版你认可吗？确认后再继续标题与事实核查；需要调整可以直接说。'
+          : stage === 'language_review' && textPayload(event.payload, 'nextStage') === 'review_publish'
+            ? '这一版文字你认可吗？确认后交给陆把关检查前后矛盾和语病。'
+          : stage === 'language_review' ? '这一版文字你认可吗？确认后继续下一步，也可以直接说想改哪里。'
           : '这一阶段的结果可以吗？确认后我继续下一步，也可以直接告诉我怎么改。';
         const row = stageMessageRows.get(`${event.runId}:${stage}`);
         const message = row === undefined ? undefined : items[row];
@@ -902,12 +965,18 @@ function timelineForSession(
     const terminalState = terminal[event.type];
     if (terminalState !== undefined) {
       if (event.type === 'run.cancelled' && retries.retired.has(event.runId)) continue;
+      // The current failure has a retry card. Once the author moves on,
+      // keep this failed attempt in run records without reviving the alert.
+      if (event.type === 'run.failed' && (event.runId === directionRetryId || retries.retired.has(event.runId) ||
+          (event.runId !== latestRunId && failedDirectionStep(recorded)))) continue;
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
       const modelCode = latestModelFailureCodes.get(event.runId);
       const failureCode = code === 'MODEL_RESPONSE_INVALID' && (modelCode === 'MODEL_OUTPUT_TRUNCATED' || modelCode === 'MODEL_CONTENT_FILTERED')
         ? modelCode : code;
-      const service = event.type === 'run.failed' ? modelServiceFailure(failureCode) : undefined;
+      const failureInfo = event.type === 'run.failed' ? latestModelFailures.get(event.runId) : undefined;
+      const service = event.type === 'run.failed'
+        ? modelServiceFailure(failureCode, failureInfo?.phase, failureInfo?.evidence, failureInfo?.receivedHeaders) : undefined;
       items.push({
         id: event.id,
         kind: "tool",
@@ -915,7 +984,7 @@ function timelineForSession(
         label: service?.title ?? (transferred ? '已转交核查' : event.type === 'run.completed' && !deliveryReady(textPayload(event.payload, 'artifactVersionId')) ? '阶段已保存 · 交付待处理' : terminalState.label),
         detail:
           event.type === "run.failed"
-            ? modelFailureDetail(failureCode)
+            ? `${failureInfo?.actorLabel ? `${failureInfo.actorLabel}：` : ''}${modelFailureDetail(failureCode, null, failureInfo?.evidence, failureInfo?.phase, failureInfo?.receivedHeaders)}`
             : event.type === "run.budget_exhausted"
               ? intake
                 ? savedIntakeReplyRunIds.has(event.runId)
@@ -1118,6 +1187,96 @@ function runRecordView(
       passedFactSnapshotId !== null && passedFactSnapshotId === projection.factCheck.currentSnapshotId &&
       projection.factCheck.status === "passed",
   };
+}
+
+function conversationRetryStaleness(
+  projection: WritingProjectProjection,
+  run: RunRecord,
+): { readonly stale: boolean; readonly message?: string } {
+  const start = projection.events.find(event => event.runId === run.id && event.type === 'run.started');
+  if (!start) {
+    return { stale: true, message: '缺少原始启动记录，已拦截旧重试以保护当前稿件，请重新确认目标。' };
+  }
+  const purpose = start.payload.purpose;
+  const startSeq = start.projectSeq;
+  if (purpose === 'writing-pack:author-conversation') {
+    const expectedFromStart = typeof start.payload.expectedBodyVersionId === 'string'
+      ? start.payload.expectedBodyVersionId
+      : start.payload.expectedBodyVersionId === null
+        ? null
+        : undefined;
+    const baselineBodyVersion = expectedFromStart !== undefined
+      ? (expectedFromStart === null ? null : projection.bodyVersions.find(v => v.id === expectedFromStart) ?? null)
+      : projection.bodyVersions.filter(v => v.createdEventSeq <= startSeq).at(-1) ?? null;
+    const baselineBodyId = expectedFromStart !== undefined ? expectedFromStart : (baselineBodyVersion?.id ?? null);
+    const currentBodyVersion = projection.bodyVersions.at(-1) ?? null;
+    const currentBodyId = projection.currentBody?.id ?? currentBodyVersion?.id ?? null;
+    if (baselineBodyId !== currentBodyId) {
+      // Distinguish A7 (this exact failed turn already committed its own body version)
+      // from A1 (the author or another operation saved a newer body version afterward).
+      const committedByThisRun = currentBodyVersion?.actor.kind === 'agent' && currentBodyVersion.actor.runId === run.id;
+      if (!committedByThisRun) {
+        const baseOrdinal = baselineBodyId ? projection.bodyVersions.findIndex(v => v.id === baselineBodyId) + 1 : 0;
+        const currentOrdinal = currentBodyId ? projection.bodyVersions.findIndex(v => v.id === currentBodyId) + 1 : 0;
+        const detail = baseOrdinal > 0 && currentOrdinal > 0
+          ? `当前正文已更新为第 ${currentOrdinal} 版（原请求发于第 ${baseOrdinal} 版）`
+          : '当前正文已发生变化';
+        return {
+          stale: true,
+          message: `${detail}，已拦截旧重试以保护新稿。原指令仍保留在对话中，请确认目标后重新说明。`,
+        };
+      }
+    }
+    if (projection.brief && projection.brief.createdEventSeq > startSeq &&
+        !(projection.brief.actor.kind === 'agent' && projection.brief.actor.runId === run.id)) {
+      return {
+        stale: true,
+        message: '写作简报在本次失败后已更新，已拦截旧重试。原指令仍保留在对话中，请按最新简报重新确认。',
+      };
+    }
+    const publicationChange = !independentOfPublicationChoice(textPayload(start.payload, 'displayInstruction') ?? '') &&
+      projection.events.findLast(event =>
+        event.projectSeq > startSeq && event.runId !== run.id &&
+        (event.type === 'artifact.version_committed' || event.type === 'artifact.rolled_back') &&
+        (event.payload.kind === 'title' ||
+          (event.payload.kind === 'report' && event.payload.logicalKey === 'author-publication-candidates')));
+    if (publicationChange) {
+      return {
+        stale: true,
+        message: publicationChange.payload.kind === 'title'
+          ? '发布标题已在本次失败后变更，已拦截旧重试。请按当前标题状态重新操作。'
+          : '候选标题已换成新的一组，原来的序号可能指向另一条标题。请从新列表里重新选择。',
+      };
+    }
+    const sessionRuns = new Set(projection.runs.filter(candidate => candidate.sessionId === run.sessionId).map(candidate => candidate.id));
+    const priorWait = projection.events.findLast(event =>
+      event.projectSeq < startSeq && event.runId !== undefined && event.runId !== null && sessionRuns.has(event.runId) &&
+      event.type === 'run.waiting_user' && event.payload.stopReason === 'CO_CREATION_CHECKPOINT');
+    if (priorWait?.runId) {
+      const checkpointAdvancedLater = projection.events.some(event =>
+        event.projectSeq > startSeq && event.runId === priorWait.runId &&
+        ((event.type === 'run.resumed' && event.payload.decision !== 'retry_unknown') ||
+          event.type === 'run.completed' || event.type === 'run.cancelled'));
+      if (checkpointAdvancedLater) {
+        return {
+          stale: true,
+          message: '原待确认阶段已经推进，已拦截旧重试，未改动当前进度。',
+        };
+      }
+    }
+    return { stale: false };
+  }
+  if (purpose === 'writing-pack:intake') {
+    if (projection.brief?.brief.confirmationStatus === 'confirmed') {
+      return { stale: true, message: '写作简报已确认，已拦截旧的选题重试。' };
+    }
+    if (projection.brief && projection.brief.createdEventSeq > startSeq &&
+        !(projection.brief.actor.kind === 'agent' && projection.brief.actor.runId === run.id)) {
+      return { stale: true, message: '写作方案在本次失败后已更新，已拦截旧重试。原要求仍保留在对话中。' };
+    }
+    return { stale: false };
+  }
+  return { stale: false };
 }
 
 function initialConversation(projection: WritingProjectProjection, operationId: string) {
@@ -1974,8 +2133,10 @@ export class ApplicationClientBridge implements ClientBridge {
       this.#snapshot.revision + 1, this.#snapshot.settings, null), true);
   }
 
-  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string): { runId: string } {
+  #startIntake(projectId: string, sessionId: string | undefined, body: string, operationId: string, retryDirectionRunId?: string, reuseLastUserTurn?: boolean): { runId: string } {
     const handle = this.#service.startConversationTurn({ projectId,
+      ...(retryDirectionRunId ? { retryDirectionRunId } : {}),
+      ...(reuseLastUserTurn ? { reuseLastUserTurn: true } : {}),
       ...(sessionId === undefined ? {} : { sessionId }), model: this.#model.model, parameters: this.#model.parameters,
       userInstruction: body, operationId });
     this.#handoffError = null;
@@ -2205,6 +2366,57 @@ export class ApplicationClientBridge implements ClientBridge {
         const run = projection.runs.find((candidate) => candidate.id === runId);
         if (run === undefined) throw new Error("RUN_SCOPE_INVALID");
         const start = projection.events.find(event => event.runId === runId && event.type === 'run.started');
+        if (run.status === 'failed' && start?.payload.purpose === 'writing-pack:intake') {
+          const failed = failedDirectionSelection(projection.events, this.#snapshot.selectedSessionId,
+            this.#service.getConversationIntake(projectId, projection), projection.project);
+          if (failed?.runId === run.id) {
+            if (decision !== 'resume' || feedback || options.checkpointApproval || options.factSearchDecision) {
+              throw new Error('RUN_NOT_RECOVERABLE');
+            }
+            this.#requireModelConfiguration();
+            this.#startIntake(projectId, run.sessionId, failed.message, operationId, run.id);
+            return;
+          }
+          const sessionRuns = projection.runs.filter(candidate => candidate.sessionId === run.sessionId);
+          const retries = conversationRetries(projection.events, sessionRuns);
+          const savedInstruction = textPayload(start.payload, 'displayInstruction')?.trim();
+          const hasSavedReply = projection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+            typeof successfulToolResult(event.payload)?.reply === 'string');
+          if (sessionRuns.at(-1)?.id !== run.id || retries.retired.has(run.id) || hasSavedReply || !savedInstruction ||
+              projection.brief?.brief.confirmationStatus === 'confirmed' ||
+              decision !== 'resume' || options.checkpointApproval || options.factSearchDecision) {
+            throw new Error('RUN_NOT_RECOVERABLE');
+          }
+          const staleness = conversationRetryStaleness(projection, run);
+          if (staleness.stale) {
+            throw Object.assign(new Error(staleness.message ?? 'STALE_RETRY_CONTEXT'), { code: 'STALE_RETRY_CONTEXT' });
+          }
+          if (projection.runs.some(candidate => ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
+          this.#requireModelConfiguration();
+          await this.selectSession(projectId, run.sessionId);
+          this.#startIntake(projectId, run.sessionId, feedback || savedInstruction, intakeTurnRetryOperation(run.id), undefined, !feedback);
+          return;
+        }
+        if (run.status === 'failed' && start?.payload.purpose === 'writing-pack:author-conversation') {
+          const sessionRuns = projection.runs.filter(candidate => candidate.sessionId === run.sessionId);
+          const retries = conversationRetries(projection.events, sessionRuns);
+          const savedInstruction = textPayload(start.payload, 'displayInstruction')?.trim();
+          const hasSavedReply = projection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+            typeof successfulToolResult(event.payload)?.reply === 'string');
+          const staleness = conversationRetryStaleness(projection, run);
+          if (staleness.stale) {
+            throw Object.assign(new Error(staleness.message ?? 'STALE_RETRY_CONTEXT'), { code: 'STALE_RETRY_CONTEXT' });
+          }
+          if (sessionRuns.at(-1)?.id !== run.id || retries.retired.has(run.id) || hasSavedReply || !savedInstruction ||
+              decision !== 'resume' || options.checkpointApproval || options.factSearchDecision) {
+            throw new Error('RUN_NOT_RECOVERABLE');
+          }
+          if (projection.runs.some(candidate => ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
+          this.#requireModelConfiguration();
+          await this.selectSession(projectId, run.sessionId);
+          this.#startAuthorReply(projectId, run.sessionId, feedback || savedInstruction, authorTurnRetryOperation(run.id));
+          return;
+        }
         if (!feedback && !options.checkpointApproval) {
           const independent = start?.payload.purpose === 'writing-pack:fact-check';
           const entry = this.#service.enterFactCheck({ projectId, runId, sessionId: run.sessionId, operationId,
@@ -2249,6 +2461,10 @@ export class ApplicationClientBridge implements ClientBridge {
         if (start?.payload.purpose === 'writing-pack:author-conversation') {
           if (!['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) throw new Error('RUN_NOT_RECOVERABLE');
           if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && decision !== 'retry_unknown') throw new Error('UNKNOWN_OUTCOME_REQUIRES_CONFIRMATION');
+          const staleness = conversationRetryStaleness(projection, run);
+          if (staleness.stale) {
+            throw Object.assign(new Error(staleness.message ?? 'STALE_RETRY_CONTEXT'), { code: 'STALE_RETRY_CONTEXT' });
+          }
           if (projection.runs.some(candidate => candidate.id !== runId && ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
           const instruction = feedback || textPayload(start.payload, 'displayInstruction');
           if (!instruction) throw new Error('EMPTY_MESSAGE');
@@ -2261,6 +2477,10 @@ export class ApplicationClientBridge implements ClientBridge {
         if (start?.payload.purpose === 'writing-pack:intake') {
           if (!['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) throw new Error('RUN_NOT_RECOVERABLE');
           if (run.stopReason === 'UNKNOWN_EXTERNAL_OUTCOME' && decision !== 'retry_unknown') throw new Error('UNKNOWN_OUTCOME_REQUIRES_CONFIRMATION');
+          const staleness = conversationRetryStaleness(projection, run);
+          if (staleness.stale) {
+            throw Object.assign(new Error(staleness.message ?? 'STALE_RETRY_CONTEXT'), { code: 'STALE_RETRY_CONTEXT' });
+          }
           if (projection.runs.some(candidate => candidate.id !== runId && ACTIVE_STATUSES.has(candidate.status))) throw new Error('RUN_ALREADY_ACTIVE');
           // Intake has no draft prerequisites. Retire the interrupted attempt,
           // preserve its audit trail, and retry only after this user decision.
@@ -2713,6 +2933,9 @@ export class ApplicationClientBridge implements ClientBridge {
   }
 
   #replace(next: BridgeSnapshot, force: boolean): void {
+    const turn = nextPromptTurn(this.#snapshot, next);
+    if (turn) next.nextPromptTurnId = turn;
+    else delete next.nextPromptTurnId;
     if (!force && JSON.stringify({ ...this.#snapshot, revision: 0 }) === JSON.stringify({ ...next, revision: 0 })) return;
     this.#snapshot = next;
     for (const listener of this.#listeners) listener();
@@ -2789,7 +3012,11 @@ export class ApplicationClientBridge implements ClientBridge {
     const selectedSessionId = selectedSession?.id ?? "";
     const selectedRuns = selectedProjection?.runs.filter(run => run.sessionId === selectedSessionId) ?? [];
     const retries = conversationRetries(selectedProjection?.events ?? [], selectedRuns);
-    const savedMessages = selectedProjection && selectedSessionId ? timelineForSession(selectedProjection, selectedSessionId, retries) : [];
+    const intakeState = selectedProjection ? this.#service.getConversationIntake(selectedProjectId, selectedProjection) : null;
+    const directionRetry = selectedProjection && intakeState && selectedRuns.at(-1)?.status === 'failed'
+      ? failedDirectionSelection(selectedProjection.events, selectedSessionId, intakeState, selectedProjection.project) : undefined;
+    const savedMessages = selectedProjection && selectedSessionId
+      ? timelineForSession(selectedProjection, selectedSessionId, retries, directionRetry?.runId) : [];
     const savedReplies = new Map<string, NonNullable<RunRecordView['successfulRetry']>>();
     if (retries.successors.size) {
       const visibleMessages = new Set(savedMessages.filter(item => item.kind === 'message').map(item => item.id));
@@ -2989,12 +3216,13 @@ export class ApplicationClientBridge implements ClientBridge {
         const selection = this.#service.getProjectStyleSelection(selectedProjectId);
         return selection === undefined ? {} : { projectStyle: selection ? { id: selection.id, version: selection.version, name: selection.name } : null };
       })()),
-      conversationIntake: selectedProjection === undefined ? null : (() => {
-        const state = this.#service.getConversationIntake(selectedProjectId, selectedProjection);
-        return { phase: state.phase, summary: state.summary, proposalVersionId: state.proposalVersionId };
-      })(),
+      conversationIntake: intakeState === null ? null : {
+        phase: intakeState.phase, summary: intakeState.summary, proposalVersionId: intakeState.proposalVersionId,
+      },
+      // A superseded proposal remains available to the revision tool, not
+      // to the composer's legacy confirmation button or the run status.
       brief:
-        selectedProjection?.brief === null || selectedProjection?.brief === undefined
+        selectedProjection?.brief == null || selectedProjection.brief.id === intakeState?.invalidatedProposalVersionId
           ? null
           : {
               versionId: selectedProjection.brief.id,
@@ -3025,20 +3253,53 @@ export class ApplicationClientBridge implements ClientBridge {
               materialCount: selectedProjection.materials.length,
             },
       recoverableRuns: selectedRuns
-        .flatMap((run) => {
+        .flatMap((run): RecoverableRunSummary[] => {
+          const failureStep = runViews.get(run.id)?.diagnostics?.trace?.findLast(step => step.kind === 'model');
+          const modelFailure = failureStep?.status === 'failed' &&
+            (modelServiceFailure(failureStep.errorCode, failureStep.transport?.phase, failureStep.modelFailureEvidence) || failureStep.errorCode)
+            ? { ...(failureStep.connectionTarget ? { connectionTarget: failureStep.connectionTarget } : {}),
+                ...(failureStep.modelFailureEvidence ? { evidence: failureStep.modelFailureEvidence } : {}),
+                ...(failureStep.actorLabel ? { actorLabel: failureStep.actorLabel } : {}),
+                ...(failureStep.errorCode ? { errorCode: failureStep.errorCode } : {}) } : undefined;
+          if (directionRetry?.runId === run.id) return [{
+            runId: run.id, sessionId: run.sessionId, status: 'waiting_user' as const,
+            stopReason: directionRetry.stopReason, checkpointStage: null, nextStage: null,
+            ...(modelFailure ? { modelFailure } : {}),
+          }];
+          if (run.status === 'failed' && selectedRuns.at(-1)?.id === run.id && !retries.retired.has(run.id) && selectedProjection) {
+            const startEvent = selectedProjection.events.find(event => event.runId === run.id && event.type === 'run.started');
+            const purpose = startEvent?.payload.purpose;
+            const savedInstruction = textPayload(startEvent?.payload ?? {}, 'displayInstruction')?.trim();
+            const hasSavedReply = selectedProjection.events.some(event => event.runId === run.id && event.type === 'tool.completed' &&
+              typeof successfulToolResult(event.payload)?.reply === 'string');
+            const retryableConversation = (purpose === 'writing-pack:author-conversation' ||
+              (purpose === 'writing-pack:intake' && selectedProjection.brief?.brief.confirmationStatus !== 'confirmed')) &&
+              !hasSavedReply && Boolean(savedInstruction) && !conversationRetryStaleness(selectedProjection, run).stale;
+            if (retryableConversation && savedInstruction) {
+              return [{
+                runId: run.id, sessionId: run.sessionId, status: 'waiting_user' as const,
+                stopReason: 'CONVERSATION_TURN_RETRY', checkpointStage: null, nextStage: null,
+                preservedMessage: savedInstruction,
+                ...(modelFailure ? { modelFailure } : {}),
+              }];
+            }
+          }
           const historicalFailure = retryableWritingFailure(run, run.status === 'failed'
             ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
           if (!(historicalFailure || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
             !(run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
               selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id))) return [];
+          if (selectedProjection && !historicalFailure && ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) {
+            const startPurpose = selectedProjection.events.find(event => event.runId === run.id && event.type === 'run.started')?.payload.purpose;
+            if ((startPurpose === 'writing-pack:author-conversation' || startPurpose === 'writing-pack:intake') &&
+                conversationRetryStaleness(selectedProjection, run).stale) {
+              return [];
+            }
+          }
           const checkpoint = historicalFailure ? { checkpointStage: null, nextStage: historicalFailure.stage } : selectedProjection === undefined || run.status === 'budget_exhausted'
             ? { checkpointStage: null, nextStage: null }
             : checkpointStages(selectedProjection, run.id);
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
-          const failureStep = runViews.get(run.id)?.diagnostics?.trace?.findLast(step => step.kind === 'model');
-          const modelFailure = failureStep?.status === 'failed' && modelServiceFailure(failureStep.errorCode)
-            ? { ...(failureStep.connectionTarget ? { connectionTarget: failureStep.connectionTarget } : {}),
-                ...(failureStep.modelFailureEvidence ? { evidence: failureStep.modelFailureEvidence } : {}) } : undefined;
           const emptyReplies = retries.emptyReplies.get(run.id) ?? 0;
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
           return [{

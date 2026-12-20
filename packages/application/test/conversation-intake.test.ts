@@ -17,7 +17,7 @@ import {
 } from "../src/index.js";
 import { buildConversationIntakePrompt, confirmConversationBriefState, getConversationIntakeState } from "../src/conversation-intake.js";
 import { createConversationIntent } from "../src/conversation-intent.js";
-import { mergeConversationIdeation, readConversationIdeation } from '../src/conversation-ideation.js';
+import { mergeConversationIdeation, readConversationIdeation, resolveDirectionChoice } from '../src/conversation-ideation.js';
 import { intentFixtureEvents } from './intent-fixture.js';
 
 type ToolArgs = Readonly<Record<string, unknown>>;
@@ -425,12 +425,115 @@ describe("conversation intake", () => {
       const intent = provider.intentRequests.at(-1)!;
       assert.match(intent.messages[0]!.content, /核对作者本轮选了哪个方向。.*只调用interpret_author_reply/su);
       assert.doesNotMatch(intent.messages[0]!.content, /你只负责理解作者本轮的真实意图/u);
-      assert.match(intent.messages[1]!.content, /第二个/u);
+      assert.equal(provider.intentRequests.length, 1);
+      assert.equal(JSON.parse(intent.messages[1]!.content).currentUserMessage, '继续');
+      assert.equal(second.modelRequestCount, 1);
       const confirmed = f.service.confirmConversationBrief('project-1', pending.proposalVersionId!, 'notes-confirm');
       assert.equal(confirmed.phase, 'confirmed');
       assert.equal(confirmed.brief.topic, '夜跑后的观察');
       assert.deepEqual(confirmed.ideation, pending.ideation);
       assert.deepEqual(confirmed.brief.authorAuthorization.firsthandMaterialIds, []);
+      assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
+    } finally { f.close(); }
+  });
+
+  it('uses only one clearly selected displayed direction and preserves quoted wording', () => {
+    const choices = ['城市：谁在跑步', '夜班：为什么绕路', '陪伴：同行的人'];
+    const supplement = '第一段就问“走哪一条？”';
+    assert.deepEqual(resolveDirectionChoice('就写第２条，夜班。' + supplement, choices),
+      { index: 2, direction: choices[1], supplement });
+    const extra = '但别写成三问清单；开头就用绕路这件事，结尾留一个具体追问给读者。';
+    assert.deepEqual(resolveDirectionChoice('先写第1条，' + extra, choices),
+      { index: 1, direction: choices[0], supplement: extra });
+    for (const text of ['先写第1条，但先别写正文', '先写第2条，还是换成第3条', '先写第1条，但先别动笔',
+      '先写第1条，夜班。', '先写一个，看看感觉', '先写第1条，别写了']) {
+      assert.equal(resolveDirectionChoice(text, choices), undefined, text);
+    }
+    for (const text of ['就写第4条', '第1条和第2条对比一下', '第1条，还是选第2条', '选1，先别写',
+      '我选第1条吗？', '就写第1条，夜班。', '“选第2个”', '继续', '写一个，别太长', '1. 第一项']) {
+      assert.equal(resolveDirectionChoice(text, choices), undefined, text);
+    }
+    assert.equal(resolveDirectionChoice('就写第1条', []), undefined);
+  });
+
+  it('binds a numbered direction with extra writing instructions before requesting a proposal', async () => {
+    const directions = ['夜跑路线：夜跑的人为什么绕远路？', '谁在陪你跑', '从夜班说起'];
+    const extra = '开头别复述路线，直接从“绕远的那座桥”切入，落到谁在绕路。';
+    const message = '就写第1条，夜跑路线。' + extra;
+    const provider = new IntakeProvider([[{ ...ideaResponse, ideation: { directions, reactions: [] } }],
+      [proposalResponse('模型换了另一个方向')]]);
+    const f = fixture(provider);
+    try {
+      const first = await f.service.startConversationTurn(runInput('想写夜跑', 'offer')).result;
+      const result = await f.service.startConversationTurn(runInput(message, 'choose-and-explain', first.sessionId)).result;
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 1);
+      const request = provider.requests.at(-1)!;
+      assert.equal(request.tools?.[0]?.name, 'submit_writing_proposal');
+      const prompt = request.messages.find(m => m.role === 'user')!.content;
+      assert.ok(prompt.includes(message));
+      assert.ok(prompt.includes('本轮已选方向：' + directions[0]));
+      assert.doesNotMatch(prompt, /respond_writing_intake/u);
+      const state = f.service.getConversationIntake('project-1');
+      assert.equal(state.phase, 'proposal');
+      assert.equal(state.brief?.topic, directions[0]);
+      assert.deepEqual(state.brief?.constraints, [extra]);
+      assert.ok(state.reply.includes(extra));
+      assert.equal(state.sourceTurns.at(-1)?.quote, message);
+      assert.equal(state.brief?.confirmationStatus, 'tentative');
+      assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
+    } finally { f.close(); }
+  });
+
+  it('recovers an empty tool finish with one private proposal response through the same save checks', async () => {
+    const directions = ['绕远的桥｜夜跑的人为什么绕远路', '夜班｜谁陪你跑', '灯光｜沿街的变化'];
+    const extra = '但别写成三问清单；开头就用绕路这件事，结尾留一个具体追问给读者。';
+    const input = '先写第1条，' + extra;
+    class EmptyProposal extends IntakeProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (request.tools?.some(tool => tool.name === 'interpret_author_reply')) {
+          yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: 'interpret_author_reply',
+            argumentsDelta: JSON.stringify({ intent: 'propose_direction', selectionIndex: '1', reason: '第一个方向' }) };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        } else if (request.tools?.some(tool => tool.name === 'submit_writing_proposal')) {
+          this.requests.push(request);
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        } else if (!request.tools?.length) {
+          this.requests.push(request);
+          const { brief, assumptions } = proposalResponse(directions[1]!).proposal;
+          yield { type: 'text_delta', delta: JSON.stringify({ brief, assumptions }) };
+          yield { type: 'completed', finishReason: 'stop' };
+        } else yield* super.providerStream(request);
+      }
+    }
+    const provider = new EmptyProposal([[{ ...ideaResponse, ideation: { directions, reactions: [] } }]]);
+    const f = fixture(provider);
+    try {
+      const first = await f.service.startConversationTurn(runInput('想写夜跑', 'offer')).result;
+      const result = await f.service.startConversationTurn(runInput(input, 'choose', first.sessionId)).result;
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.modelRequestCount, 2);
+      const [initial, repair] = provider.requests.slice(-2);
+      assert.deepEqual(initial!.tools?.map(t => t.name), ['submit_writing_proposal']);
+      assert.equal(repair!.tools, undefined);
+      assert.equal(repair!.parameters.toolChoice, 'none');
+      assert.equal(initial!.model, repair!.model);
+      const messages = repair!.messages.map(m => m.content).join('\n');
+      assert.ok(messages.includes(input) && messages.includes('本轮已选方向：' + directions[0]));
+      assert.doesNotMatch(messages, /respond_writing_intake|调用submit_writing_proposal/u);
+      const state = f.service.getConversationIntake('project-1');
+      assert.equal(state.phase, 'proposal');
+      assert.equal(state.brief?.topic, directions[0]);
+      assert.deepEqual(state.brief?.constraints, [extra]);
+      assert.equal(state.brief?.confirmationStatus, 'tentative');
+      assert.equal(state.sourceTurns.length, 2);
+      assert.equal(state.assistantTurns.length, 2);
+      assert.match(state.reply, /别写成三问清单/u);
+      assert.doesNotMatch(state.reply, /"brief"|targetCharacters/u);
+      const events = f.storage.listRunEvents(result.runId);
+      assert.equal(events.filter(e => e.type === 'request.failed').length, 1);
+      assert.equal(events.filter(e => e.type === 'tool.requested' && e.payload.toolName === 'submit_writing_proposal').length, 1);
+      assert.equal(f.storage.inspectProject('project-1')!.currentBriefVersionId, state.proposalVersionId);
       assert.equal(f.storage.inspectProject('project-1')!.latestBodyVersionId, null);
     } finally { f.close(); }
   });
@@ -1389,6 +1492,148 @@ describe("conversation intake", () => {
       assert.equal(f.storage.listArtifactVersions("project-1", "report", "conversation-intake").length, 0);
     } finally {
       f.close();
+    }
+  });
+
+  it("A5: a change of mind or undecided answer cannot be consumed by a leading-number shortcut", async () => {
+    const { defersDirectionDecision, resolveDirectionChoice } = await import("../src/conversation-ideation.js");
+    const options = ["投诉热线", "催款电话", "行业账期"];
+    for (const text of ["第一条，不对，就选 2。", "第一条，不，选二。", "第一条，改主意了，写催款电话。"]) {
+      assert.equal(resolveDirectionChoice(text, options), undefined);
+      assert.equal(defersDirectionDecision(text), false);
+    }
+    for (const text of ["第二条，先跟我讲讲它的利弊，我还没决定。", "第二条，先分析可行性，别生成方案。"]) {
+      assert.equal(resolveDirectionChoice(text, options), undefined);
+      assert.equal(defersDirectionDecision(text), true);
+    }
+    assert.equal(resolveDirectionChoice("第二条，先分析背景，再写案例。", options)?.index, 2);
+  });
+
+  it("A5: preserves leading, trailing, space-separated and audience requirements across reload into research, outline and draft", async () => {
+    const { extractSemanticDirectionSupplement } = await import("../src/conversation-ideation.js");
+    const { ImmediateWorkflowProvider } = await import("../../client-bridge/test/helpers/workflow-provider.js");
+    const { collaborationState } = await import("./collaboration-fixture.js");
+    const { withCheckpointIntent } = await import("./intent-fixture.js");
+
+    const dir2 = "从第一次催款电话切入看小微供应链账期困局";
+    // 纯选择表达不得污染约束
+    assert.equal(extractSemanticDirectionSupplement("就按刚才你说的催款电话那条。", dir2), undefined);
+    assert.equal(extractSemanticDirectionSupplement("第二个方向挺好", dir2), undefined);
+    // 各类前置/后置/空格/受众/纠偏要求必须保留
+    assert.match(extractSemanticDirectionSupplement("第二条用第一人称写，最后落在电话挂断的那一刻。", dir2) ?? "", /第一人称.*最后落在电话挂断的那一刻/u);
+    assert.match(extractSemanticDirectionSupplement("我想让夜班护士听得懂的那种就第二条", dir2) ?? "", /夜班护士/u);
+    assert.equal(extractSemanticDirectionSupplement("我就看中催款电话那个角度 全篇第一人称", dir2), "全篇第一人称");
+    assert.match(extractSemanticDirectionSupplement("不选第一条，改选第二条，写成给刚毕业新人看的避坑笔记", dir2) ?? "", /刚毕业新人看的避坑笔记/u);
+
+    // 端到端链路：持久化简报 -> 关库重启 -> 确认开写 -> 核对 research / outline / draft 真实出站请求
+    const directions = [
+      "从投诉热线切入看消费者维权成本",
+      dir2,
+      "盘点近三年行业账期变化趋势",
+    ];
+    for (const sample of [
+      { msg: "第二条用第一人称写，最后落在电话挂断的那一刻。", mustContain: ["第一人称", "最后落在电话挂断的那一刻"] },
+      { msg: "我想让夜班护士听得懂的那种就第二条", mustContain: ["夜班护士"] },
+      { msg: "我就看中催款电话那个角度 全篇第一人称", mustContain: ["全篇第一人称"] },
+      { msg: "第一条，不对，就选 2，开头用第一人称。", mustContain: ["第一人称"] },
+    ]) {
+      const workspaceDir = mkdtempSync(join(tmpdir(), "wa-a5-e2e-"));
+      let storage = openWorkspaceStorage({ workspacePath: workspaceDir });
+      class A5IntakeProvider extends ModelProviderBase {
+        constructor() {
+          super("a5-intake", "1", { protocol: "mock", tools: "supported", streaming: "supported", usage: "reported" });
+        }
+        protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+          const tool = request.tools?.[0]?.name;
+          if (tool === "interpret_author_reply") {
+            yield {
+              type: "tool_call_delta", index: 0, id: `${request.requestId}-i`, name: "interpret_author_reply",
+              argumentsDelta: JSON.stringify({ intent: "propose_direction", selectionIndex: 2, reason: "选中第二条并附带要求" }),
+            };
+            yield { type: "completed", finishReason: "tool_calls" };
+            return;
+          }
+          if (tool === "submit_writing_proposal") {
+            yield {
+              type: "tool_call_delta", index: 0, id: `${request.requestId}-p`, name: "submit_writing_proposal",
+              argumentsDelta: JSON.stringify({
+                brief: {
+                  topic: directions[1], genre: "narrative_observation", audience: "普通读者", targetCharacters: 2000,
+                  // 模拟模型省略或改写约束，测试程序仍完整保留作者原话要求
+                  constraints: ["不要空泛说教"], voice: null, styleReference: null, platform: "微信公众号", publicationGoal: "primary",
+                },
+                assumptions: ["约 2000 字"],
+              }),
+            };
+            yield { type: "completed", finishReason: "tool_calls" };
+            return;
+          }
+          yield {
+            type: "tool_call_delta", index: 0, id: `${request.requestId}-r`, name: "respond_writing_intake",
+            argumentsDelta: JSON.stringify({
+              reply: "提供三个方向：", summary: "账期选题方向", questions: [],
+              ideation: { directions, reactions: [] }, proposal: null, confirmation: null,
+            }),
+          };
+          yield { type: "completed", finishReason: "tool_calls" };
+        }
+      }
+
+      try {
+        let app = new WritingApplicationService({ storage, provider: new A5IntakeProvider() });
+        app.createProject({ projectId: "p", operationId: "create", name: "A5端到端", mode: "quick", actor: { kind: "user", id: "u" } });
+        const t1 = await app.startConversationTurn({ projectId: "p", model: "mock", parameters: {}, userInstruction: "想写小微企业账期，给几个方向" }).result;
+        assert.equal(t1.ok, true);
+        const t2 = await app.startConversationTurn({ projectId: "p", sessionId: t1.sessionId, model: "mock", parameters: {}, userInstruction: sample.msg }).result;
+        assert.equal(t2.ok, true);
+
+        const proposed = app.getConversationIntake("p");
+        assert.equal(proposed.phase, "proposal");
+        assert.equal(proposed.brief?.topic, dir2);
+        for (const token of sample.mustContain) {
+          assert.ok((proposed.brief?.constraints ?? []).join(" ").includes(token), `${sample.msg}: 持久化简报约束必须保留「${token}」`);
+        }
+
+        // 关闭并重开数据库，核对简报约束无丢失
+        storage.close();
+        storage = openWorkspaceStorage({ workspacePath: workspaceDir });
+        const wfRequests: { actor: string | undefined; text: string }[] = [];
+        class TrackingWorkflowProvider extends ImmediateWorkflowProvider {
+          protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+            const state = collaborationState(request);
+            wfRequests.push({ actor: state?.actor, text: JSON.stringify(request.messages) });
+            yield* super.providerStream(request);
+          }
+        }
+        app = new WritingApplicationService({ storage, provider: new TrackingWorkflowProvider() });
+        const reopened = app.getConversationIntake("p");
+        for (const token of sample.mustContain) {
+          assert.ok((reopened.brief?.constraints ?? []).join(" ").includes(token), `${sample.msg}: 重开后简报约束必须仍含「${token}」`);
+        }
+        app.confirmConversationBrief("p", reopened.proposalVersionId!, "confirm-a5");
+        const pInfo = storage.inspectProject("p")!;
+        const draftInput = {
+          projectId: "p", sessionId: t1.sessionId, expectedProjectRevision: pInfo.revision,
+          expectedBriefVersionId: pInfo.currentBriefVersionId!, model: "mock", parameters: {},
+          budget: { maxModelRequests: 40, maxToolCalls: 60, maxRetriesPerRequest: 0, maxMajorRevisions: 0 },
+        };
+        const run = await app.runDraft(draftInput);
+        await app.resumeDraft(withCheckpointIntent(storage, {
+          ...draftInput, expectedProjectRevision: storage.inspectProject("p")!.revision,
+          runId: run.runId, operationId: "step-draft", decision: "resume", userInstruction: "继续",
+        })).result;
+
+        for (const actor of ["research", "outline", "draft"]) {
+          const reqs = wfRequests.filter(r => r.actor === actor);
+          assert.ok(reqs.length > 0, `${sample.msg}: 应有 ${actor} 阶段请求`);
+          for (const token of sample.mustContain) {
+            assert.ok(reqs.some(r => r.text.includes(token)), `${sample.msg}: ${actor} 实际出站请求必须包含「${token}」`);
+          }
+        }
+      } finally {
+        storage.close();
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
     }
   });
 });

@@ -43,7 +43,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
 ].join('\n');
 
 export const FOCUSED_REVISION_CONTRACT = [
-  '只输出 JSON {"reviewEdits":{"baseBodyVersionId":"本次正文版本号","edits":[]}}。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
+  '只输出 JSON {"reviewEdits":{"edits":[]}}。稿件版本由程序绑定。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
   'sentence 只填 findingId、kind 和一句 replacement，由程序定位，不回传 originQuote。审校只圈了半句时用 paragraph，交修改后的完整段落，跨段引文写 paragraphId，删整段用空串。alsoResolves 只列同段一起解决且未单列的意见编号。有 sectionHeading 的意见只改小标题，交一次 section_heading，replacement 填新标题文字，不用此编号修改正文。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
   '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，直接改写引文，不要原样留下再追加解释。明确要求移动原句时用 paragraph，原处删去这句，目标段可在整段原文前或后原样接入所移引文一次，别挤掉原有细节或对话。drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
 ].join('\n');
@@ -168,7 +168,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(revisionEchoes.length ? ['revisionEchoes 是修订后与前文重复的条件。前文已经讲过、后来只换种说法时，让后段接着讲主角，别把旁人的处境再带回来。条件或后果有变化时保留。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
-    '只回复一个 JSON 对象，顶层字段为 lintEdits，内含输入中的 baseBodyVersionId 和修改数组 edits。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
+    '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
   const task = scope ? '请润色本次返工涉及的句段。' : openingRepeat
     ? '请先用前几条 edits 处理 openingRepeat，再润色全文。把 earlier 和 later 对照着读，同一动作和结果只讲一次。' +
@@ -582,11 +582,14 @@ export function normalizeSectionEdits(input: Readonly<Record<string, JsonValue>>
 /** A normally finished reply can omit the wrapper's final brace. Read only
  * a complete, standalone edit object. The normal version, anchor and author
  * permission checks still run on the original values. */
-export function recoverReviewEdits(text: string) {
+export function recoverReviewEdits(text: string, bodyVersionId?: string) {
   const wrapper = /^\s*\{\s*"reviewEdits"\s*:\s*(?=\{)/u.exec(text);
   if (!wrapper) return null;
   try {
-    const edits: unknown = JSON.parse(text.slice(wrapper[0].length));
+    const edits = JSON.parse(text.slice(wrapper[0].length));
+    if (bodyVersionId && edits && typeof edits === 'object' && !Object.hasOwn(edits, 'baseBodyVersionId')) {
+      edits.baseBodyVersionId = bodyVersionId;
+    }
     return reviewEdits.safeParse(edits).success ? { reviewEdits: edits } : null;
   } catch {
     return null;
@@ -596,6 +599,8 @@ export function recoverReviewEdits(text: string) {
 const excerptEdits = z.strictObject({ baseBodyVersionId: shortText(200), replacement: span });
 const { $schema: _excerptSchema, ...excerptSchema } = z.toJSONSchema(excerptEdits, { target: 'draft-07' });
 export const REVIEW_EXCERPT_SCHEMA = excerptSchema;
+const { $schema: _excerptReply, ...excerptReply } = z.toJSONSchema(excerptEdits.omit({ baseBodyVersionId: true }), { target: 'draft-07' });
+export const REVIEW_EXCERPT_REPLY = excerptReply;
 const sentenceContinuation = /([。！？!?][”’」』）)"']*)[\t ]*[^\s”’」』）)"']/u;
 const withinSentence = (value: string) => !sentenceContinuation.test(value);
 function completeSentenceRange(paragraph: string, quote: string, start: number) {
@@ -710,11 +715,31 @@ const lintSubmission = z.strictObject({ baseBodyVersionId: shortText(200), edits
 // Leave item validation to the save handler so one malformed edit cannot block the others.
 const { $schema: _submissionSchema, ...lintSubmissionSchema } = z.toJSONSchema(lintSubmission, { target: 'draft-07' });
 export const LINT_SUBMISSION_SCHEMA = lintSubmissionSchema;
+const { $schema: _replySchema, ...lintReplySchema } = z.toJSONSchema(lintSubmission.omit({ baseBodyVersionId: true }), { target: 'draft-07' });
+export const LINT_REPLY_SCHEMA = lintReplySchema;
+
+// Only for text replies to a request already bound to an immutable body.
+// A stale ID identifying a real version is a conflict, not a transcription error.
+// Persisted tool calls, the current body and every edit anchor are still checked on save.
+export function bindModelEdits(submitted: Readonly<Record<string, JsonValue>>, field: 'reviewEdits' | 'lintEdits' | 'paragraphEdits',
+  requestedBodyId: string, isStoredVersion: (id: string) => boolean): Readonly<Record<string, JsonValue>> {
+  const patch = submitted[field];
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return submitted;
+  const id = 'baseBodyVersionId' in patch ? patch.baseBodyVersionId : undefined;
+  if (id !== undefined) {
+    // Legacy prompts echoed the identifier. Repair only a one-character typo
+    // in a UUID that doesn't resolve, never an arbitrary or known version.
+    if (typeof id !== 'string' || id === requestedBodyId || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu.test(id)
+      || id.length !== requestedBodyId.length || [...id].filter((c, i) => c !== requestedBodyId[i]).length !== 1
+      || isStoredVersion(id)) return submitted;
+  }
+  return { ...submitted, [field]: { ...patch, baseBodyVersionId: requestedBodyId } };
+}
 
 export function normalizeFinalLintResponse(submitted: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
   // Some models omit only the outer field. Keep the original version and edit data;
   // the save handler still checks the version, item format, and exact anchors.
-  const wrapped = Object.keys(submitted).length === 2 && typeof submitted.baseBodyVersionId === 'string' && Array.isArray(submitted.edits)
+  const wrapped = Object.keys(submitted).every(key => key === 'baseBodyVersionId' || key === 'edits') && Array.isArray(submitted.edits)
     ? { lintEdits: submitted } : submitted;
   const patch = wrapped.lintEdits;
   if (!patch || typeof patch !== 'object' || !('edits' in patch) || !Array.isArray(patch.edits)) return wrapped;

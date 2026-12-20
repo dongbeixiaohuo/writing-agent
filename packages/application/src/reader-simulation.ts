@@ -50,12 +50,135 @@ export const SIMULATED_READERS = DEFAULT_READER_GROUP.readers.map((reader, index
     introduction: reader.prompt.replace(`\n${READER_INVITATION}`, '') };
 });
 
+export interface ParsedReaderReaction {
+  readonly id: 'a' | 'b' | 'c';
+  readonly ordinal: 1 | 2 | 3;
+  readonly name: string;
+  readonly block: string;
+}
+
+/** Parse combined review_reader markdown back into the three independent reader blocks. */
+export function parseReaderReactions(rawReport: string): readonly ParsedReaderReaction[] {
+  const normalized = rawReport.replace(/\r\n/gu, '\n').trim();
+  if (!normalized) return [];
+  const matches = [...normalized.matchAll(/^##\s+模拟读者\s+([ABC])\s*·\s*([^\n]+)$/gmu)];
+  if (matches.length === 0) return [];
+  const out: ParsedReaderReaction[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i]!;
+    const letter = (m[1] ?? '').toLowerCase() as 'a' | 'b' | 'c';
+    const ordinal = (letter === 'a' ? 1 : letter === 'b' ? 2 : 3) as 1 | 2 | 3;
+    const name = (m[2] ?? '').replace(/\s*·\s*反馈未完成$/u, '').trim();
+    const start = m.index!;
+    const end = i + 1 < matches.length ? matches[i + 1]!.index! : normalized.length;
+    const block = normalized.slice(start, end).trim();
+    if (block) out.push({ id: letter, ordinal, name, block });
+  }
+  return out;
+}
+
+function stripQuoted(text: string): string {
+  return text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, '').trim();
+}
+
+function mentionedReaderIds(clause: string, reactions: readonly ParsedReaderReaction[]): Set<'a' | 'b' | 'c'> {
+  const hits = new Set<'a' | 'b' | 'c'>();
+  // Count people, not numbered examples, details or sentences in the article.
+  clause = clause.replace(/第\s*[一二两三123]\s*(?:个|位|名)(?!(?:人|读者|试读|的?(?:意[见思]|建议|反馈|说|提|反应|看法)|和|与|先|[、，,]|$))/gu, '');
+  if (/读者|试读|意见|建议|反馈|说的|采纳|采用|(?:按|听|参考|忽略|排除)\s*[abc]/iu.test(clause)) {
+    for (const m of clause.matchAll(/(?<![a-z0-9])([abc])(?![a-z0-9])/giu)) hits.add(m[1]!.toLowerCase() as 'a' | 'b' | 'c');
+  }
+  if (/(?:第\s*[一1](?:\s*[位个名]|[、,，和与]\s*[二三23])|(?:模拟)?读者\s*[A1](?![a-z0-9])|(?:最|头)一[位个](?:读者)?)/iu.test(clause)) hits.add('a');
+  if (/(?:第\s*[二两2](?:\s*[位个名]|[、,，和与]\s*[一三13])|第\s*[一1]\s*[、,，和与]\s*[二2]\s*[位个名]|(?:模拟)?读者\s*[B2](?![a-z0-9]))/iu.test(clause)) hits.add('b');
+  if (/(?:第\s*[三3]\s*[位个名]|第\s*[一二12]\s*[、,，和与]\s*[三3]\s*[位个名]|(?:模拟)?读者\s*[C3](?![a-z0-9])|最后一[位个](?:读者)?)/iu.test(clause)) hits.add('c');
+  for (const r of reactions) {
+    const shortName = r.name.split(/[（(]/u, 1)[0]!.trim();
+    if (shortName.length >= 2 && clause.includes(shortName)) hits.add(r.id);
+  }
+  return hits;
+}
+
+/** Extract a temporary reading situation from a retest instruction; returns undefined for plain retest commands. */
+export function extractReaderRetestContext(instruction: string | null | undefined): string | undefined {
+  const text = instruction?.trim();
+  if (!text) return undefined;
+  const residual = text
+    .replace(/(?:不改正文|不要改正文|别改正文|不改稿|不要改稿|不重写|不重跑(?:写作|核查|事实核查)?|只重测|仅重测|只试读|仅试读)/gu, '')
+    .replace(/(?:请|麻烦|帮我|帮忙|按|根据|针对|基于|就|只)?(?:当前|现在|这版|最新|最终)?(?:的)?(?:成稿|正文|文章|稿件|初稿|草稿|标题|主标题|配文|分发文案)/gu, '')
+    .replace(/(?:请|麻烦|帮我|帮忙|再|重新|再让|重新让|让)?(?:三位|三名|三个)?(?:独立的?)?(?:模拟)?(?:读者)?(?:再|重新)?(?:模拟)?(?:读者)?(?:试读|重测|测|读|看|反馈|反应)(?:一遍|一次|一下|看看)?/gu, '')
+    .replace(/[和与及并、，,。！!？?；;：:\s]+/gu, '');
+  if (!residual) return undefined;
+  return text;
+}
+
+/**
+ * Filter persisted reader reactions strictly to the subset authorized by the author's
+ * instruction. Returns undefined when the author rejects all reader feedback or issues
+ * an independent edit request that does not ask to adopt reader reactions.
+ */
+export function selectAuthorizedReaderFeedback(instruction: string, rawReport: string): string | undefined {
+  const reactions = parseReaderReactions(rawReport);
+  if (reactions.length === 0) return undefined;
+  const text = stripQuoted(instruction);
+  if (!text) return undefined;
+
+  // Explicit rejection of all reader feedback
+  if (/(?:^|[，,。；;])\s*(?:这次|这轮)?(?:三[个位名]?|全部|所有)?(?:读者|试读)?(?:的)?(?:意见|反馈|建议)?(?:全都?|都)(?:不用管|别管|不管|不要管|不采纳|不采用|忽略|跳过|不用)/u.test(text)) {
+    return undefined;
+  }
+
+  const clauses = text.split(/[，,。！!；;\n]+/u).map(c => c.trim()).filter(Boolean);
+  const included = new Set<'a' | 'b' | 'c'>();
+  const excluded = new Set<'a' | 'b' | 'c'>();
+  let exclusiveInclude = false;
+
+  const isExclusionClause = (clause: string) =>
+    /(?:排除|忽略|不用管|别管|不管|不要管|一概别管|(?:不要?|别)(?:采纳|采用|参考)|不用|别按|不要按|别听|不用听|去掉|撇开|跳过|放一?放|放在一?边|搁置|暂缓|先不考虑|(?:意见|建议|反馈)(?:先|暂时)?不要$)/u.test(clause);
+  const isOnlyQualifier = (clause: string) =>
+    /(?:^|[^不])(?:只|仅)(?:采用|采纳|按|照|听|保留|参考|用|管)/u.test(clause);
+
+  for (const clause of clauses) {
+    if (/(?:其他|其余|另外)(?:两[个位名]|几位|几人|人|的)?(?:意见|反馈|建议)?(?:一概|全都?|都)?(?:不用管|别管|不管|不要管|忽略|排除|不采纳|不采用)/u.test(clause)) {
+      exclusiveInclude = true;
+      continue;
+    }
+    const hits = mentionedReaderIds(clause, reactions);
+    if (hits.size === 0) {
+      if (isExclusionClause(clause) && /(?:试读|读者)(?:们)?(?:的)?(?:意见|反馈|建议|反应)/u.test(clause)) return undefined;
+      continue;
+    }
+    if (isExclusionClause(clause) && !isOnlyQualifier(clause)) {
+      for (const id of hits) excluded.add(id);
+    } else {
+      for (const id of hits) included.add(id);
+      if (isOnlyQualifier(clause)) exclusiveInclude = true;
+    }
+  }
+
+  if (included.size > 0) {
+    const selected = reactions.filter(r => included.has(r.id) && !excluded.has(r.id));
+    return selected.length > 0 ? selected.map(r => r.block).join('\n\n') : undefined;
+  }
+  if (excluded.size > 0) {
+    const selected = reactions.filter(r => !excluded.has(r.id));
+    return selected.length > 0 ? selected.map(r => r.block).join('\n\n') : undefined;
+  }
+  if (exclusiveInclude) return undefined;
+
+  // A target audience is not permission to copy a trial report into a revision.
+  const refersToReaders = /(?:按|参考|综合|采纳|结合|听|照着?|根据|吸收|采用)(?:照|一下|刚才|上面|上述|这轮|本轮|这批|全部|所有|他们|大家|这|的|三[个位名])*(?:试读|读者(?:的|们|说|提|给|意见|反馈|建议)|意见|反馈|建议)/u.test(text)
+    || /(?:试读|读者)(?:们)?(?:提出|给出)?的?(?:意见|反馈|建议|反应).{0,8}(?:采纳|采用|参考|综合|修改|改一下|处理)|(?:按|听|照)他们(?:说|提|的)/u.test(text);
+  return refersToReaders ? reactions.map(r => r.block).join('\n\n') : undefined;
+}
+
 export function createReaderTextTasks(input: {
   article: string;
   title?: string;
   distributionCopy?: string;
   standalone?: boolean;
   readerGroup?: ReaderGroup | undefined;
+  /** Temporary reading situation bound to this single retest only; never saved to global reader profiles. */
+  readingContext?: string | undefined;
 }): NonNullable<AgentRequestPolicy['parallelTextTasks']> {
   // A confirmed publication title replaces the leading working heading for trial reading.
   const body = input.title ? input.article.replace(/^ {0,3}#[\t ]+[^\r\n]*(?:\r?\n|$)/u, '').trimStart() : input.article;
@@ -63,6 +186,10 @@ export function createReaderTextTasks(input: {
   const screens = readingScreens(article);
   const paged = screens.length > 1;
   const group = input.readerGroup ?? DEFAULT_READER_GROUP;
+  const scenario = input.readingContext?.trim();
+  const scenarioPrefix = scenario
+    ? `【本轮阅读情境（仅本次试读临时生效，请保持你原本的读者身份与真实直觉，不要迎合作者）】${scenario}\n\n`
+    : '';
   const readers = group.readers.map((reader, index) => {
     const id = ['a', 'b', 'c'][index]!;
     return { ...reader, id, actor: `review_reader_${id}` };
@@ -82,7 +209,7 @@ export function createReaderTextTasks(input: {
         setName: group.name, start: 0, end: reader.prompt.length }],
       messages: [
         { role: 'system', content: reader.prompt },
-        { role: 'user', content: paged ? screenMessage(screens[0]!, false) : article },
+        { role: 'user', content: `${scenarioPrefix}${paged ? screenMessage(screens[0]!, false) : article}` },
       ],
     })),
     validate: text => !!text.trim() && (!paged || ![NEXT_SCREEN, LEAVE].includes(text.trim())),

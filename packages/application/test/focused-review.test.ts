@@ -1,11 +1,33 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
+
+test('model edits bind to the requested draft, preserving real version conflicts and exact anchor checks', () => {
+  const draft = '580448e7-cbc5-433a-9621-31aa7fee7ad9';
+  const typo = draft.replace('433a', '433e');
+  const older = draft.replace('433a', '4332');
+  const stored = (id: string) => id === older;
+  const edits = [{ kind: 'wording', quote: '这样的安静', replacement: '这份安静', reason: '更简洁' }];
+  const body = '我喜欢这样的安静。';
+  for (const field of ['reviewEdits', 'paragraphEdits', 'lintEdits'] as const) {
+    for (const input of [{ edits }, { edits, baseBodyVersionId: typo }]) {
+      assert.deepEqual(bindModelEdits({ [field]: input }, field, draft, stored)[field], { edits, baseBodyVersionId: draft });
+    }
+    for (const id of [older, 'other', draft.replace('433a', '43ff')]) {
+      const input = { [field]: { edits, baseBodyVersionId: id } };
+      assert.equal(bindModelEdits(input, field, draft, stored), input);
+    }
+  }
+  const patch = bindModelEdits(normalizeFinalLintResponse({ edits }), 'lintEdits', draft, stored).lintEdits;
+  assert.equal(applyLintEdits(body, draft, patch, []).content, '我喜欢这份安静。');
+  assert.throws(() => applyLintEdits(body, older, patch, []), /当前绑定/);
+  assert.equal(applyLintEdits('我喜欢安静。', draft, patch, []).content, '我喜欢安静。');
+});
 
 test('language review locates a gloss after a quote and an action repeated as a question well beyond the opening', () => {
   const dialogue = '老徐说：“我把晚饭提前，吃完饭还能多陪孩子走一会儿。”';
@@ -1738,8 +1760,8 @@ test('an explicitly selected excerpt binds the earlier sentence and writes the t
         assert.deepEqual(state.target, { paragraphId: 'p3', quote: early });
         assert.equal(state.finding.quote, late);
         assert.equal(state.paragraphScope, undefined);
-        assert.equal(state.revisionOutputSchema.properties.reviewEdits.properties.baseBodyVersionId.const, state.baseBodyVersionId);
-        return { reviewEdits: { baseBodyVersionId: state.baseBodyVersionId, replacement: modelText } };
+        assert.deepEqual(state.revisionOutputSchema.properties.reviewEdits.required, ['replacement']);
+        return { reviewEdits: { replacement: modelText } };
       }
       assert.equal(state.body, expected);
       return { lintEdits: patch([], state.baseBodyVersionId) };

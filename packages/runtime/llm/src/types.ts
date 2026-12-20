@@ -119,7 +119,14 @@ export interface ModelError {
   readonly providerDetail?: string;
   readonly toolSchemaFeedback?: {
     readonly toolName: string;
-    readonly issues: readonly { readonly path: string; readonly rule: string; readonly message: string; readonly expected: JsonValue }[];
+    readonly issues: readonly {
+      readonly path: string;
+      readonly rule: string;
+      readonly message: string;
+      readonly expected: JsonValue;
+      readonly receivedType?: string;
+      readonly itemRefs?: readonly string[];
+    }[];
   };
   readonly status?: number;
   readonly retryAfterMs?: number;

@@ -130,6 +130,8 @@ describe("Desktop renderer bridge", () => {
       "startConversation",
       "confirmConversation",
       "runFactCheck",
+      "configureNextPrompt",
+      "nextPromptSuggestion",
       "failureAnalysisStatus",
       "configureFailureAnalysisModel",
       "analyzeRunFailure",

@@ -69,6 +69,8 @@ export type DesktopRpcMethod =
   | "configureProvider"
   | "selectProvider"
   | "configureModelGroups"
+  | "configureNextPrompt"
+  | "nextPromptSuggestion"
   | "listProviderModels"
   | "failureAnalysisStatus"
   | "configureFailureAnalysisModel"
@@ -124,6 +126,8 @@ export const DESKTOP_RPC_METHODS = Object.freeze([
   "configureProvider",
   "selectProvider",
   "configureModelGroups",
+  "configureNextPrompt",
+  "nextPromptSuggestion",
   "listProviderModels",
   "failureAnalysisStatus",
   "configureFailureAnalysisModel",
@@ -206,6 +210,7 @@ export interface DesktopSavedProviderView {
 }
 
 export interface DesktopProviderStatusView {
+  readonly nextPrompt?: import('./model-groups.js').NextPromptSettings;
   readonly modelGroups?: import('./model-groups.js').ModelGroupSelections;
   readonly credentialChecked?: boolean;
   readonly activeProfileId?: string | null;
@@ -325,6 +330,8 @@ export interface DesktopHostConfiguration {
   configureProvider(input: DesktopProviderSetupInput): Promise<DesktopProviderStatusView>;
   selectProvider(profileId: string, model: string): Promise<DesktopProviderStatusView>;
   configureModelGroups?(groups: import('./model-groups.js').ModelGroupSelections): Promise<DesktopProviderStatusView>;
+  configureNextPrompt?(settings: import('./model-groups.js').NextPromptSettings): Promise<import('./model-groups.js').NextPromptSettings>;
+  nextPromptSuggestion?(turnId: string, action: 'predict' | 'dismiss'): Promise<string | null>;
   listProviderModels(input: DesktopProviderSetupInput): Promise<readonly string[]>;
   testProviderConnection(target?: import('./model-groups.js').GroupModelSelection): Promise<DesktopProviderConnectionResultView>;
   backupWorkspace(): Promise<DesktopWorkspaceBackupResultView>;

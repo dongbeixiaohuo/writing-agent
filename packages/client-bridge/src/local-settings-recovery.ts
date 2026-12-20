@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 
 const settings = {
@@ -7,8 +7,20 @@ const settings = {
   search: { code: 'SEARCH_SETTINGS_INVALID', label: '搜索设置', fallback: '外部搜索已关闭，可在设置中重新启用' },
   provider: { code: 'DESKTOP_PROVIDER_PROFILE_INVALID', label: '模型配置', fallback: '可以继续打开稿件，在设置中重新配置模型' },
   failureAnalysis: { code: 'FAILURE_ANALYSIS_SETTINGS_INVALID', label: '报错分析设置', fallback: '请在备份与排障中重新选择分析模型' },
+  nextPrompt: { code: 'NEXT_PROMPT_SETTINGS_INVALID', label: '指令预测设置', fallback: '已关闭指令预测，可在模型设置中重新开启' },
 } as const;
 type SettingsKind = keyof typeof settings;
+
+export function writeLocalSettings(path: string, settings: unknown): void {
+  const temporary = path + '.tmp-' + randomUUID();
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    writeFileSync(temporary, JSON.stringify(settings) + '\n', { flag: 'wx', mode: 0o600 });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
 
 function errorCode(error: unknown): string | undefined {
   return error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;

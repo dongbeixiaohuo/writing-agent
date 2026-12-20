@@ -997,4 +997,98 @@ describe("Anthropic-compatible provider", () => {
       assert.deepEqual(await iterator.next(), { done: true, value: undefined });
     });
   });
+
+  it("S5: handles empty partial_json deltas cleanly while rejecting real start-vs-delta conflicts", async () => {
+    const scenarios = [
+      {
+        name: "zero-empty",
+        tool: {
+          name: "read_conversation_history",
+          description: "读取历史",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        },
+        startInput: {},
+        deltas: [""],
+        expectOk: true,
+        expectedArgs: {},
+      },
+      {
+        name: "start-only",
+        tool: readMaterialTool,
+        startInput: { materialId: "E042" },
+        deltas: [],
+        expectOk: true,
+        expectedArgs: { materialId: "E042" },
+      },
+      {
+        name: "start-then-empty",
+        tool: readMaterialTool,
+        startInput: { materialId: "E042" },
+        deltas: ["", ""],
+        expectOk: true,
+        expectedArgs: { materialId: "E042" },
+      },
+      {
+        name: "empty-then-complete",
+        tool: readMaterialTool,
+        startInput: {},
+        deltas: ["", '{"materialId":"E042"}'],
+        expectOk: true,
+        expectedArgs: { materialId: "E042" },
+      },
+      {
+        name: "start-then-conflict",
+        tool: readMaterialTool,
+        startInput: { materialId: "E042" },
+        deltas: ['{"materialId":"E099"}'],
+        expectOk: false,
+        expectedArgs: null,
+      },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      await withLocalServer((_request, response) => {
+        sendEvents(response, [
+          {
+            event: "message_start",
+            data: { type: "message_start", message: { id: `msg-${scenario.name}`, usage: { input_tokens: 10, output_tokens: 1 } } },
+          },
+          {
+            event: "content_block_start",
+            data: {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: `toolu_${scenario.name}`, name: scenario.tool.name, input: scenario.startInput },
+            },
+          },
+          ...scenario.deltas.map((partial_json) => ({
+            event: "content_block_delta",
+            data: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json } },
+          })),
+          { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+          { event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } } },
+          { event: "message_stop", data: { type: "message_stop" } },
+        ]);
+      }, async (baseURL) => {
+        const events = await collectModelEvents(createProvider(baseURL).stream({
+          requestId: `req-${scenario.name}`,
+          model: "fixture-tool-model",
+          messages: [{ role: "user", content: "调用工具" }],
+          tools: [scenario.tool],
+          parameters: { toolChoice: "required" },
+        }));
+        const terminal = events.at(-1);
+        if (scenario.expectOk) {
+          assert.equal(terminal?.type, "completed", `${scenario.name}: 预期成功，实际 ${JSON.stringify(terminal)}`);
+          const call = events.find((e) => e.type === "tool_call_complete");
+          assert.ok(call && call.type === "tool_call_complete", `${scenario.name}: 应产出完整工具调用`);
+          assert.deepEqual(call.call.arguments, scenario.expectedArgs, `${scenario.name}: 参数应精确一致`);
+        } else {
+          assert.equal(terminal?.type, "error", `${scenario.name}: 非空冲突必须报错`);
+          if (terminal?.type === "error") assert.equal(terminal.error.code, "MODEL_RESPONSE_INVALID");
+          assert.equal(events.some((e) => e.type === "tool_call_complete"), false, `${scenario.name}: 冲突时不得产出可执行调用`);
+        }
+      });
+    }
+  });
 });

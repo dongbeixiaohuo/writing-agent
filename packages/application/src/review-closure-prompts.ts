@@ -65,7 +65,7 @@ export const PARAGRAPH_REVISION_SUBMISSION = [
   REVISION_SCOPE,
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
-  '按revisionOutputSchema输出paragraphEdits，只提交实际需要替换的段落，不重新提交全文或另造总论点。baseBodyVersionId与paragraphId照抄绑定值；不需要修改的段落不提交。',
+  '按revisionOutputSchema输出paragraphEdits，填入原有paragraphId和替换内容，只交实际需要修改的段落，不重新提交全文或另造总论点。稿件版本由程序绑定。',
 ].join('\n');
 
 export const READING_EDITOR_INSTRUCTIONS = [
@@ -80,7 +80,7 @@ export const READING_REVISION_INSTRUCTIONS = [
   REVISION_SCOPE,
   COLUMN_PROSE_LIMITS,
   RESEARCH_ATTRIBUTION_GUIDANCE,
-  '按revisionOutputSchema提交paragraphEdits；baseBodyVersionId和paragraphId照抄绑定值，只提交实际改动。程序保留其他段落、标题和顺序。replacement是给读者的文章，可为空删除，不附解释。',
+  '按revisionOutputSchema提交paragraphEdits，填入原有paragraphId，只提交实际改动。程序绑定稿件版本并保留其他段落、标题和顺序。replacement是给读者的文章，可为空删除，不附解释。',
 ].join('\n');
 
 const LEGACY_READING_AUDIT = COLUMN_PROSE_LIMITS + '\n' +

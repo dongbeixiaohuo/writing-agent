@@ -25,6 +25,12 @@ export const MODEL_GROUPS = [
 
 export type ModelGroup = typeof MODEL_GROUPS[number]['id'];
 export interface GroupModelSelection { readonly profileId: string; readonly model: string }
+export interface NextPromptSettings {
+  readonly enabled: boolean;
+  /** null follows the current balanced assignment, including later changes. */
+  readonly selection: GroupModelSelection | null;
+}
+export const DEFAULT_NEXT_PROMPT_SETTINGS: NextPromptSettings = { enabled: true, selection: null };
 export type ModelGroupSelections = Readonly<Record<ModelGroup, GroupModelSelection | null>>;
 export const DEFAULT_MODEL_GROUPS: ModelGroupSelections = { planning: null, writing: null, review: null };
 

@@ -198,6 +198,11 @@ async function handleRpc(
   if (currentHost === null) {
     return { ok: false, error: { code: "DESKTOP_HOST_NOT_READY", message: "Desktop host is not ready" } };
   }
+  // A disposable suggestion must never hold up an update, restore or normal work.
+  if (parsed.method === 'nextPromptSuggestion') {
+    const result = await currentHost.nextPromptSuggestion(parsed.args[0], parsed.args[1]).catch(() => null);
+    return { ok: true, result };
+  }
   activeDesktopRequests++;
   try {
     if (parsed.method === 'styleLibrary') {
@@ -271,6 +276,9 @@ async function handleRpc(
     if (parsed.method === 'configureModelGroups') {
       const result = await currentHost.configureModelGroups(parseModelGroups(parsed.args[0]));
       return { ok: true, result, snapshot: currentHost.bridge.getSnapshot() };
+    }
+    if (parsed.method === 'configureNextPrompt') {
+      return { ok: true, result: await currentHost.configureNextPrompt(parsed.args[0]) };
     }
     if (parsed.method === "configureProvider") {
       const inputProfile: DesktopProviderProfileInput = parseDesktopProviderProfileInput(parsed.args[0]);

@@ -1,20 +1,58 @@
 import type { DesktopProviderStatusView } from '../../../client-bridge/src/desktop-bridge.ts'
-import { DEFAULT_MODEL_GROUPS, MODEL_GROUPS, type GroupModelSelection, type ModelGroupSelections } from '../../../client-bridge/src/model-groups.ts'
+import { DEFAULT_MODEL_GROUPS, DEFAULT_NEXT_PROMPT_SETTINGS, MODEL_GROUPS, type GroupModelSelection, type ModelGroupSelections, type NextPromptSettings } from '../../../client-bridge/src/model-groups.ts'
 import css from './WritingAgentShell.module.css'
 
 const selectionKey = (selection: GroupModelSelection | null) => selection ? JSON.stringify([selection.profileId, selection.model]) : ''
 
-export function ModelGroupSettings({ status, busy, onChange }: {
-  status: DesktopProviderStatusView; busy: boolean; onChange: (groups: ModelGroupSelections) => void
-}) {
-  const groups = status.modelGroups ?? DEFAULT_MODEL_GROUPS
-  const choices = (status.profiles ?? []).flatMap(profile => {
+function verifiedChoices(status: DesktopProviderStatusView) {
+  return (status.profiles ?? []).flatMap(profile => {
     const verified = profile.verifiedModels ?? (profile.verifiedAt ? { [profile.model]: profile.verifiedAt } : {})
     if (profile.tools !== 'supported' || (profile.credentialChecked === true && !profile.configured)) return []
     return profile.models.filter(model => Object.hasOwn(verified, model)).map(model => ({
       value: { profileId: profile.profileId, model }, label: `${profile.displayName} / ${model}`,
     }))
   })
+}
+
+export function NextPromptModelSettings({ status, busy, onChange }: {
+  status: DesktopProviderStatusView; busy: boolean; onChange: (settings: NextPromptSettings) => void
+}) {
+  const settings = status.nextPrompt ?? DEFAULT_NEXT_PROMPT_SETTINGS
+  const choices = verifiedChoices(status)
+  const balanced = status.modelGroups?.planning ?? null
+  const following = choices.find(choice => selectionKey(choice.value) === selectionKey(balanced))
+  const selected = selectionKey(settings.selection)
+  const unavailable = settings.selection && !choices.some(choice => selectionKey(choice.value) === selected)
+  return <section className={css.modelGroups} aria-label="下一步指令预测">
+    <div className={css.providerTitleRow}>
+      <h3 className={css.settingsSectionTitle}>下一步指令预测</h3>
+      <label className={css.promptToggle}>
+        <span>{settings.enabled ? '已开启' : '已关闭'}</span>
+        <input type="checkbox" role="switch" aria-label="开启下一步指令预测" checked={settings.enabled} disabled={busy}
+          onChange={event => onChange({ ...settings, enabled: event.target.checked })} />
+      </label>
+    </div>
+    <p className={css.settingHint}>全知之眼会在空白输入框里提示你可能想说的话。按 Tab 填入，编辑后由你发送。可在「角色提示词」里调整它的写法。</p>
+    <label className={css.formField}><span>预测模型</span>
+      <select aria-label="指令预测模型" value={selected} disabled={busy || (!choices.length && !selected)}
+        onChange={event => {
+          const selection = choices.find(choice => selectionKey(choice.value) === event.target.value)?.value ?? null
+          onChange({ ...settings, selection })
+        }}>
+        <option value="">跟随均衡模型 · {following?.label ?? (balanced ? '当前不可用' : '尚未分配')}</option>
+        {unavailable && <option disabled value={selected}>{settings.selection?.model} · 不可用，请重新验证或选择</option>}
+        {choices.map(choice => <option key={selectionKey(choice.value)} value={selectionKey(choice.value)}>{choice.label}</option>)}
+      </select>
+    </label>
+    <p className={css.settingHint}>开启后，每轮最多额外调用一次模型，使用本篇的近期对话、写作偏好和稿件片段，可能产生费用。</p>
+  </section>
+}
+
+export function ModelGroupSettings({ status, busy, onChange }: {
+  status: DesktopProviderStatusView; busy: boolean; onChange: (groups: ModelGroupSelections) => void
+}) {
+  const groups = status.modelGroups ?? DEFAULT_MODEL_GROUPS
+  const choices = verifiedChoices(status)
   return <section className={css.modelGroups} aria-label="角色模型分配">
     <h3 className={css.settingsSectionTitle}>角色模型分配</h3>
     <p className={css.settingHint}>给三档各选一个已验证的模型，可以三档都选同一个。</p>

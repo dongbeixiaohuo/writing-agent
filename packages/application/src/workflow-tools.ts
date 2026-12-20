@@ -59,6 +59,7 @@ import { artifactReadProgress } from './artifact-read-progress.js';
 import { articleSourceFormFindings, assertEventOutline, assertStudyOutline, boundStudySources, orphanedStudyReferences, storyOrderCues, studyAttributionIssues } from './article-prose-lint.js';
 import { afterSectionMerges, analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   recoverMisleveledTitle, withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
+import { enforceScopedBodyRevision } from './scoped-body-revision.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validatePublicationFindings, validateColdReviewFindings, validateEditorialFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment, groupSharedReviewFindings,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
@@ -85,8 +86,11 @@ interface SubmitWritingStageArgs {
 }
 
 interface SubmitFactCheckArgs {
-  readonly claims: readonly FactClaim[];
-  readonly noFactualClaimsReason: string;
+  readonly claims: readonly (Omit<FactClaim, "matchedEvidenceId" | "sourceReference"> & {
+    readonly matchedEvidenceId?: string | null;
+    readonly sourceReference?: string | null;
+  })[];
+  readonly noFactualClaimsReason?: string;
 }
 
 interface AssessWritingReadinessArgs {
@@ -108,6 +112,13 @@ export interface WritingWorkflowCompletion {
   readonly publicationReady: boolean;
 }
 
+export interface AuthorDirectedRevision {
+  readonly instruction: string;
+  readonly includeReaderFeedback: boolean;
+  readonly sourceStage: WritingWorkflowStage;
+  readonly receiptId: string;
+}
+
 export interface WritingWorkflowTools {
   readonly requireEditorialPlan: boolean;
   prewritingRequired(runId: string): boolean;
@@ -121,6 +132,9 @@ export interface WritingWorkflowTools {
   revisionCandidates(runId: string): { original: ArtifactVersion; revised: ArtifactVersion; allowOriginal: boolean } | null;
   pendingCheckpoint(runId: string): ReturnType<typeof pendingStageCheckpoint>;
   researchChangeRequest(runId: string): string | null;
+  readerReworkRequest(runId: string): string | null;
+  activeReaderRetestInstruction(runId: string): string | null;
+  authorDirectedRevision(runId: string): AuthorDirectedRevision | null;
   confirmedCentralRevision(runId: string): boolean;
   restoreApprovedCentralRevision(runId: string): ArtifactVersion | null;
   recoverConfirmedBody(runId: string): string | null;
@@ -1050,7 +1064,7 @@ function commitRevisionComparison(storage: StoragePort, context: Pick<ToolExecut
 const CARRY_SOURCE_STATUSES: ReadonlySet<string> = new Set(["failed", "cancelled", "interrupted"]);
 
 interface ConfirmedCheckpointDecision {
-  readonly intent: "approve_checkpoint" | "revise_checkpoint";
+  readonly intent: "approve_checkpoint" | "revise_checkpoint" | "revise_body";
   readonly decisionSource: unknown;
   readonly bodyVersionId: string | null;
   readonly receiptId: string;
@@ -1058,6 +1072,14 @@ interface ConfirmedCheckpointDecision {
   readonly resumeEventSeq: number;
   readonly briefVersionId: unknown;
   readonly instruction: string;
+}
+
+export interface ConfirmedCheckpointAdvance {
+  readonly intent: "approve_checkpoint" | "revise_body";
+  readonly decisionSource: unknown;
+  readonly instruction: string;
+  readonly receiptId: string;
+  readonly previousStage: WritingWorkflowStage;
 }
 
 function confirmedCheckpointDecision(
@@ -1088,13 +1110,15 @@ function confirmedCheckpointDecision(
         const data = JSON.parse(receipt.content);
         const intent = data.intent as unknown;
         const sourceRun = storage.getRun(data.sourceRunId);
-        if ((intent !== "approve_checkpoint" && intent !== "revise_checkpoint") ||
+        const validIntent = intent === "approve_checkpoint" || intent === "revise_checkpoint" ||
+          (intent === "revise_body" && data.checkpoint?.nextStage === "central_revision");
+        if (!validIntent ||
           (explicit?.intent !== undefined && explicit.intent !== intent) ||
           data.checkpoint?.runId !== run.id || data.checkpoint?.eventSeq !== wait.projectSeq ||
           data.sessionId !== run.sessionId || data.userMessage !== resumed.payload.displayInstruction ||
           (data.bodyVersionId !== null && typeof data.bodyVersionId !== "string") || sourceRun?.projectId !== marker.projectId ||
           sourceRun.sessionId !== run.sessionId || sourceRun.status !== "completed") continue;
-        return { intent, decisionSource: data.decisionSource, bodyVersionId: data.bodyVersionId, receiptId: receipt.id, resumeEventId: resumed.id,
+        return { intent: intent as ConfirmedCheckpointDecision['intent'], decisionSource: data.decisionSource, bodyVersionId: data.bodyVersionId, receiptId: receipt.id, resumeEventId: resumed.id,
           resumeEventSeq: resumed.projectSeq, briefVersionId: data.briefVersionId,
           instruction: data.userMessage };
       } catch { /* Ignore malformed legacy receipts. */ }
@@ -1103,19 +1127,34 @@ function confirmedCheckpointDecision(
   return null;
 }
 
-export function explicitlyApprovedNextStage(
+/** Return the confirmed checkpoint advance for both UI buttons and natural-language replies. */
+export function confirmedCheckpointAdvance(
   storage: WorkflowStorage, projectId: string, runId: string, nextStage: WritingWorkflowStage, resume: RuntimeEvent,
-): boolean {
-  if (resume.type !== 'run.resumed' || resume.payload.preservePendingAssignment === true) return false;
+): ConfirmedCheckpointAdvance | null {
+  if (resume.type !== 'run.resumed' || resume.payload.preservePendingAssignment === true) return null;
   const project = storage.inspectProject(projectId);
-  if (!project) return false;
+  if (!project) return null;
   const sequence = runWritingStages(storage, project.mode, runId);
   const previous = sequence[sequence.indexOf(nextStage) - 1];
   const marker = previous && stageMarker(storage, projectId, runId, previous);
   const approval = marker && confirmedCheckpointDecision(storage, marker);
-  return !!approval && approval.intent === 'approve_checkpoint' && approval.decisionSource === 'explicit_checkpoint_button' &&
-    approval.resumeEventId === resume.id && approval.bodyVersionId === project.latestBodyVersionId &&
-    approval.briefVersionId === project.currentBriefVersionId;
+  if (!approval || (approval.intent !== 'approve_checkpoint' && approval.intent !== 'revise_body') ||
+      approval.resumeEventId !== resume.id || approval.bodyVersionId !== project.latestBodyVersionId ||
+      approval.briefVersionId !== project.currentBriefVersionId) return null;
+  if (approval.intent === 'revise_body' && nextStage !== 'central_revision') return null;
+  return {
+    intent: approval.intent,
+    decisionSource: approval.decisionSource,
+    instruction: approval.instruction,
+    receiptId: approval.receiptId,
+    previousStage: previous!,
+  };
+}
+
+export function explicitlyApprovedNextStage(
+  storage: WorkflowStorage, projectId: string, runId: string, nextStage: WritingWorkflowStage, resume: RuntimeEvent,
+): boolean {
+  return confirmedCheckpointAdvance(storage, projectId, runId, nextStage, resume)?.intent === 'approve_checkpoint';
 }
 
 function stageDecision(storage: WorkflowStorage, marker: ArtifactVersion): string | null {
@@ -1364,8 +1403,6 @@ const FACT_CHECK_SCHEMA = {
           "status",
           "risk",
           "supportScope",
-          "matchedEvidenceId",
-          "sourceReference",
           "evidenceSummary",
           "recommendedAction",
         ],
@@ -1374,7 +1411,7 @@ const FACT_CHECK_SCHEMA = {
     },
     noFactualClaimsReason: { type: "string", maxLength: 20_000 },
   },
-  required: ["claims", "noFactualClaimsReason"],
+  required: ["claims"],
   additionalProperties: false,
 } as const;
 
@@ -1417,6 +1454,73 @@ export function createWritingWorkflowTools(options: {
     const marker = stageMarker(storage, projectId, runId, 'research');
     const decision = marker && requiresResearchConfirmation(storage, marker) ? confirmedCheckpointDecision(storage, marker) : null;
     return decision?.intent === 'revise_checkpoint' ? decision.instruction : null;
+  };
+  const readerReworkRequest = (runId: string) => {
+    const marker = stageMarker(storage, projectId, runId, 'review_reader');
+    const decision = marker ? confirmedCheckpointDecision(storage, marker) : null;
+    return decision?.intent === 'revise_checkpoint' ? decision.instruction : null;
+  };
+  /** Temporary reading scenario bound ONLY to the active review_reader rework cycle (cleared once new review_reader saves). */
+  const activeReaderRetestInstruction = (runId: string): string | null => {
+    if (stageMarker(storage, projectId, runId, 'review_reader') !== null) return null;
+    const invalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
+    if (!invalidation || invalidation.reason !== 'workflow-rework:review_reader') return null;
+    try {
+      const data = JSON.parse(invalidation.content) as { readerRetestInstruction?: unknown };
+      return typeof data.readerRetestInstruction === 'string' && data.readerRetestInstruction.trim()
+        ? data.readerRetestInstruction.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+  const authorDirectedRevision = (runId: string): AuthorDirectedRevision | null => {
+    if (factCheckOnly) return null;
+    const latestBodyId = storage.inspectProject(projectId)?.latestBodyVersionId ?? null;
+    // Review-return reworks from language_review/review_publish keep their exact anchored repair path.
+    if (revisionWork(runId, latestBodyId)?.returnReportId) return null;
+    const carried = carriedRework(storage, projectId, runId);
+    if (carried?.payload.stage === 'central_revision' && usesFocusedReview(storage, projectId, runId)) {
+      return {
+        instruction: carried.payload.instruction,
+        includeReaderFeedback: false,
+        sourceStage: 'central_revision',
+        receiptId: carried.payload.receiptId,
+      };
+    }
+    const invalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
+    if (invalidation?.reason === 'workflow-rework:central_revision' && usesFocusedReview(storage, projectId, runId)) {
+      try {
+        const invData = JSON.parse(invalidation.content) as { revisionReturnId?: string; markerIds?: string[] };
+        if (!invData.revisionReturnId && Array.isArray(invData.markerIds)) {
+          const priorMarker = storage.listArtifactVersions(projectId, 'report', markerKey(runId, 'central_revision'))
+            .findLast(item => item.createdEventSeq < invalidation.createdEventSeq && invData.markerIds!.includes(item.id));
+          const reworkDecision = priorMarker ? confirmedCheckpointDecision(storage, priorMarker) : null;
+          if (reworkDecision?.intent === 'revise_checkpoint') {
+            return {
+              instruction: reworkDecision.instruction,
+              includeReaderFeedback: false,
+              sourceStage: 'central_revision',
+              receiptId: reworkDecision.receiptId,
+            };
+          }
+        }
+      } catch { /* Ignore unreadable legacy invalidation records. */ }
+    }
+    const sequence = runWritingStages(storage, mode, runId);
+    const centralIndex = sequence.indexOf('central_revision');
+    const previous = centralIndex > 0 ? sequence[centralIndex - 1] : undefined;
+    if (!previous) return null;
+    const marker = stageMarker(storage, projectId, runId, previous);
+    const decision = marker ? confirmedCheckpointDecision(storage, marker) : null;
+    if (decision?.intent === 'revise_body') {
+      return {
+        instruction: decision.instruction,
+        includeReaderFeedback: previous === 'review_reader',
+        sourceStage: previous,
+        receiptId: decision.receiptId,
+      };
+    }
+    return null;
   };
   const prewritingReports = () => storage.listArtifactVersions(projectId, 'report', 'prewriting-assessment');
   const prewritingApproval = (runId: string) => approvedPrewriting(storage, projectId, runId);
@@ -2001,7 +2105,8 @@ export function createWritingWorkflowTools(options: {
 
   function recoverCentralRevision(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null {
     const closure = reviewClosure(runId);
-    if (!closure) return null;
+    const authorDirected = authorDirectedRevision(runId);
+    if (!closure && !authorDirected) return null;
     const dispatch = events.findLast(event => event.type === 'tool.completed' && (event.payload.result as any)?.toolName === 'director_decide');
     const assignment = (dispatch?.payload.result as any)?.result?.collaboration;
     if (!dispatch || assignment?.actor !== 'central_revision' || assignment.stage !== 'central_revision' ||
@@ -2013,7 +2118,7 @@ export function createWritingWorkflowTools(options: {
     const body = bodyId ? storage.getArtifactVersion(bodyId) : null;
     const args = request.payload.arguments as Partial<SubmitWritingStageArgs> | undefined;
     if (!body || args?.stage !== 'central_revision' ||
-        !closure.reviewVersionIds.every(id => assignment.inputVersionIds.includes(id))) return null;
+        (closure && !closure.reviewVersionIds.every(id => assignment.inputVersionIds.includes(id)))) return null;
     const ownBody = body.operationId === `${request.operationId}:artifact` && body.actor.kind === 'agent' && body.actor.runId === runId &&
       body.reason === 'workflow:central_revision' && body.createdEventSeq > request.projectSeq &&
       body.parentVersionIds.length === 1 && body.parentVersionIds[0] === assignment.expectedBodyVersionId;
@@ -2040,9 +2145,10 @@ export function createWritingWorkflowTools(options: {
     if (paragraphRepair === undefined) return null;
     try {
       const work = revisionWork(runId, assignment.expectedBodyVersionId)?.closure ?? closure;
-      const resolutions = paragraphRepair || args.resolutions === undefined && needsArticleRedevelopment(work.findings)
+      const resolutions = paragraphRepair || authorDirected || !work || (args.resolutions === undefined && needsArticleRedevelopment(work.findings))
         ? undefined : parseReviewResolutions(args.resolutions, work.findings, body.content);
       assertCleanBodyStageContent('central_revision', body.content, undefined, isReadingFirstRun(storage, projectId, runId));
+      const expectedMode = paragraphRepair ? 'paragraphs' : authorDirected ? 'author_directed' : 'redevelop';
       if (marker) {
         const saved = JSON.parse(marker.content);
         const receipt = paragraphRepair && revisionReceipt(args, paragraphRepair);
@@ -2053,13 +2159,15 @@ export function createWritingWorkflowTools(options: {
           canonicalJson(saved.skippedReviewSuggestions ?? []) === canonicalJson(review?.skippedReviewSuggestions ?? []) &&
           canonicalJson(saved.mergedSectionIndexes ?? []) === canonicalJson(review?.mergedSectionIndexes ?? []) &&
           canonicalJson(saved.protectedHypotheses ?? []) === canonicalJson(paragraphRepair?.protectedHypotheses ?? []) &&
-          (resolutions !== undefined || saved.revisionMode === (paragraphRepair ? 'paragraphs' : 'redevelop')) &&
-          canonicalJson(saved.reviewVersionIds) === canonicalJson(closure.reviewVersionIds) ? marker : null;
+          (resolutions !== undefined || saved.revisionMode === expectedMode) &&
+          (!closure || canonicalJson(saved.reviewVersionIds) === canonicalJson(closure.reviewVersionIds)) ? marker : null;
       }
       markStage(storage, { projectId, runId, operationId: request.operationId }, 'central_revision', body.id, undefined, undefined, body.id,
-        { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : 'redevelop' }),
+        { ...(resolutions ? { resolutions } : { revisionMode: expectedMode }),
+          ...(authorDirected ? { authorRevisionReceiptId: authorDirected.receiptId } : {}),
           ...(paragraphRepair ? { baseBodyVersionId: assignment.expectedBodyVersionId,
-            ...revisionReceipt(args, paragraphRepair) } : {}), reviewVersionIds: closure.reviewVersionIds });
+            ...revisionReceipt(args, paragraphRepair) } : {}),
+          ...(closure ? { reviewVersionIds: closure.reviewVersionIds } : {}) });
       return stageMarker(storage, projectId, runId, 'central_revision');
     } catch { return null; }
   }
@@ -2471,7 +2579,8 @@ export function createWritingWorkflowTools(options: {
       } else if (args.lintEdits !== undefined) {
         throw new ToolExecutionFault('FINAL_LINT_INVALID', '只有终稿检查可以提交这组局部修改。', true);
       }
-      if (focused && args.stage === 'central_revision' && args.reviewEdits === undefined) {
+      const authorDirected = args.stage === 'central_revision' ? authorDirectedRevision(context.runId) : null;
+      if (focused && args.stage === 'central_revision' && args.reviewEdits === undefined && !authorDirected) {
         throw new ToolExecutionFault('REVIEW_EDITS_INVALID', '仅提交绑定审稿原句的局部修改，没出处的反例用假设。', true);
       }
       let content = lint?.content ?? paragraphRepair?.content ?? (typeof args.content === 'string' ? args.content : JSON.stringify(args.content));
@@ -2658,7 +2767,7 @@ export function createWritingWorkflowTools(options: {
       if (args.findings !== undefined && !reviewStage) throw new ToolExecutionFault('REVIEW_FINDINGS_UNEXPECTED', 'Only independent reviews submit findings.');
       if (args.resolutions !== undefined && args.stage !== 'central_revision') throw new ToolExecutionFault('REVIEW_RESOLUTIONS_UNEXPECTED', 'Only central revision submits resolutions.');
       if (args.audit !== undefined && args.stage !== 'language_review') throw new ToolExecutionFault('REVISION_AUDIT_UNEXPECTED', 'Only final review submits audit.');
-      const resolutions = args.stage === 'central_revision' && closure && !paragraphRepair &&
+      const resolutions = args.stage === 'central_revision' && closure && !paragraphRepair && !authorDirected &&
         (args.resolutions !== undefined || !needsArticleRedevelopment(closure.findings))
         ? parseReviewResolutions(args.resolutions, closure.findings, content) : undefined;
       let audit: ReturnType<typeof parseRevisionAudit> | undefined;
@@ -2680,6 +2789,23 @@ export function createWritingWorkflowTools(options: {
       const candidates = args.stage === 'language_review' && !focusedLint ? revisionCandidates(context.runId) : null;
       const comparison = candidates ? parseRevisionComparison(args.comparison, readOnlyAudit ? { ...candidates, allowOriginal: false } : candidates, content) : null;
       if (args.comparison !== undefined && !candidates) throw new ToolExecutionFault('REVISION_COMPARISON_UNEXPECTED', 'Comparison is only accepted for the bound final review.');
+      let restoredProtectedTargets: readonly string[] = [];
+      if (args.stage === 'central_revision' && authorDirected && context.expectedBodyVersionId) {
+        const baseArticle = storage.getArtifactVersion(context.expectedBodyVersionId)?.content;
+        if (baseArticle) {
+          const scoped = enforceScopedBodyRevision(baseArticle, content, authorDirected.instruction);
+          if (scoped.status === 'cannot_split') {
+            throw new ToolExecutionFault('SCOPED_REVISION_OUT_OF_BOUNDS', scoped.reason, true, {
+              violatedTargets: [...scoped.violatedTargets],
+              correction: '请严格只修改作者允许改动的范围，保持原稿的标题与所有受保护段落/小节逐字不变，并保留原有小节结构重新提交。',
+            });
+          }
+          if (scoped.status === 'scoped_applied') {
+            content = scoped.content;
+            restoredProtectedTargets = scoped.restoredTargets;
+          }
+        }
+      }
       if (!lint && (args.stage === "central_revision" || args.stage === "language_review")) {
         const languageSource = args.stage === "language_review" ? markerPayload(stageMarker(storage, context.projectId, context.runId, "central_revision")) : null;
         const selected = candidates && comparison ? (comparison.selectedVersionId === candidates.original.id ? candidates.original : candidates.revised) : null;
@@ -2711,12 +2837,13 @@ export function createWritingWorkflowTools(options: {
         commitRevisionComparison(storage, context, artifact.id, revisionComparisonContent(context.runId, candidates, artifact.id, comparison,
           audit && closure ? { ...audit, reviewVersionIds: closure.reviewVersionIds } : undefined));
       }
-      markStage(storage, context, args.stage, artifact.id, undefined, undefined, args.stage === 'draft' || lint || comparison || resolutions || args.stage === 'central_revision' && closure ? artifact.id : undefined,
+      markStage(storage, context, args.stage, artifact.id, undefined, undefined, args.stage === 'draft' || lint || comparison || resolutions || args.stage === 'central_revision' && (closure || authorDirected) ? artifact.id : undefined,
         { ...(prewriting?.readingRoute ? { readingFirst: true, focusedReview: true } : {}),
           ...(lint ? lintStageData(lint) : {}),
-          ...(args.stage === 'central_revision' && closure ? { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : 'redevelop' }),
+          ...(args.stage === 'central_revision' && (closure || authorDirected) ? { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : authorDirected ? 'author_directed' : 'redevelop' }),
+          ...(authorDirected ? { authorRevisionReceiptId: authorDirected.receiptId, ...(restoredProtectedTargets.length ? { restoredProtectedTargets: [...restoredProtectedTargets] } : {}) } : {}),
           ...(paragraphRepair ? { baseBodyVersionId: context.expectedBodyVersionId,
-            ...revisionReceipt(args, paragraphRepair) } : {}), reviewVersionIds: closure.reviewVersionIds } : {}),
+            ...revisionReceipt(args, paragraphRepair) } : {}), ...(closure ? { reviewVersionIds: closure.reviewVersionIds } : {}) } : {}),
           ...(args.stage === 'research' && options.requireEditorialPlan ? { prewritingRequired: true, readerValueRequired: true } : {}),
           ...(args.stage === 'research' && options.researchConfirmationRequired ? { researchConfirmationRequired: true } : {}) });
       return {
@@ -2800,13 +2927,19 @@ export function createWritingWorkflowTools(options: {
         assertExpectedStage(storage, context, mode, "fact_check");
         assertContinuationContextRead(context, "fact_check");
       }
-      const typedClaims = args.claims.map(claim => FactClaimTypeSchema.safeParse(claim.claimType).success ? claim : { ...claim, claimType: 'other' as const });
+      const noFactualClaimsReason = args.noFactualClaimsReason ?? "";
+      const normalizedSubmittedClaims: FactClaim[] = args.claims.map((claim) => ({
+        ...claim,
+        matchedEvidenceId: claim.matchedEvidenceId ?? null,
+        sourceReference: claim.sourceReference ?? null,
+        claimType: FactClaimTypeSchema.safeParse(claim.claimType).success ? claim.claimType : 'other' as const,
+      }));
       const claims = preparation?.flowVersion === 1
-        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, typedClaims, binding)
-        : normalizeFactVerification(runEvents, preparation, typedClaims);
+        ? validateFixedFactSubmission(storage, projectId, context.runId, preparation, normalizedSubmittedClaims, binding)
+        : normalizeFactVerification(runEvents, preparation, normalizedSubmittedClaims);
       const validEvidenceIds = evidenceIdsFromLedger(evidence.content);
       const validEvidenceIdSet = new Set(validEvidenceIds);
-      const invalidEvidenceIds = [...new Set(args.claims
+      const invalidEvidenceIds = [...new Set(normalizedSubmittedClaims
         .map((claim) => claim.matchedEvidenceId)
         .filter((evidenceId): evidenceId is string =>
           evidenceId !== null && !validEvidenceIdSet.has(evidenceId),
@@ -2839,7 +2972,7 @@ export function createWritingWorkflowTools(options: {
           titleVersionId: selectedTitle?.id ?? `${context.operationId}:pending-title`, titleContent });
         evaluateFactCheck(preview, { bodyContent: body.content, evidenceContent: evidence.content, titleContent }, {
           schemaVersion: 'fact-check-v2', snapshotId: preview.snapshotId, bodyVersionId: body.id, titleVersionId: preview.titleVersionId,
-          coverage: { body: true, title: true, distributionCopy: true }, claims, noFactualClaimsReason: args.noFactualClaimsReason,
+          coverage: { body: true, title: true, distributionCopy: true }, claims, noFactualClaimsReason,
         });
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('FACT_')) {
@@ -2906,7 +3039,7 @@ export function createWritingWorkflowTools(options: {
           titleVersionId: titleValue.versionId,
           coverage: { body: true, title: true, distributionCopy: true },
           claims,
-          noFactualClaimsReason: args.noFactualClaimsReason,
+          noFactualClaimsReason,
           ...(searchLimitations.length ? { searchLimitations } : {}),
         },
         actor: actor("fact_check", context.runId),
@@ -3143,6 +3276,9 @@ export function createWritingWorkflowTools(options: {
         ? pendingStageCheckpoint(storage, projectId, runId) : null);
     },
     researchChangeRequest,
+    readerReworkRequest,
+    activeReaderRetestInstruction,
+    authorDirectedRevision,
     canSupplementInspiration,
     unreadReadinessArtifactIds,
     unreadReadinessMaterialIds,
@@ -3150,6 +3286,7 @@ export function createWritingWorkflowTools(options: {
       const revisionReturn = stage === 'central_revision' ? pendingRevisionReturn(context.runId) : null;
       const prewritingReturn = stage === 'research' ? pendingPrewritingReturn(context.runId) : null;
       const authorResearchFeedback = stage === 'research' ? researchChangeRequest(context.runId) : null;
+      const authorReaderRetest = stage === 'review_reader' ? readerReworkRequest(context.runId) : null;
       const editorial = ['research', 'outline'].includes(stage) ? editorialRecovery(context.runId) : null;
       const sequence = runWritingStages(storage, mode, context.runId);
       const affected = sequence.slice(sequence.indexOf(stage));
@@ -3165,6 +3302,7 @@ export function createWritingWorkflowTools(options: {
         content: JSON.stringify({ markerIds, invalidatedStages: affected,
           ...(prewritingReturn ? { prewritingReturnId: prewritingReturn.id } : {}),
           ...(authorResearchFeedback ? { researchChangeRequest: authorResearchFeedback } : {}),
+          ...(authorReaderRetest ? { readerRetestInstruction: authorReaderRetest } : {}),
           ...(editorial ? { editorialRecovery: editorial } : {}),
           ...(revisionReturn ? { revisionReturnId: revisionReturn.id } : {}),
           ...(stage === "central_revision" && project.latestBodyVersionId !== null ? { revisionInput: { bodyVersionId: project.latestBodyVersionId, factCheck: storage.getFactCheckStatus(projectId) } } : {}) }), reason: `workflow-rework:${stage}`,

@@ -21,6 +21,8 @@ const publicMessages: Readonly<Record<string, string>> = {
   RESTORE_SAFETY_BACKUP_FAILED: '恢复前的安全备份未能完成，原工作区仍在。请检查空间、目录权限和文件占用后重试。',
   RESTORE_INSTALL_FAILED: '工作区恢复未完成。重启后请按恢复窗口提示操作，保留现场文件。',
   MODEL_GROUPS_INVALID: '分组模型配置无效，请重新选择。',
+  NEXT_PROMPT_SETTINGS_INVALID: '指令预测设置无效，请重新选择预测模型。',
+  NEXT_PROMPT_MODEL_UNAVAILABLE: '预测模型不可用。请先验证连接，或选择跟随均衡模型。',
   MODEL_GROUP_UNAVAILABLE: '角色所在档位需要选择已验证的模型。请在模型设置中重新验证或更换模型。',
   STYLE_INPUT_INVALID: '风格资料格式不正确，请检查名称、样文数量和长度后重试。',
   ...READER_LIBRARY_MESSAGES,

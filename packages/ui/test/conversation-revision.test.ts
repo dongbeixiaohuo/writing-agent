@@ -26,6 +26,9 @@ it('shows model-generated paragraph changes and acceptance in the main conversat
     const html = render();
     assert.match(html, /原段落/u); assert.match(html, /新段落/u);
     assert.match(html, /接受这次修改/u); assert.match(html, /保留原稿/u);
+    assert.doesNotMatch(html, /<details/u);
+    assert.match(render('new-body'), /<details[^>]*><summary>查看旧版修改建议（已过期）/u);
+    assert.doesNotMatch(render('new-body'), /<details[^>]*open|尚未应用/u);
     assert.match(render('new-body'), /稿件已变化/u);
     assert.match(render('new-body'), /正文 v1.*正文 v2/u);
     assert.match(render('new-body'), /<button[^>]*disabled=""[^>]*>接受这次修改/u);

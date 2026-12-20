@@ -49,6 +49,207 @@ async function settled(check: () => boolean): Promise<void> {
 
 const model = { model: 'synthetic', providerLabel: 'test', credentialReference: 'TEST_ONLY', parameters: {} };
 
+for (const retry of [true, false]) test(`failed direction choice can be ${retry ? 'retried once without duplicating the author message' : 'superseded by a new choice'}`, async () => {
+  const directions = ['为什么要绕远路', '夜班结束后的街道', '谁在陪你跑'];
+  const message = '我想写你说的夜班那条。';
+  class SelectionProvider extends ConversationalProvider {
+    invalid = true;
+    attempts = 0;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const name = request.tools?.[0]?.name;
+      if (name !== 'interpret_author_reply' && name !== 'submit_writing_proposal') {
+        yield* super.providerStream(request); return;
+      }
+      if (name === 'interpret_author_reply') this.attempts++;
+      const args = name === 'interpret_author_reply'
+        ? { intent: 'propose_direction', selectionIndex: this.invalid ? { id: 2 } : '2', reason: '选了夜班那条' }
+        : { brief: proposal.proposal.brief, assumptions: [] };
+      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name, argumentsDelta: JSON.stringify(args) };
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  const provider = new SelectionProvider();
+  provider.next = { ...provider.next, ideation: { directions, reactions: [] } };
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-direction-retry-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  const service = new WritingApplicationService({ storage, provider });
+  let bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+  try {
+    const first = await bridge.startConversation('写夜跑，给几个方向');
+    await settled(() => storage.getRun(first.runId)?.status === 'completed');
+    await bridge.refresh();
+    const { selectedProjectId: pid, selectedSessionId: sid } = bridge.getSnapshot();
+    const failed = await bridge.sendMessage(message);
+    await settled(() => storage.getRun(failed.runId)?.status === 'failed');
+    bridge.dispose();
+    bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+    await bridge.selectSession(pid, sid);
+    assert.deepEqual(bridge.getSnapshot().recoverableRuns.map(r => [r.runId, r.stopReason]), [[failed.runId, 'INTAKE_SELECTION_INVALID']]);
+    const timeline = () => bridge.getSnapshot().timelineBySession[sid]!;
+    const alerts = () => timeline().filter(m => m.kind === 'tool' && m.audience === 'conversation' && m.state === 'failure');
+    assert.deepEqual(alerts(), []);
+    assert.equal(service.getConversationIntake(pid).brief, null);
+    const earlier = provider.attempts;
+    provider.invalid = false;
+    if (retry) await bridge.resumeRun(failed.runId, 'resume');
+    else await bridge.sendMessage('就写第３条，开头从一双鞋写起。');
+    await settled(() => storage.listRuns(pid).filter(r => r.status === 'completed').length === 2);
+    await bridge.refresh();
+    const state = service.getConversationIntake(pid);
+    assert.equal(state.phase, 'proposal');
+    assert.equal(state.brief?.topic, directions[retry ? 1 : 2]);
+    assert.deepEqual(state.brief?.constraints, retry ? [] : ['开头从一双鞋写起。']);
+    assert.equal(provider.attempts - earlier, retry ? 1 : 0);
+    assert.equal(state.sourceTurns.filter(turn => turn.quote === message).length, 1);
+    assert.equal(timeline().filter(m => m.kind === 'message' && m.role === 'user' && m.body === message).length, 1);
+    assert.deepEqual(alerts(), []);
+    assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
+    assert.equal(storage.getRun(failed.runId)?.status, 'failed');
+    await assert.rejects(bridge.resumeRun(failed.runId, 'resume'), /RUN_NOT_RECOVERABLE/u);
+    assert.equal(storage.listRuns(pid).length, 3);
+  } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+});
+
+test('missing proposal after a saved selection can resume from that choice after reopening, without replaying intake', async () => {
+  const directions = ['绕远的桥', '夜班结束后的街道', '一起跑步的朋友'];
+  const text = '就按刚才你说的夜班那条。';
+  const issues: string[] = [];
+  class MissingProposal extends ConversationalProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const tool = request.tools?.[0]?.name;
+      if (tool === 'respond_writing_intake') { yield* super.providerStream(request); return; }
+      issues.push(tool ?? 'json');
+      if (tool === 'interpret_author_reply') {
+        yield { type: 'tool_call_delta', index: 0, id: request.requestId, name: tool,
+          argumentsDelta: JSON.stringify({ intent: 'propose_direction', selectionIndex: '2', reason: '选了夜班' }) };
+      } else if (!tool) {
+        const body = issues.length === 3 ? { brief: {}, assumptions: [], confirmation: true }
+          : { brief: proposal.proposal.brief, assumptions: [] };
+        yield { type: 'text_delta', delta: JSON.stringify(body) };
+      }
+      yield { type: 'completed', finishReason: tool ? 'tool_calls' : 'stop' };
+    }
+  }
+  const provider = new MissingProposal();
+  provider.next = { ...provider.next, ideation: { directions, reactions: [] } };
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-missing-proposal-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  const service = new WritingApplicationService({ storage, provider });
+  let bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+  try {
+    const first = await bridge.startConversation('给我几个写夜跑的方向');
+    await settled(() => storage.getRun(first.runId)?.status === 'completed');
+    await bridge.refresh();
+    const { selectedProjectId: pid, selectedSessionId: sid } = bridge.getSnapshot();
+    const failed = await bridge.sendMessage(text);
+    await settled(() => storage.getRun(failed.runId)?.status === 'failed');
+    bridge.dispose();
+    bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+    await bridge.selectSession(pid, sid);
+    assert.deepEqual(issues, ['interpret_author_reply', 'submit_writing_proposal', 'json']);
+    assert.equal(service.getConversationIntake(pid).brief, null);
+    assert.deepEqual(bridge.getSnapshot().recoverableRuns.map(r => [r.runId, r.stopReason]),
+      [[failed.runId, 'INTAKE_PROPOSAL_MISSING']]);
+    const visible = () => bridge.getSnapshot().timelineBySession[sid]!.filter(m => m.audience === 'conversation');
+    assert.ok(!visible().some(m => m.kind === 'tool' && m.state === 'failure'));
+    await bridge.resumeRun(failed.runId, 'resume');
+    await settled(() => storage.listRuns(pid).filter(r => r.status === 'completed').length === 2);
+    await bridge.refresh();
+    assert.deepEqual(issues.slice(3), ['json']);
+    const state = service.getConversationIntake(pid);
+    assert.equal(state.phase, 'proposal');
+    assert.equal(state.brief?.topic, directions[1]);
+    assert.equal(state.sourceTurns.length, 2);
+    assert.equal(state.sourceTurns.at(-1)?.quote, text);
+    const timeline = bridge.getSnapshot().timelineBySession[sid]!;
+    assert.equal(timeline.filter(m => m.kind === 'message' && m.role === 'user' && m.body === text).length, 1);
+    assert.ok(!visible().some(m => m.kind === 'tool' && m.state === 'failure'));
+    assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
+    await assert.rejects(bridge.resumeRun(failed.runId, 'resume'), /RUN_NOT_RECOVERABLE/u);
+    assert.equal(storage.listRuns(pid).length, 3);
+  } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+});
+
+for (const recovery of ['adjust', 'clarify', 'retry'] as const) test(`invalid nested proposal after a change of plan: ${recovery}`, async () => {
+  const directions = ['绕远的桥｜谁选择了绕路', '夜班结束后的街道', '一起跑步的朋友'];
+  const amendment = '开头那座桥保留，接着写夜班工人为什么要绕远路。';
+  const attempts: string[] = [];
+  class RevisionProvider extends ConversationalProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const name = request.tools?.[0]?.name;
+      const input = request.messages[1]!.content;
+      if (name === 'respond_writing_intake' && !input.includes(amendment)) {
+        yield* super.providerStream(request);
+        return;
+      }
+      const revised = { brief: { ...proposal.proposal.brief, topic: directions[0], constraints: [] }, assumptions: [] };
+      attempts.push(name ?? 'json');
+      if (!name) {
+        const answer = recovery === 'retry' && attempts.length === 4
+          ? { confirmation: { proposalVersionId: 'stale' } }
+          : recovery === 'clarify' ? { reply: '先聊聊要跟着谁过桥。', summary: '开头还没定', questions: [] } : revised;
+        yield { type: 'text_delta', delta: JSON.stringify(answer) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      const args = name === 'interpret_author_reply' ? { intent: 'revise_direction', reason: '想改开头' }
+        : name === 'submit_writing_proposal' ? revised
+        : { reply: '调整一下开头。', summary: '调整开头', questions: [], proposal: '非对象', confirmation: '' };
+      yield { type: 'tool_call_delta', index: 0, id: request.requestId, name, argumentsDelta: JSON.stringify(args) };
+      yield { type: 'completed', finishReason: 'tool_calls' };
+    }
+  }
+  const provider = new RevisionProvider();
+  provider.next = { ...provider.next, ideation: { directions, reactions: [] } };
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-revise-proposal-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  const service = new WritingApplicationService({ storage, provider });
+  const bridge = createApplicationBridge({ service, model, workspaceId: 'test' });
+  try {
+    const first = await bridge.startConversation('几个写夜跑的方向');
+    await settled(() => storage.getRun(first.runId)?.status === 'completed');
+    await bridge.refresh();
+    const { selectedProjectId: pid, selectedSessionId: sid } = bridge.getSnapshot();
+    const chosen = await bridge.sendMessage('先写第一条');
+    await settled(() => storage.getRun(chosen.runId)?.status === 'completed');
+    await bridge.refresh();
+    const old = service.getConversationIntake(pid).proposalVersionId!;
+    assert.ok(old);
+    const changed = await bridge.sendMessage(amendment);
+    await settled(() => ['completed', 'failed'].includes(storage.getRun(changed.runId)?.status ?? ''));
+    await bridge.refresh();
+    assert.deepEqual(attempts, ['submit_writing_proposal', 'interpret_author_reply', 'respond_writing_intake', 'json']);
+    assert.throws(() => service.confirmConversationBrief(pid, old, 'old-confirm'), { code: 'INTAKE_PROPOSAL_CONFLICT' });
+    if (recovery === 'retry') {
+      assert.deepEqual(bridge.getSnapshot().recoverableRuns.map(r => r.stopReason), ['INTAKE_REVISION_NOT_SAVED']);
+      assert.equal(service.getConversationIntake(pid).proposalVersionId, null);
+      assert.equal(bridge.getSnapshot().brief, null);
+      await bridge.resumeRun(changed.runId, 'resume');
+      await settled(() => storage.listRuns(pid).filter(r => r.status === 'completed').length === 3);
+      await bridge.refresh();
+      assert.deepEqual(attempts.slice(4), ['json']);
+      await assert.rejects(bridge.resumeRun(changed.runId, 'resume'), /RUN_NOT_RECOVERABLE/u);
+    }
+    const state = service.getConversationIntake(pid);
+    assert.equal(state.phase, recovery === 'clarify' ? 'collecting' : 'proposal');
+    assert.notEqual(state.proposalVersionId, old);
+    if (recovery === 'clarify') {
+      assert.equal(state.brief, null);
+      assert.equal(state.invalidatedProposalVersionId, old);
+      assert.equal(bridge.getSnapshot().brief, null);
+    } else {
+      assert.equal(state.brief?.topic, directions[0]);
+      assert.deepEqual(state.brief?.constraints, [amendment]);
+      assert.equal(state.brief?.confirmationStatus, 'tentative');
+      assert.equal(bridge.getSnapshot().brief?.versionId, state.proposalVersionId);
+    }
+    assert.equal(state.sourceTurns.length, 3);
+    assert.equal(bridge.getSnapshot().timelineBySession[sid]!.filter(m => m.kind === 'message' && m.role === 'user' && m.body === amendment).length, 1);
+    assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
+    assert.equal(storage.inspectProject(pid)!.latestBodyVersionId, null);
+  } finally { bridge.dispose(); storage.close(); rmSync(workspacePath, { recursive: true, force: true }); }
+});
+
 test('intake shows the public sources once, before the assistant reply, including after reopening', async t => {
   const workspacePath = mkdtempSync(join(tmpdir(), 'wa-intake-sources-'));
   const storage = openWorkspaceStorage({ workspacePath });

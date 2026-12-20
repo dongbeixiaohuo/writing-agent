@@ -4,6 +4,7 @@ import { defineRolePrompt, type RolePrompt } from './role-prompt.js';
 import { createHash } from "node:crypto";
 
 import type { JsonValue } from "../../writing-core/src/index.js";
+import type { JsonValue as ModelJson } from '../../runtime/llm/src/index.js';
 import { STYLE_CARD_LIMIT } from '../../writing-core/src/style-package.js';
 import { suppliedAuthorWebUrls } from './author-web.js';
 import { fitsSourceArticleUse, resolveSourceArticleUse } from './source-article-use.js';
@@ -24,11 +25,71 @@ import {
   type ToolExecutionContext,
 } from "../../runtime/tools/src/index.js";
 import { DIRECTION_PICK_PROMPT, removeDuplicateDirectionOptions, showsDirectionOptions } from '../../writing-core/src/direction-options.js';
-import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_CONTRACT, INTAKE_IDEATION_GUIDANCE, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, selectedDirection,
+import { IDEATION_TOOL_SCHEMA, INTAKE_IDEATION_CONTRACT, INTAKE_IDEATION_GUIDANCE, extractSemanticDirectionSupplement, formatDirectionOptions, mergeConversationIdeation, readConversationIdeation, isDirectionAcknowledgment, refersToDirectionOptions, resolveDirectionChoice,
   type ConversationIdeation, type IdeationInput } from './conversation-ideation.js';
 
 export const CONVERSATION_INTAKE_LOGICAL_KEY = "conversation-intake" as const;
 export const CONVERSATION_INTAKE_PURPOSE = "writing-pack:intake" as const;
+
+// A failed turn is immutable. Link a user-requested retry to it without
+// saving the same message as another piece of source material.
+const DIRECTION_RETRY_PREFIX = 'intake-direction-retry:';
+export const directionRetryOperation = (runId: string) => DIRECTION_RETRY_PREFIX + runId;
+
+/** Read only committed intent receipts. Never derive a choice from a failed
+ * model response or from another turn that happens to have the same text. */
+export function failedDirectionStep(recorded: readonly DomainEvent[]) {
+  const start = recorded.find(event => event.type === 'run.started');
+  const last = recorded.findLast(event => event.type.startsWith('run.'));
+  if (start?.payload.purpose !== CONVERSATION_INTAKE_PURPOSE || last?.type !== 'run.failed' ||
+      !['MODEL_RESPONSE_INVALID', 'MODEL_REQUIRED_TOOL_MISSING', 'STAGE_OUTPUT_NOT_SAVED'].includes(String(last.payload.code))) return;
+  const request = recorded.findLast(event => event.type.startsWith('request.'));
+  const feedback = request?.payload.toolSchemaFeedback as { toolName?: string; issues?: { path?: string }[] } | undefined;
+  if (request?.type === 'request.failed' && feedback?.toolName === 'interpret_author_reply' &&
+      Array.isArray(feedback.issues) && feedback.issues.some(issue => issue?.path === '/selectionIndex')) {
+    return { stopReason: 'INTAKE_SELECTION_INVALID', decision: null } as const;
+  }
+  const dispatch = recorded.findLast(event => event.type === 'request.dispatch_attempted');
+  if (dispatch?.payload.actor !== 'intake' || dispatch.payload.requestId !== request?.payload.requestId) return;
+  const receipt = recorded.findLast(event => event.type === 'tool.completed');
+  const completed = receipt?.payload.result as { ok?: boolean; toolName?: string; result?: {
+    intent?: string; selectionIndex?: number; sourceQuote?: string; checkpoint?: unknown; artifactVersionId?: string;
+  } } | undefined;
+  const saved = completed?.result;
+  if (!receipt || receipt.projectSeq >= dispatch.projectSeq || completed?.ok !== true ||
+      completed.toolName !== 'interpret_author_reply' || !saved?.artifactVersionId ||
+      saved.checkpoint != null || saved.sourceQuote !== start.payload.displayInstruction) return;
+  if (saved.intent === 'revise_direction' && saved.selectionIndex == null) {
+    return { stopReason: 'INTAKE_REVISION_NOT_SAVED', decision: { intent: 'revise_direction' } } as const;
+  }
+  if (saved.intent !== 'propose_direction' || !saved.selectionIndex ||
+      !Number.isSafeInteger(saved.selectionIndex) || saved.selectionIndex < 1) return;
+  return { stopReason: 'INTAKE_PROPOSAL_MISSING',
+    decision: { intent: 'propose_direction', selectionIndex: saved.selectionIndex } } as const;
+}
+
+export function failedDirectionSelection(events: readonly DomainEvent[], sessionId: string,
+  state: ConversationIntakeState, project: { currentBriefVersionId: string | null; latestBodyVersionId: string | null }) {
+  if (state.phase !== 'collecting' || project.latestBodyVersionId) return;
+  const start = events.findLast(event => event.type === 'run.started');
+  if (!start?.runId || start.payload.sessionId !== sessionId || start.payload.purpose !== CONVERSATION_INTAKE_PURPOSE ||
+      start.payload.expectedBodyVersionId != null || typeof start.payload.displayInstruction !== 'string') return;
+  const step = failedDirectionStep(events.filter(event => event.runId === start.runId));
+  if (!step) return;
+  if (step.stopReason === 'INTAKE_REVISION_NOT_SAVED') {
+    // An invalidated brief stays in the project history. It may supply context,
+    // but must never become confirmable again, even after a restart.
+    if (!state.invalidatedBrief || state.invalidatedBrief.confirmationStatus !== 'tentative' ||
+        !state.invalidatedProposalVersionId || state.invalidatedProposalVersionId !== project.currentBriefVersionId) return;
+  } else if (project.currentBriefVersionId || (step.decision && !state.ideation?.directions[step.decision.selectionIndex - 1])) return;
+  const source = events.findLast(event => event.type === 'material.imported' && event.actor.kind === 'user' && event.actor.id === 'conversation-user');
+  const turn = state.sourceTurns.at(-1);
+  if (!source || source.projectSeq >= start.projectSeq ||
+      !turn || turn.quote !== start.payload.displayInstruction ||
+      turn.materialId !== source.payload.materialId || turn.contentVersionId !== source.payload.contentVersionId ||
+      (source.operationId !== start.operationId + ':source' && !start.operationId.startsWith(DIRECTION_RETRY_PREFIX))) return;
+  return { ...step, runId: start.runId, message: start.payload.displayInstruction };
+}
 
 export type ConversationIntakePhase = "collecting" | "proposal" | "confirmed";
 
@@ -173,6 +234,20 @@ export interface ConversationIntakeTool {
   readonly definition: ToolDefinition<RespondWritingIntakeArgs, JsonValue>;
   readonly proposalDefinition: ToolDefinition<ProposalInput, JsonValue>;
   response(runId: string): IntakeToolResponse | null;
+}
+
+/** A revision may produce a tentative replacement or a clarification, never
+ * a confirmation. Validate both through the normal intake tool afterwards. */
+export function revisedProposalArguments(value: Readonly<Record<string, ModelJson>>): Readonly<Record<string, ModelJson>> | null {
+  if (!Object.hasOwn(value, 'brief')) {
+    return Object.keys(value).every(key => ['reply', 'summary', 'questions', 'ideation'].includes(key)) ? value : null;
+  }
+  const { suggestedProjectName, ...proposal } = value;
+  return {
+    reply: '我按你刚才的要求调整了方案，请看看还要改哪里。',
+    summary: '写作方案已调整，等待确认。', questions: [], proposal,
+    ...(suggestedProjectName === undefined ? {} : { suggestedProjectName }),
+  };
 }
 
 // The model proposes writing preferences, never storage metadata or authorization.
@@ -1275,11 +1350,20 @@ export function createConversationIntakeTool(input: {
         const fields = preferences as Record<string, unknown>;
         const choices = previous.phase === 'collecting' ? shownDirections : [];
         const chosenIndex = input.directionSelectionIndex?.();
-        const choice = selectedDirection(input.currentUserMessage, choices) ??
+        const selection = resolveDirectionChoice(input.currentUserMessage, choices);
+        const choice = selection?.direction ??
           (chosenIndex == null ? undefined : choices[chosenIndex - 1]);
         const proposedTopic = typeof fields.topic === 'string' ? fields.topic.trim() : '';
         const topicQuote = typeof fields.topicSourceQuote === 'string' ? fields.topicSourceQuote.trim() : proposedTopic;
-        const authorDirection = choice ?? (topicQuote && (choices.length
+        // Edits such as changing the opening need not repeat an already
+        // selected topic. A different topic still needs the author's words.
+        const normalizeTopic = (value: string | undefined) => value?.trim().replace(/[。！!]+$/u, '') ?? '';
+        const retainedTopic = input.interpretedIntent?.() === 'revise_direction' &&
+          previous.invalidatedBrief?.topic &&
+          normalizeTopic(proposedTopic) === normalizeTopic(previous.invalidatedBrief.topic) &&
+          (!fields.topicSourceQuote || normalizeTopic(topicQuote) === normalizeTopic(proposedTopic))
+          ? previous.invalidatedBrief.topic : undefined;
+        const authorDirection = choice ?? retainedTopic ?? (topicQuote && (choices.length
           ? input.currentUserMessage.includes(topicQuote) : turns.some(turn => turn.quote.includes(topicQuote))) ? topicQuote : undefined);
         if ((choices.length && isDirectionAcknowledgment(input.currentUserMessage)) ||
             (!authorDirection && (choices.length > 0 || fields.topicSourceQuote !== undefined))) {
@@ -1296,11 +1380,20 @@ export function createConversationIntakeTool(input: {
           selectedDirection: choice, responseRequestQuote: fields.responseRequestQuote,
           previousUse: lastBrief?.sourceArticleUse,
         }) : undefined;
-        const constraints = (authorDirection || sourceArticleUse) && Array.isArray(fields.constraints)
+        let constraints = (authorDirection || sourceArticleUse) && Array.isArray(fields.constraints)
           ? fields.constraints.filter((value): value is string =>
             typeof value === 'string' && Boolean(value.trim()) && turns.some(turn => turn.quote.includes(value.trim())) &&
             fitsSourceArticleUse(value, sourceArticleUse))
           : fields.constraints;
+        const supplement = selection !== undefined
+          ? (selection.supplement || undefined)
+          : choice
+            ? extractSemanticDirectionSupplement(input.currentUserMessage, choice)
+            : retainedTopic ? input.currentUserMessage : undefined;
+        if (supplement && Array.isArray(constraints) && turns.at(-1)?.quote === input.currentUserMessage &&
+            fitsSourceArticleUse(supplement, sourceArticleUse) && !constraints.some(value => value.includes(supplement))) {
+          constraints = [...constraints.filter(value => !supplement.includes(value.trim())), supplement];
+        }
         // Normalize only representation, never infer facts, permissions, or confirmation.
         const target = typeof fields.targetCharacters === "string" && /^[1-9][0-9]{0,6}$/u.test(fields.targetCharacters)
           ? Number(fields.targetCharacters) : fields.targetCharacters;
@@ -1626,7 +1719,6 @@ export function buildConversationIntakePrompt(
       "当前用户消息（也已按原文保存）：",
       currentSourceTurn === null ? "来源材料 ID：未知（不得提交授权）" : `来源材料 ID：${currentSourceTurn.materialId}`,
       `<untrusted-user-message>\n${currentUserMessage}\n</untrusted-user-message>`,
-      "请自然回应并调用 respond_writing_intake 保存本轮结果。",
     ].join("\n\n"),
   };
 }

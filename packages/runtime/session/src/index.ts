@@ -4,7 +4,7 @@ import type {
   ProviderRequestSnapshot,
   TokenUsage,
 } from "../../llm/src/index.js";
-import { INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode, UNKNOWN_FINISH_REASON } from "../../llm/src/model-service-failures.js";
+import { EMPTY_TOOL_FINISH, INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode, UNKNOWN_FINISH_REASON } from "../../llm/src/model-service-failures.js";
 import type {
   ToolEffect,
   ToolSchemaSnapshot,
@@ -143,9 +143,12 @@ const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'c
 export function recoverableEmptyReply(request: { actor?: unknown; fixedFactBinding?: unknown },
   error: { code?: unknown; message?: unknown } | undefined, contentEvents: unknown): boolean {
   if (error?.code !== 'MODEL_RESPONSE_INVALID' || contentEvents !== 0 ||
-      (error.message !== INVALID_MESSAGE_START && error.message !== UNKNOWN_FINISH_REASON)) return false;
-  return request.actor === 'outline' || request.actor === 'draft' ||
-    ((request.actor === 'fact_extract' || request.actor === 'fact_check') && Boolean(request.fixedFactBinding));
+      (error.message !== INVALID_MESSAGE_START && error.message !== UNKNOWN_FINISH_REASON && error.message !== EMPTY_TOOL_FINISH)) return false;
+  if (request.actor === 'fact_extract' || request.actor === 'fact_check') {
+    return Boolean(request.fixedFactBinding);
+  }
+  return typeof request.actor === 'string' &&
+    ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish'].includes(request.actor);
 }
 
 /** Recognize saved model failures that can resume the assigned stage. */

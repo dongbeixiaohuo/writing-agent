@@ -91,11 +91,92 @@ export interface CheckpointCopy {
   readonly primaryAction: string
 }
 
+export function isDirectionRetry(stopReason: RecoverableRunSummary['stopReason']): boolean {
+  return stopReason === 'INTAKE_SELECTION_INVALID' || stopReason === 'INTAKE_PROPOSAL_MISSING' || stopReason === 'INTAKE_REVISION_NOT_SAVED'
+}
+
+export function isConversationTurnRetry(stopReason: RecoverableRunSummary['stopReason']): boolean {
+  return stopReason === 'CONVERSATION_TURN_RETRY'
+}
+
+export interface VisibleSessionRecovery {
+  readonly recovery: RecoverableRunSummary
+  readonly skipCheckpoint?: RecoverableRunSummary
+}
+
+export function resolveVisibleSessionRecoveries(
+  recoveries: readonly RecoverableRunSummary[],
+): readonly VisibleSessionRecovery[] {
+  const activeTurnRetry = recoveries.findLast(run => isConversationTurnRetry(run.stopReason))
+  const coexistingCheckpoint = activeTurnRetry
+    ? recoveries.findLast(run =>
+        run.runId !== activeTurnRetry.runId &&
+        (run.stopReason === 'CO_CREATION_CHECKPOINT' || !!run.checkpointApproval) &&
+        run.inputRequest?.kind !== 'publication_selection',
+      )
+    : undefined
+  if (!activeTurnRetry || !coexistingCheckpoint) {
+    return recoveries.map(recovery => ({ recovery }))
+  }
+  return recoveries.flatMap(recovery => {
+    if (recovery.runId === coexistingCheckpoint.runId) return []
+    if (recovery.runId === activeTurnRetry.runId) return [{ recovery, skipCheckpoint: coexistingCheckpoint }]
+    return [{ recovery }]
+  })
+}
+
 export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
   saved?: { body: boolean; brief: boolean },
+  options?: { readonly coexistingCheckpoint?: RecoverableRunSummary | undefined },
 ): CheckpointCopy {
+  if (isDirectionRetry(recovery.stopReason)) {
+    const model = run?.diagnostics?.trace?.findLast(step => step.kind === 'model')?.connectionTarget?.model
+    if (recovery.stopReason === 'INTAKE_REVISION_NOT_SAVED') return {
+      persona: 'assistant', eyebrow: '调整写作方案', title: '修改要求已收到，新方案还没保存',
+      description: `${model ?? '模型'} 没有返回可保存的新方案。你的修改要求和原方案都在，可以接着改，也可以在下方补充。确认新方案前不会开始写作。`,
+      feedbackPlaceholder: '', primaryAction: '继续修改方案',
+    }
+    if (recovery.stopReason === 'INTAKE_PROPOSAL_MISSING') return {
+      persona: 'assistant', eyebrow: '整理写作方案', title: '方向已选好，写作方案还没生成',
+      description: `${model ?? '模型'} 没有返回可保存的方案。你的选择和写作要求都在，可以直接重新生成，也可以在下方改选。`,
+      feedbackPlaceholder: '', primaryAction: '重新生成方案',
+    }
+    return {
+      persona: 'director', eyebrow: '选择写作方向', title: '写作方向还没保存',
+      description: `${model ?? '模型'} 返回的选项编号无法识别。你的原话已保存，可以用原话重新生成方案，也可以在下方改选。`,
+      feedbackPlaceholder: '', primaryAction: '用原话重试',
+    }
+  }
+  if (isConversationTurnRetry(recovery.stopReason)) {
+    const actor = recovery.modelFailure?.actorLabel
+    const retryPersona = personaForActor(actor) ?? (run?.purpose === 'writing-pack:intake' ? 'assistant' : 'director')
+    const diagnosis = modelServiceFailure(recovery.modelFailure?.errorCode ?? null, undefined, recovery.modelFailure?.evidence)
+    const snippet = recovery.preservedMessage
+      ? `你的原话「${recovery.preservedMessage.length > 48 ? `${recovery.preservedMessage.slice(0, 48)}…` : recovery.preservedMessage}」`
+      : '你的这条消息'
+    const coexisting = options?.coexistingCheckpoint
+    const stageName = coexisting?.checkpointStage ? stageRoleCopy(coexisting.checkpointStage).role : null
+    const preserved = coexisting
+      ? `${snippet}、已保存的稿件${stageName ? `和「${stageName}」确认进度` : '和当前确认进度'}都还在，无需重新输入。`
+      : `${snippet}、已保存的稿件和当前进度都还在，无需重新输入。`
+    return {
+      persona: retryPersona,
+      eyebrow: `${actor ? `${actor} · ` : ''}刚才这一步未完成`,
+      title: diagnosis?.title ?? '这一轮回复未能完成',
+      description: [
+        modelConnectionLabel(recovery.modelFailure?.connectionTarget),
+        diagnosis?.detail ?? '模型这次没有返回可用结果，App 未改动已有内容。',
+        preserved,
+        coexisting
+          ? '点「按刚才的要求重试」会按你刚才的要求重新执行；如果不想再改，点「跳过本次修改，按原稿继续」会直接进入下一步，不采用这次失败的修改要求。'
+          : '点「重试这一步」可直接按原话重试，也可以在下方补充或改写要求。',
+      ].filter(Boolean).join(' '),
+      feedbackPlaceholder: '',
+      primaryAction: coexisting ? '按刚才的要求重试' : '重试这一步',
+    }
+  }
   if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',
     title: '稿件还有事实问题待处理', description: '查看这次核查指出的原句，你可以在主对话说明怎么修改。',
     feedbackPlaceholder: '', primaryAction: '查看核查报告' };
@@ -108,10 +189,16 @@ export function checkpointCopy(
   const activeStage = run?.stages.findLast(stage => stage.status === 'running' || stage.status === 'failed')?.id
   const persona = personaForActor(recovery.interruption?.actorLabel) ?? personaForActor(recentActor)
     ?? personaForActor(activeStage ?? recovery.checkpointStage ?? recovery.nextStage) ?? 'assistant'
+  const completedStage = recovery.checkpointStage ?? run?.stages
+    .filter(stage => stage.countsTowardsProgress !== false && stage.status === 'completed')
+    .at(-1)?.id ?? null
+  const nextStage = recovery.nextStage ?? run?.stages
+    .find(stage => stage.countsTowardsProgress !== false && (stage.status === 'pending' || stage.status === 'running'))?.id ?? null
+  const titleBeforeFacts = nextStage === 'fact_check' && (completedStage === 'language_review' || completedStage === 'review_publish')
 
   if (recovery.checkpointStage === 'research' && recovery.stopReason === 'CO_CREATION_CHECKPOINT') return {
     persona: 'research', eyebrow: '资料已保存 · 等待你的确认', title: '确认这版写作资料',
-    description: '确认后，提纲师段小纲会用这版资料做提纲。需要补查的内容也可以直接在对话里说。',
+    description: '确认后，段小纲会按选定的方向做提纲。想调整写作重点，可以直接在对话里说。',
     feedbackPlaceholder: '', primaryAction: '确认资料，开始提纲',
   }
   if (recovery.stopReason === 'TOOL_NO_PROGRESS') return {
@@ -134,10 +221,10 @@ export function checkpointCopy(
   }
   if (recovery.stopReason === 'TOOL_FAILURE_LOOP' && recovery.checkpointApproval) return {
     persona, eyebrow: '当前成果已保存 · 需要确认', title: '请确认这一版是否可以继续',
-    description: `认可当前成果后，点击下方按钮继续；需要修改，也可以在对话中说明。${recovery.checkpointStage === 'language_review'
+    description: `认可当前成果后，点击下方按钮继续；需要修改，也可以在对话中说明。${titleBeforeFacts
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。'
       : recovery.nextStage ? `下一步由${agentPersonas[personaForActor(recovery.nextStage) ?? 'assistant']}${stageRoleCopy(recovery.nextStage).action}。` : ''}`,
-    feedbackPlaceholder: '', primaryAction: recovery.checkpointStage === 'language_review' ? '认可当前阶段，交给标题策划'
+    feedbackPlaceholder: '', primaryAction: titleBeforeFacts ? '认可当前阶段，交给标题策划'
       : recovery.nextStage ? `认可当前阶段，交给${stageRoleCopy(recovery.nextStage).role}` : '认可当前阶段，继续',
   }
   if (recovery.stopReason === 'STAGE_OUTPUT_NOT_SAVED') return {
@@ -153,7 +240,9 @@ export function checkpointCopy(
   }
   const serviceFailure = modelServiceFailure(recovery.stopReason, undefined, recovery.modelFailure?.evidence)
   if (serviceFailure) return {
-    persona, eyebrow: '模型请求 · 已保存内容保留', title: serviceFailure.title,
+    persona,
+    eyebrow: `${recovery.modelFailure?.actorLabel ? `${recovery.modelFailure.actorLabel} · ` : ''}模型请求 · 已保存内容保留`,
+    title: serviceFailure.title,
     description: [modelConnectionLabel(recovery.modelFailure?.connectionTarget), serviceFailure.detail,
       serviceFailure.remediation, '已保存的成果和确认仍会沿用。'].filter(Boolean).join(' '),
     feedbackPlaceholder: '', primaryAction: '重试这一步',
@@ -187,11 +276,6 @@ export function checkpointCopy(
       primaryAction: '补充并继续',
     }
   }
-  const completedStage = recovery.checkpointStage ?? run?.stages
-    .filter(stage => stage.countsTowardsProgress !== false && stage.status === 'completed')
-    .at(-1)?.id ?? null
-  const nextStage = recovery.nextStage ?? run?.stages
-    .find(stage => stage.countsTowardsProgress !== false && (stage.status === 'pending' || stage.status === 'running'))?.id ?? null
   const completed = completedStage === null ? null : stageRoleCopy(completedStage)
   const next = nextStage === null ? null : stageRoleCopy(nextStage)
 
@@ -246,7 +330,7 @@ export function checkpointCopy(
         : completedStage?.startsWith('review_')
           ? `${completed?.role}已经完成，先核对这一轮建议好吗？`
           : '当前阶段已经完成，是否继续？',
-    description: completedStage === 'language_review'
+    description: titleBeforeFacts
       ? '下一步请何起名拟几个标题。你选好后，查有据再来核对稿件。还想改哪里，可以告诉周一稿。'
       : completedStage === 'review_reader'
       ? '三位读者各自的原话在上面。你可以直接继续，也可以说说你想改哪里。'
@@ -260,7 +344,7 @@ export function checkpointCopy(
         : completedStage === 'review_reader'
           ? '有想改的地方，可以告诉我。'
         : '例如：优先处理事实边界和结构问题，保留现在的语气',
-    primaryAction: completedStage === 'language_review' ? '认可当前阶段，交给标题策划'
+    primaryAction: titleBeforeFacts ? '认可当前阶段，交给标题策划'
       : completedStage === 'review_reader' ? '继续下一步'
       : next ? `认可当前阶段，交给${next.role}` : '认可当前阶段，继续',
   }
@@ -289,7 +373,8 @@ export function recoveryContinueAction(recovery: RecoverableRunSummary): Recover
 }
 
 export function composerRecoveryMode(runs: readonly RecoverableRunSummary[], sessionId: string): 'answer' | 'decision' | null {
-  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED')
+  const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED' &&
+    !isDirectionRetry(run.stopReason) && !isConversationTurnRetry(run.stopReason))
   if (pending.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED' || run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)) return 'answer'
   return pending.length > 0 ? 'decision' : null
 }

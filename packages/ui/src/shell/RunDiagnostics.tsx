@@ -71,7 +71,13 @@ export function RunDiagnostics({ diagnostics }: { diagnostics: RunDiagnosticsVie
           <span>模型请求 {index + 1} · {STATUS[request.status]} · {request.durationMs === null ? '耗时未确定' : `${(request.durationMs / 1000).toFixed(1)} 秒`}</span>
           <small>{usage(request.usage)}</small>
           {(request.status === 'failed' || request.status === 'outcome_unknown') && <small>
-            {explainRunFailure({ kind: 'model', status: request.status, errorCode: request.errorCode, transportPhase: request.transport?.phase }).title}
+            {explainRunFailure({
+              kind: 'model', status: request.status, errorCode: request.errorCode,
+              transportPhase: request.transport?.phase,
+              httpStatus: request.providerHttpStatus,
+              modelFailureEvidence: request.modelFailureEvidence,
+              receivedHeaders: request.stream ? request.stream.headersMs !== null : undefined,
+            }).title}
           </small>}
           {request.stream && <small>连接（响应头）：{streamTime(request.stream.headersMs)}
             {request.stream.reasoningEvents !== undefined && <> · 推理活动：首次 {streamTime(request.stream.firstReasoningMs)}，最后 {streamTime(request.stream.lastReasoningMs)}，共 {request.stream.reasoningEvents} 次</>}

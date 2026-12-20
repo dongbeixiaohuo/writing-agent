@@ -47,7 +47,7 @@ test('rework after an approved revision locates an exact duplicate in the curren
   const scope = paragraphRepairScope(approved, findings, 'approved');
   assert.deepEqual(scope.editableParagraphIds, ['p4']);
   assert.deepEqual(scope.duplicateParagraphIds, ['p4']);
-  assert.deepEqual(paragraphEditsOutputSchema('approved', scope).properties.edits.items?.properties, {
+  assert.deepEqual(paragraphEditsOutputSchema(scope).properties.edits.items?.properties, {
     paragraphId: { type: 'string', enum: ['p4'] }, replacement: { type: 'string', const: '' },
   });
   const patch = { baseBodyVersionId: 'approved', edits: [{ paragraphId: 'p4', replacement: '' }] };

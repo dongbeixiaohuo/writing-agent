@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { loopBudgetUsage, recoverableEmptyReply } from '../../session/src/index.js';
-import { MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
+import { EMPTY_TOOL_FINISH, MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
+import { formatToolSchemaCorrectionHint } from '../../llm/src/tool-argument-normalization.js';
 
 import { canonicalJson, contentHash } from "../../../writing-core/src/index.js";
 import type {
@@ -39,6 +40,17 @@ const REQUEST_ASSEMBLY_VERSION = "agent-request-v1";
 export const RUN_PLAN_VERSION = "bounded-writing-loop-v2";
 const MAX_INTERACTIVE_RETRY_WAIT_MS = 30_000;
 export const MAX_FIXED_FACT_MODEL_REQUESTS = 4;
+// 可选的只读辅助工具：连续格式出错时允许安全降级跳过，不因此中断核心写作或回复任务
+const DEFAULT_OPTIONAL_HELPER_TOOLS: ReadonlySet<string> = new Set([
+  "read_conversation_history",
+  "read_author_fact_check",
+  "read_legacy_style",
+  "read_style_methodology",
+  "read_review_discussion",
+  "read_fact_record",
+  "read_fact_article",
+  "read_fact_evidence",
+]);
 
 export interface FinalOutputCommitInput {
   readonly projectId: string;
@@ -116,6 +128,8 @@ interface RoleToolFields {
 
 type TextOutputTool = { readonly name: string; readonly arguments: Readonly<Record<string, JsonValue>> } & (
   { readonly format?: 'text'; readonly contentArgument: string } | { readonly format: 'json_object';
+    /** A recovery attempt must not start another automatic generation loop. */
+    readonly singleAttempt?: boolean;
     readonly completeArguments?: (submitted: Readonly<Record<string, JsonValue>>) => Readonly<Record<string, JsonValue>> | null;
     readonly recoverJson?: (text: string) => unknown;
     readonly formatRepairInstruction?: string }
@@ -140,6 +154,11 @@ export interface AgentRequestPolicy {
   /** Application-owned binding: save a complete text response through the normal
    * tool pipeline, without asking the model to reproduce it as JSON. */
   readonly textOutputTool?: TextOutputTool;
+  /** Opt in to a different submission format before retrying a rejected
+   * single-tool response. No operation from the rejected batch was executed. */
+  readonly recoverSubmission?: (feedback: NonNullable<ModelError['toolSchemaFeedback']> | 'empty') => boolean;
+  /** Optional read-only helper tools that may be degraded safely if schema errors repeat. */
+  readonly optionalHelperTools?: readonly string[];
   readonly expectedBodyVersionId?: string | null;
   readonly scopeId: string;
   /** Optional application-owned semantic task state for progress detection.
@@ -1152,12 +1171,19 @@ export class AgentRuntime {
     let scopeId: string | undefined;
     let outputRecoveryCount = 0;
     let schemaCorrectionCount = 0;
+    let emptyToolFinishRetries = 0;
+    const optionalHelperSchemaFailures = new Map<string, number>();
+    const degradedOptionalTools = new Set<string>();
     let requireToolOnContinuation = false;
     let pendingOutputRecoveryAttempt = 0;
     let pendingOutputTokenLimit: number | null = null;
     let textSaveFailures = 0;
     const rejectedTextHashes = new Set<string>();
-    const rejectTextOutput = (actor: string | undefined, code: string, text: string, automaticCorrections = 2): AgentRunResult | null => {
+    const rejectTextOutput = (policy: AgentRequestPolicy | undefined, code: string, text: string, automaticCorrections = 2): AgentRunResult | null => {
+      if (policy?.textOutputTool?.format === 'json_object' && policy.textOutputTool.singleAttempt) {
+        return this.#failRun(active, 'STAGE_OUTPUT_NOT_SAVED', code, true);
+      }
+      const actor = policy?.actor;
       textSaveFailures++;
       const failureKey = `${code}:${contentHash(text.trim())}`;
       const repeated = rejectedTextHashes.has(failureKey);
@@ -1265,6 +1291,9 @@ export class AgentRuntime {
         scopeId = policy.scopeId;
         outputRecoveryCount = 0;
         schemaCorrectionCount = 0;
+        emptyToolFinishRetries = 0;
+        optionalHelperSchemaFailures.clear();
+        degradedOptionalTools.clear();
         requireToolOnContinuation = false;
         pendingOutputRecoveryAttempt = 0;
         pendingOutputTokenLimit = null;
@@ -1289,8 +1318,16 @@ export class AgentRuntime {
       const submissionOnly = !!submission && (remainingToolCalls <= reserved || remainingModelRequests <= reserved);
       const omitMaterialRead = policy?.optionalMaterialRead === true && binding &&
         binding.provider.capabilitiesFor(binding.model).tools !== 'supported';
-      const offeredTools = submissionOnly ? [submission.tool] : omitMaterialRead ? policyTools?.filter(name => name !== 'read_material') : policyTools;
-      const toolSchemas = this.#tools.schemaSnapshots().filter((tool) => offeredTools === undefined || offeredTools.includes(tool.name));
+      const baseOfferedTools = submissionOnly ? [submission.tool] : omitMaterialRead ? policyTools?.filter(name => name !== 'read_material') : policyTools;
+      const offeredTools = degradedOptionalTools.size > 0 && baseOfferedTools !== undefined
+        ? (() => {
+            const filtered = baseOfferedTools.filter(name => !degradedOptionalTools.has(name));
+            return filtered.length > 0 || policy?.textOutputTool !== undefined ? filtered : baseOfferedTools;
+          })()
+        : baseOfferedTools;
+      const toolSchemas = this.#tools.schemaSnapshots().filter((tool) =>
+        (offeredTools === undefined || offeredTools.includes(tool.name)) &&
+        !(offeredTools === undefined && degradedOptionalTools.has(tool.name)));
       for (const [index, tool] of toolSchemas.entries()) {
         const fields = policy?.roleToolFields?.[tool.name];
         if (!fields) continue;
@@ -1538,19 +1575,78 @@ export class AgentRuntime {
               messages.push({ role: "user", content: "上次回复达到单次输出长度上限而被截断，本批工具全部未执行，残缺文本没有保存。请重新完整提交当前任务结果，不续接残缺JSON，不重复已完成的阶段。保持要求的正文、研究和事实完整；工具内容直接放入参数，不先在聊天中重复全文，省略重复过程说明。不要为了精简删掉必要事实或伪称任务完成；真实业务缺口仍按原规则提问。" });
               continue executionLoop;
             }
+            if (policy?.recoverSubmission && tools.length === 1 && !attempt.completedToolCalls.length &&
+                modelError?.code === 'MODEL_RESPONSE_INVALID') {
+              const rejected = modelError.message === EMPTY_TOOL_FINISH && attempt.stream.contentEvents === 0 && !attempt.text
+                ? 'empty' : modelError.toolSchemaFeedback;
+              if (rejected && policy.recoverSubmission(rejected)) continue executionLoop;
+            }
+            // 通用 EMPTY_TOOL_FINISH 有界恢复：模型仅结束思考却漏发工具调用时，在既有预算内自动提醒重发一次
+            if (
+              modelError?.code === 'MODEL_RESPONSE_INVALID' &&
+              modelError.message === EMPTY_TOOL_FINISH &&
+              attempt.stream.contentEvents === 0 &&
+              !attempt.text &&
+              tools.length > 0 &&
+              emptyToolFinishRetries < 1 &&
+              loopBudgetUsage(run, this.#sessions.listRunEvents(runId)).modelRequests < run.budget.maxModelRequests
+            ) {
+              emptyToolFinishRetries += 1;
+              requireToolOnContinuation = true;
+              messages.push({
+                role: 'user',
+                content: `上次模型回复结束了思考过程，但未返回任何工具调用，整批未执行。请直接调用当前可用工具（${tools.map(tool => tool.name).join('、')}），提交完整合法的 JSON 参数，不要空回复。`,
+              });
+              continue executionLoop;
+            }
             if (modelError?.code === "MODEL_RESPONSE_INVALID" && modelError.toolSchemaFeedback !== undefined) {
+              const feedback = modelError.toolSchemaFeedback;
+              const toolUnavailable = feedback.issues.some(issue => issue.rule === 'allowed_tools');
+              const isOptionalHelper =
+                !toolUnavailable &&
+                this.#tools.effectFor(feedback.toolName) === 'read_only' &&
+                (DEFAULT_OPTIONAL_HELPER_TOOLS.has(feedback.toolName) || policy?.optionalHelperTools?.includes(feedback.toolName) === true) &&
+                tools.some(tool => tool.name === feedback.toolName) &&
+                (tools.length > 1 || policy?.textOutputTool !== undefined);
+
+              if (isOptionalHelper) {
+                const helperFailures = (optionalHelperSchemaFailures.get(feedback.toolName) ?? 0) + 1;
+                optionalHelperSchemaFailures.set(feedback.toolName, helperFailures);
+                const hint = formatToolSchemaCorrectionHint(feedback);
+                const remainingNames = tools.filter(tool => tool.name !== feedback.toolName).map(tool => tool.name);
+                if (helperFailures >= 2 && loopBudgetUsage(run, this.#sessions.listRunEvents(runId)).modelRequests < run.budget.maxModelRequests) {
+                  // 可选只读工具连续格式失败时安全跳过，保留已有上下文完成核心任务
+                  degradedOptionalTools.add(feedback.toolName);
+                  requireToolOnContinuation = !policy?.textOutputTool;
+                  messages.push({
+                    role: 'user',
+                    content: `可选只读工具 ${feedback.toolName} 连续参数格式有误，本次已跳过该读取且未影响已保存成果。请勿再调用 ${feedback.toolName}，直接使用当前上下文完成主要任务${remainingNames.length ? `（可用工具：${remainingNames.join('、')}）` : ''}。`,
+                  });
+                  continue executionLoop;
+                }
+                if (loopBudgetUsage(run, this.#sessions.listRunEvents(runId)).modelRequests < run.budget.maxModelRequests) {
+                  // Per-tool optional helper retry does not burn unrelated tools' schema correction budget.
+                  requireToolOnContinuation = !policy?.textOutputTool;
+                  messages.push({
+                    role: 'user',
+                    content: `可选只读工具 ${feedback.toolName} 的参数未通过格式校验，本次未读取。\n${hint}\n如果当前上下文信息已足够，可直接完成主要任务，不必重复调用 ${feedback.toolName}；确需读取时请只修正上述字段并重新提交完整参数（不是差异补丁）。校验反馈：${canonicalJson(feedback)}`,
+                  });
+                  continue executionLoop;
+                }
+              }
+
               schemaCorrectionCount += 1;
               if (schemaCorrectionCount <= 2) {
-                const toolUnavailable = modelError.toolSchemaFeedback.issues.some(issue => issue.rule === 'allowed_tools');
                 // Correct within this actor's existing scope/budget. Do not ask
                 // for another prose answer before the corrected tool submission.
                 requireToolOnContinuation = true;
-                const invalidJson = modelError.toolSchemaFeedback.issues.some(issue => issue.rule === 'json_syntax');
+                const invalidJson = feedback.issues.some(issue => issue.rule === 'json_syntax');
+                const hint = formatToolSchemaCorrectionHint(feedback);
                 messages.push({ role: "user", content: toolUnavailable
-                  ? `本批工具全部未执行。请求了当前任务未开放的工具，请按当前状态先完成必要读取和信息检查，仅使用 allowedTools 中的工具，不得跳过前提或越权。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}`
+                  ? `本批工具全部未执行。请求了当前任务未开放的工具 ${feedback.toolName}，请按当前状态先完成必要读取和信息检查，仅使用 allowedTools 中的工具，不得跳过前提或越权。校验反馈：${canonicalJson(feedback)}`
                   : invalidJson
-                  ? `本批工具全部未执行。工具参数不是合法 JSON；请直接重新调用同一工具，提交完整参数（不是差异补丁）。字符串内的双引号、反斜杠和换行必须正确转义，不加 Markdown 代码围栏、注释或尾逗号。不要在聊天中重写或重复全文，不拼接上次残缺参数，不新增用户确认或授权。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}`
-                  : `本次响应的工具参数未通过schema校验，整批工具均未执行。请修正后重新提交完整工具参数（不是差异补丁），保留全部内容及每项所有 required 字段，只更正错误，不删除主张或改用其他工具绕过。校验反馈：${canonicalJson(modelError.toolSchemaFeedback)}` });
+                  ? `本批工具全部未执行。工具 ${feedback.toolName} 的参数不是合法 JSON；请直接重新调用同一工具，提交完整参数（不是差异补丁）。字符串内的双引号、反斜杠和换行必须正确转义，不加 Markdown 代码围栏、注释或尾逗号。不要在聊天中重写或重复全文，不拼接上次残缺参数，不新增用户确认或授权。校验反馈：${canonicalJson(feedback)}`
+                  : `本次响应的工具 ${feedback.toolName} 参数未通过schema校验，整批工具均未执行。\n${hint}\n请仅修正上述出错字段后重新提交完整工具参数（不是差异补丁），保留全部内容及每项所有 required 字段，不删除主张或改用其他工具绕过。校验反馈：${canonicalJson(feedback)}` });
                 continue executionLoop;
               }
             }
@@ -1642,6 +1738,10 @@ export class AgentRuntime {
 
       if (attempt && attempt.completedToolCalls.length === 0 && !policy?.textOutputTool &&
           (submissionOnly || requireToolOnContinuation || policy?.toolChoice === 'required')) {
+        if (tools.length === 1 && attempt.finishReason === 'stop' && attempt.stream.contentEvents === 0 &&
+            !attempt.text && policy?.recoverSubmission?.('empty')) {
+          continue executionLoop;
+        }
         schemaCorrectionCount += 1;
         if (schemaCorrectionCount > 2) return this.#failRun(active, 'MODEL_REQUIRED_TOOL_MISSING',
           'Model did not submit the required operation; no result was saved', true, policy);
@@ -1667,7 +1767,7 @@ export class AgentRuntime {
         ? parsedResearchTextOutput ?? fixedFactOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
-        const stopped = rejectTextOutput(policy?.actor, localCall, attempt.text);
+        const stopped = rejectTextOutput(policy, localCall, attempt.text);
         if (stopped) return stopped;
         if (localCall === 'STAGE_OUTPUT_JSON_INVALID' && textOutputTool?.format === 'json_object' &&
             textOutputTool.formatRepairInstruction && attempt.text) {
@@ -1837,7 +1937,7 @@ export class AgentRuntime {
           }
           if (!result.ok && policy?.recoverAfterToolFailure?.(operationId)) continue executionLoop;
           if (harnessTextOutput && !result.ok) {
-            const stopped = rejectTextOutput(policy?.actor, result.error.code, attempt.text,
+            const stopped = rejectTextOutput(policy, result.error.code, attempt.text,
               result.error.details?.automaticCorrections === 1 ? 1 : undefined);
             if (stopped) return stopped;
           }
@@ -1845,6 +1945,7 @@ export class AgentRuntime {
             const target = policy?.toolFailureLoopKey?.(call, result);
             const failureGroup = canonicalJson([call.name, target ?? null]);
             if (result.ok) {
+              optionalHelperSchemaFailures.delete(call.name);
               if (target !== undefined) toolFailureCounts.delete(failureGroup);
             } else {
               const counts = toolFailureCounts.get(failureGroup) ?? new Map<string, number>();

@@ -18,6 +18,7 @@ export function isModelServicePause(code: unknown): boolean {
 
 export const INVALID_MESSAGE_START = 'message_start 缺少稳定的 message id 或出现重复';
 export const UNKNOWN_FINISH_REASON = '模型返回了未知结束原因';
+export const EMPTY_TOOL_FINISH = '模型声明了工具调用结束原因，但没有返回工具调用';
 export const MODEL_CONTENT_FILTER_MESSAGE = '模型服务因内容审核停止了这次回复';
 
 export function isModelContentFilter(code: unknown, type: unknown, detail: unknown): boolean {

@@ -12,6 +12,9 @@ from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
+PREDICTOR = "猜猜作者下一句会怎么说，优先看故事里的细节。"
+SUGGESTION = "先写末班车上的人。" + "再写沿途的街景。" * 28 + "议论留到最后。"
+
 
 class ModelProbe(BaseHTTPRequestHandler):
     """Record the actual chat/completions messages for both purposes of one turn."""
@@ -21,7 +24,10 @@ class ModelProbe(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.prompts.append("\n".join(m["content"] for m in payload["messages"] if m["role"] == "system"))
         reply = "你想从哪一段通勤经历写起？"
-        if payload.get("tool_choice") == "required":
+        if PREDICTOR in self.server.prompts[-1]:
+            assert not payload.get("tools")
+            delta, finish = {"content": json.dumps({"suggestion": SUGGESTION})}, "stop"
+        elif payload.get("tool_choice") == "required":
             arguments = {"reply": reply, "summary": "通勤观察", "questions": []}
             delta = {"tool_calls": [{"index": 0, "id": "call_save", "type": "function",
                                      "function": {"name": "respond_writing_intake", "arguments": json.dumps(arguments)}}]}
@@ -52,7 +58,7 @@ def exercise_writer(dialog, roster, reopen):
     writer = roster.get_by_role("button", name="主笔周一稿", exact=True)
     writer.click()
     expect(dialog.locator("textarea:visible")).to_have_count(2)
-    expect(dialog.locator("textarea")).to_have_count(14)
+    expect(dialog.locator("textarea")).to_have_count(16)
     draft = dialog.get_by_label("写初稿", exact=True)
     revision = dialog.get_by_label("集中修订", exact=True)
     other = dialog.get_by_text("其他用途", exact=False)
@@ -61,7 +67,7 @@ def exercise_writer(dialog, roster, reopen):
     expect(revision).to_be_editable()
     expect(draft).to_have_accessible_description(re.compile("提纲已排好阅读路线"))
     expect(revision).to_have_accessible_description(re.compile("有需逐条处理的意见"))
-    assert "每段往前走一步" in draft.input_value()
+    assert "按作者确认的问题" in draft.input_value()
     assert "## 跨段修订" in revision.input_value()
     expect(layout).to_be_hidden()
     dialog.get_by_role("button", name="新建一套").click()
@@ -107,7 +113,7 @@ def exercise(page, prompts):
     dialog.get_by_role("button", name="专项角色").click()
     roster = dialog.get_by_role("navigation", name="角色列表")
     roles = roster.locator("button[aria-current]").evaluate_all("buttons => buttons.map(b => b.getAttribute('aria-label'))")
-    assert len(roles) >= 22 and "读者三人组" in roles and "应用工具" in roles
+    assert len(roles) >= 23 and {"读者三人组", "应用工具", "指令预测全知之眼"}.issubset(roles)
     usage_count = 0
     for role in roles:
         role_button = roster.get_by_role("button", name=role, exact=True)
@@ -122,7 +128,22 @@ def exercise(page, prompts):
           return description?.textContent.includes('什么时候用')
         })"""), f"Missing use explanation for {role}"
         usage_count += dialog.locator("textarea").count()
-    assert usage_count == 61
+    assert usage_count == 66, usage_count
+
+    roster.get_by_role("button", name="指令预测全知之眼", exact=True).click()
+    prediction = dialog.get_by_label("下一步指令预测", exact=True)
+    expect(prediction).to_be_editable()
+    assert "240 个字符" in prediction.input_value()
+    dialog.get_by_role("button", name="新建一套").click()
+    dialog.get_by_label("组名", exact=True).fill("侧重故事")
+    dialog.get_by_role("button", name="创建", exact=True).click()
+    prediction.fill(PREDICTOR)
+    expect(dialog.get_by_role("status")).to_contain_text("已自动保存", timeout=10000)
+    dialog.get_by_role("button", name="设为默认", exact=True).click()
+    reopen()
+    roster.get_by_role("button", name="指令预测全知之眼", exact=True).click()
+    expect(prediction).to_have_value(PREDICTOR)
+    expect(dialog.locator("button[aria-pressed]").filter(has_text="侧重故事")).to_have_count(1)
 
     exercise_writer(dialog, roster, reopen)
 
@@ -157,6 +178,7 @@ def exercise(page, prompts):
     reopen()
     expect(clarification).to_have_value(interview)
     expect(receipt).to_have_value(save_reply)
+    expect(dialog.locator("button[aria-pressed]").filter(has_text="访谈采写")).to_have_count(1)
     expect(dialog.get_by_role("button", name=re.compile("访谈采写.*默认"))).to_have_attribute("aria-pressed", "true")
 
     close_library.click()
@@ -164,7 +186,15 @@ def exercise(page, prompts):
     page.get_by_role("button", name="发送", exact=True).click()
     expect(page.get_by_text("你想从哪一段通勤经历写起？", exact=True).first).to_be_visible(timeout=15000)
     expect(page.get_by_role("button", name="停止生成")).to_have_count(0, timeout=15000)
-    assert len(prompts) == 2, f"Expected a public reply and a save request, got {len(prompts)}"
+    hint = page.locator("#next-prompt-hint span").first
+    assert len(SUGGESTION) == 240
+    expect(hint).to_have_text(SUGGESTION, timeout=10000)
+    assert len(prompts) == 3 and prompts[2] == PREDICTOR, f"Expected a reply, a save and a prediction, got {len(prompts)}"
+    composer = page.get_by_role("textbox", name="写作指令")
+    composer.press("Tab")
+    expect(composer).to_have_text(SUGGESTION)
+    expect(hint).not_to_be_visible()
+    composer.fill("")
     for sent, required, excluded in [(prompts[0], interview, save_reply), (prompts[1], save_reply, interview)]:
         assert required in sent and excluded not in sent and "默认组：先问写作场景。" not in sent
     open_library.click()

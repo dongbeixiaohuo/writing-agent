@@ -604,7 +604,7 @@ export function projectFactToolResult(message: ModelMessage, context?: { readonl
 }
 
 export function createFactContextTools(storage: FactStore, projectId: string, bindingForRun?: (runId: string) => FactBinding | null): ToolDefinition<never, JsonValue>[] {
-  const prepare: ToolDefinition<{ claims: Omit<PreparedClaim, 'claimId'>[]; noFactualClaimsReason: string }, JsonValue> = {
+  const prepare: ToolDefinition<{ claims: (Omit<PreparedClaim, 'claimId' | 'matchedEvidenceIds'> & { matchedEvidenceIds?: string[] })[]; noFactualClaimsReason?: string }, JsonValue> = {
     name: 'prepare_fact_check', version: '1.0.0', effect: 'local_idempotent', permissions: ['fact:submit'],
     description: 'Select error-prone facts from the complete article, including a concrete promise that readers can look up third-party details. Select that promise separately from published totals. Omit ordinary background, personal records and wording differences unless genuinely suspect. Supply checkReason and an exact articleQuote for each claim.',
     inputSchema: { type: 'object', properties: { claims: { type: 'array', maxItems: 80, items: { type: 'object', properties: {
@@ -612,14 +612,17 @@ export function createFactContextTools(storage: FactStore, projectId: string, bi
       location: { type: 'string', enum: ['body', 'title', 'distributionCopy'] }, matchedEvidenceIds: { type: 'array', maxItems: 3, uniqueItems: true, items: { type: 'string', minLength: 1 } },
       checkReason: { type: 'string', enum: ['key_fact', 'suspected_error'], description: 'Only important error-prone facts or suspected factual errors. Not wording, source completeness or ordinary background.' },
       risk: { type: 'string', enum: ['red', 'yellow', 'green'], description: 'Pre-check priority: red = important uncertain date/person/event/figure or suspected substantive error; yellow/green = optional background/wording, omitted from verification.' },
-    }, required: ['claimText', 'articleQuote', 'location', 'matchedEvidenceIds', 'checkReason'], additionalProperties: false } }, noFactualClaimsReason: { type: 'string', maxLength: 500 } }, required: ['claims', 'noFactualClaimsReason'], additionalProperties: false },
+    }, required: ['claimText', 'articleQuote', 'location', 'checkReason'], additionalProperties: false } }, noFactualClaimsReason: { type: 'string', maxLength: 500 } }, required: ['claims'], additionalProperties: false },
     execute(args, context) {
       const binding = bindingForRun?.(context.runId);
       if (!binding || context.projectId !== projectId) throw new ToolExecutionFault('FACT_INPUTS_CHANGED', '核查绑定版本不存在或已变化，需要重新提取当前成稿。');
       const ledger = factLedger(binding.evidence.content);
       const valid = new Set(Array.isArray(ledger?.claims) ? ledger.claims.map(c => String((c as any).evidence_id)) : []);
-      if (!args.claims.length && !args.noFactualClaimsReason.trim()) throw new ToolExecutionFault('FACT_EXTRACTION_REQUIRED', '无事实主张时说明已覆盖全文及为何没有需要核实的事实。');
-      const selectedClaims = args.claims.filter(c => c.risk === undefined || c.risk === 'red');
+      const noFactualClaimsReason = args.noFactualClaimsReason ?? '';
+      if (!args.claims.length && !noFactualClaimsReason.trim()) throw new ToolExecutionFault('FACT_EXTRACTION_REQUIRED', '无事实主张时说明已覆盖全文及为何没有需要核实的事实。');
+      const selectedClaims = args.claims
+        .filter(c => c.risk === undefined || c.risk === 'red')
+        .map(c => ({ ...c, matchedEvidenceIds: c.matchedEvidenceIds ?? [] }));
       for (const c of selectedClaims) {
         const article = c.location === 'body' ? binding.body.content : c.location === 'title' ? binding.finalTitle : binding.distributionCopy;
         if (!article?.includes(c.articleQuote)) throw new ToolExecutionFault('FACT_CLAIM_NOT_IN_ARTICLE', 'articleQuote必须是当前成稿或已选标题/配文中的连续原句，不能核查历史聊天或未使用证据。');
@@ -630,7 +633,7 @@ export function createFactContextTools(storage: FactStore, projectId: string, bi
       const prepared: FactPreparation = { bodyVersionId: binding.body.id, evidenceVersionId: binding.evidence.id, titleVersionId: binding.titleVersionId,
         ...(binding.titleVersionId === null || binding.generatedTitleContent !== undefined ? { defaultTitleContent: defaultFactTitleContent(binding.body.content) } : {}),
         preparationId: context.operationId, claims: selectedClaims.map((c, i) => ({ ...c, claimId: `C${String(i + 1).padStart(3, '0')}` })),
-        noFactualClaimsReason: args.noFactualClaimsReason || (args.claims.length && !selectedClaims.length ? '已筛查成稿，仅识别到中低风险背景或表达，不需要进一步核对。' : '') };
+        noFactualClaimsReason: noFactualClaimsReason || (args.claims.length && !selectedClaims.length ? '已筛查成稿，仅识别到中低风险背景或表达，不需要进一步核对。' : '') };
       // Runtime settles the tool result and persists it atomically. No second
       // event-write transaction or ephemeral in-memory preparation state.
       return prepared as unknown as JsonValue;
