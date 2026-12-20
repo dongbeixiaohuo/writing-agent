@@ -223,7 +223,11 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
         const centralState = collaborationState(centralReq)! as unknown as Record<string, unknown>;
         assert.equal(centralState.revisionMode, 'author_directed');
         assert.equal(centralState.authorRevisionInstruction, scenario.text, '作者完整原话必须逐字传给主笔');
-        assert.ok(typeof centralState.readerFeedback === 'string' && centralState.readerFeedback.length > 0, '作者明确按试读意见改时应提供读者原话供对照');
+        if (scenario.label === '哈尔滨故障三多条件改稿' || scenario.label === '部分接受与部分拒绝') {
+          assert.ok(typeof centralState.readerFeedback === 'string' && centralState.readerFeedback.length > 0, '作者明确按试读意见改时应提供获准读者原话供对照');
+        } else {
+          assert.equal(centralState.readerFeedback, undefined, '作者独立修改要求未点名采用试读意见时，不应自动塞入全体读者意见');
+        }
         assert.ok(typeof centralState.currentArticle === 'string' && centralState.currentArticle.length > 0);
 
         // 验证新正文已保存且停在 central_revision 共创确认点，不跳过语言终审与事实核查
@@ -538,6 +542,323 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
         storage.close();
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('A2: 无效目标、引用、讨论、否定和局部恢复均不触发整篇回退；有效回退上一版与指定版正常生效', async () => {
+    const provider = new NaturalLanguageWorkflowProvider();
+    const f = await setupAtReaderCheckpoint(provider);
+    try {
+      const actor = { kind: 'user', id: 'author' } as const;
+      const v1Id = f.storage.inspectProject('p')!.latestBodyVersionId!;
+      const v1Content = f.storage.getArtifactVersion(v1Id)!.content;
+      const v2Commit = f.storage.commitArtifactVersion({
+        projectId: 'p', operationId: 'a2-v2', expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: v1Id,
+        content: '# 渡船\n\n这是第二版正文。\n\n## 第三节\n\n第二版第三节内容。', reason: 'v2', actor,
+      });
+      assert.ok(v2Commit.ok);
+      const v2Id = v2Commit.result.versionId;
+
+      const blockedCases: { msg: string; rawIndex?: unknown }[] = [
+        { msg: '只恢复到第八版，找不到就保留当前版', rawIndex: 8 },
+        { msg: '只恢复到第八版，找不到就保留当前版', rawIndex: '8' },
+        { msg: '只恢复到第八版，找不到就保留当前版', rawIndex: 'none' },
+        { msg: '只恢复到第八版，找不到就保留当前版', rawIndex: null },
+        { msg: '只恢复到第八版，找不到就保留当前版' },
+        { msg: '刚才引用别人说的“退回上一版”，我不是要回退', rawIndex: null },
+        { msg: '先别回退，给我讲讲回退到上一版的得失', rawIndex: null },
+        { msg: '不要恢复上一版，先保留现在这版', rawIndex: null },
+        { msg: '只把第三节恢复到前一版，其他部分别动', rawIndex: null },
+      ];
+      for (let i = 0; i < blockedCases.length; i++) {
+        const c = blockedCases[i]!;
+        provider.nextIntent = {
+          intent: 'rollback_body',
+          ...(c.rawIndex !== undefined ? { selectionIndex: c.rawIndex as any } : {}),
+          reason: '注入回退意图以验证守卫',
+        };
+        provider.nextAuthorCalls.push({ name: 'respond_author', args: { reply: '已保持当前版本不变。' } });
+        const turn = await f.app.startAuthorTurn({
+          projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {}, userInstruction: c.msg, operationId: `a2-blk-${i}`,
+        }).result;
+        assert.equal(turn.ok, true, `case ${i} (${c.msg}): ${JSON.stringify(turn)}`);
+        assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, v2Id, `case ${i} (${c.msg}) 不得改写正文`);
+      }
+
+      // 正向对照 1：明确恢复到第 1 版
+      provider.nextIntent = { intent: 'rollback_body', selectionIndex: 1, reason: '作者明确要求恢复第 1 版' };
+      const toV1 = await f.app.startAuthorTurn({
+        projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {}, userInstruction: '把正文恢复到第1版', operationId: 'a2-ok-v1',
+      }).result;
+      assert.equal(toV1.ok, true);
+      assert.equal(f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)?.content, v1Content);
+
+      // 正向对照 2：再次恢复上一版（回到 V2，完整历史保留）
+      provider.nextIntent = { intent: 'rollback_body', reason: '恢复上一版' };
+      const toPrev = await f.app.startAuthorTurn({
+        projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {}, userInstruction: '恢复到上一个版本', operationId: 'a2-ok-prev',
+      }).result;
+      assert.equal(toPrev.ok, true);
+      assert.equal(f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)?.content, '# 渡船\n\n这是第二版正文。\n\n## 第三节\n\n第二版第三节内容。');
+      assert.ok(f.storage.listArtifactVersions('p', 'body', 'main').length >= 4, '历史版本链必须完整保留');
+    } finally {
+      f.close();
+    }
+  });
+
+  it('A3: 局部修改实际写入严格限权（含第一句/结尾/保留标题/无小标题/重复小标题拒绝/整稿放行/流式预览抑制与重启持久化）', async () => {
+    const { enforceScopedBodyRevision, hasStrictBodyRevisionScope } = await import('../src/scoped-body-revision.js');
+
+    const ferryBase = [
+      '# 渡船',
+      '',
+      '有人赶路，有人等船，一场大雾让码头停航四个小时。',
+      '',
+      '## 过河',
+      '',
+      '摆渡人拿起绳子，又松开了手。',
+      '',
+      '## 上岸',
+      '',
+      '他等到傍晚才过河。',
+      '',
+      '## 回家',
+      '',
+      '收工的汽笛响了两声。',
+    ].join('\n');
+
+    // 1) 纯函数多边界检验：只改结尾、保留标题、无小标题、重复小标题歧义拒绝、整稿重写放行
+    const endOnlyCandidate = [
+      '# 改坏的标题',
+      '',
+      '擅自改动的开头。',
+      '',
+      '## 过河',
+      '',
+      '摆渡人拿起绳子，又松开了手。',
+      '',
+      '## 上岸',
+      '',
+      '他等到傍晚才过河。',
+      '',
+      '## 回家',
+      '',
+      '收工的汽笛响了两声，远处渡口的灯亮了。',
+    ].join('\n');
+    const endRes = enforceScopedBodyRevision(ferryBase, endOnlyCandidate, '保留现在的标题，只重写结尾，前面别动');
+    assert.equal(endRes.status, 'scoped_applied');
+    assert.ok(endRes.content.startsWith('# 渡船\n\n有人赶路，有人等船，一场大雾让码头停航四个小时。'), '标题与开头必须逐字保留');
+    assert.ok(endRes.content.includes('收工的汽笛响了两声，远处渡口的灯亮了。'), '允许改动的结尾必须生效');
+
+    const noHeadingBase = '第一句原本很长很拖沓。第二句解释了背景。\n\n最后一段落在夜色里。';
+    const noHeadingCand = '第一句收紧了。第二句解释了背景。\n\n擅自改写的最后一段。';
+    const noHeadingRes = enforceScopedBodyRevision(noHeadingBase, noHeadingCand, '第一句收紧，其余保留');
+    assert.equal(noHeadingRes.status, 'scoped_applied');
+    assert.equal(noHeadingRes.content, '第一句收紧了。第二句解释了背景。\n\n最后一段落在夜色里。');
+
+    const dupHeadingBase = '# 路灯\n\n开场。\n\n## 夜班\n\n第一处夜班。\n\n## 夜班\n\n第二处夜班。';
+    const dupRes = enforceScopedBodyRevision(dupHeadingBase, '# 路灯\n\n新开场。\n\n## 夜班\n\n改了。\n\n## 夜班\n\n也改了。', '第一句收紧，夜班这一节不要动');
+    assert.equal(dupRes.status, 'cannot_split', '重复小标题无法可靠拆分时必须拒绝写入');
+
+    const fullRewrite = enforceScopedBodyRevision(ferryBase, '# 渡船新篇\n\n全新重写全文。', '按新的主线整篇重写一遍');
+    assert.equal(fullRewrite.status, 'unrestricted', '明确要求整稿重写不应被错误拦下');
+
+    // 2) 端到端链路：非哈尔滨题材《渡船》，从初稿即绑定《渡船》正文，模型返回同时改了第一句和第三节的全文
+    class FerryDraftProvider extends NaturalLanguageWorkflowProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        const state = collaborationState(request) as unknown as Record<string, unknown> | null;
+        if (state?.actor === 'draft' && state?.stage === 'draft') {
+          yield { type: 'text_delta', delta: ferryBase };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
+        yield* super.providerStream(request);
+      }
+    }
+    const provider = new FerryDraftProvider();
+    const f = await setupAtReaderCheckpoint(provider);
+    try {
+      const instruction = '第一句收紧，其余保留，尤其第三节请一个字也别碰。';
+      assert.equal(hasStrictBodyRevisionScope(instruction, ferryBase), true);
+
+      // 模型故意越权改动了第三节（## 回家）
+      provider.nextIntent = { intent: 'revise_body', reason: '作者指定只改第一句并保护第三节' };
+      provider.nextRevisedMarkdown = [
+        '# 渡船',
+        '',
+        '大雾封了渡口。',
+        '',
+        '## 过河',
+        '',
+        '摆渡人拿起绳子，又松开了手。',
+        '',
+        '## 上岸',
+        '',
+        '他等到傍晚才过河。',
+        '',
+        '## 回家',
+        '',
+        '越权改写的第三节内容！',
+      ].join('\n');
+
+      const turn = await f.app.startAuthorTurn({
+        projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {}, userInstruction: instruction, operationId: 'a3-ferry',
+      }).result;
+      assert.equal(turn.ok, true);
+      const started = f.app.continuePendingHandoffs({ model: 'mock', parameters: {}, budget: f.draftInput.budget });
+      assert.equal(started.length, 1);
+      for (let i = 0; i < 200 && f.storage.getRun(f.runId)?.status === 'running'; i++) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+
+      // 断言：流式 preview 事件未泄露越权文本
+      const previewEvents = f.storage.listRunEvents(f.runId).filter(e => e.type === 'tool.requested' && typeof e.payload.previewId === 'string' && e.payload.stage === 'central_revision');
+      assert.equal(previewEvents.length, 0, '严格限权修改不得在校验前发送流式 outputPreview');
+
+      // 断言：落库正文第一句确已收紧，且第三节与未点名段落逐字不变
+      const savedBody = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content;
+      assert.ok(savedBody.includes('大雾封了渡口。'), '允许改动的第一句必须实际生效');
+      assert.ok(savedBody.includes('## 回家\n\n收工的汽笛响了两声。'), '第三节必须逐字原样保留');
+      assert.equal(savedBody.includes('越权改写的第三节内容'), false);
+    } finally {
+      f.close();
+    }
+  });
+
+  it('A4: 精确过滤获准读者反馈（仅B/排除A/全拒绝/综合/独立改稿），且重测情境 3/3 送达不污染下轮和全局读者组', async () => {
+    const { selectAuthorizedReaderFeedback } = await import('../src/reader-simulation.js');
+    const rawReport = [
+      '## 模拟读者 A · 林敏（急诊护士）',
+      '',
+      '> TOKEN_READER_A：第一屏太长了，我想划走。',
+      '',
+      '## 模拟读者 B · 周远（物流调度）',
+      '',
+      '> TOKEN_READER_B：最后一句让我想起跑夜车的经历，可以保留。',
+      '',
+      '## 模拟读者 C · 陈涛（中学语文老师）',
+      '',
+      '> TOKEN_READER_C：第二段转折有点急，可以补一个过渡。',
+    ].join('\n');
+
+    const onlyB = selectAuthorizedReaderFeedback('只采用第二位读者的意见改一下，其他两位别管', rawReport);
+    assert.ok(onlyB?.includes('TOKEN_READER_B') && !onlyB.includes('TOKEN_READER_A') && !onlyB.includes('TOKEN_READER_C'));
+
+    const exclA = selectAuthorizedReaderFeedback('把第一位读者的意见排除掉，按另外两位改', rawReport);
+    assert.ok(exclA?.includes('TOKEN_READER_B') && exclA.includes('TOKEN_READER_C') && !exclA.includes('TOKEN_READER_A'));
+
+    assert.equal(selectAuthorizedReaderFeedback('三个读者的意见全都不用管，把第一句改短', rawReport), undefined);
+    assert.equal(selectAuthorizedReaderFeedback('把第一句改短一点，第三节别动', rawReport), undefined);
+
+    const combined = selectAuthorizedReaderFeedback('按三个读者的试读意见综合改一下', rawReport);
+    assert.ok(combined?.includes('TOKEN_READER_A') && combined.includes('TOKEN_READER_B') && combined.includes('TOKEN_READER_C'));
+
+    // 端到端验证重测情境 3/3 送达，不改正文，不污染全局读者组和下一轮普通试读
+    const provider = new NaturalLanguageWorkflowProvider();
+    const f = await setupAtReaderCheckpoint(provider);
+    try {
+      const beforeGroup = f.storage.getSelectedReaderGroup('p');
+      const beforeBodyId = f.storage.inspectProject('p')!.latestBodyVersionId;
+      const reqStart = provider.requests.length;
+
+      provider.nextIntent = { intent: 'revise_checkpoint', reason: '按新阅读情境重测' };
+      const retestTurn = await f.app.startAuthorTurn({
+        projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {},
+        userInstruction: '重测一次，这轮用夜间长途大巴候车刷手机的情境试读。', operationId: 'a4-retest',
+      }).result;
+      assert.equal(retestTurn.ok, true);
+      const started = f.app.continuePendingHandoffs({ model: 'mock', parameters: {}, budget: f.draftInput.budget });
+      assert.equal(started.length, 1);
+      for (let i = 0; i < 200 && f.storage.getRun(f.runId)?.status === 'running'; i++) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+
+      const retestReqs = provider.requests.slice(reqStart).filter(r =>
+        (!r.tools || r.tools.length === 0) && r.messages.some(m => m.content.includes('夜间长途大巴候车刷手机')));
+      assert.equal(retestReqs.length, 3, '三位模拟读者必须全部收到本轮临时阅读情境');
+      assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, beforeBodyId, '重测不得改动正文');
+      assert.deepEqual(f.storage.getSelectedReaderGroup('p'), beforeGroup, '临时重测情境不得污染全局读者组');
+    } finally {
+      f.close();
+    }
+  });
+
+  it('A8: 暂停、仅讨论、仅预览、拒绝重测与单独认同均优先于错误分类；预览对比接受前不改稿，正向对照正常推进', async () => {
+    const scenarios: { msg: string; injectedIntent: AuthorIntent; expectStop: boolean; expectPreview?: boolean }[] = [
+      { msg: '我想先了解一下，暂时不往下走。', injectedIntent: 'approve_checkpoint', expectStop: true },
+      { msg: '不要重测，先聊聊三个人为什么没读完。', injectedIntent: 'revise_checkpoint', expectStop: true },
+      { msg: '只想听听如果改短开头，会影响后面哪一段？', injectedIntent: 'revise_body', expectStop: true },
+      { msg: '第三位担心他没赶上船，这个担心有道理。先别替我动笔。', injectedIntent: 'revise_body', expectStop: true },
+      { msg: '暂时不要修改正文，先解释一下。', injectedIntent: 'revise_body', expectStop: true },
+      { msg: '第二位说得有道理。', injectedIntent: 'revise_body', expectStop: true },
+      { msg: '先给我看改稿对比，等我确认再动正文。', injectedIntent: 'revise_body', expectStop: false, expectPreview: true },
+    ];
+
+    for (let i = 0; i < scenarios.length; i++) {
+      const s = scenarios[i]!;
+      const provider = new NaturalLanguageWorkflowProvider();
+      const f = await setupAtReaderCheckpoint(provider);
+      try {
+        const beforeBodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+        const reqBefore = provider.requests.length;
+        provider.nextIntent = { intent: s.injectedIntent, reason: '故意注入错误分类检验守卫' };
+        if (s.expectPreview) {
+          const blocks = f.storage.getBodyDocument(beforeBodyId)!.blocks;
+          provider.nextAuthorCalls.push({
+            name: 'propose_author_revision',
+            args: { edits: [{ blockId: blocks[0]!.id, content: '预览提议的新首段。' }] },
+          });
+        } else {
+          provider.nextAuthorCalls.push({ name: 'respond_author', args: { reply: '先按你的要求讨论解释，正文和进度未改动。' } });
+        }
+
+        const res = await f.app.startAuthorTurn({
+          projectId: 'p', sessionId: f.sessionId, model: 'mock', parameters: {}, userInstruction: s.msg, operationId: `a8-case-${i}`,
+        }).result;
+        assert.equal(res.ok, true, `${s.msg}: ${JSON.stringify(res)}`);
+        const handoffs = f.app.continuePendingHandoffs({ model: 'mock', parameters: {} });
+        assert.equal(handoffs.length, 0, `${s.msg}: 不得自动推进工作流`);
+        assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, beforeBodyId, `${s.msg}: 当前正文版本不得改变`);
+        const readerCalls = provider.requests.slice(reqBefore).filter(r => r.messages.some(m => m.content.includes('看到这一屏')));
+        assert.equal(readerCalls.length, 0, `${s.msg}: 不得重新调用模拟读者`);
+
+        if (s.expectPreview) {
+          const proposals = f.storage.listRevisionProposals('p').filter(p => p.status === 'proposed');
+          assert.equal(proposals.length, 1, '预览请求应生成待确认的修改对比提案');
+          // 明确接受后才应用到正文
+          const applied = f.app.acceptRevisionProposal({
+            projectId: 'p', proposalId: proposals[0]!.id, operationId: 'a8-accept-preview',
+            expectedProjectRevision: f.storage.inspectProject('p')!.revision,
+            actor: { kind: 'user', id: 'author' },
+          });
+          assert.equal(applied.ok, true);
+          assert.notEqual(f.storage.inspectProject('p')!.latestBodyVersionId, beforeBodyId);
+        }
+      } finally {
+        f.close();
+      }
+    }
+
+    // 正向对照：明确“不用改，按原思路继续”正常推进而不带读者反馈
+    const posProvider = new NaturalLanguageWorkflowProvider();
+    const pos = await setupAtReaderCheckpoint(posProvider);
+    try {
+      posProvider.nextIntent = { intent: 'approve_checkpoint', reason: '作者明确不用改直接继续' };
+      const okTurn = await pos.app.startAuthorTurn({
+        projectId: 'p', sessionId: pos.sessionId, model: 'mock', parameters: {},
+        userInstruction: '不用改，按原思路继续往下走。', operationId: 'a8-pos-continue',
+      }).result;
+      assert.equal(okTurn.ok, true);
+      const pending = pos.app.continuePendingHandoffs({ model: 'mock', parameters: {}, budget: pos.draftInput.budget });
+      assert.equal(pending.length, 1, '明确继续应推进工作流');
+      for (let i = 0; i < 200 && pos.storage.getRun(pos.runId)?.status === 'running'; i++) {
+        await new Promise(r => setTimeout(r, 10));
+      }
+      const centralReqs = posProvider.requests.filter(r => (collaborationState(r) as any)?.actor === 'central_revision');
+      assert.equal(centralReqs.some(r => JSON.stringify(r.messages).includes('readerFeedback')), false, '拒绝改稿直接继续不得采用读者意见');
+    } finally {
+      pos.close();
     }
   });
 });

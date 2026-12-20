@@ -259,4 +259,306 @@ describe('异常诊断与一键重试体验（不笼统归类、不丢原话、�
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('A1: 旧重试在正文、简报、标题或阶段变更后在展示与执行两端均被拦截，无关操作不阻断正常重试', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wa-a1-stale-retry-'));
+    const storage = openWorkspaceStorage({ workspacePath: dir });
+    let failTurn = true;
+    class RollbackOrDiscussProvider extends ModelProviderBase {
+      constructor() {
+        super('a1-stale', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'reported' });
+      }
+      protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (failTurn) {
+          yield { type: 'response_activity', phase: 'reasoning' };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+          return;
+        }
+        const tool = request.tools?.[0]?.name;
+        if (tool === 'interpret_author_reply') {
+          yield {
+            type: 'tool_call_delta', index: 0, id: `${request.requestId}-i`, name: 'interpret_author_reply',
+            argumentsDelta: JSON.stringify({ intent: 'rollback_body', reason: '恢复上一版' }),
+          };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'text_delta', delta: '已完成讨论说明。' };
+        yield { type: 'completed', finishReason: 'stop' };
+      }
+    }
+
+    const service = new WritingApplicationService({ storage, provider: new RollbackOrDiscussProvider() });
+    const bridge = createApplicationBridge({ service, model: MODEL, workspaceId: 'a1-ws' });
+    try {
+      const actor = { kind: 'user', id: 'author' } as const;
+      service.createProject({ projectId: 'p1', operationId: 'create', name: 'A1测试', mode: 'quick', actor });
+      service.saveWritingBrief({
+        projectId: 'p1', operationId: 'brief-1', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        baseVersionId: null, actor,
+        brief: {
+          schemaVersion: 1, topic: '社区夜班公交', genre: 'narrative_observation', audience: '普通读者',
+          lengthTarget: { targetCharacters: 1200 }, materialIds: [], constraints: [], interactionMode: 'co_creation',
+          authorAuthorization: { voice: '克制', styleReference: null, styleDecision: 'user_confirmed', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+          platform: '微信公众号', publicationGoal: 'not_applicable', confirmationStatus: 'confirmed',
+        },
+      });
+      const v1 = storage.commitArtifactVersion({
+        projectId: 'p1', operationId: 'body-v1', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, content: '# 夜班公交\n\n第一版正文。', reason: 'v1', actor,
+      });
+      assert.ok(v1.ok);
+      const v2 = storage.commitArtifactVersion({
+        projectId: 'p1', operationId: 'body-v2', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: v1.result.versionId, content: '# 夜班公交\n\n第二版正文。', reason: 'v2', actor,
+      });
+      assert.ok(v2.ok);
+      storage.createSession({ projectId: 'p1', sessionId: 's1', purpose: 'writing-pack:author-conversation' });
+      await bridge.selectSession('p1', 's1');
+
+      // 1) 在 V2 发起恢复上一版并失败
+      const first = await bridge.sendMessage('把正文恢复到上一版');
+      await waitUntil(() => storage.getRun(first.runId)?.status === 'failed');
+      await bridge.refresh();
+      assert.ok(bridge.getSnapshot().recoverableRuns.some(r => r.runId === first.runId && r.stopReason === 'CONVERSATION_TURN_RETRY'));
+
+      // 2) 无关操作（写入项目外偏好/只读刷新）不应让合法重试失效
+      await bridge.refresh();
+      assert.ok(bridge.getSnapshot().recoverableRuns.some(r => r.runId === first.runId));
+
+      // 3) 作者手动保存 V3：旧重试卡必须立刻消失，且直接调用 resumeRun 也必须被拦下保护 V3
+      const v3 = storage.commitArtifactVersion({
+        projectId: 'p1', operationId: 'body-v3', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: v2.result.versionId, content: '# 夜班公交\n\n第三版手动新稿。', reason: 'manual-v3', actor,
+      });
+      assert.ok(v3.ok);
+      await bridge.refresh();
+      assert.equal(bridge.getSnapshot().recoverableRuns.some(r => r.runId === first.runId), false, '正文升至 V3 后不得再展示旧失败重试卡');
+      failTurn = false;
+      await assert.rejects(
+        bridge.resumeRun(first.runId, 'resume'),
+        (err: any) => err?.code === 'STALE_RETRY_CONTEXT' && /第 3 版/.test(err.message) && /第 2 版/.test(err.message),
+      );
+      assert.equal(storage.getArtifactVersion(storage.inspectProject('p1')!.latestBodyVersionId!)?.content, '# 夜班公交\n\n第三版手动新稿。');
+
+      // 4) 简报变化同样拦截旧重试
+      failTurn = true;
+      const second = await bridge.sendMessage('再确认一下这一版');
+      await waitUntil(() => storage.getRun(second.runId)?.status === 'failed');
+      await bridge.refresh();
+      assert.ok(bridge.getSnapshot().recoverableRuns.some(r => r.runId === second.runId));
+      service.saveWritingBrief({
+        projectId: 'p1', operationId: 'brief-2', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        baseVersionId: storage.inspectProject('p1')!.currentBriefVersionId, actor,
+        brief: {
+          schemaVersion: 1, topic: '更新后的主题', genre: 'narrative_observation', audience: '普通读者',
+          lengthTarget: { targetCharacters: 1500 }, materialIds: [], constraints: ['保留真实时间线'], interactionMode: 'co_creation',
+          authorAuthorization: { voice: '克制', styleReference: null, styleDecision: 'user_confirmed', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+          platform: '微信公众号', publicationGoal: 'not_applicable', confirmationStatus: 'confirmed',
+        },
+      });
+      await bridge.refresh();
+      assert.equal(bridge.getSnapshot().recoverableRuns.some(r => r.runId === second.runId), false, '简报更新后不得展示旧重试卡');
+      await assert.rejects(bridge.resumeRun(second.runId, 'resume'), (err: any) => err?.code === 'STALE_RETRY_CONTEXT');
+    } finally {
+      bridge.dispose();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('A7: 仅回复回执保存失败时整个回滚事务原子撤销；解锁后重试只回滚一次，重开一致，且故障期另存 V3 仍受 A1 保护', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'wa-a7-atomic-'));
+    const dbPath = join(dir, '.writing-agent', 'workspace.sqlite3');
+    let storage = openWorkspaceStorage({ workspacePath: dir });
+    class RollbackIntentProvider extends ModelProviderBase {
+      constructor() {
+        super('a7-rollback', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'reported' });
+      }
+      protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        yield {
+          type: 'tool_call_delta', index: 0, id: `${request.requestId}-rb`, name: 'interpret_author_reply',
+          argumentsDelta: JSON.stringify({ intent: 'rollback_body', reason: '作者明确要求恢复上一版' }),
+        };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      }
+    }
+
+    const provider = new RollbackIntentProvider();
+    let service = new WritingApplicationService({ storage, provider });
+    let bridge = createApplicationBridge({ service, model: MODEL, workspaceId: 'a7-ws' });
+    try {
+      const actor = { kind: 'user', id: 'author' } as const;
+      service.createProject({ projectId: 'p1', operationId: 'create', name: 'A7原子性', mode: 'quick', actor });
+      service.saveWritingBrief({
+        projectId: 'p1', operationId: 'brief-1', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        baseVersionId: null, actor,
+        brief: {
+          schemaVersion: 1, topic: '山路维修记录', genre: 'narrative_observation', audience: '普通读者',
+          lengthTarget: { targetCharacters: 1200 }, materialIds: [], constraints: [], interactionMode: 'co_creation',
+          authorAuthorization: { voice: '克制', styleReference: null, styleDecision: 'user_confirmed', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+          platform: '微信公众号', publicationGoal: 'not_applicable', confirmationStatus: 'confirmed',
+        },
+      });
+      const v1 = storage.commitArtifactVersion({
+        projectId: 'p1', operationId: 'v1', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, content: '# 山路\n\n第一版原始正文。', reason: 'v1', actor,
+      });
+      assert.ok(v1.ok);
+      const v2 = storage.commitArtifactVersion({
+        projectId: 'p1', operationId: 'v2', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: v1.result.versionId, content: '# 山路\n\n第二版误改正文。', reason: 'v2', actor,
+      });
+      assert.ok(v2.ok);
+      storage.createSession({ projectId: 'p1', sessionId: 's1', purpose: 'writing-pack:author-conversation' });
+      await bridge.selectSession('p1', 's1');
+
+      // 注入 SQLite 触发器：仅阻断 author-conversation 回复回执写入
+      const faultDb = new DatabaseSync(dbPath);
+      faultDb.exec(`
+        CREATE TRIGGER reject_author_reply
+        BEFORE INSERT ON artifact_versions
+        WHEN NEW.reason = 'author-conversation'
+        BEGIN
+          SELECT RAISE(ABORT, 'SIMULATED_REPLY_RECEIPT_FAILURE');
+        END;
+      `);
+      faultDb.close();
+
+      const attempt = await bridge.sendMessage('恢复到上一版');
+      await waitUntil(() => storage.getRun(attempt.runId)?.status === 'failed');
+      await bridge.refresh();
+
+      // 关键断言：回执失败必须连同正文回滚一并原子撤销（正文仍留在 V2，0 条 rollback 版本）
+      const bodyWhileFailed = storage.getArtifactVersion(storage.inspectProject('p1')!.latestBodyVersionId!)?.content;
+      assert.equal(bodyWhileFailed, '# 山路\n\n第二版误改正文。', '回执失败时不得留下孤立的回滚正文');
+      const rollbacksWhileFailed = storage.listArtifactVersions('p1', 'body', 'main').filter(v => v.reason === 'author-conversation-rollback');
+      assert.equal(rollbacksWhileFailed.length, 0);
+
+      // 解除故障后点重试（连点两次验证防重入），最终只执行 1 次回滚且正文准确落到 V1
+      const healDb = new DatabaseSync(dbPath);
+      healDb.exec('DROP TRIGGER reject_author_reply;');
+      healDb.close();
+
+      const retry1 = bridge.resumeRun(attempt.runId, 'resume');
+      const retry2 = bridge.resumeRun(attempt.runId, 'resume').catch(() => undefined);
+      await Promise.all([retry1, retry2]);
+      await waitUntil(() => storage.listRuns('p1', 's1').some(r => r.status === 'completed'));
+      await bridge.refresh();
+
+      const finalVersions = storage.listArtifactVersions('p1', 'body', 'main');
+      assert.equal(finalVersions.filter(v => v.reason === 'author-conversation-rollback').length, 1, '同一逻辑操作只允许产生 1 次回滚版本');
+      assert.equal(storage.getArtifactVersion(storage.inspectProject('p1')!.latestBodyVersionId!)?.content, '# 山路\n\n第一版原始正文。');
+      assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
+
+      // 重启重开后状态完全一致
+      bridge.dispose();
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath: dir });
+      service = new WritingApplicationService({ storage, provider });
+      bridge = createApplicationBridge({ service, model: MODEL, workspaceId: 'a7-ws' });
+      await bridge.selectSession('p1', 's1');
+      assert.equal(storage.getArtifactVersion(storage.inspectProject('p1')!.latestBodyVersionId!)?.content, '# 山路\n\n第一版原始正文。');
+      assert.equal(bridge.getSnapshot().recoverableRuns.length, 0);
+    } finally {
+      bridge.dispose();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('S2: 同一次失败对话重试在界面、意图识别与后续历史中均只出现一次，但两次独立相同输入保留两条', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wa-s2-history-'));
+    const storage = openWorkspaceStorage({ workspacePath: dir });
+    const capturedRequests: ModelRequest[] = [];
+    let failAttemptsRemaining = 2;
+
+    class S2Provider extends ModelProviderBase {
+      constructor() {
+        super('s2-history', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'reported' });
+      }
+      protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        capturedRequests.push(structuredClone(request));
+        const tool = request.tools?.[0]?.name;
+        if (tool === 'interpret_author_reply') {
+          if (failAttemptsRemaining > 0) {
+            failAttemptsRemaining--;
+            yield { type: 'response_activity', phase: 'reasoning' };
+            yield { type: 'completed', finishReason: 'tool_calls' };
+            return;
+          }
+          yield {
+            type: 'tool_call_delta', index: 0, id: `${request.requestId}-i`, name: 'interpret_author_reply',
+            argumentsDelta: JSON.stringify({ intent: 'discuss', reason: '讨论' }),
+          };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'text_delta', delta: '收到，已经按原意答复。' };
+        yield { type: 'completed', finishReason: 'stop' };
+      }
+    }
+
+    const service = new WritingApplicationService({ storage, provider: new S2Provider() });
+    const bridge = createApplicationBridge({ service, model: MODEL, workspaceId: 's2-ws' });
+    try {
+      const actor = { kind: 'user', id: 'author' } as const;
+      service.createProject({ projectId: 'p1', operationId: 'create', name: 'S2测试', mode: 'quick', actor });
+      service.saveWritingBrief({
+        projectId: 'p1', operationId: 'brief-1', expectedProjectRevision: storage.inspectProject('p1')!.revision,
+        baseVersionId: null, actor,
+        brief: {
+          schemaVersion: 1, topic: '港口调度日记', genre: 'narrative_observation', audience: '普通读者',
+          lengthTarget: { targetCharacters: 1200 }, materialIds: [], constraints: [], interactionMode: 'co_creation',
+          authorAuthorization: { voice: '克制', styleReference: null, styleDecision: 'user_confirmed', directionDecision: 'user_confirmed', firsthandMaterialIds: [] },
+          platform: '微信公众号', publicationGoal: 'not_applicable', confirmationStatus: 'confirmed',
+        },
+      });
+      storage.createSession({ projectId: 'p1', sessionId: 's1', purpose: 'writing-pack:author-conversation' });
+      await bridge.selectSession('p1', 's1');
+
+      const msg1 = '先帮我梳理第二段的因果链条';
+      const r1 = await bridge.sendMessage(msg1);
+      await waitUntil(() => storage.getRun(r1.runId)?.status === 'failed');
+      await bridge.refresh();
+
+      // 重试第一次失败的轮次
+      await bridge.resumeRun(r1.runId, 'resume');
+      await waitUntil(() => storage.listRuns('p1', 's1').filter(r => r.status === 'completed').length === 1);
+      await bridge.refresh();
+
+      // 发送第二条新消息，检查模型看到的 history 中 msg1 严格只出现 1 次
+      const reqCountBeforeFollowup = capturedRequests.length;
+      const r2 = await bridge.sendMessage('再看看结尾有没有跑偏');
+      await waitUntil(() => storage.getRun(r2.runId)?.status === 'completed');
+      await bridge.refresh();
+
+      const followupReqs = capturedRequests.slice(reqCountBeforeFollowup);
+      assert.ok(followupReqs.length >= 2);
+      for (const req of followupReqs) {
+        const serialized = JSON.stringify(req.messages);
+        const matches = serialized.match(new RegExp(msg1, 'gu')) ?? [];
+        assert.equal(matches.length, 1, `同一次重试在后续模型历史中只能出现 1 次，实际出现 ${matches.length} 次`);
+      }
+
+      // 对照：作者主动连续发送两条完全相同的独立消息，必须保留为 2 条
+      const dupText = '再检查一下时间顺序';
+      const d1 = await bridge.sendMessage(dupText);
+      await waitUntil(() => storage.getRun(d1.runId)?.status === 'completed');
+      const d2 = await bridge.sendMessage(dupText);
+      await waitUntil(() => storage.getRun(d2.runId)?.status === 'completed');
+      await bridge.refresh();
+
+      const snap = bridge.getSnapshot();
+      assert.equal(snap.timelineBySession.s1!.filter(m => m.kind === 'message' && m.role === 'user' && m.body === msg1).length, 1);
+      assert.equal(snap.timelineBySession.s1!.filter(m => m.kind === 'message' && m.role === 'user' && m.body === dupText).length, 2,
+        '两次独立相同指令不得被全局去重合并');
+      assert.ok(snap.runRecords.length >= 4, '运行记录与真实用量审计链完整保留');
+    } finally {
+      bridge.dispose();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

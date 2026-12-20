@@ -967,15 +967,16 @@ export class AnthropicCompatibleProvider extends ModelProviderBase {
               if (typeof chunk.delta.partial_json !== "string") {
                 throw invalidResponse("tool input JSON delta 无效", providerRequestId);
               }
+              if (chunk.delta.partial_json.length === 0) {
+                break;
+              }
               if (block.argumentsMode === "start") {
                 throw invalidResponse(
                   "tool input 同时出现在 start 和 delta",
                   providerRequestId,
                 );
               }
-              if (chunk.delta.partial_json.length > 0) {
-                block.argumentsMode = "delta";
-              }
+              block.argumentsMode = "delta";
               if (deadline.content(chunk.delta.partial_json)) {
                 yield { type: "response_activity", phase: "content" };
               }

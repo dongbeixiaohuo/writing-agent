@@ -2,7 +2,7 @@ import { agentPersonas } from '../../writing-core/src/agent-personas.js';
 import { defineRolePrompt, rolePrompt } from './role-prompt.js';
 import { AgentRuntime, FinalOutputContinuationRequiredError, type AgentRunHandle } from '../../runtime/agent/src/index.js';
 import { ToolRegistry, ToolExecutionFault, createBuiltinReadTools, type ToolDefinition, type ToolExecutionContext } from '../../runtime/tools/src/index.js';
-import type { JsonValue, MutationResult } from '../../writing-core/src/index.js';
+import { contentHash, type JsonValue, type MutationResult } from '../../writing-core/src/index.js';
 import type { WritingApplicationStorage, StartConversationTurnInput } from './index.js';
 import type { ModelProvider, ModelRouteResolver } from '../../runtime/llm/src/index.js';
 import { expertInstructions } from './expert-role-prompts.js';
@@ -12,11 +12,12 @@ import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissio
 import { listLegacyStyles, getLegacyStyle, getLegacyStyleMethodology } from '../../writing-pack/src/style-library.js';
 import { getApprovedAuthorPreferences, setAuthorPreferenceFromUserText } from './author-preferences.js';
 import { pendingReviewCheckpoint } from './review-checkpoint.js';
-import { createConversationIntent, isCheckpointTransitionIntent, pendingCheckpoint } from './conversation-intent.js';
+import { createConversationIntent, isCheckpointTransitionIntent, isPreviewOnlyRevisionRequest, parseExplicitBodyVersionOrdinal, pendingCheckpoint } from './conversation-intent.js';
+import { resolveConversationRetryLinks } from './conversation-retry-links.js';
 import { authorContext, focusedHistory, readership } from './agent-context.js';
 import { bodyArticleBaseline, stageArtifact, titleContext, titleFocusForBody } from './workflow-tools.js';
 import { createSavedOutlineReader } from './prewriting.js';
-import { createReaderTextTasks } from './reader-simulation.js';
+import { createReaderTextTasks, extractReaderRetestContext } from './reader-simulation.js';
 import { SCOPED_IDEATION_GUIDANCE } from './conversation-ideation.js';
 import { authorFactRevision, verifyAuthorFactRevision } from './author-fact-revision.js';
 import { ledgerEntries } from './fact-ledger-comparison.js';
@@ -47,9 +48,47 @@ function value<T>(result: MutationResult<T>): T {
 
 export function authorConversationHistory(storage: WritingApplicationStorage, projectId: string, sessionId?: string, includeReaderReactions = true) {
   const readOutline = createSavedOutlineReader(storage, projectId);
-  const runs = new Map(storage.listRuns(projectId, sessionId).map(run => [run.id, run.sessionId]));
+  const runList = storage.listRuns(projectId, sessionId);
+  const runs = new Map(runList.map(run => [run.id, run.sessionId]));
+  const runById = new Map(runList.map(run => [run.id, run]));
+  const events = storage.listEvents(projectId);
+  const retries = resolveConversationRetryLinks(events, new Set(runs.keys()));
+  // Failed or cancelled author-conversation turns that never saved a reply and were
+  // never retried (e.g. skipped via "跳过本次修改，按原稿继续") must not leak into
+  // downstream review/revision context as accepted author instructions.
+  const abandonedFailedTurns = new Set<string>();
+  const latestSeqBySession = new Map<string, number>();
+  for (const event of events) {
+    if (!event.runId || !runs.has(event.runId)) continue;
+    const session = runs.get(event.runId)!;
+    if (event.projectSeq > (latestSeqBySession.get(session) ?? 0)) {
+      latestSeqBySession.set(session, event.projectSeq);
+    }
+  }
+  const runsWithReply = new Set<string>();
+  const authorStartSeq = new Map<string, number>();
+  for (const event of events) {
+    if (!event.runId || !runs.has(event.runId)) continue;
+    if (event.type === 'run.started' && event.payload.purpose === AUTHOR_CONVERSATION_PURPOSE) {
+      authorStartSeq.set(event.runId, event.projectSeq);
+    }
+    if (event.type === 'tool.completed') {
+      const envelope = event.payload.result as { result?: { reply?: string } } | undefined;
+      if (typeof envelope?.result?.reply === 'string') runsWithReply.add(event.runId);
+    }
+  }
+  for (const [runId, startSeq] of authorStartSeq) {
+    const run = runById.get(runId);
+    if (!run || (run.status !== 'failed' && run.status !== 'cancelled')) continue;
+    if (retries.retired.has(runId) || runsWithReply.has(runId)) continue;
+    const session = runs.get(runId)!;
+    const hasLaterNonRetryEvent = events.some(e =>
+      e.projectSeq > startSeq && e.runId !== runId && e.runId !== undefined && e.runId !== null && runs.get(e.runId) === session &&
+      (e.type === 'run.started' || e.type === 'run.resumed'));
+    if (hasLaterNonRetryEvent) abandonedFailedTurns.add(runId);
+  }
   const pendingQuestions = new Map<string, string[]>();
-  return storage.listEvents(projectId).flatMap(event => {
+  return events.flatMap(event => {
     if (!event.runId || !runs.has(event.runId)) return [];
     const session = runs.get(event.runId);
     if (event.type === 'run.waiting_user' && session && event.payload.stopReason === 'WRITING_INPUT_REQUIRED') {
@@ -60,6 +99,7 @@ export function authorConversationHistory(storage: WritingApplicationStorage, pr
       return [];
     }
     if (event.type === 'run.started' || event.type === 'run.resumed') {
+      if (event.type === 'run.started' && (retries.repeatedStarts.has(event.runId) || abandonedFailedTurns.has(event.runId))) return [];
       const content = event.payload.displayInstruction;
       if (typeof content !== 'string' || event.payload.preservePendingAssignment === true || event.payload.decision === 'retry_unknown') return [];
       const inReplyTo = session ? pendingQuestions.get(session) : undefined;
@@ -490,7 +530,14 @@ export function startAuthorConversation(options: {
       if (!body || !current || current.latestBodyVersionId !== body.versionId) {
         throw new ToolExecutionFault('REVISION_CONFLICT', '当前正文已变化，未执行回退；请查看当前版本后再决定是否恢复。');
       }
-      const requestedIndex = intent.result()?.selectionIndex ?? null;
+      const explicitOrdinal = parseExplicitBodyVersionOrdinal(input.userInstruction);
+      const requestedIndex = explicitOrdinal ?? intent.result()?.selectionIndex ?? null;
+      if (requestedIndex !== null && (requestedIndex < 1 || requestedIndex >= bodyVersions.length)) {
+        return saveReply(
+          `当前共有 ${bodyVersions.length} 个已保存正文版本，没有第 ${requestedIndex} 版（正在使用的是第 ${bodyVersions.length} 版）。已保留当前正文未作改动，你可以指定第 1 到第 ${bodyVersions.length - 1} 版中的某一版。`,
+          { ...context, operationId: `${context.operationId}:rollback-clarify` },
+        );
+      }
       const target = requestedIndex !== null
         ? bodyVersions[requestedIndex - 1]
         : [...bodyVersions.slice(0, -1)].reverse().find(version => version.content !== body.content) ?? bodyVersions.at(-2);
@@ -501,20 +548,50 @@ export function startAuthorConversation(options: {
         );
       }
       const targetOrdinal = bodyVersions.findIndex(version => version.id === target.id) + 1;
-      const rolledBack = value(storage.rollbackArtifactVersion({
+      const rollbackReply = `已恢复到第 ${targetOrdinal} 版正文，之前的修改仍完整保存在版本历史中，随时可以再切回。\n\n**下一步：请点击“查看当前稿件”确认内容；你可以直接告诉我继续修改哪里，或让我重新核查这一版。**`;
+      const rollbackCommand = {
         operationId: `${context.operationId}:rollback`,
         projectId: project.id,
         expectedProjectRevision: current.revision,
-        kind: 'body',
+        kind: 'body' as const,
         logicalKey: 'main',
         baseVersionId: body.versionId,
         targetVersionId: target.id,
         reason: 'author-conversation-rollback',
-        actor: { kind: 'user', id: 'conversation-user' },
-      }));
+        actor: { kind: 'user' as const, id: 'conversation-user' },
+      };
+      if (storage.rollbackArtifactVersionWithReceipt) {
+        const atomic = value(storage.rollbackArtifactVersionWithReceipt(rollbackCommand, {
+          operationId: `${context.operationId}:rollback-reply`,
+          logicalKey: `author-turn:${context.runId}`,
+          reason: 'author-conversation',
+          actor: { kind: 'agent', id: assignment?.role ?? 'director', runId: context.runId },
+          buildContent: (rolledBack) => JSON.stringify({
+            reply: rollbackReply,
+            role: assignment?.role ?? 'director',
+            task: assignment?.task ?? input.userInstruction,
+            requestedAction: null,
+            intentReceiptId: intent.result()?.artifactVersionId ?? null,
+            checkpoint,
+            proposalIds: proposals,
+            bodyVersionId: rolledBack.versionId,
+          }),
+        }));
+        response = { reply: rollbackReply, artifactVersionId: atomic.receipt.versionId };
+        return {
+          ...response,
+          requestedAction: null,
+          intentReceiptId: intent.result()?.artifactVersionId ?? null,
+          checkpointRunId: checkpoint?.runId ?? null,
+          bodyVersionId: atomic.rollback.versionId,
+          role: assignment?.role ?? 'director',
+          restoredVersionOrdinal: targetOrdinal,
+        };
+      }
+      const rolledBack = value(storage.rollbackArtifactVersion(rollbackCommand));
       return {
         ...saveReply(
-          `已恢复到第 ${targetOrdinal} 版正文，之前的修改仍完整保存在版本历史中，随时可以再切回。\n\n**下一步：请点击“查看当前稿件”确认内容；你可以直接告诉我继续修改哪里，或让我重新核查这一版。**`,
+          rollbackReply,
           { ...context, operationId: `${context.operationId}:rollback-reply` },
           null,
           rolledBack.versionId,
@@ -522,7 +599,7 @@ export function startAuthorConversation(options: {
         restoredVersionOrdinal: targetOrdinal,
       };
     }
-    if (checkpoint && isCheckpointTransitionIntent(resolvedIntent, checkpoint)) {
+    if (checkpoint && isCheckpointTransitionIntent(resolvedIntent, checkpoint, input.userInstruction)) {
       return saveReply(checkpointHandoffReply(resolvedIntent),
         { ...context, operationId: `${context.operationId}:handoff` }, 'resume_checkpoint');
     }
@@ -533,7 +610,7 @@ export function startAuthorConversation(options: {
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     execute(_args, context) {
       const resolvedIntent = intent.result()?.intent ?? '';
-      if (!checkpoint || !isCheckpointTransitionIntent(resolvedIntent, checkpoint))
+      if (!checkpoint || !isCheckpointTransitionIntent(resolvedIntent, checkpoint, input.userInstruction))
         throw new ToolExecutionFault('CHECKPOINT_DECISION_REQUIRED', 'Discuss the unresolved question first');
       const current = pendingCheckpoint(storage, project.id, input.sessionId);
       if (current?.eventSeq !== checkpoint.eventSeq || storage.inspectProject(project.id)?.latestBodyVersionId !== project.latestBodyVersionId)
@@ -542,9 +619,10 @@ export function startAuthorConversation(options: {
     },
   }));
   let preferenceSaved = false;
+  const previewOnlyRevision = isPreviewOnlyRevisionRequest(input.userInstruction);
   const requiredCommand = () => !intent.result() ? 'interpret_author_reply'
     : !preferenceSaved && ['remember_preference', 'forget_preferences'].includes(intent.result()!.intent) ? 'save_author_preference'
-    : checkpoint && !response && isCheckpointTransitionIntent(intent.result()!.intent, checkpoint) ? 'resume_author_checkpoint'
+    : checkpoint && !response && isCheckpointTransitionIntent(intent.result()!.intent, checkpoint, input.userInstruction) ? 'resume_author_checkpoint'
     : pendingReview ? null : selectionIndex !== null && !titleSelected ? 'choose_publication'
     : body && factCheckAuthorized && !response ? 'request_author_fact_check'
     : fullWritingAuthorized && !response ? 'request_author_full_writing' : null;
@@ -581,7 +659,7 @@ export function startAuthorConversation(options: {
           authorizeTool: () => response === null,
         };
       }
-      if (body && decision.intent === 'revise_body' && !checkpoint) {
+      if (body && decision.intent === 'revise_body' && (!checkpoint || previewOnlyRevision)) {
         assignment ??= { role: 'central_revision', id: `body-revision:${decision.artifactVersionId}`, task: input.userInstruction };
         const locked = new Set(state.locks.map(lock => lock.blockId));
         const evidence = project.currentEvidenceVersionId && /来源|署名|出处|年月|时间|日期|年份|报道|核对|台账|事实|纠错/u.test(input.userInstruction)
@@ -624,12 +702,14 @@ export function startAuthorConversation(options: {
       const reviewRole = role === 'review_editor' || role === 'review_publish' || role === 'language_review';
       if (!pendingReview && role === 'review_reader' && body) {
         const readerGroup = storage.getSelectedReaderGroup?.(project.id);
+        const readingContext = extractReaderRetestContext(input.userInstruction);
         return {
-          scopeId: `reader-retest:${runId}:${body.versionId}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}`, actor: 'review_reader',
+          scopeId: `reader-retest:${runId}:${body.versionId}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}${readingContext ? `:ctx:${contentHash(readingContext).slice(0, 12)}` : ''}`, actor: 'review_reader',
           systemPrompt: '作者要求按当前成稿重测，由程序独立分发三个模拟读者。', userMessage: '只阅读绑定的完整正文和当前标题。',
           allowedTools: ['respond_author'], modelTools: [], expectedBodyVersionId: body.versionId,
           textOutputTool: { name: 'respond_author', arguments: {}, contentArgument: 'reply' },
           parallelTextTasks: createReaderTextTasks({ article: bodyArticleBaseline(body.content), standalone: true, readerGroup,
+            ...(readingContext ? { readingContext } : {}),
             ...(publicationContext?.finalTitle ? { title: publicationContext.finalTitle } : {}),
             ...(publicationContext?.distributionCopy ? { distributionCopy: publicationContext.distributionCopy } : {}) }),
           authorizeTool: call => call.name === 'respond_author' && response === null,

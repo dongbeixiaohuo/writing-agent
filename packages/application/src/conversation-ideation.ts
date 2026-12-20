@@ -81,6 +81,60 @@ export function resolveDirectionChoice(input: string, directions: readonly strin
   return { index, direction, supplement };
 }
 
+/** Remove exact substrings already present in the chosen direction and closed-set
+ * option-pointer/acknowledgment tokens, keeping any substantive author requirement intact. */
+function residualAfterStrippingDirectionSelection(clause: string, direction: string): string {
+  let rest = clause.trim();
+  if (!rest) return '';
+  const dirClean = direction.replace(/[，,。！!？?；;：:｜|（）()「」『』“”"'\s]+/gu, '');
+
+  // Strip longest-first verbatim fragments (>= 2 chars) copied from the chosen direction,
+  // skipping inside quotes so quoted author constraints are never removed.
+  if (dirClean.length >= 2) {
+    let i = 0;
+    let out = '';
+    let inQuote: string | null = null;
+    while (i < rest.length) {
+      const ch = rest[i]!;
+      if (inQuote) {
+        out += ch;
+        if (ch === inQuote) inQuote = null;
+        i++;
+        continue;
+      }
+      if (ch === '“' || ch === '「' || ch === '『' || ch === '"') {
+        inQuote = ch === '“' ? '”' : ch === '「' ? '」' : ch === '『' ? '』' : '"';
+        out += ch;
+        i++;
+        continue;
+      }
+      let best = 0;
+      const maxLen = Math.min(dirClean.length, rest.length - i);
+      for (let len = maxLen; len >= 2; len--) {
+        const sub = rest.slice(i, i + len);
+        if (!/[，,。！!？?；;：:“”「」『』"'\s]/u.test(sub) && dirClean.includes(sub)) {
+          best = len;
+          break;
+        }
+      }
+      if (best >= 2) {
+        i += best;
+      } else {
+        out += ch;
+        i++;
+      }
+    }
+    rest = out;
+  }
+
+  return rest
+    .replace(/第\s*[1-5１-５一二三四五](?!人称|屏|次|时间|视角|现场|批|步|天|年)\s*(?:个|项|条|种)?/gu, '')
+    .replace(/(?:刚才|上面|前面|上文|你说的|你提的|你给的|提供的|推荐的|说的|提的)/gu, '')
+    .replace(/(?:方向|切口|角度|写法|选题|方案|选项|那条|那个|这个|这条|那项|这项|那种|这种|一条|一个)/gu, '')
+    .replace(/(?:我想写|我想选|我想用|我想按|我想|我就选|我就按|我就用|我就写|我就看中|我就|我先选|我先|我看中|我喜欢|我选|我用|我按|我写|就选|就按|就用|就写|先选|先按|先用|先写|选择|看中|喜欢|挺好|蛮好|很好|不错|可以|好的|就好|行|好|吧|了|呢|啊|呀|的|按|选|用|写|就|我|要|这|那|条|个|项|种)/gu, '')
+    .replace(/[，,。！!？?；;：:｜|、\s]+/gu, '');
+}
+
 /** Extract verbatim extra writing requirements from a semantic direction selection
  * that did not match the rigid leading-number pattern, without inventing constraints
  * for pure selection replies such as “就按刚才你说的夜班那条。”. */
@@ -88,20 +142,16 @@ export function extractSemanticDirectionSupplement(input: string, direction: str
   const text = input.trim();
   const stripped = text.replace(/[。！!]+$/u, '').trim();
   if (!stripped || stripped === direction.replace(/[。！!]+$/u, '').trim()) return undefined;
-  const hasConstraintCue = /(?:开头|结尾|第一屏|首段|末段|收尾|文体|风格|语气|篇幅|字数|重点|不要|别|不用|禁止|保留|删掉?|避免|写成|改从|从.+写起|侧重|多写|少写|加上|去掉)/u;
-  const split = /^([^，,。！!；;：:\n]+)[，,。！!；;：:\n]\s*([\s\S]+)$/u.exec(text);
+  if (!residualAfterStrippingDirectionSelection(stripped, direction)) return undefined;
+
+  const split = /^([^，,。！!；;：:\n\s]+)(?:[，,。！!；;：:\n]\s*|\s+)([\s\S]+)$/u.exec(text);
   if (split) {
     const head = split[1]!.trim();
     const tail = split[2]!.trim();
     if (!tail) return undefined;
-    const headStripped = head.replace(/[。！!]+$/u, '').trim();
-    const label = direction.split(/[：:｜|]/u, 1)[0]!.trim();
-    const headIsPureSelection = headStripped.length <= 24 && !hasConstraintCue.test(headStripped) && (
-      /(?:第\s*[1-5１-５一二三四五]|[1-5１-５一二三四五]\s*(?:个|项|条|种)|那[条个项]|这个|那个|方向|切口|角度|就[选按用写]|喜欢|看中|可以|挺好|不错)/u.test(headStripped) ||
-      (label.length >= 2 && headStripped.includes(label))
-    );
-    if (headIsPureSelection) {
-      // Remove optional echoed direction prefix at the start of tail as well.
+    if (!residualAfterStrippingDirectionSelection(head, direction)) {
+      if (!residualAfterStrippingDirectionSelection(tail, direction)) return undefined;
+      const label = direction.split(/[：:｜|]/u, 1)[0]!.trim();
       const tailLabel = tail.split(/[，,。！!；;：:\n]/u, 1)[0]!.trim();
       if (label.length >= 2 && tailLabel === label) {
         const rest = tail.slice(tailLabel.length).replace(/^[，,。！!；;：:\s]+/u, '').trim();
@@ -111,7 +161,7 @@ export function extractSemanticDirectionSupplement(input: string, direction: str
     }
     return text;
   }
-  return hasConstraintCue.test(stripped) ? text : undefined;
+  return text;
 }
 
 export function isDirectionAcknowledgment(input: string): boolean {

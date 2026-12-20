@@ -89,6 +89,14 @@ import {
   type ConversationIntakeState,
 } from "./conversation-intake.js";
 export {
+  AUTHOR_TURN_RETRY_PREFIX,
+  INTAKE_TURN_RETRY_PREFIX,
+  authorTurnRetryOperation,
+  intakeTurnRetryOperation,
+  resolveConversationRetryLinks,
+  type ConversationRetryLinks,
+} from './conversation-retry-links.js';
+export {
   CONVERSATION_INTAKE_LOGICAL_KEY,
   CONVERSATION_INTAKE_PURPOSE,
   directionRetryOperation,
@@ -178,6 +186,7 @@ export interface WritingApplicationStorage extends StoragePort, SessionStore {
   resolveFactCheckHandoff: WorkspaceStorage['resolveFactCheckHandoff'];
   settleFactCheckHandoffs: WorkspaceStorage['settleFactCheckHandoffs'];
   recordFactSubmissionRecovery: WorkspaceStorage['recordFactSubmissionRecovery'];
+  rollbackArtifactVersionWithReceipt?: WorkspaceStorage['rollbackArtifactVersionWithReceipt'];
 }
 
 export interface WritingApplicationServiceOptions {

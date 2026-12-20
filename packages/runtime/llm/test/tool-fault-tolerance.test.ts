@@ -596,4 +596,122 @@ describe('统一工具调用容错机制（Schema 驱动归一化 + 有界恢复
     assert.equal(conflictLedger.evidenceIds.has('E099'), false, '冲突编号 E099 不得被重新分配给其他材料');
     assert.equal(conflictLedger.evidenceIds.size, 2);
   });
+
+  it('S4: submit_fact_check 顶层缺失、嵌套缺失与类型错误均给出完整路径和真实受影响编号，且不泄露正文或臆造编号', async () => {
+    const { extractModelFailureEvidence, modelServiceFailure } = await import('../../../client-bridge/src/run-failure-explanation.js');
+    const factTool: ToolDefinition<{ claims: { claimId: string; evidenceId?: string; risk: 'red' | 'yellow' | 'green'; location: string }[] }, { ok: true }> = {
+      name: 'submit_fact_check',
+      version: '1.0.0',
+      description: 'Submit fact check claims.',
+      effect: 'local_idempotent',
+      permissions: ['fact:write'],
+      inputSchema: {
+        type: 'object',
+        properties: {
+          claims: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                claimId: { type: 'string' },
+                evidenceId: { type: 'string' },
+                risk: { type: 'string', enum: ['red', 'yellow', 'green'] },
+                location: { type: 'string' },
+              },
+              required: ['claimId', 'risk', 'location'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['claims'],
+        additionalProperties: false,
+      },
+      execute: () => ({ ok: true }),
+    };
+
+    const cases = [
+      {
+        name: 'missingRoot',
+        payload: { notes: 'SECRET_ARTICLE_PROSE_SHOULD_NOT_LEAK' },
+        expectedField: 'claims',
+        expectedRefs: [] as string[],
+      },
+      {
+        name: 'missingNested',
+        payload: { claims: [{ claimId: 'C003', evidenceId: 'E042', location: '第二段' }] },
+        expectedField: 'claims[0].risk',
+        expectedRefs: ['C003', 'E042'],
+      },
+      {
+        name: 'wrongType',
+        payload: { claims: [{ claimId: 'C003', evidenceId: 'E042', risk: 'red', location: 404 }] },
+        expectedField: 'claims[0].location',
+        expectedRefs: ['C003', 'E042'],
+      },
+    ];
+
+    class S4FactArgsProvider extends ModelProviderBase {
+      readonly requests: ModelRequest[] = [];
+      private idx = 0;
+      constructor(private readonly payloads: readonly string[]) {
+        super('s4-fact-args', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'reported' });
+      }
+      protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        this.requests.push(structuredClone(request));
+        const delta = this.payloads[Math.min(this.idx++, this.payloads.length - 1)]!;
+        yield { type: 'tool_call_delta', index: 0, id: `s4-${this.idx}`, name: 'submit_fact_check', argumentsDelta: delta };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      }
+    }
+
+    for (const c of cases) {
+      const provider = new S4FactArgsProvider([
+        JSON.stringify(c.payload),
+        JSON.stringify(c.payload),
+        JSON.stringify(c.payload),
+      ]);
+      const f = createRuntimeFixture(provider, [factTool]);
+      try {
+        const res = await f.runtime.start({
+          projectId: 'p1',
+          expectedBodyVersionId: null,
+          purpose: `test:s4:${c.name}`,
+          model: 'mock',
+          systemPrompt: '调用 submit_fact_check',
+          userMessage: '提交核查结果',
+          parameters: { toolChoice: 'required' },
+          grantedPermissions: ['fact:write'],
+          budget: { maxModelRequests: 4, maxToolCalls: 4, maxRetriesPerRequest: 0, maxMajorRevisions: 0 },
+        }).result;
+        assert.equal(res.ok, false);
+        const retryMsg = provider.requests[1]!.messages.at(-1)!.content;
+        assert.ok(retryMsg.includes('submit_fact_check'), `${c.name}: 纠错消息应指明工具名`);
+        assert.ok(retryMsg.includes(c.expectedField), `${c.name}: 纠错消息应包含完整字段路径 ${c.expectedField}，实际=${retryMsg}`);
+        assert.equal(retryMsg.includes('SECRET_ARTICLE_PROSE_SHOULD_NOT_LEAK'), false, `${c.name}: 不得泄露原始文本`);
+        for (const ref of c.expectedRefs) {
+          assert.ok(retryMsg.includes(ref), `${c.name}: 纠错消息应关联真实编号 ${ref}`);
+        }
+        if (c.expectedRefs.length === 0) {
+          assert.equal(retryMsg.includes('E042'), false, `${c.name}: 顶层缺字段不得臆造 E042`);
+          assert.equal(retryMsg.includes('C003'), false, `${c.name}: 顶层缺字段不得臆造 C003`);
+        }
+
+        const failedEvent = f.storage.listRunEvents(res.runId).find(e => e.type === 'request.failed');
+        assert.ok(failedEvent, `${c.name}: 应有 request.failed 事件`);
+        const evidence = extractModelFailureEvidence(failedEvent.payload);
+        assert.ok(evidence?.invalidFields?.includes(c.expectedField), `${c.name}: evidence.invalidFields=${JSON.stringify(evidence?.invalidFields)}`);
+        assert.deepEqual(evidence?.itemRefs ?? [], c.expectedRefs, `${c.name}: evidence.itemRefs 应准确反映受影响编号`);
+
+        const uiDiagnosis = modelServiceFailure('MODEL_RESPONSE_INVALID', undefined, evidence);
+        assert.ok(uiDiagnosis, `${c.name}: 应返回面向用户的诊断`);
+        assert.ok(uiDiagnosis.detail.includes(c.expectedField), `${c.name}: UI 诊断应指出字段路径 ${c.expectedField}`);
+        assert.equal(uiDiagnosis.detail.includes('SECRET_ARTICLE_PROSE_SHOULD_NOT_LEAK'), false);
+        for (const ref of c.expectedRefs) {
+          assert.ok(uiDiagnosis.detail.includes(ref), `${c.name}: UI 诊断应标出编号 ${ref}`);
+        }
+      } finally {
+        f.close();
+      }
+    }
+  });
 });

@@ -14,6 +14,7 @@ import type {
 import { isConnectionProbeRequest } from "./connection-probe-guard.js";
 import { EMPTY_TOOL_FINISH } from "./model-service-failures.js";
 import {
+  extractIssueReferenceIds,
   normalizeToolArguments,
   parseToolRawArguments,
   valueTypeAtPointer,
@@ -213,13 +214,25 @@ function asExecutableToolCall(
             expected: { type: "object" } as JsonValue,
             receivedType: valueTypeAtPointer(normalized, ""),
           }]
-        : (tool.validate.errors ?? []).slice(0, 12).map((issue) => ({
-            path: issue.instancePath,
-            rule: issue.keyword,
-            message: issue.message ?? "Schema mismatch",
-            expected: JSON.parse(JSON.stringify(issue.params)) as JsonValue,
-            receivedType: valueTypeAtPointer(normalized, issue.instancePath),
-          }));
+        : (tool.validate.errors ?? []).slice(0, 12).map((issue) => {
+            const rawPointer = issue.instancePath;
+            const params = issue.params as Record<string, unknown> | undefined;
+            const fullPath =
+              issue.keyword === "required" && typeof params?.missingProperty === "string"
+                ? `${rawPointer}/${params.missingProperty}`
+                : issue.keyword === "additionalProperties" && typeof params?.additionalProperty === "string"
+                  ? `${rawPointer}/${params.additionalProperty}`
+                  : rawPointer;
+            const itemRefs = extractIssueReferenceIds(normalized, rawPointer);
+            return {
+              path: fullPath,
+              rule: issue.keyword,
+              message: issue.message ?? "Schema mismatch",
+              expected: JSON.parse(JSON.stringify(issue.params)) as JsonValue,
+              receivedType: issue.keyword === "required" ? "missing" : valueTypeAtPointer(normalized, rawPointer),
+              ...(itemRefs.length > 0 ? { itemRefs } : {}),
+            };
+          });
       return {
         ok: false,
         error: {

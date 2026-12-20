@@ -4,6 +4,23 @@ import { EMPTY_TOOL_FINISH } from '../../runtime/llm/src/model-service-failures.
 
 const SAFE_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/u
 const SAFE_FIELD_PATH = /^\/?[A-Za-z0-9_./\[\]-]{1,80}$/u
+const SAFE_ITEM_REF = /^(?:P\d+(?:\.\d+)?|B\d+|[A-Z]{1,4}\d{1,6})$/u
+
+function readableSchemaFieldPath(rawPath: string, missingProperty?: string, additionalProperty?: string): string | null {
+  const base = rawPath.replace(/^\//u, '')
+  const segments = base ? base.split('/') : []
+  const extraProp = missingProperty ?? additionalProperty
+  if (extraProp && SAFE_FIELD_PATH.test(extraProp) && segments.at(-1) !== extraProp) {
+    segments.push(extraProp)
+  }
+  if (segments.length === 0) return null
+  let formatted = ''
+  for (const part of segments) {
+    if (/^\d+$/u.test(part)) formatted += `[${part}]`
+    else formatted = formatted ? `${formatted}.${part}` : part
+  }
+  return SAFE_FIELD_PATH.test(formatted) ? formatted : null
+}
 
 /** Extract safe, structured failure evidence from a persisted request.failed / request.outcome_unknown event payload. */
 export function extractModelFailureEvidence(payload: Readonly<Record<string, unknown>>): ModelFailureEvidence | undefined {
@@ -18,6 +35,7 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
   let responseIssue: ModelFailureEvidence['responseIssue']
   let toolName: string | undefined
   let invalidFields: string[] | undefined
+  let itemRefs: string[] | undefined
 
   const feedback = payload.toolSchemaFeedback
   if (feedback !== null && typeof feedback === 'object' && !Array.isArray(feedback)) {
@@ -26,13 +44,26 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
     const rawIssues = Array.isArray(fb.issues) ? fb.issues : []
     const rules = new Set<string>()
     const fields: string[] = []
+    const refs: string[] = []
     for (const item of rawIssues) {
       if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
       const record = item as Record<string, unknown>
       if (typeof record.rule === 'string') rules.add(record.rule)
-      if (typeof record.path === 'string' && record.path.length > 0 && SAFE_FIELD_PATH.test(record.path)) {
-        const cleaned = record.path.replace(/^\//u, '')
-        if (cleaned && !fields.includes(cleaned) && fields.length < 4) fields.push(cleaned)
+      const expected = record.expected !== null && typeof record.expected === 'object' && !Array.isArray(record.expected)
+        ? record.expected as Record<string, unknown> : null
+      const missingProperty = record.rule === 'required' && typeof expected?.missingProperty === 'string'
+        ? expected.missingProperty : undefined
+      const additionalProperty = record.rule === 'additionalProperties' && typeof expected?.additionalProperty === 'string'
+        ? expected.additionalProperty : undefined
+      const rawPath = typeof record.path === 'string' ? record.path : ''
+      const formatted = readableSchemaFieldPath(rawPath, missingProperty, additionalProperty)
+      if (formatted && !fields.includes(formatted) && fields.length < 4) fields.push(formatted)
+      if (Array.isArray(record.itemRefs)) {
+        for (const ref of record.itemRefs) {
+          if (typeof ref === 'string' && SAFE_ITEM_REF.test(ref) && !refs.includes(ref) && refs.length < 4) {
+            refs.push(ref)
+          }
+        }
       }
     }
     if (rules.has('allowed_tools')) responseIssue = 'tool_not_allowed'
@@ -40,6 +71,7 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
     else if (rawIssues.length > 0 || toolName) {
       responseIssue = 'tool_schema_invalid'
       if (fields.length > 0) invalidFields = fields
+      if (refs.length > 0) itemRefs = refs
     }
   } else {
     const errObj = payload.error !== null && typeof payload.error === 'object' && !Array.isArray(payload.error)
@@ -57,6 +89,7 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
     ...(responseIssue ? { responseIssue } : {}),
     ...(toolName ? { toolName } : {}),
     ...(invalidFields?.length ? { invalidFields } : {}),
+    ...(itemRefs?.length ? { itemRefs } : {}),
   }
 }
 
@@ -145,7 +178,7 @@ export function modelServiceFailure(code: string | null, phase?: RunFailureConte
     }
     if (evidence.responseIssue === 'tool_schema_invalid') return {
       title: toolLabel ? `模型提交「${toolLabel}」时参数没对上` : '模型提交的参数不符合要求',
-      detail: `${evidence.invalidFields?.length ? `涉及字段：${evidence.invalidFields.join('、')}。` : ''}参数校验未通过，App 已拦截，未改动已保存的稿件和进度。`,
+      detail: `${evidence.invalidFields?.length ? `涉及字段：${evidence.invalidFields.join('、')}。` : ''}${evidence.itemRefs?.length ? `关联条目：${evidence.itemRefs.join('、')}。` : ''}参数校验未通过，App 已拦截，未改动已保存的稿件和进度。`,
       remediation: '点「重试这一步」可直接重试；反复出现时，可换用已验证的模型。',
     }
   }

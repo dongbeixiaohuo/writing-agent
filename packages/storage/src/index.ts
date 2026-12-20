@@ -3487,6 +3487,115 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
     );
   }
 
+  /**
+   * Atomically roll back an artifact version and persist its conversation/turn
+   * receipt report in a single SQLite transaction. If writing either record
+   * fails, both changes roll back together so a subsequent retry never applies
+   * the rollback twice.
+   */
+  rollbackArtifactVersionWithReceipt(
+    commandInput: RollbackArtifactVersionCommand,
+    receiptInput: {
+      readonly operationId: string;
+      readonly logicalKey: string;
+      readonly reason: string;
+      readonly actor: Actor;
+      readonly buildContent: (rolledBack: ArtifactVersionCommitResult) => string;
+    },
+  ): MutationResult<{
+    readonly rollback: ArtifactVersionCommitResult;
+    readonly receipt: ArtifactVersionCommitResult;
+  }> {
+    const parsed = RollbackArtifactVersionCommandSchema.safeParse(commandInput);
+    if (!parsed.success) {
+      return failure(
+        commandInput.operationId,
+        "INVALID_COMMAND",
+        "Rollback artifact version command is invalid",
+        false,
+        { issues: parsed.error.issues },
+      );
+    }
+    const command = parsed.data;
+    return this.runMutation(
+      command.operationId,
+      command.projectId,
+      "rollback_artifact_version_with_receipt",
+      {
+        rollback: command,
+        receipt: {
+          operationId: receiptInput.operationId,
+          logicalKey: receiptInput.logicalKey,
+          reason: receiptInput.reason,
+          actor: receiptInput.actor,
+        },
+      },
+      (now) => {
+        if (command.targetVersionId === command.baseVersionId) {
+          return actionFailure(
+            "INVALID_ROLLBACK_TARGET",
+            "Rollback target is already the current version",
+          );
+        }
+        const target = this.database
+          .prepare(
+            `SELECT * FROM artifact_versions
+              WHERE id = ? AND project_id = ? AND kind = ? AND logical_key = ?`,
+          )
+          .get(
+            command.targetVersionId,
+            command.projectId,
+            command.kind,
+            command.logicalKey,
+          ) as ArtifactVersionRow | undefined;
+        if (target === undefined) {
+          return actionFailure(
+            "ROLLBACK_TARGET_NOT_FOUND",
+            "Rollback target does not belong to this artifact",
+          );
+        }
+        const rollbackOutcome = this.commitVersionInTransaction(
+          {
+            ...command,
+            content: target.content,
+            eventType: "artifact.rolled_back",
+            parentVersionIds: [command.baseVersionId, command.targetVersionId],
+            allowSameContent: true,
+          },
+          now,
+        );
+        if (!rollbackOutcome.ok) return rollbackOutcome;
+        const receiptOutcome = this.commitVersionInTransaction(
+          {
+            operationId: receiptInput.operationId,
+            projectId: command.projectId,
+            expectedProjectRevision: rollbackOutcome.projectRevision,
+            kind: "report",
+            logicalKey: receiptInput.logicalKey,
+            baseVersionId: null,
+            content: receiptInput.buildContent(rollbackOutcome.result),
+            reason: receiptInput.reason,
+            requestSnapshotId: null,
+            actor: receiptInput.actor,
+            eventType: "artifact.version_committed",
+            parentVersionIds: [],
+            allowSameContent: false,
+          },
+          now,
+        );
+        if (!receiptOutcome.ok) return receiptOutcome;
+        return {
+          ok: true,
+          projectRevision: receiptOutcome.projectRevision,
+          result: {
+            rollback: rollbackOutcome.result,
+            receipt: receiptOutcome.result,
+          },
+        };
+      },
+    );
+  }
+
   saveBody(
     commandInput: SaveBodyCommand,
   ): MutationResult<ArtifactVersionCommitResult> {

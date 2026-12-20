@@ -196,3 +196,96 @@ for (const scenario of ['recovers', 'always-truncates', 'request-limit', 'config
     } finally { storage.close(); }
   });
 }
+
+it('S1: per-tool optional helper consecutive failure counter resets on success and isolates distinct tools', async () => {
+  const path = mkdtempSync(join(tmpdir(), 's1-helper-reset-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const offeredToolsPerRequest: string[][] = [];
+  let toolASuccesses = 0;
+  let toolBSuccesses = 0;
+  let step = 0;
+
+  class Provider extends ModelProviderBase {
+    constructor() { super('s1-reset', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      step++;
+      offeredToolsPerRequest.push((request.tools ?? []).map(t => t.name));
+      // Sequence for helper_a: fail (1) -> succeed (2) -> fail (3) -> must still be offered on request 4!
+      // Meanwhile helper_b fails on (4) -> helper_a succeeds on (5) -> helper_b fails on (6) -> helper_b degraded on (7)!
+      if (step === 1) {
+        yield { type: 'tool_call_delta', index: 0, id: 'a1', name: 'helper_a', argumentsDelta: '{"beforeSequence":"bad"}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else if (step === 2) {
+        yield { type: 'tool_call_delta', index: 0, id: 'a2', name: 'helper_a', argumentsDelta: '{"beforeSequence":2}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else if (step === 3) {
+        yield { type: 'tool_call_delta', index: 0, id: 'a3', name: 'helper_a', argumentsDelta: '{"beforeSequence":"bad-again"}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else if (step === 4) {
+        yield { type: 'tool_call_delta', index: 0, id: 'b1', name: 'helper_b', argumentsDelta: '{"limit":"bad"}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else if (step === 5) {
+        // helper_a succeeds again — must NOT reset helper_b's consecutive error count!
+        yield { type: 'tool_call_delta', index: 0, id: 'a4', name: 'helper_a', argumentsDelta: '{"beforeSequence":1}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else if (step === 6) {
+        // helper_b's 2nd consecutive error -> degrades ONLY helper_b
+        yield { type: 'tool_call_delta', index: 0, id: 'b2', name: 'helper_b', argumentsDelta: '{"limit":"still-bad"}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      } else {
+        yield { type: 'tool_call_delta', index: 0, id: 'done', name: 'respond', argumentsDelta: '{"reply":"完成"}' };
+        yield { type: 'completed', finishReason: 'tool_calls' };
+      }
+    }
+  }
+
+  try {
+    storage.createProject({ operationId: 'p', projectId: 'p', name: 's1', mode: 'quick', actor: { kind: 'user', id: 'u' } });
+    const tools = ToolRegistry.create([
+      {
+        name: 'helper_a', version: '1.0.0', description: 'optional a', permissions: [], effect: 'read_only',
+        inputSchema: { type: 'object', properties: { beforeSequence: { type: 'integer', minimum: 1 } }, required: ['beforeSequence'], additionalProperties: false },
+        execute() { toolASuccesses++; return { ok: true }; },
+      },
+      {
+        name: 'helper_b', version: '1.0.0', description: 'optional b', permissions: [], effect: 'read_only',
+        inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1 } }, required: ['limit'], additionalProperties: false },
+        execute() { toolBSuccesses++; return { ok: true }; },
+      },
+      {
+        name: 'respond', version: '1.0.0', description: 'respond', permissions: [], effect: 'local_idempotent',
+        inputSchema: { type: 'object', properties: { reply: { type: 'string', minLength: 1 } }, required: ['reply'], additionalProperties: false },
+        execute(args) { return args; },
+      },
+    ]);
+    const runtime = new AgentRuntime({
+      provider: new Provider(),
+      sessions: storage,
+      tools,
+      requestPolicy: () => ({
+        scopeId: 'discussion',
+        systemPrompt: '讨论并回答',
+        userMessage: '查历史',
+        allowedTools: ['helper_a', 'helper_b', 'respond'],
+        optionalHelperTools: ['helper_a', 'helper_b'],
+      }),
+      completeAfterTool: result => result.ok && result.toolName === 'respond' ? { content: '完成', artifactVersionId: 'r1' } : null,
+    });
+    const res = await runtime.run({
+      projectId: 'p', purpose: 'test:s1', model: 'mock', systemPrompt: 's', userMessage: 'u',
+      parameters: {}, grantedPermissions: [], expectedBodyVersionId: null,
+      budget: { maxModelRequests: 12, maxToolCalls: 12, maxRetriesPerRequest: 0, maxMajorRevisions: 0 },
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(toolASuccesses, 2);
+    assert.equal(toolBSuccesses, 0);
+    // Request 4: after helper_a [error, success, error], helper_a MUST still be offered!
+    assert.ok(offeredToolsPerRequest[3]?.includes('helper_a'), '单次成功后重试计数已清零，第 4 次请求仍应提供 helper_a');
+    // Request 7: helper_b had 2 consecutive errors (with helper_a success in between), so helper_b is degraded while helper_a stays available
+    assert.ok(offeredToolsPerRequest[6]?.includes('helper_a'), 'helper_b 降级不得影响 helper_a');
+    assert.equal(offeredToolsPerRequest[6]?.includes('helper_b'), false, 'helper_b 连续 2 次失败后应降级，且工具 A 成功不可清零工具 B 计数');
+  } finally {
+    storage.close();
+    rmSync(path, { recursive: true, force: true });
+  }
+});

@@ -1494,4 +1494,131 @@ describe("conversation intake", () => {
       f.close();
     }
   });
+
+  it("A5: preserves leading, trailing, space-separated and audience requirements across reload into research, outline and draft", async () => {
+    const { extractSemanticDirectionSupplement } = await import("../src/conversation-ideation.js");
+    const { ImmediateWorkflowProvider } = await import("../../client-bridge/test/helpers/workflow-provider.js");
+    const { collaborationState } = await import("./collaboration-fixture.js");
+    const { withCheckpointIntent } = await import("./intent-fixture.js");
+
+    const dir2 = "从第一次催款电话切入看小微供应链账期困局";
+    // 纯选择表达不得污染约束
+    assert.equal(extractSemanticDirectionSupplement("就按刚才你说的催款电话那条。", dir2), undefined);
+    assert.equal(extractSemanticDirectionSupplement("第二个方向挺好", dir2), undefined);
+    // 各类前置/后置/空格/受众/纠偏要求必须保留
+    assert.match(extractSemanticDirectionSupplement("第二条用第一人称写，最后落在电话挂断的那一刻。", dir2) ?? "", /第一人称.*最后落在电话挂断的那一刻/u);
+    assert.match(extractSemanticDirectionSupplement("我想让夜班护士听得懂的那种就第二条", dir2) ?? "", /夜班护士/u);
+    assert.equal(extractSemanticDirectionSupplement("我就看中催款电话那个角度 全篇第一人称", dir2), "全篇第一人称");
+    assert.match(extractSemanticDirectionSupplement("不选第一条，改选第二条，写成给刚毕业新人看的避坑笔记", dir2) ?? "", /刚毕业新人看的避坑笔记/u);
+
+    // 端到端链路：持久化简报 -> 关库重启 -> 确认开写 -> 核对 research / outline / draft 真实出站请求
+    const directions = [
+      "从投诉热线切入看消费者维权成本",
+      dir2,
+      "盘点近三年行业账期变化趋势",
+    ];
+    for (const sample of [
+      { msg: "第二条用第一人称写，最后落在电话挂断的那一刻。", mustContain: ["第一人称", "最后落在电话挂断的那一刻"] },
+      { msg: "我想让夜班护士听得懂的那种就第二条", mustContain: ["夜班护士"] },
+      { msg: "我就看中催款电话那个角度 全篇第一人称", mustContain: ["全篇第一人称"] },
+    ]) {
+      const workspaceDir = mkdtempSync(join(tmpdir(), "wa-a5-e2e-"));
+      let storage = openWorkspaceStorage({ workspacePath: workspaceDir });
+      class A5IntakeProvider extends ModelProviderBase {
+        constructor() {
+          super("a5-intake", "1", { protocol: "mock", tools: "supported", streaming: "supported", usage: "reported" });
+        }
+        protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+          const tool = request.tools?.[0]?.name;
+          if (tool === "interpret_author_reply") {
+            yield {
+              type: "tool_call_delta", index: 0, id: `${request.requestId}-i`, name: "interpret_author_reply",
+              argumentsDelta: JSON.stringify({ intent: "propose_direction", selectionIndex: 2, reason: "选中第二条并附带要求" }),
+            };
+            yield { type: "completed", finishReason: "tool_calls" };
+            return;
+          }
+          if (tool === "submit_writing_proposal") {
+            yield {
+              type: "tool_call_delta", index: 0, id: `${request.requestId}-p`, name: "submit_writing_proposal",
+              argumentsDelta: JSON.stringify({
+                brief: {
+                  topic: directions[1], genre: "narrative_observation", audience: "普通读者", targetCharacters: 2000,
+                  // 模拟模型省略或改写约束，测试程序仍完整保留作者原话要求
+                  constraints: ["不要空泛说教"], voice: null, styleReference: null, platform: "微信公众号", publicationGoal: "primary",
+                },
+                assumptions: ["约 2000 字"],
+              }),
+            };
+            yield { type: "completed", finishReason: "tool_calls" };
+            return;
+          }
+          yield {
+            type: "tool_call_delta", index: 0, id: `${request.requestId}-r`, name: "respond_writing_intake",
+            argumentsDelta: JSON.stringify({
+              reply: "提供三个方向：", summary: "账期选题方向", questions: [],
+              ideation: { directions, reactions: [] }, proposal: null, confirmation: null,
+            }),
+          };
+          yield { type: "completed", finishReason: "tool_calls" };
+        }
+      }
+
+      try {
+        let app = new WritingApplicationService({ storage, provider: new A5IntakeProvider() });
+        app.createProject({ projectId: "p", operationId: "create", name: "A5端到端", mode: "quick", actor: { kind: "user", id: "u" } });
+        const t1 = await app.startConversationTurn({ projectId: "p", model: "mock", parameters: {}, userInstruction: "想写小微企业账期，给几个方向" }).result;
+        assert.equal(t1.ok, true);
+        const t2 = await app.startConversationTurn({ projectId: "p", sessionId: t1.sessionId, model: "mock", parameters: {}, userInstruction: sample.msg }).result;
+        assert.equal(t2.ok, true);
+
+        const proposed = app.getConversationIntake("p");
+        assert.equal(proposed.phase, "proposal");
+        assert.equal(proposed.brief?.topic, dir2);
+        for (const token of sample.mustContain) {
+          assert.ok((proposed.brief?.constraints ?? []).join(" ").includes(token), `${sample.msg}: 持久化简报约束必须保留「${token}」`);
+        }
+
+        // 关闭并重开数据库，核对简报约束无丢失
+        storage.close();
+        storage = openWorkspaceStorage({ workspacePath: workspaceDir });
+        const wfRequests: { actor: string | undefined; text: string }[] = [];
+        class TrackingWorkflowProvider extends ImmediateWorkflowProvider {
+          protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+            const state = collaborationState(request);
+            wfRequests.push({ actor: state?.actor, text: JSON.stringify(request.messages) });
+            yield* super.providerStream(request);
+          }
+        }
+        app = new WritingApplicationService({ storage, provider: new TrackingWorkflowProvider() });
+        const reopened = app.getConversationIntake("p");
+        for (const token of sample.mustContain) {
+          assert.ok((reopened.brief?.constraints ?? []).join(" ").includes(token), `${sample.msg}: 重开后简报约束必须仍含「${token}」`);
+        }
+        app.confirmConversationBrief("p", reopened.proposalVersionId!, "confirm-a5");
+        const pInfo = storage.inspectProject("p")!;
+        const draftInput = {
+          projectId: "p", sessionId: t1.sessionId, expectedProjectRevision: pInfo.revision,
+          expectedBriefVersionId: pInfo.currentBriefVersionId!, model: "mock", parameters: {},
+          budget: { maxModelRequests: 40, maxToolCalls: 60, maxRetriesPerRequest: 0, maxMajorRevisions: 0 },
+        };
+        const run = await app.runDraft(draftInput);
+        await app.resumeDraft(withCheckpointIntent(storage, {
+          ...draftInput, expectedProjectRevision: storage.inspectProject("p")!.revision,
+          runId: run.runId, operationId: "step-draft", decision: "resume", userInstruction: "继续",
+        })).result;
+
+        for (const actor of ["research", "outline", "draft"]) {
+          const reqs = wfRequests.filter(r => r.actor === actor);
+          assert.ok(reqs.length > 0, `${sample.msg}: 应有 ${actor} 阶段请求`);
+          for (const token of sample.mustContain) {
+            assert.ok(reqs.some(r => r.text.includes(token)), `${sample.msg}: ${actor} 实际出站请求必须包含「${token}」`);
+          }
+        }
+      } finally {
+        storage.close();
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

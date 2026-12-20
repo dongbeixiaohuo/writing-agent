@@ -253,6 +253,7 @@ export interface ModelFailureEvidence {
     responseIssue?: 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
     toolName?: string;
     invalidFields?: readonly string[];
+    itemRefs?: readonly string[];
 }
 export interface RunDiagnosticTraceStep {
     id: string;

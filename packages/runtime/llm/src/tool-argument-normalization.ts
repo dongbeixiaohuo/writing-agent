@@ -127,8 +127,9 @@ function normalizeNode(
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (!types.has("string")) {
-      // 允许 null 且不允许 string 时，"null"/"none"/空串安全转为 null
-      if (types.has("null") && (trimmed.length === 0 || /^(?:null|none)$/iu.test(trimmed))) {
+      // 仅在允许 null 且不允许 string 时，将空串或 JSON 字面量 "null" 转为 null；
+      // 绝不把 "none" 等具有语义含义的词当作空值，以免将无效目标静默降级为默认目标。
+      if (types.has("null") && (trimmed.length === 0 || /^null$/iu.test(trimmed))) {
         return null;
       }
       // 允许 object 且收到 JSON 字符串化对象时解包并继续按对象 schema 校验
@@ -301,11 +302,8 @@ export function normalizeToolArguments(
   return normalizeNode(value, schema, undefined, true);
 }
 
-/** 读取 JSON Pointer 对应位置的值类型名称（仅返回类型名，绝不暴露原始私密内容）。 */
-export function valueTypeAtPointer(root: unknown, pointer: string): string {
-  if (pointer === "" || pointer === "/") {
-    return describeValueType(root);
-  }
+function valueAtPointer(root: unknown, pointer: string): unknown {
+  if (pointer === "" || pointer === "/") return root;
   const segments = pointer
     .replace(/^\//u, "")
     .split("/")
@@ -314,16 +312,83 @@ export function valueTypeAtPointer(root: unknown, pointer: string): string {
   for (const segment of segments) {
     if (Array.isArray(current)) {
       const index = Number(segment);
-      if (!Number.isInteger(index) || index < 0 || index >= current.length) return "missing";
+      if (!Number.isInteger(index) || index < 0 || index >= current.length) return undefined;
       current = current[index];
     } else if (isRecord(current)) {
-      if (!Object.hasOwn(current, segment)) return "missing";
+      if (!Object.hasOwn(current, segment)) return undefined;
       current = current[segment];
     } else {
-      return "missing";
+      return undefined;
     }
   }
-  return describeValueType(current);
+  return current;
+}
+
+/** 读取 JSON Pointer 对应位置的值类型名称（仅返回类型名，绝不暴露原始私密内容）。 */
+export function valueTypeAtPointer(root: unknown, pointer: string): string {
+  return describeValueType(valueAtPointer(root, pointer));
+}
+
+const SAFE_REF_ID = /^[A-Z][0-9]{1,6}$/u;
+const SAFE_BLOCK_REF_ID = /^(?:P\d+(?:\.\d+)?|B\d+|[A-Z]{1,4}\d{1,6})$/u;
+const REF_ID_KEYS = ["claimId", "matchedEvidenceId", "evidenceId", "evidence_id", "source_id", "sourceId", "blockId"] as const;
+
+function collectSafeRecordRefs(record: Record<string, unknown>, out: string[]): void {
+  for (const key of REF_ID_KEYS) {
+    const val = record[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      const valid = key === "blockId" ? SAFE_BLOCK_REF_ID.test(trimmed) : SAFE_REF_ID.test(trimmed);
+      if (valid && !out.includes(trimmed) && out.length < 4) out.push(trimmed);
+    } else if (key === "matchedEvidenceId" && Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string" && SAFE_REF_ID.test(item.trim()) && !out.includes(item.trim()) && out.length < 4) {
+          out.push(item.trim());
+        }
+      }
+    }
+  }
+  const matchedList = record.matchedEvidenceIds;
+  if (Array.isArray(matchedList)) {
+    for (const item of matchedList) {
+      if (typeof item === "string" && SAFE_REF_ID.test(item.trim()) && !out.includes(item.trim()) && out.length < 4) {
+        out.push(item.trim());
+      }
+    }
+  }
+}
+
+/** 仅从校验出错条目本身或其直接所属条目中提取安全编号（如 C003、E042），绝不泄漏正文、密钥或猜测编号。 */
+export function extractIssueReferenceIds(root: unknown, pointer: string): readonly string[] {
+  const refs: string[] = [];
+  const target = valueAtPointer(root, pointer);
+  if (isRecord(target)) {
+    collectSafeRecordRefs(target, refs);
+  }
+  if (refs.length === 0 && pointer.includes("/")) {
+    const parentPointer = pointer.slice(0, pointer.lastIndexOf("/"));
+    const parent = valueAtPointer(root, parentPointer);
+    if (isRecord(parent)) {
+      collectSafeRecordRefs(parent, refs);
+    }
+  }
+  return refs;
+}
+
+/** 将 JSON Pointer 转成可读字段路径（如 /claims/0/risk -> claims[0].risk）。 */
+export function formatPointerPath(pointer: string): string {
+  const cleaned = pointer.replace(/^\//u, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split("/").map((part) => part.replace(/~1/gu, "/").replace(/~0/gu, "~"));
+  let result = "";
+  for (const part of parts) {
+    if (/^\d+$/u.test(part)) {
+      result += `[${part}]`;
+    } else {
+      result = result ? `${result}.${part}` : part;
+    }
+  }
+  return result;
 }
 
 function describeValueType(value: unknown): string {
@@ -339,41 +404,50 @@ export interface ToolSchemaIssueView {
   readonly message: string;
   readonly expected: JsonValue;
   readonly receivedType?: string;
+  readonly itemRefs?: readonly string[];
 }
 
-/** 将 toolSchemaFeedback 转成精炼、具体到字段路径和期望类型的纠错提示，绝不泄漏用户原文。 */
+/** 将 toolSchemaFeedback 转成精炼、具体到字段路径、期望类型与关联编号的纠错提示，绝不泄漏用户原文。 */
 export function formatToolSchemaCorrectionHint(feedback: {
   readonly toolName: string;
   readonly issues: readonly ToolSchemaIssueView[];
 }): string {
   const lines = feedback.issues.slice(0, 6).map((issue) => {
-    const fieldPath = issue.path
-      ? `${feedback.toolName}.${issue.path.replace(/^\//u, "").replace(/\//gu, ".")}`
-      : feedback.toolName;
+    const formattedRel = formatPointerPath(issue.path);
+    const fieldPath = formattedRel ? `${feedback.toolName}.${formattedRel}` : feedback.toolName;
     const received = issue.receivedType ? `，实际收到 ${issue.receivedType}` : "";
+    const refSuffix = issue.itemRefs && issue.itemRefs.length > 0 ? `（关联条目：${issue.itemRefs.join("、")}）` : "";
     const expected = issue.expected && typeof issue.expected === "object" && !Array.isArray(issue.expected)
       ? issue.expected as Record<string, unknown>
       : null;
     if (issue.rule === "required" && typeof expected?.missingProperty === "string") {
-      return `- 缺少必填字段 ${fieldPath}.${expected.missingProperty}`;
+      const missing = expected.missingProperty;
+      const missingPath = formattedRel === missing || formattedRel.endsWith(`.${missing}`)
+        ? fieldPath
+        : `${fieldPath}.${missing}`;
+      return `- 缺少必填字段 ${missingPath}${refSuffix}`;
     }
     if (issue.rule === "additionalProperties" && typeof expected?.additionalProperty === "string") {
-      return `- 多余字段 ${fieldPath}.${expected.additionalProperty}（不在允许列表中，请移除或移到正确层级）`;
+      const extra = expected.additionalProperty;
+      const extraPath = formattedRel === extra || formattedRel.endsWith(`.${extra}`)
+        ? fieldPath
+        : `${fieldPath}.${extra}`;
+      return `- 多余字段 ${extraPath}（不在允许列表中，请移除或移到正确层级）${refSuffix}`;
     }
     if (issue.rule === "enum" && Array.isArray(expected?.allowedValues)) {
-      return `- 字段 ${fieldPath} 取值无效${received}，只允许：${expected.allowedValues.join(" / ")}`;
+      return `- 字段 ${fieldPath} 取值无效${received}，只允许：${expected.allowedValues.join(" / ")}${refSuffix}`;
     }
     if (issue.rule === "type" && expected?.type !== undefined) {
       const want = Array.isArray(expected.type) ? expected.type.join(" 或 ") : String(expected.type);
-      return `- 字段 ${fieldPath} 期望类型 ${want}${received}`;
+      return `- 字段 ${fieldPath} 期望类型 ${want}${received}${refSuffix}`;
     }
     if (issue.rule === "maximum" && expected?.limit !== undefined) {
-      return `- 字段 ${fieldPath} 超出上限（最大允许 ${String(expected.limit)}）`;
+      return `- 字段 ${fieldPath} 超出上限（最大允许 ${String(expected.limit)}）${refSuffix}`;
     }
     if (issue.rule === "minimum" && expected?.limit !== undefined) {
-      return `- 字段 ${fieldPath} 低于下限（最小允许 ${String(expected.limit)}）`;
+      return `- 字段 ${fieldPath} 低于下限（最小允许 ${String(expected.limit)}）${refSuffix}`;
     }
-    return `- 字段 ${fieldPath}（${issue.rule}${received}）：${issue.message}`;
+    return `- 字段 ${fieldPath}（${issue.rule}${received}）：${issue.message}${refSuffix}`;
   });
   return lines.join("\n");
 }

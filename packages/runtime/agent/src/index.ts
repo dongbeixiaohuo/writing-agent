@@ -1624,8 +1624,8 @@ export class AgentRuntime {
                   });
                   continue executionLoop;
                 }
-                schemaCorrectionCount += 1;
-                if (schemaCorrectionCount <= 2) {
+                if (loopBudgetUsage(run, this.#sessions.listRunEvents(runId)).modelRequests < run.budget.maxModelRequests) {
+                  // Per-tool optional helper retry does not burn unrelated tools' schema correction budget.
                   requireToolOnContinuation = !policy?.textOutputTool;
                   messages.push({
                     role: 'user',
@@ -1945,6 +1945,7 @@ export class AgentRuntime {
             const target = policy?.toolFailureLoopKey?.(call, result);
             const failureGroup = canonicalJson([call.name, target ?? null]);
             if (result.ok) {
+              optionalHelperSchemaFailures.delete(call.name);
               if (target !== undefined) toolFailureCounts.delete(failureGroup);
             } else {
               const counts = toolFailureCounts.get(failureGroup) ?? new Map<string, number>();

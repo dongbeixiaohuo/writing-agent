@@ -350,3 +350,270 @@ test('standalone fact check sends the exact bound ledger quote with external sea
     rmSync(workspacePath, { recursive: true, force: true });
   }
 });
+
+test('S3: E042 standard, alias, conflicting-claim and conflicting-plan roundtrip across research tool, SQLite reopen, outline and fact-check', async () => {
+  const { ImmediateWorkflowProvider } = await import('../../client-bridge/test/helpers/workflow-provider.js');
+  const { collaborationTurn } = await import('../../client-bridge/test/helpers/collaboration-turn.js');
+  const { collaborationState, editorialPlanFixture } = await import('./collaboration-fixture.js');
+  const { withCheckpointIntent } = await import('./intent-fixture.js');
+  const { stageArtifact } = await import('../src/workflow-tools.js');
+  const { savePublicationCandidates, choosePublicationCandidate } = await import('../src/publication-choice.js');
+  const { factEvidenceCatalog } = await import('../src/fact-context.js');
+
+  for (const variant of ['standard', 'alias', 'conflicting-claim', 'conflicting-plan'] as const) {
+    const source = {
+      source_id: 'S1',
+      source_title: '社区夜间渡轮班次调整公告',
+      source_publisher: '港口客运站',
+      accessed_at: '2026-12-19',
+      source_url: 'https://example.test/ferry-schedule',
+    };
+    const baseClaim = {
+      source_id: 'S1',
+      claim_type: 'other',
+      claim_text: '末班渡轮比原定时刻延后十五分钟发船',
+      source_quote: '末班渡轮延后十五分钟发船',
+      reliability: 'high',
+      use_boundary: '仅限冬季航期',
+      verification_status: 'verified_external',
+    };
+    const selectedId = variant === 'conflicting-claim' ? 'E043' : 'E042';
+    const plan: any = editorialPlanFixture([selectedId]);
+    const claims: any[] = [{ ...baseClaim, evidence_id: 'E042' }];
+    if (variant === 'alias') {
+      delete claims[0].evidence_id;
+      claims[0].evidenceId = 'E042';
+      delete plan.materialDecisions[0].evidenceId;
+      plan.materialDecisions[0].evidence_id = 'E042';
+    }
+    if (variant === 'conflicting-claim') {
+      Object.assign(claims[0], {
+        evidenceId: 'E099',
+        claim_text: '冲突编号主张不得分配给其他条目',
+        source_quote: '冲突编号对应原句',
+      });
+      claims.push({ ...baseClaim, evidence_id: 'E043' });
+    }
+    if (variant === 'conflicting-plan') {
+      claims.push({
+        ...baseClaim,
+        evidence_id: 'E043',
+        claim_text: '另一条早班航线提前十分钟发船',
+        source_quote: '另一条早班航线提前十分钟发船',
+      });
+      plan.materialDecisions[0].evidence_id = 'E099';
+      plan.materialDecisions.push({ evidenceId: 'E043', decision: 'use', reason: '采用无冲突条目 E043' });
+      plan.angles[0].supportingEvidenceIds.push('E043');
+    }
+    const researchContent = JSON.stringify({ sources: [source], claims, notes: '', editorialPlan: plan });
+    const outlineRequests: string[] = [];
+
+    class S3WorkflowProvider extends ImmediateWorkflowProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        const state = collaborationState(request);
+        if (state?.actor === 'outline') outlineRequests.push(JSON.stringify(request));
+        if (state?.stage === 'research' && state?.actor !== 'director') {
+          const events = collaborationTurn(request, { research: researchContent });
+          assert.ok(events, `${variant}: research turn must emit events`);
+          yield* events;
+          return;
+        }
+        yield* super.providerStream(request);
+      }
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), `wa-s3-${variant}-`));
+    let storage = openWorkspaceStorage({ workspacePath: dir });
+    const provider = new S3WorkflowProvider();
+    let app = new WritingApplicationService({ storage, provider, researchConfirmationRequired: true });
+    try {
+      const actor = { kind: 'user', id: 'author' } as const;
+      app.createProject({ projectId: 'p', operationId: 'create', name: `S3-${variant}`, mode: 'quick', actor });
+      assert.ok(app.importMaterial({
+        operationId: 'mat-1',
+        projectId: 'p',
+        expectedProjectRevision: storage.inspectProject('p')!.revision,
+        materialId: 'm1',
+        displayName: '渡轮班次公告',
+        sourceKind: 'web_snapshot',
+        sourceReference: source.source_url,
+        role: 'illustrative',
+        trustLabel: 'user_provided_untrusted',
+        permissionScope: 'project_only',
+        content: '港口客运站宣布冬季末班渡轮延后十五分钟发船，另一条早班航线提前十分钟发船。',
+        actor,
+      }).ok);
+      app.saveWritingBrief({
+        projectId: 'p',
+        operationId: 'brief',
+        expectedProjectRevision: storage.inspectProject('p')!.revision,
+        baseVersionId: null,
+        actor,
+        brief: {
+          schemaVersion: 1,
+          topic: '冬季末班渡轮还能赶上吗',
+          genre: 'narrative_observation',
+          audience: '普通读者',
+          lengthTarget: { targetCharacters: 1200 },
+          materialIds: ['m1'],
+          constraints: [],
+          interactionMode: 'co_creation',
+          authorAuthorization: {
+            voice: '克制',
+            styleReference: null,
+            styleDecision: 'user_confirmed',
+            directionDecision: 'user_confirmed',
+            firsthandMaterialIds: [],
+          },
+          platform: '微信公众号',
+          publicationGoal: 'not_applicable',
+          confirmationStatus: 'confirmed',
+        },
+      });
+      const p = storage.inspectProject('p')!;
+      const draftInput = {
+        projectId: 'p',
+        expectedProjectRevision: p.revision,
+        expectedBriefVersionId: p.currentBriefVersionId!,
+        model: 'mock',
+        parameters: {},
+        budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 },
+      };
+      const run = await app.runDraft(draftInput);
+      const evidence = stageArtifact(storage, 'p', run.runId, 'research');
+      assert.ok(evidence, `${variant}: 研究台账必须成功保存`);
+
+      // 关闭 SQLite 后重新打开，验证持久化读写一致与标准存储字段拼写
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath: dir });
+      app = new WritingApplicationService({ storage, provider, researchConfirmationRequired: true });
+      const reopened = storage.getArtifactVersion(evidence.id);
+      assert.ok(reopened && reopened.content === evidence.content, `${variant}: 重开后证据台账内容必须逐字一致`);
+      const persistedLedger = JSON.parse(reopened.content) as {
+        claims: { evidence_id: string; evidenceId?: string; source_quote: string }[];
+        editorialPlan?: { materialDecisions: { evidenceId: string; evidence_id?: string; decision: string }[] };
+      };
+      const expectedId = variant.startsWith('conflicting') ? 'E043' : 'E042';
+      // 断言存储使用规范字段名：claims[].evidence_id 与 editorialPlan.materialDecisions[].evidenceId
+      assert.ok(persistedLedger.claims.every(c => typeof c.evidence_id === 'string' && c.evidenceId === undefined),
+        `${variant}: 主张存储必须统一为 claims[].evidence_id`);
+      assert.ok(persistedLedger.editorialPlan?.materialDecisions.every(d => typeof d.evidenceId === 'string' && d.evidence_id === undefined),
+        `${variant}: 选材表存储必须统一为 editorialPlan.materialDecisions[].evidenceId`);
+      assert.ok(persistedLedger.claims.some(c => c.evidence_id === expectedId), `${variant}: 应保留 ${expectedId}`);
+      if (variant === 'conflicting-claim') {
+        assert.equal(persistedLedger.claims.some(c => c.evidence_id === 'E042' || c.evidence_id === 'E099'), false,
+          '冲突主张必须隔离，E042/E099 均不得分配给其他条目');
+      }
+      if (variant === 'conflicting-plan') {
+        assert.equal(persistedLedger.editorialPlan?.materialDecisions.some(d => d.evidenceId === 'E042' && d.decision === 'use'), false,
+          '冲突选材决策不得误标为 use');
+        assert.ok(persistedLedger.editorialPlan?.materialDecisions.some(d => d.evidenceId === 'E043' && d.decision === 'use'),
+          '同批正常选材 E043 必须保留');
+      }
+
+      const catalog = factEvidenceCatalog(reopened.content) as { claimRows?: unknown[][] };
+      assert.ok(catalog.claimRows?.some(row => row[0] === expectedId), `${variant}: 核查目录应包含 ${expectedId}`);
+
+      // 确认资料进入提纲，断言提纲请求真实回读到对应编号和原文
+      await app.resumeDraft(withCheckpointIntent(storage, {
+        ...draftInput,
+        expectedProjectRevision: storage.inspectProject('p')!.revision,
+        runId: run.runId,
+        operationId: 'step-outline',
+        decision: 'resume',
+        userInstruction: '继续',
+      })).result;
+      assert.ok(outlineRequests.length > 0, `${variant}: 应进入提纲请求`);
+      assert.ok(outlineRequests.some(req => req.includes('末班渡轮延后十五分钟发船')),
+        `${variant}: 提纲请求应回读对应的研究原文`);
+      assert.equal(outlineRequests.some(req => req.includes('冲突编号主张不得分配给其他条目')), false,
+        `${variant}: 冲突隔离条目不得泄露到提纲`);
+
+      // 再次关闭重开并运行独立事实核查，断言核查请求与最终落库结果完整关联到 expectedId
+      const bodyText = variant === 'conflicting-plan' ? '另一条早班航线提前十分钟发船。' : '港口客运站宣布冬季末班渡轮延后十五分钟发船。';
+      const commit = storage.commitArtifactVersion({
+        operationId: 'sample-body',
+        projectId: 'p',
+        expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body',
+        logicalKey: 'main',
+        baseVersionId: null,
+        content: bodyText,
+        reason: 's3-fact-check-input',
+        actor,
+      });
+      assert.ok(commit.ok);
+      const cand = savePublicationCandidates(storage, 'p', 'cand-s3', commit.result.versionId,
+        [{ title: '冬季末班渡轮时刻观察', rationale: '切合正文', opening: null, distributionCopy: null }], undefined, '拟标题');
+      choosePublicationCandidate(storage, 'p', 'choose-s3', '选第一个', cand.id, 1);
+
+      storage.close();
+      storage = openWorkspaceStorage({ workspacePath: dir });
+      const verifyRequests: string[] = [];
+      class S3FactProvider extends ModelProviderBase {
+        constructor() { super('s3-fact', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+        protected async *providerStream(req: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+          const state = factInputForModel(req.messages[1]!.content);
+          if (state.factPhase === 'verify') verifyRequests.push(JSON.stringify(req.messages));
+          const output = state.factPhase === 'extract'
+            ? { claims: [{ paragraphId: 'P1.1', claimText: bodyText, matchedEvidenceIds: [expectedId] }], noFactualClaimsReason: '' }
+            : { judgments: state.claims.map((g: { claimId: string }) => ({
+              claimId: g.claimId, status: 'SUPPORTED', important: false, summary: '与港口公告原文一致', action: '保留', evidenceIds: [expectedId],
+            })) };
+          yield { type: 'text_delta', delta: JSON.stringify(output) };
+          yield { type: 'completed', finishReason: 'stop' };
+        }
+      }
+      app = new WritingApplicationService({ storage, provider: new S3FactProvider(), factSearchConfiguration: () => ({ parallelEnabled: false, tavilyEnabled: false }) });
+      const chk = await app.runFactCheck({ projectId: 'p', expectedProjectRevision: storage.inspectProject('p')!.revision, model: 'mock', parameters: {} });
+      assert.equal(chk.ok, true, `${variant}: 核查应成功，verify=${verifyRequests.join(' | ')} err=${JSON.stringify(storage.listRunEvents(chk.runId).filter(e => e.type === 'tool.failed').map(e => e.payload))}`);
+      assert.ok(verifyRequests.some(m => m.includes(expectedId) && !m.includes('冲突编号主张不得分配给其他条目')),
+        `${variant}: 核查请求应回读 ${expectedId} 且不含被隔离的冲突主张`);
+      const matchedIds = storage.getFactCheckStatus('p').assessment?.payload.claims.map(c => c.matchedEvidenceId) ?? [];
+      assert.ok(matchedIds.includes(expectedId), `${variant}: 最终落库核查结果应关联 ${expectedId}，实际=${JSON.stringify(matchedIds)}`);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('S3: link-only research ledger without saved source excerpt must never impersonate a read source in fact verification', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-s3-link-only-'));
+  const storage = openWorkspaceStorage({ workspacePath: dir });
+  try {
+    const actor = { kind: 'user', id: 'author' } as const;
+    storage.createProject({ projectId: 'p', operationId: 'create', name: '仅链接检验', mode: 'quick', actor });
+    const body = storage.commitArtifactVersion({
+      projectId: 'p', operationId: 'body', expectedProjectRevision: 0, kind: 'body', logicalKey: 'main',
+      baseVersionId: null, content: '# 测试\n\n某港口去年客流量增长 30%。', reason: 'fixture', actor,
+    });
+    assert.ok(body.ok);
+    const ledger = storage.commitArtifactVersion({
+      projectId: 'p', operationId: 'ledger', expectedProjectRevision: body.projectRevision, kind: 'evidence', logicalKey: 'main',
+      baseVersionId: null, reason: 'fixture', actor,
+      content: JSON.stringify({
+        claims: [{
+          evidence_id: 'E042',
+          claim_type: 'number',
+          claim_text: '某港口去年客流量增长 30%',
+          source_quote: '',
+          source_url: 'https://example.test/unread-page',
+          source_title: '未读网页',
+          source_publisher: '示例站',
+          accessed_at: '2026-12-19',
+          reliability: 'high',
+          use_boundary: '仅有链接',
+          verification_status: 'search_excerpt',
+        }],
+      }),
+    });
+    assert.ok(ledger.ok);
+    const savedLedger = storage.getArtifactVersion(ledger.result.versionId)!;
+    const bound = boundResearchFactSources(storage, 'p', savedLedger, 'fact-run');
+    assert.equal(bound.length, 0, '仅有链接而无已读全文记录时，不得冒充已绑定的已读研究来源');
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

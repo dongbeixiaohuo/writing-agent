@@ -86,7 +86,7 @@ import css from './WritingAgentShell.module.css'
 import { ABOUT_DATA_DESCRIPTION, ABOUT_PRODUCT_DESCRIPTION, aboutVersionView } from './about.ts'
 import { conversationFollowTarget, isNearConversationBottom } from './conversation-follow.ts'
 import { ConversationNavigator } from './ConversationNavigator.tsx'
-import { checkpointCopy, composerRecoveryMode, isConversationTurnRetry, isDirectionRetry, recoveryContinueAction, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
+import { checkpointCopy, composerRecoveryMode, isConversationTurnRetry, isDirectionRetry, recoveryContinueAction, resolveVisibleSessionRecoveries, stageRoleCopy, runRecordsTabLabel } from './interaction.ts'
 import { AgentAvatar } from './AgentAvatar.tsx'
 import { agentPersonas, personaForActor } from './agent-personas.ts'
 import { MarkdownContent } from './MarkdownContent.tsx'
@@ -426,6 +426,7 @@ export function CheckpointDecisionCard({
   runActive,
   inlineTitle = false,
   canApproveCheckpoint,
+  skipCheckpoint,
 }: {
   bridge: ClientBridge
   recovery: RecoverableRunSummary
@@ -437,8 +438,10 @@ export function CheckpointDecisionCard({
   runActive: boolean
   inlineTitle?: boolean
   canApproveCheckpoint: boolean
+  skipCheckpoint?: RecoverableRunSummary | undefined
 }) {
-  const copy = checkpointCopy(recovery, run, saved)
+  const effectiveSkip = canApproveCheckpoint ? skipCheckpoint : undefined
+  const copy = checkpointCopy(recovery, run, saved, { coexistingCheckpoint: effectiveSkip })
   const modelInterrupted = recovery.interruption?.source === 'model'
   const preferVerify = modelInterrupted && !!onVerifyConnection && (recovery.interruption?.emptyReplies ?? 0) >= 3
   const [busy, setBusy] = useState(false)
@@ -472,6 +475,23 @@ export function CheckpointDecisionCard({
       onContinued()
     } catch (reason) {
       setError(commandErrorMessage(reason, '继续运行失败，请重试。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const skipAndContinue = async (): Promise<void> => {
+    if (busy || !effectiveSkip) return
+    try {
+      setBusy(true)
+      setError(null)
+      const action = recoveryContinueAction(effectiveSkip)
+      if (effectiveSkip.checkpointApproval) await bridge.resumeRun(effectiveSkip.runId, 'resume', { checkpointApproval: effectiveSkip.checkpointApproval })
+      else if (action.kind === 'message') await bridge.sendMessage(action.text)
+      else await bridge.resumeRun(effectiveSkip.runId, action.decision)
+      onContinued()
+    } catch (reason) {
+      setError(commandErrorMessage(reason, '跳过并继续失败，请重试。'))
     } finally {
       setBusy(false)
     }
@@ -527,6 +547,9 @@ export function CheckpointDecisionCard({
           : !conversationRetry && (!modelInterrupted || saved?.body) && <button className={css.secondaryAction} type="button" disabled={busy} onClick={onInspect}>打开稿件与过程</button>}
         {searchRecovery && <><button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch('continue')}>不再搜索，继续核查</button>
           <button className={css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void decideSearch(searchRecovery.kind === 'limit' ? 'extend' : 'retry')}>{searchRecovery.kind === 'limit' ? '追加3次搜索' : '重试本次搜索'}</button></>}
+        {!searchRecovery && !isCheckpoint && !needsInput && !isTitleDiscussion && effectiveSkip && <button className={css.secondaryAction} type="button" disabled={busy || runActive} onClick={() => void skipAndContinue()}>
+          跳过本次修改，按原稿继续
+        </button>}
         {!searchRecovery && !isCheckpoint && !needsInput && !isTitleDiscussion && <button className={preferVerify ? css.secondaryAction : css.primaryAction} type="button" disabled={busy || runActive} onClick={() => void resume()}>
           {busy ? '正在继续…' : copy.primaryAction}
         </button>}
@@ -1455,6 +1478,7 @@ export function WritingAgentShell({
     ? timeline.findLast(item => item.kind === 'message' && item.audience !== 'diagnostic') : undefined
   if (snapshot.liveReply?.id && snapshot.liveReply.runId === snapshot.activeRunId) streamedMessageIdRef.current = snapshot.liveReply.id
   const selectedRecoveries = snapshot.recoverableRuns.filter(run => run.sessionId === snapshot.selectedSessionId)
+  const visibleRecoveries = resolveVisibleSessionRecoveries(selectedRecoveries)
   const selectedRecoveryKey = selectedRecoveries.map(run => `${run.runId}:${run.status}:${run.stopReason ?? ''}:${run.inputRequest?.candidateVersionId ?? ''}`).join('|')
   const titleWait = selectedRecoveries.findLast(run => run.inputRequest?.kind === 'publication_selection')
   const batchId = titleWait?.inputRequest?.candidateVersionId
@@ -1652,12 +1676,13 @@ export function WritingAgentShell({
   }, [hero, activeTab, replyToShow, snapshot.selectedSessionId, lastMessage?.id, lastMessage?.kind === 'message' && lastMessage.body,
     snapshot.liveReply?.phase, snapshot.activeRunId, snapshot.connection, selectedRecoveryKey, snapshot.deliveryWorkspace.gateStatus])
 
-  const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false) => <CheckpointDecisionCard
+  const renderDecision = (recovery: RecoverableRunSummary, inlineTitle = false, skipCheckpoint?: RecoverableRunSummary) => <CheckpointDecisionCard
     saved={{ body: !!snapshot.deliveryWorkspace.bodyVersionId, brief: !!snapshot.brief }}
     key={recovery.runId} bridge={bridge} recovery={recovery} inlineTitle={inlineTitle}
+    skipCheckpoint={skipCheckpoint}
     onVerifyConnection={hostConfiguration?.testProviderConnection ? () => openSettings('models', recovery.interruption?.connectionTarget ?? recovery.modelFailure?.connectionTarget) : undefined}
     run={snapshot.runRecords.find(run => run.id === recovery.runId)} runActive={snapshot.activeRunId !== null}
-    canApproveCheckpoint={recovery.runId === checkpointApprovalRunId} onContinued={forceFollowLatest}
+    canApproveCheckpoint={recovery.runId === checkpointApprovalRunId || (skipCheckpoint !== undefined && skipCheckpoint.runId === checkpointApprovalRunId)} onContinued={forceFollowLatest}
     onInspect={() => {
       const launcher = extensions.listLaunchers('conversation.actions')[0]
       if (launcher !== undefined) openWritingPanel(launcher.panelId, 'process')
@@ -1883,8 +1908,8 @@ export function WritingAgentShell({
                 <p className={css.historyDraft}>{historyDraft.value}</p>
               </details>}
             </> : <>
-              {selectedRecoveries.filter(run => run.inputRequest?.kind !== 'publication_selection' ||
-                (run === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(run => renderDecision(run))}
+              {visibleRecoveries.filter(item => item.recovery.inputRequest?.kind !== 'publication_selection' ||
+                (item.recovery === titleWait && !anchoredTitle && snapshot.connection !== 'running')).map(item => renderDecision(item.recovery, false, item.skipCheckpoint))}
               {snapshot.connection === 'running' && <ConversationWorking snapshot={snapshot} bridge={bridge} />}
             {snapshot.conversationIntake?.phase === 'proposal' && <section className={css.intakeConfirmation} aria-label="确认写作方向">
               {!(latestMessage?.kind === 'message' && latestMessage.role === 'assistant' && !latestMessage.streaming &&

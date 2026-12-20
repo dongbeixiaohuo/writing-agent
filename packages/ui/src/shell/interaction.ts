@@ -99,10 +99,37 @@ export function isConversationTurnRetry(stopReason: RecoverableRunSummary['stopR
   return stopReason === 'CONVERSATION_TURN_RETRY'
 }
 
+export interface VisibleSessionRecovery {
+  readonly recovery: RecoverableRunSummary
+  readonly skipCheckpoint?: RecoverableRunSummary
+}
+
+export function resolveVisibleSessionRecoveries(
+  recoveries: readonly RecoverableRunSummary[],
+): readonly VisibleSessionRecovery[] {
+  const activeTurnRetry = recoveries.findLast(run => isConversationTurnRetry(run.stopReason))
+  const coexistingCheckpoint = activeTurnRetry
+    ? recoveries.findLast(run =>
+        run.runId !== activeTurnRetry.runId &&
+        (run.stopReason === 'CO_CREATION_CHECKPOINT' || !!run.checkpointApproval) &&
+        run.inputRequest?.kind !== 'publication_selection',
+      )
+    : undefined
+  if (!activeTurnRetry || !coexistingCheckpoint) {
+    return recoveries.map(recovery => ({ recovery }))
+  }
+  return recoveries.flatMap(recovery => {
+    if (recovery.runId === coexistingCheckpoint.runId) return []
+    if (recovery.runId === activeTurnRetry.runId) return [{ recovery, skipCheckpoint: coexistingCheckpoint }]
+    return [{ recovery }]
+  })
+}
+
 export function checkpointCopy(
   recovery: RecoverableRunSummary,
   run: RunRecordView | undefined,
   saved?: { body: boolean; brief: boolean },
+  options?: { readonly coexistingCheckpoint?: RecoverableRunSummary | undefined },
 ): CheckpointCopy {
   if (isDirectionRetry(recovery.stopReason)) {
     const model = run?.diagnostics?.trace?.findLast(step => step.kind === 'model')?.connectionTarget?.model
@@ -129,7 +156,11 @@ export function checkpointCopy(
     const snippet = recovery.preservedMessage
       ? `你的原话「${recovery.preservedMessage.length > 48 ? `${recovery.preservedMessage.slice(0, 48)}…` : recovery.preservedMessage}」`
       : '你的这条消息'
-    const preserved = `${snippet}、已保存的稿件和当前进度都还在，无需重新输入。`
+    const coexisting = options?.coexistingCheckpoint
+    const stageName = coexisting?.checkpointStage ? stageRoleCopy(coexisting.checkpointStage).role : null
+    const preserved = coexisting
+      ? `${snippet}、已保存的稿件${stageName ? `和「${stageName}」确认进度` : '和当前确认进度'}都还在，无需重新输入。`
+      : `${snippet}、已保存的稿件和当前进度都还在，无需重新输入。`
     return {
       persona: retryPersona,
       eyebrow: `${actor ? `${actor} · ` : ''}刚才这一步未完成`,
@@ -138,10 +169,12 @@ export function checkpointCopy(
         modelConnectionLabel(recovery.modelFailure?.connectionTarget),
         diagnosis?.detail ?? '模型这次没有返回可用结果，App 未改动已有内容。',
         preserved,
-        '点「重试这一步」可直接按原话重试，也可以在下方补充或改写要求。',
+        coexisting
+          ? '点「按刚才的要求重试」会按你刚才的要求重新执行；如果不想再改，点「跳过本次修改，按原稿继续」会直接进入下一步，不采用这次失败的修改要求。'
+          : '点「重试这一步」可直接按原话重试，也可以在下方补充或改写要求。',
       ].filter(Boolean).join(' '),
       feedbackPlaceholder: '',
-      primaryAction: '重试这一步',
+      primaryAction: coexisting ? '按刚才的要求重试' : '重试这一步',
     }
   }
   if (recovery.stopReason === 'FACT_CHECK_BLOCKED') return { persona: 'fact-check', eyebrow: '核查报告已保存',

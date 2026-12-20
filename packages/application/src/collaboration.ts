@@ -5,7 +5,8 @@ import { expertInstructions } from './expert-role-prompts.js';
 import { MODEL_SERVICE_PAUSE_CODES, isModelServicePause } from '../../runtime/llm/src/model-service-failures.js';
 import { OUTLINE_LANGUAGE } from './outline-language.js';
 import type { AgentRequestPolicy } from "../../runtime/agent/src/index.js";
-import { createReaderTextTasks } from './reader-simulation.js';
+import { createReaderTextTasks, extractReaderRetestContext, selectAuthorizedReaderFeedback } from './reader-simulation.js';
+import { hasStrictBodyRevisionScope } from './scoped-body-revision.js';
 import { projectStyleSelection } from './style-selection.js';
 import { STYLE_APPLICATION_POLICY, styleContext } from '../../writing-core/src/style-package.js';
 import { isPublicStageOutput } from '../../writing-core/src/public-stage-output.js';
@@ -14,7 +15,7 @@ import type { JsonValue as ModelJsonValue } from '../../runtime/llm/src/index.js
 import { artifactReadNeedsPaging, ToolExecutionFault, type ToolDefinition } from "../../runtime/tools/src/index.js";
 import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
-import { FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
+import { contentHash, FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
 import { DRAFT_READER_EXPERIENCE, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
@@ -1162,10 +1163,14 @@ export function createWritingCollaboration(options: {
       const research = stageArtifact(storage, projectId, runId, 'research');
       const readerArtifact = authorDirected.includeReaderFeedback
         ? stageArtifact(storage, projectId, runId, 'review_reader') : null;
-      const readerFeedback = readerArtifact ? (() => {
+      const rawReaderFeedback = readerArtifact ? (() => {
         try { return (JSON.parse(readerArtifact.content) as { content?: string }).content ?? readerArtifact.content; }
         catch { return readerArtifact.content; }
       })() : undefined;
+      const readerFeedback = rawReaderFeedback
+        ? selectAuthorizedReaderFeedback(authorDirected.instruction, rawReaderFeedback)
+        : undefined;
+      const strictScope = hasStrictBodyRevisionScope(authorDirected.instruction, authorRevisionBody.content);
       const editorFindings = reviewClosure?.findings.map(({ id, quote, issue, repairTarget, severity, kind }) =>
         ({ id, quote, issue, repairTarget, severity, kind })) ?? [];
       const revisionSources = research
@@ -1182,8 +1187,11 @@ export function createWritingCollaboration(options: {
           workPrompt(WORKFLOW_REVISION_PROMPT),
           WORKFLOW_REVISION_CONTRACT,
           '当前由作者在阶段交接时明确提出修改要求。严格落实 authorRevisionInstruction 中的全部具体要求、保留范围与禁令（如指定保留某些段落/小节、只采纳某位读者意见、删掉或压短某类描写）。',
-          authorDirected.includeReaderFeedback
-            ? 'readerFeedback 是模拟读者的原始反应，仅作为对照参考：只采纳作者明确点名或同意的部分，不得自行扩大修改范围。'
+          strictScope
+            ? '作者已明确限定修改范围或指定了必须保留的部分：严格保持原稿标题与所有未授权改动的小节/段落逐字不变，并保留原有小节结构；超出授权范围的改动将被拒绝或回退。'
+            : '',
+          readerFeedback
+            ? 'readerFeedback 仅包含作者本轮明确授权采纳的模拟读者反馈，仅作参考，不得自行扩大修改范围。'
             : '',
           editorFindings.length
             ? '同时兼顾 editorReviewFindings 与 authorReviewDiscussion 中作者已认可保留的编辑审校意见；凡与作者本轮明确要求冲突的，以作者本轮要求为准。'
@@ -1208,7 +1216,7 @@ export function createWritingCollaboration(options: {
         })}`,
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'central_revision' }, contentArgument: 'content' },
-        outputPreview: { id: `${runId}:preview:${scopeId}`, stage: 'central_revision' },
+        ...(strictScope ? {} : { outputPreview: { id: `${runId}:preview:${scopeId}`, stage: 'central_revision' } }),
         authorizeTool: call => call.name === 'submit_writing_stage' && (call.arguments as { stage?: string }).stage === 'central_revision',
       };
     }
@@ -1447,11 +1455,13 @@ export function createWritingCollaboration(options: {
       if (!body) throw new ToolExecutionFault('REVIEW_DRAFT_MISSING', 'Reader simulation requires the bound complete draft');
       const publication = selectedPublicationContext(storage, projectId);
       const readerGroup = storage.getSelectedReaderGroup?.(projectId);
+      const readingContext = extractReaderRetestContext(workflow.activeReaderRetestInstruction(runId));
       return {
-        scopeId:`review_reader:${assignment.decisionId}:${body.id}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}`, actor:'review_reader', systemPrompt:'模拟读者阶段，由程序隔离分发。', userMessage:'只阅读绑定正文。',
+        scopeId:`review_reader:${assignment.decisionId}:${body.id}${readerGroup && readerGroup.id !== 'default' ? `:${JSON.stringify(readerGroup.readers.map(reader => reader.name))}` : ''}${readingContext ? `:ctx:${contentHash(readingContext).slice(0, 12)}` : ''}`, actor:'review_reader', systemPrompt:'模拟读者阶段，由程序隔离分发。', userMessage:'只阅读绑定正文。',
         allowedTools:['submit_writing_stage'], modelTools:[], expectedBodyVersionId:body.id,
         textOutputTool:{ name:'submit_writing_stage', arguments:{ stage:'review_reader' }, contentArgument:'content' },
         parallelTextTasks:createReaderTextTasks({ article:bodyArticleBaseline(body.content), readerGroup,
+          ...(readingContext ? { readingContext } : {}),
           ...(publication?.finalTitle ? { title:publication.finalTitle } : {}),
           ...(publication?.distributionCopy ? { distributionCopy:publication.distributionCopy } : {}) }),
         authorizeTool:call => call.name === 'submit_writing_stage' && (call.arguments as {stage?:string}).stage === 'review_reader',
