@@ -91,6 +91,44 @@ test('rebinds optional writing connections after pruning invalid bookmarks and o
   assert.equal(plan(7).decision, 'ready');
 });
 
+test('event commentary follows the reported process through the handoffs and sends open causes for a scoped comparison', async () => {
+  const topic = '失物招领中断在哪里？';
+  const url = 'https://local.example.org/story';
+  const report = '12月3日，现场工作人员向记者出示了空白的交接单。';
+  const initialQuery = '失物招领 交接工作 现场';
+  const event: ReadingHandoffFixture = {
+    ...fixture, brief: { ...fixture.brief, topic, genre: 'argument_commentary', publicationGoal: 'primary' },
+    rawAuthorText: [topic], authorReplies: [], columnSketch: () => '{"moments":[]}',
+    researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: report }] }),
+    recordedResearch: { queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: report }]]]),
+      followupQueries: [], readings: [] },
+    assessment: { ...fixture.assessment, promise: topic, readerPayoff: '分清谁交出东西，谁能签收。',
+      researchGap: undefined, transitionBridge: undefined,
+      readingRoute: { question: topic, moments: [{ sourceUrl: url, quote: report, interest: '为什么空着？' }] } },
+  };
+  const unknown = '物品是否送到，谁接的，仍需调查';
+  const assertive = '这里的问题在接收端';
+  const copy = ['# 失物去了哪儿', report, unknown + '。', assertive + '。'].join('\n\n');
+  const read = (request: { messages: readonly {content: string}[] }) => JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+  const replay = await replayReadingHandoff(event, 'missing', {
+    body: copy, finalPublication: true,
+    answer(request, stage) {
+      if (stage === 'review_editor') return { content: '交接单上的空白值得追问。', findings: [] };
+      const patch = { baseBodyVersionId: read(request).baseBodyVersionId, edits: [] };
+      return stage === 'central_revision' ? { reviewEdits: patch } : { lintEdits: patch };
+    },
+  });
+  assert.deepEqual(replay.publicQueries, [initialQuery]);
+  assert.match(read(replay.outlineRequest!).outputGuidance.event, /小标题也别预设/u);
+  const state = read(replay.draftRequest);
+  assert.match(state.materialGuidance, /实际经过、通行做法和作者建议/u);
+  assert.equal(state.exampleFocus, undefined);
+  const review = replay.reviewRequests.map(read).find(state => state.stage === 'review_publish');
+  assert.deepEqual(review?.mechanism, { openSteps: [unknown], conclusions: [assertive] });
+  assert.match(review.mechanismCheck, /交回主笔/u);
+  assert.equal(replay.finalBody, copy);
+});
+
 test('narrative observation uses an attributed survey or searches a concrete gap and keeps the topic if nothing turns up', async () => {
   const topic = '为什么请年假难开口？';
   const reportUrl = 'https://reports.example.org/leave-study';
@@ -122,7 +160,7 @@ test('narrative observation uses an attributed survey or searches a concrete gap
   const missing = await replayReadingHandoff({
     ...narrative, recordedResearch: { ...narrative.recordedResearch!, queries: new Map() },
     assessment: { ...narrative.assessment, practicalFriction: undefined, readingRoute: { question: topic, moments: [] },
-      researchGaps: [{ angle: 'event', query: gapQuery }] },
+      researchGaps: [{ angle: 'event', query: gapQuery, effectOfMoment: 1 }] },
   }, 'missing');
   assert.deepEqual(missing.publicQueries, [gapQuery]);
   const missingInput = JSON.parse(missing.draftRequest.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);

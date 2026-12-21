@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
+import { additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, bookmarkedGapPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
 import { ledgerEntries } from '../src/fact-ledger-comparison.js';
-import { quotedReadingClaims } from '../src/fixed-fact-check.js';
+import { bookmarkedEventPassage, linkedTitlePassage, linkedTitleSentence, prepareWithLocalSources, quotedReadingClaims, quotedStatusInTitle } from '../src/fixed-fact-check.js';
 
 type Claim = Parameters<typeof localFactPassage>[0];
 type Source = Parameters<typeof localFactPassage>[1][number];
@@ -71,16 +71,43 @@ it('keeps a supplied article first opened by the writer, excluding later, unrela
     contentVersionId: 'v1', displayName: '独自赶夜车', sourceAuthor: '程晓', content: '车站还有三盏灯。' };
   const replay = (event = read(8), m = material, v = body) => boundLocalFactSources({
     getArtifactVersion: (id: string) => id === 'ledger' ? ledger : v,
-    getMaterial: () => m, listRunEvents: () => [event],
+    getMaterial: () => m, listRunEvents: () => [event], inspectProject: () => null,
   } as unknown as Parameters<typeof boundLocalFactSources>[0], projectId, ledger.id, body.id);
   assert.equal(replay()[0]?.text, material.content);
   assert.ok(replay()[0]?.sourceLabel?.includes(material.sourceAuthor));
+  // A later research ledger can also be bound to an earlier manuscript.
+  assert.equal(replay(read(6), material, { ...body, createdEventSeq: 5 })[0]?.text, material.content);
   assert.deepEqual(replay(read(11)), []);
   assert.deepEqual(replay(read(8, 'other')), []);
   assert.deepEqual(replay(read(8), { ...material, contentVersionId: 'v2' }), []);
   assert.deepEqual(replay(read(8), { ...material, role: 'illustrative' }), []);
   assert.deepEqual(replay(read(8), material, { ...body, projectId: 'other' }), []);
 });
+it('opens only the authorized outline search receipt between its ledger and the checked body', () => {
+  const projectId = 'p', runId = 'story', operationId = 'outline-research-supplement:story:1';
+  const evidence = { id: 'evidence', kind: 'evidence', actor: { kind: 'agent', id: 'writing-pack/researcher', runId },
+    projectId, content: '{}', createdEventSeq: 7 };
+  const body = { projectId, kind: 'body', createdEventSeq: 13 };
+  const request = { projectId, runId, operationId, projectSeq: 8, type: 'tool.requested', payload: {
+    actor: 'outline', toolName: 'search_research_sources', origin: 'outline_research_supplement',
+    neededFor: '谁能关停设备？', researchVersionId: evidence.id, briefVersionId: 'approved', callId: operationId } };
+  const passage = '末班值班员确认清场后关机。';
+  const receipt = { projectId, runId, operationId, projectSeq: 11, type: 'tool.completed', payload: {
+    result: { ok: true, toolName: 'search_research_sources', callId: operationId, result: { mode: 'external',
+      originals: [{ resultNumber: 3, url: 'https://example.org/rules', title: '夜班操作规程', excerpt: passage }] } } } };
+  const lookup = (events: unknown[], brief = 'approved') => boundLocalFactSources({
+    getArtifactVersion: (id: string) => id === evidence.id ? evidence : body,
+    inspectProject: () => ({ currentBriefVersionId: brief }), listRunEvents: () => events,
+  } as unknown as Parameters<typeof boundLocalFactSources>[0], projectId, evidence.id, 'body');
+  assert.deepEqual(lookup([request, receipt]).map(s => [s.sourceCallId, s.resultNumber, s.text]), [[operationId, 3, passage]]);
+  assert.deepEqual(lookup([request, receipt], 'replaced'), []);
+  for (const events of [[receipt], [request, receipt, receipt], [request, { ...receipt, projectSeq: 14 }],
+    [request, { ...receipt, runId: 'other' }], [request, { ...receipt, projectId: 'other' }],
+    [{ ...request, payload: { ...request.payload, researchVersionId: 'unrelated' } }, receipt]]) {
+    assert.deepEqual(lookup(events), []);
+  }
+});
+
 it('recovers a short headline detail via the same documented person and scene, without using the planner’s interpretation', () => {
   const url = 'https://example.org/feature';
   const quote = '九月的一天，张海燕趁午休时去了老校舍，提到已经递交辞呈的事。';
@@ -120,6 +147,146 @@ const claim = (claimText: string, suggestedQuery = '', articleQuote = claimText)
 });
 const source = (url: string, text: string, sourceLabel?: string, localKind: Source['localKind'] = 'research'): Source => ({
   url, text, ...(sourceLabel ? { sourceLabel } : {}), ...(localKind ? { localKind } : {}), sourceCallId: url, resultNumber: 1, sourceRunId: 'source-test',
+});
+
+it('treats a named outlet reporting a number as a byline only on its selected source', () => {
+  const detail = '港口今年的集装箱运输量增长了百分之五，远洋航线每周增加三班。';
+  const point = claim('据《城市新闻》转述的数据，' + detail);
+  const selected = source('https://example.org/shipping', detail, '码头加开夜班');
+  const other = source('https://example.com/other', detail, '货运数据');
+  const window = localFactPassage(point, [other, selected], [selected.url]);
+  assert.equal(window?.url, selected.url);
+  assert.equal(window?.text, detail);
+  assert.equal(localFactPassage(point, [other], [selected.url]), undefined);
+  assert.equal(localFactPassage(point, [selected]), undefined);
+  for (const title of ['《港口年鉴》记录了', '《城市新闻》报道《内河年鉴》提到', '《城市新闻》这本书写到'])
+    assert.equal(localFactPassage(claim(title + detail), [selected], [selected.url]), undefined);
+});
+
+it('does not use the earlier announcement as evidence of a later dated action', () => {
+  const oldUrl = 'https://example.org/earlier';
+  const url = 'https://example.org/decision';
+  const old = '3月13日，市公共图书馆和市区文化活动中心决定讨论周末延长开放时间。';
+  const text = '3月20日，市公共图书馆和市区文化活动中心决定周末延长开放时间，市民可借阅至晚上九点。';
+  const receipts = [source(oldUrl, old), source(url, text)];
+  const books = [{ sourceUrl: url, quote: text }];
+  const ledger = ledgerEntries(JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: oldUrl,
+    claim_text: old, source_quote: old, use_boundary: '仅涉及首次提议' }] }));
+  const article = { articleQuote: text, claimText: text, location: 'body' as const,
+    suggestedQuery: '市公共图书馆 周末延长开放时间', matchedEvidenceIds: ['E042'] };
+  const before = prepareWithLocalSources(article, 0, ledger, receipts);
+  assert.deepEqual(before.matchedEvidenceIds, ['E042']);
+  const selected = prepareWithLocalSources(article, 0, ledger, receipts, books);
+  assert.deepEqual(selected.matchedEvidenceIds, []);
+  assert.equal(bookmarkedEventPassage(selected, ledger, receipts, books)?.text, text);
+  assert.deepEqual(prepareWithLocalSources(article, 0, ledger, receipts, [{ sourceUrl: url, quote: old }]), before);
+  assert.equal(bookmarkedEventPassage({ ...selected, previousBlockerFinding: '曾经查到相反的日期' }, ledger, receipts, books), undefined);
+  const differentDay = { ...selected, articleQuote: text.replace('20日', '23日') };
+  assert.equal(bookmarkedEventPassage(differentDay, ledger, receipts, books), undefined);
+  for (const [written, reported] of [['2月20日', '12月20日'], ['2026年3月20日', '2025年3月20日']] as const) {
+    const datedClaim = { ...selected, articleQuote: text.replace('3月20日', written) };
+    const actual = text.replace('3月20日', reported);
+    assert.equal(bookmarkedEventPassage(datedClaim, ledger, [source(url, actual)], [{ sourceUrl: url, quote: actual }]), undefined);
+  }
+});
+
+it('reattaches a headline only to one unmistakable sentence within the same paragraph', () => {
+  const title = '周末延长开放时间，谁来值夜班？';
+  const detail = '市公共图书馆和市区文化活动中心决定周末延长开放时间';
+  const first = '傍晚，路灯亮了。';
+  const second = '市公共图书馆和市区文化活动中心决定周末延长开放时间，市民可借阅至晚上九点。';
+  const text = first + second;
+  assert.equal(linkedTitleSentence(title, detail, text, first), second);
+  assert.equal(linkedTitleSentence(title, detail, text + second, first), first);
+  assert.equal(linkedTitleSentence(title, detail, text, second), second);
+  assert.equal(linkedTitleSentence(title, '那天路灯突然坏了', text, first), first);
+  const point = { ...claim(detail, '', title), location: 'title' as const, requireTitleSupport: true as const, bodyQuote: second };
+  const rows = [source('https://example.org/open', second)];
+  assert.equal(linkedTitlePassage(point, rows)?.text, second);
+  assert.equal(linkedTitlePassage({ ...point, bodyQuote: first }, rows), undefined);
+  assert.equal(linkedTitlePassage({ ...point, articleQuote: '会堂费用涨了多少' }, rows), undefined);
+});
+
+it('uses a saved, newly bookmarked source for a later event, never a note, old receipt or different day', () => {
+  const older = 'https://example.org/notice';
+  const url = 'https://example.org/update';
+  const quote = '市图书馆于3月20日恢复夜间借阅，晚间到馆的市民可在东门领卡。少儿区暂不开放。';
+  const entry = source(url, quote);
+  const old = source(older, '市图书馆发布通知，3月15日将组织人员勘查阅览区现场。');
+  const locate = (day: number, excerpt: string, used = [older]) => {
+    const point = claim('市图书馆恢复夜间借阅的日期', '市图书馆 恢复 夜间借阅', '3月' + day + '日市图书馆恢复夜间借阅。');
+    return bookmarkedGapPassage(point, [old, entry], [{ sourceUrl: url, quote: excerpt, supportedClaim: '已经发出五百张借书证' }], used);
+  };
+  const found = locate(20, quote);
+  assert.equal(found?.text, quote);
+  assert.equal(found?.url, url);
+  assert.ok(matchesLocalPassage(found!, [entry]));
+  assert.equal(locate(20, quote, [older, url]), undefined);
+  assert.equal(locate(20, '已经发出五百张借书证'), undefined);
+  assert.equal(locate(15, quote), undefined);
+});
+
+it('keeps an observable status in a recommendation linked to the exact body clause without inventing an outcome', () => {
+  const title = '先找回那张“已签收”的回执';
+  const phrase = '系统里显示“已签收”的回执';
+  const body = '去查交接表：' + phrase + '，到底是谁确认的？';
+  const ledger = ledgerEntries(JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: 'https://example.org/local',
+    source_quote: '记者现场看到，电子回执上的状态显示“已签收”。' }] }));
+  const check = (s: string) => quotedStatusInTitle(title, s, ledger);
+  const record = check(body.replace('到底是谁确认的？', '工作人员还在核对。'));
+  assert.equal(record?.bodyQuote, phrase);
+  assert.equal(record?.claimText, phrase);
+  assert.deepEqual(record?.matchedEvidenceIds, ['E042']);
+  assert.equal(record?.articleQuote, title);
+  assert.equal(check('如果系统显示“已签收”的回执，收件人可以联系快递员。'), undefined);
+  assert.equal(check('仓库里有一张“已签收”的回执。'), undefined);
+  assert.equal(check('系统显示“已签收”的发票。'), undefined);
+  assert.equal(check('回执并未显示“已签收”。'), undefined);
+});
+
+it('adds a saved reported action omitted by the short index, keeping the selected source and never assigning a verdict', () => {
+  const outlet = 'https://city.example.org/news';
+  const original = 'https://press.example.org/local';
+  const excerpt = '公交站正在改造。记者现场看到，走廊尽头增设了供夜班乘客使用的临时检票窗口。';
+  const detail = '走廊尽头增设了供夜班乘客使用的临时检票窗口';
+  const dispatch = '本报讯，车站开放临时检票窗口，供夜班乘客使用。';
+  const articleQuote = '城建网转载报道称，' + detail + '，当天已经售票。';
+  const point = { articleQuote, claimText: articleQuote, suggestedQuery: '夜班乘客 临时检票窗口',
+    location: 'body' as const, matchedEvidenceIds: ['E003'] };
+  const first = { evidence_id: 'E003', claim_text: '夜班乘客使用临时检票窗口', source_quote: dispatch, source_url: original };
+  const second = { claim_text: '车站设施改造开工。', source_quote: excerpt, source_url: outlet };
+  const receipts = [source(original, dispatch), source(outlet, excerpt)];
+  const prepare = (other: object, saved = receipts) => prepareWithLocalSources(point, 0, ledgerEntries(JSON.stringify({
+    claims: [first, { ...second, ...other }],
+  })), saved);
+  for (const id of [{ evidence_id: 'E042' }, { evidenceId: 'E042' }]) {
+    const result = prepare(id);
+    assert.deepEqual(result.matchedEvidenceIds, ['E003', 'E042']);
+    assert.equal('status' in result, false);
+    assert.deepEqual(prepare(id, receipts.slice(0, 1)).matchedEvidenceIds, ['E003']);
+    assert.deepEqual(prepare(id, [receipts[0]!, source(outlet, '车站正在改造。')]).matchedEvidenceIds, ['E003']);
+    assert.deepEqual(prepare(id, [receipts[0]!, source(outlet, excerpt, '', 'material')]).matchedEvidenceIds, ['E003']);
+  }
+  assert.deepEqual(prepare({evidence_id: 'E042', evidenceId: 'E043'}).matchedEvidenceIds, ['E003']);
+  const different = '记者现场看到，车站的另一头正在翻新日班售票厅。';
+  assert.deepEqual(prepare({evidence_id: 'E042', source_quote: different}, [receipts[0]!, source(outlet, different)]).matchedEvidenceIds, ['E003']);
+});
+
+it('binds the assertion inside a multi-clause report, not the next observation about the same system', () => {
+  const articleQuote = '云河日报援引调查称，在“西山”系统里，枫林车站今年二月到六月没有登记任何包裹；另一份统计显示，货车站新设了供夜班乘客使用的临时检票窗口。';
+  const claimText = '枫林车站在“西山”系统二月到六月没有登记任何包裹';
+  const right = '根据公告，枫林车站在“西山”系统里，今年二月到六月没有登记任何包裹。';
+  const other = '记者当天在“西山”系统查到，另一份统计显示，货车站新设了供夜班乘客使用的临时检票窗口。';
+  const input = { articleQuote, claimText, suggestedQuery: '枫林车站 西山 系统 登记', location: 'body' as const, matchedEvidenceIds: [] };
+  const prepare = (...texts: string[]) => {
+    const saved = texts.map((text, i) => source('https://example.org/' + i, text));
+    const rows = saved.map((s, i) => ({ evidence_id: ['E042', 'E023'][i], source_url: s.url, source_quote: s.text, claim_text: '夜班的交接。' }));
+    return prepareWithLocalSources(input, 0, ledgerEntries(JSON.stringify({ claims: rows })), saved).matchedEvidenceIds;
+  };
+  assert.deepEqual(prepare(right, other), ['E042']);
+  assert.deepEqual(prepare(other, right), ['E023']);
+  assert.deepEqual(prepare(other), []);
+  assert.deepEqual(prepare(right, right), []);
 });
 
 it('resolves a translated title quotation to one saved source, with context and the speaker', () => {

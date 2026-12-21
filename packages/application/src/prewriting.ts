@@ -26,7 +26,8 @@ const GuideStepsSchema = z.array(z.strictObject({
 const ResearchGapSchema = z.strictObject({
   angle: z.enum(['event', 'rule', 'counterexample']),
   query: text(128),
-  effectOfMoment: z.number().int().min(1).max(6).optional(),
+  neededFor: z.string().trim().optional().describe('只有主问题缺少关键依据时填写。写明缺了它就无法回答的具体问题。留在本地，不进公开检索词。'),
+  effectOfMoment: z.number().int().min(1).max(6).optional().describe('仅 counterexample 引用 readingRoute.moments 中从 1 开始的书签序号。event 和 rule 省略。'),
 });
 const SceneParticipantSchema = z.strictObject({
   firstAction: text(250).describe('这个人为了核实 detailToConfirm 先去哪里、找谁或查哪份记录，以及要从中确认什么。'),
@@ -219,6 +220,19 @@ export function normalizeOutlineSubmission(submitted: Readonly<Record<string, Js
     if (Object.hasOwn(plan, field) && JSON.stringify(plan[field]) !== JSON.stringify(value)) return submitted;
     plan[field] = value;
     delete outer[field];
+  }
+  // Only relocate recognized siblings. A conflicting bookmark or search
+  // request must not be silently replaced by another one.
+  const narrative = plan.narrativePlan;
+  if (narrative && typeof narrative === 'object' && !Array.isArray(narrative)) {
+    const nested = { ...narrative } as Record<string, JsonValue>;
+    for (const field of ['transitionBridge', 'practicalFriction', 'researchGap', 'researchGaps']) {
+      if (!Object.hasOwn(nested, field) || !Object.hasOwn(schema.properties ?? {}, field)) continue;
+      if (Object.hasOwn(plan, field) && JSON.stringify(plan[field]) !== JSON.stringify(nested[field])) return submitted;
+      plan[field] = nested[field]!;
+      delete nested[field];
+    }
+    plan.narrativePlan = nested;
   }
   // A ready plan has no missing-input questions or research dispatches.
   return { ...outer, prewriting: plan.decision === 'ready' ? { queries: [], questions: [], ...plan } : plan };
@@ -520,12 +534,11 @@ type ConfirmedSelection = {
   approvedIntakePlan?: boolean;
   practicalGuide?: boolean;
   responseSourceUrls?: readonly string[];
-  independentAnalysis?: boolean;
 };
 
 /** The confirmed question owns the handoff even when reopening a saved outline. */
-export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide, responseSourceUrls, approvedIntakePlan,
-  independentAnalysis }: ConfirmedSelection): PrewritingAssessment {
+export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide,
+  responseSourceUrls, approvedIntakePlan }: ConfirmedSelection): PrewritingAssessment {
   const originalMoments = result.readingRoute?.moments ?? [];
   // Earlier direct confirmations used the intake transcript as the topic.
   // Recover bookmarks only on an already-approved outline bound to this
@@ -563,10 +576,11 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
   }) : undefined;
   const bindGap = (gap: ResearchGap | undefined) => {
     if (!gap || gap.effectOfMoment === undefined) return gap;
+    // A standalone query does not inherit the authority of a bookmark. Some
+    // providers populate this optional field on every entry in the array.
+    if (gap.angle !== 'counterexample') return { query: gap.query, angle: gap.angle, ...(gap.neededFor ? { neededFor: gap.neededFor } : {}) };
     const index = boundMoment(gap.effectOfMoment);
-    if (gap.angle === 'counterexample' && index) return { ...gap, effectOfMoment: index };
-    // For a standalone public search, an extraneous bookmark number carries no authority.
-    return independentAnalysis && gap.angle !== 'counterexample' ? { query: gap.query, angle: gap.angle } : undefined;
+    return index ? { ...gap, effectOfMoment: index } : undefined;
   };
   const researchGap = acceptsAuthorQuestion ? bindGap(result.researchGap) : undefined;
   const researchGaps = acceptsAuthorQuestion ? result.researchGaps?.flatMap(gap => {
@@ -687,8 +701,8 @@ export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   EVIDENCE_SELECTION,
   'readerGain、readerPayoff 和 ending.focus 只写读者能看出的变化、原因或感受。小标题写清谁在做什么，比较时两边说的是同一件事。材料的检索、限制与待补处留在书签或 researchGaps。观点稿里，上一节讲完，读者还有什么想不通，这节又多看懂了什么？开头和首节共用一个人时，分开安排两步。开头写到他碰上的难处，首节从他实际做了什么、付了什么代价或改变了什么接上。别把开头的细节再列作首节内容。别把几篇研究各排成一节。',
   'ending.focus 写清怎样接回作者的主问题。结尾涉及人物能做什么时，核对前文给他的选择空间；前文讲的是受限处境，收在这个限制怎样影响结果，或回到有铺垫的动作。只有确实要讲结构性困境时才选 structural_critique。风险由谁承担只在它直接帮助回答原题且有具体材料支持时才写。作者希望读者作决定时才用 actionable_heuristic，给一个有材料支撑的判断标准。也可省略 mode，自然收束。',
-  '同一套判断或动作步骤只在最能回答原题的一节完整展开。分情况写时，各段分别写新动作、新限制或后果。正文已交代判断标准，结尾回到它改变的处境，别另开“一个简单的分辨方法”重述一遍。',
-  '当已有材料足以写好原题，researchGaps留空。只有缺某个具体场景、动作、回应或后果时，才在researchGaps提出最直接的公开检索词（event事件、rule规则、counterexample反例）。找不到就沿原题写。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
+  '同一组事实或步骤只完整展开一次。末节若把前面的例子改成追问、对策再列一遍，合并掉。写机制就跟住一件事，说明在谁手上、依据什么做决定、决定怎样影响下一步。区分通常的分工、这次实际发生的事和作者的建议。结尾只留一个前文改变了含义的细节或读者实际看得到的结果。',
+  '当已有材料足以写好原题，researchGaps留空。只有主问题缺少关键经过、分工依据或实际效果时，才在 researchGaps 提出能补上它的公开检索词（event 事件、rule 规则、counterexample 反例）。优先找能解释已有事实的依据。未知的后续若不影响主问题就略去。找不到依据就收窄判断，不靠追加问句撑满一节。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
   '文章要写制度与现实的落差时，挑一项能看清当事人卡在哪一步、哪种代价由谁承担的调查或真实例子。practicalFriction.moment 填该书签编号（从1起），connection 写它如何回答作者的问题，并区分材料报道的事实和文章的解释。一个够用的片段就可以停。只有规则或评论时，为缺少的实际动作、回应或后果提出定向补查。仍找不到就省略此项，沿原题使用已有材料，不把个例推成普遍现象。',
   '已选的制度或方案如果只是参照规则，可以直接用。只有文章要靠它的实施效果推进判断、现有材料却只说规则时，才提出一条针对落地效果或阻力的 counterexample 查询。effectOfMoment 填这项制度所在的书签编号（从1起），查询指向同一制度、地区和实际受影响的人。结果没有回答那个缺口时，回到原题，制度只写到材料支持的范围。',
   '补查原文的 supplementEvidence 标明用途。仅在它能帮助读者看清原题时选用。documented_rule 只用于原文所载企业和期间；calculation_example 只用来示意；reported_context 可提供实际场景。不要用算例或奖金总额替报道人物补出实际奖金。',
@@ -704,7 +718,7 @@ export const STORY_MATERIAL_GUIDANCE = NARRATIVE_DRAFT_GUIDANCE + '说过一次�
 
 export const READING_MATERIAL_GUIDANCE = [
   '书签里的 supportedClaim 只帮你定位。按选中的原句写清谁在什么条件下有了什么结果。旁边另一项研究的数字、转述者对原因的猜测不能写成这项研究的发现。问卷写人怎么回答，推论由作者自己讲。研究没帮读者解开眼前的疑问，就连同样本数一起略过。',
-  '按 sourceTitle、题名译文 sourceTitleZh 或原署名 citationHeader 认准出处。转述时按该篇发稿时间把相对年份换成具体年份（见 relativeYears），分清事件日和发稿日。外文机构译名拿不准，用有把握的中文题名或作者，不拼凑半截外文。只知道题名就用《作品名》作主语，后文称“该文”。网站、出版机构和学会名称不能当作刊名。只见转述就保留转引，辨不清出处可不用。对象和条件放进结果本身，别另补一句免责。',
+  '按 sourceTitle、题名译文 sourceTitleZh 或原署名 citationHeader 认准出处。转述时按该篇发稿时间把相对年份换成具体年份（见 relativeYears），分清事件日和发稿日。外文机构译名拿不准，用有把握的中文题名或作者，不拼凑半截外文。只知道题名就用《作品名》作主语，后文称“该文”。网站、出版机构和学会名称不能当作刊名。只见转述就保留转引，辨不清出处可不用。一项发现用一个最贴近的出处交代清楚。分清谁做了什么、谁讲述和谁转载，没写转载来源就别猜。范围放进主语和动作，别在句末重复声明。',
   '分清制度怎么规定和实行后发生了什么。只用来参照时，说清谁可以做什么、争议由谁处理即可。只有现有原文记载了对应地区和人群的实施情况，才写联系频率、员工处境等实际上怎么变了。没有这类材料就沿原题写。',
   '若写作交接给了 practicalFriction，按对应书签的事实和范围交代现实中的具体卡点，从它展开作者的问题。媒体评论提出的判断可供理解背景，不能当独立事实或核心论据，也不能去掉归属后当作已证实的判断。能定位的调查或真实事例按实际出处写。',
 ].join('\n');
@@ -722,7 +736,7 @@ export const GUIDE_MATERIAL_GUIDANCE =
   '按 guideSteps 的顺序安排各步，moments 是该步主讲材料。一个定义或规则在对应步骤讲透一次，后续用短回指或用它说明新情况。按已有出处写入口及所需信息，材料没给出的按钮和处理结果不补造。结尾按提纲收住。';
 
 export const READING_DRAFT_INSTRUCTIONS = [
-  '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，个案只能说明一面时，沿作者的原问题往下写。问人在限制下怎样达到目的时，让读者看见同一个人换了做法，眼前的事才可能怎么往前走，实际进展和推演分清。谈人的取舍时，把最难的一步放慢。写出让人改主意的那个细节，别只说他发现了问题。日常推演用“比如”自然引入，人物的念头留在假设里。保留作者自己的观察、取舍和节奏。同一个判断讲清一次，后面只接新细节、关系或后果。',
+  '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，个案只能说明一面时，沿作者的原问题往下写。问人在限制下怎样达到目的时，让读者看见同一个人换了做法，眼前的事才可能怎么往前走，实际进展和推演分清。谈人的取舍时，把最难的一步放慢。写出让人改主意的那个细节，别只说他发现了问题。日常推演让人看出是假设，别反复套用同一个开场。保留作者自己的观察、取舍和节奏。同一个判断讲清一次，后面只接新细节、关系或后果。',
   'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。前后报道有进展，写清当时与后来。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，直接用能说清事情的那一条。预计和已经发生分开，别把不同时间的名单拼起来。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。同一个人办几件事，结果要分清。即使到结尾也别把甲办成、乙打算办又作罢，串成乙办成后又撤销。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 

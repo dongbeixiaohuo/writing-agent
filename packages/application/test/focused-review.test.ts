@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
-import { articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
+import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
@@ -800,6 +800,98 @@ test('a scoped language recheck knows that a study was introduced outside the re
   const request = finalLintMessages(body, 'article', false, [], undefined, undefined, [{ id: 'p4', text: section }]);
   const state = JSON.parse(request.userMessage.split('COLLABORATION_STATE=')[1]!);
   assert.equal(state.proseFindings, undefined);
+});
+
+test('reported evidence qualifications share the article budget without blocking attribution or a real distinction', () => {
+  const notes = [
+    '目前这些是爆料线索，究竟谁更换了零件，仍待调查确认。',
+    '这是协会抽样结果，不是官方检测结论。',
+    '不能据此断言所有机器都已停产，也不能据此认定职工已经离职；但需要看到实际工时。',
+    '这组出库数据不是官方确认的全部销量，却说明库存依然在变。',
+  ];
+  const article = ['# 仓库', ...notes].join('\n\n');
+  for (const examine of [articleProseFindings, articleSourceFormFindings]) {
+    assert.equal(examine(article).find(f => f.rule === 'caveat_budget')?.count, 4);
+    assert.deepEqual(examine(notes.slice(0, 2).join('\n\n')), []);
+    const qualifications = [
+      '这是观众拍到的画面，不是最终认定。',
+      '这些异常不能直接证明哪家工厂漏检，但足以要求调查说明。',
+      '这是需要验证的判断，不是已经公布的结论。',
+    ];
+    assert.equal(examine(qualifications.join('\n\n')).find(f => f.rule === 'caveat_budget')?.count, 3);
+    const shortened = [
+      '这是观众拍到的画面，还需调查认定。',
+      qualifications[1],
+      '这是需要验证的判断。',
+    ];
+    assert.equal(examine(shortened.join('\n\n')).find(f => f.rule === 'caveat_budget')?.count, 3);
+    const paraphrases = [
+      '上述举措说明工厂已经停线，但不说明故障已经查明。',
+      '这是现场留下的视频，最终结论还要等鉴定结果。',
+      '这组数据尚不足以证明厂里漏检，调查需要说明它为何出现。',
+    ];
+    assert.equal(examine(paraphrases.join('\n\n')).find(f => f.rule === 'caveat_budget')?.count, 3);
+    assert.deepEqual(examine([...paraphrases.slice(0, 2), '这组数据不足以证明产品失效，工程师在雨天又采了一次样。'].join('\n\n')), []);
+    assert.deepEqual(examine([notes[0], notes[1], '这是需要验证的假设，下一批实验不再使用旧设备。'].join('\n\n')), []);
+    assert.deepEqual(examine(qualifications.map(line => '她说：“' + line + '”').join('\n\n')), []);
+    assert.deepEqual(examine([notes[0], notes[1], '这是观众拍到的画面，调查组还在比对时间。', '这些异常不能直接证明物料遗失。', '这是验收的第一步，不是最终付款。'].join('\n\n')), []);
+    const qualifiers = [notes[0], '这些画面还不能作为司法结论，但可以看见灯亮着。', '仅凭公开资料，不能判断前面发生过几次；能确认的是有人来了。'];
+    assert.equal(examine(qualifiers.join('\n\n'))[0]?.count, 3);
+    assert.equal(examine(notes.slice(0, 2).join('\n') + '\n这个结果不能直接推广到所有地区。')[0]?.count, 3);
+    assert.deepEqual(examine(['# ' + notes[0], ...notes.map(s => '受访者说：“' + s + '”'),
+      '协会公布了抽样结果。调查组仍在核对设备编号。', '出库记录不能说明顾客是否已经签收。',
+      '记录显示当班员工曾检查过设备。', '这份报价不是最终成交价。'].join('\n\n')), []);
+  }
+  assert.doesNotThrow(() => assertCleanBodyStageContent('language_review',
+    '出库记录不能说明顾客是否已经签收。', undefined, 'reader_review'));
+  assert.throws(() => assertCleanBodyStageContent('language_review',
+    '手头的记录不能说明顾客是否已经签收。', undefined, 'reader_review'), { code: 'BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS' });
+});
+
+test('a missing record and a claimed cause are compared without treating either as an automatic finding', () => {
+  const unknown = '工单是否送到，谁收到，仍需调查';
+  const attribution = '这里的问题在交接环节';
+  assert.deepEqual(mechanismCues(unknown + '。\n\n' + attribution + '。'),
+    { openSteps: [unknown], conclusions: [attribution] });
+  const question = '值班室为何没有接收工单';
+  assert.deepEqual(mechanismCues('# 夜班\n\n## ' + question + '？\n\n' + unknown + '。'),
+    { openSteps: [unknown], conclusions: [question] });
+  assert.equal(mechanismCues('## ' + question + '？\n\n值班日志确认当晚没有收到这张工单。'), undefined);
+  for (const version of ['如果问题在交接环节，回单会留下时间。', '问题可能在交接环节。', '“问题在交接环节。”他说。', '工单晚到了十分钟。'])
+    assert.equal(mechanismCues(unknown + '。' + version), undefined);
+  assert.equal(mechanismCues('当班组长签字确认已收到工单。' + attribution + '。'), undefined);
+  const steps = '有没有生成工单，是否送到了前台';
+  const skipped = '为什么值班室没有处理';
+  const assumed = '谁收到工单，谁去处理，处理结果是否留档';
+  assert.deepEqual(receiptQuestions(assumed + '？'), [{ quote: '谁收到工单', object: '工单' }]);
+  for (const intro of ['如果有工单，', '有无工单尚未查清，若发出，', '有没有生成工单，'])
+    assert.deepEqual(receiptQuestions(intro + assumed), []);
+  assert.deepEqual(receiptQuestions('她问：“' + assumed + '？”'), []);
+  assert.deepEqual(mechanismCues(steps + '？' + skipped + '？' + assumed + '？'),
+    { openSteps: [steps], conclusions: [skipped, assumed] });
+  assert.equal(mechanismCues(steps + '？如果工单送到了前台，谁收到工单，谁去处理？'), undefined);
+  assert.equal(mechanismCues(steps + '？工单是否送达，若已送达，是谁签收的？'), undefined);
+});
+
+test('a list can recur after a heading without repeating a sentence', () => {
+  const intro = '看装箱封条，核对出库时间，最后查到站情况。';
+  const text = ['# 展品运输', intro, '## 运送过程', '展箱第二天才到。', '## 回到仓库',
+    '装箱封条，谁检查；出库时间，谁登记；到站情况，谁核对。'].join('\n\n');
+  const state = (article: string) => JSON.parse(finalLintMessages(article, 'draft', false, []).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(state(text).listEchoes, [{ earlier: 'p2', later: 'p6', items: ['装箱封条', '出库时间', '到站情况'] }]);
+  assert.equal(state(text.replace(intro, '管理员说：“' + intro + '”')).listEchoes, undefined);
+  assert.equal(state(text.replace(intro, '货没到，谁签收，谁核对。')).listEchoes, undefined);
+});
+
+test('parallel lists in different wording are localized for review without forcing a deletion', () => {
+  const body = ['# 展品运输', '装箱封条，谁检查；出库时间，谁登记；到站情况，谁核对。',
+    '接下来，装箱封条要完整，出库时间要登记，到站情况要核对。'].join('\n\n');
+  const state = (guide: boolean, scope?: {id: string; text: string}[]) => JSON.parse(finalLintMessages(
+    body, 'draft', guide, [], undefined, undefined, scope).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(state(false).listEchoes, [{ earlier: 'p2', later: 'p3', items: ['装箱封条', '出库时间', '到站情况'] }]);
+  assert.equal(state(true).listEchoes, undefined);
+  assert.equal(state(false, [{id: 'p3', text: '只复查这里。'}]).listEchoes, undefined);
+  assert.deepEqual(articleSourceFormFindings(body), []);
 });
 
 test('the caveat budget spans sections and counts three markers even within one sentence', () => {

@@ -25,10 +25,16 @@ export function reportHeader(text: string) {
     const inline = /^#{1,6}\s+(.+?)\s+((?:(?:发稿|发布|刊发|发表)(?:时间|日期)[：:]\s*)?\d{4}[-年/.].{4,24}?\s*(?:信息)?来源[：:].+)$/u.exec(line);
     return { line: inline?.[2] ?? line, title: inline?.[1] };
   });
-  const dates = credits.map(({ line }) => calendarDate(line.split(/(?:信息)?来源[：:]/u)[0]!.trim()));
+  const dates = credits.map(({ line }, i) => {
+    // A timestamp and a byline immediately followed by the outlet identify
+    // the publication. "时间" in an event description alone cannot date it.
+    const byline = /^新闻来源[：:]/u.test(credits[i + 1]?.line ?? '') &&
+      /^(?:发布|刊发|发表)?时间[：:]\s*(.+?\d{1,2}:\d\d(?::\d\d)?)\s+作者[：:]\s*\S+$/u.exec(line);
+    return calendarDate(byline ? byline[1]! : line.split(/(?:新闻|信息)?来源[：:]/u)[0]!.trim());
+  });
   const original = credits.findIndex(({ line }, i) => dates[i] && /^(?:原文|原始)/u.test(line));
   for (const [i, { line, title }] of credits.entries()) {
-    const credit = /^(.*?)(?:信息)?来源[：:]\s*(?:《([^》]{2,32})》|([\p{L}\d·]{2,32}))(?:\s+字体[：:].*|\s+(?:\p{Script=Han}{2,8}\s+)?举报)?$/u.exec(line);
+    const credit = /^(.*?)(?:新闻|信息)?来源[：:]\s*(?:《([^》]{2,32})》|([\p{L}\d·]{2,32}))(?:\s+字体[：:].*|\s+(?:\p{Script=Han}{2,8}\s+)?举报)?$/u.exec(line);
     if (!credit || (credit[1]!.trim() && !dates[i])) continue;
     const start = dates[i - 1] && !dates[i] ? i - 1 : i;
     const end = dates[i + 1] && !dates[i] ? i + 2 : i + 1;

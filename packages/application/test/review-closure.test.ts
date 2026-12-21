@@ -16,6 +16,23 @@ const newInference = '这份调查只记录同一时期的 AI 使用和信任水
 const draft = `# 工作中的信任\n\n${oldAttribution}\n\n${oldInference}\n\n${processNote}\n\n${authorView}`;
 const revision = `# 工作中的信任\n\n${newAttribution}\n\n${newInference}\n\n${authorView}`;
 const evidenceIds = new Set(['E001', 'E002']);
+
+test('a concrete change in the editor note must reach the same paragraph in the writer handoff', () => {
+  const end = '拿到“内部排班表”再去申请。';
+  const body = draft + '\n\n' + end;
+  const comment = '结尾“拿到‘内部排班表’再去申请”，普通顾客没有权限；若改成“看柜台公示”，这才是他能做的。';
+  const row = { quote: oldInference, issue: '冗余', kind: 'minor_repetition', severity: 'suggestion', repairTarget: '删重复' };
+  assert.throws(() => validateEditorialFindings([row], body, comment), /内部排班表.*findings/u);
+  const corrected = validateEditorialFindings([{ ...row, quote: end, kind: 'audience_mismatch',
+    issue: '读者看不到内部记录', repairTarget: '给出能看见的入口' }], body, comment);
+  assert.equal(corrected[0]?.severity, 'required');
+  assert.equal(corrected[0]?.quote, end);
+  for (const note of ['“拿到‘内部排班表’再去申请”是当事人的原话，照留。', '结尾若改成“现场排队”，原意就变了。',
+    '不建议删掉“拿到‘内部排班表’再去申请”。', '“拿到‘内部排班表’再去申请”若改成“来就行”，原意就变了。',
+    '“拿到‘内部排班表’再去申请”留着，建议删去“另一句没出现的话”。',
+    '不必修改。', '另有一句“这句话并不在稿件中”，建议改为更具体的动作。'])
+    assert.deepEqual(validateEditorialFindings([], body, note), []);
+});
 test('editorial anchors restore unique typography from the bound draft without changing facts or crossing paragraphs', () => {
   const quote = '案例A那个人是在收敛，还是已经变形？';
   const original = '案例 A 那个人是在收敛，还是已经变形？';

@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import type { ArtifactVersion, JsonValue, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { ToolExecutionFault, ToolRegistry, type ToolDefinition, type ToolExecutionContext } from '../../runtime/tools/src/index.js';
-import { createFactSearchTools, factSearchResultUrls, independentQueryKey, OUTLINE_SEARCH_ORIGIN, type FactSearchResult } from './fact-search.js';
+import { createFactSearchTools, factSearchResultUrls, independentQueryKey, OUTLINE_SEARCH_ORIGIN, savedNumberedSearchResults, type FactSearchResult } from './fact-search.js';
 import { createFactSourceTool } from './fact-web.js';
 import type { ConfirmedWritingFocus, PrewritingAssessment } from './prewriting.js';
-import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
+import { hasBonusCalculationDetails, SELECTED_RESEARCH_EXCERPT_LIMIT, type ResearchReading } from './research-readings.js';
 
 type ResearchSearch = ReturnType<typeof createFactSearchTools>;
 type History = Pick<SessionStore, 'listRunEvents'> & Pick<StoragePort, 'inspectProject'>;
@@ -142,15 +142,46 @@ function rankedCandidates(events: ReturnType<SessionStore['listRunEvents']>, bon
     (bonusFocused ? Number(pdfLink(a.url)) - Number(pdfLink(b.url)) : 0));
 }
 
+type Events = ReturnType<SessionStore['listRunEvents']>;
+
+// Count the request, not the result. A failed search or a restart must not buy another round.
+export function criticalOutlineAttempt(events: Events, briefVersionId: string) {
+  return events.find(event => event.type === 'tool.requested' && event.payload.origin === OUTLINE_SEARCH_ORIGIN &&
+    event.payload.toolName === 'search_research_sources' && event.payload.briefVersionId === briefVersionId &&
+    typeof event.payload.neededFor === 'string' && event.payload.neededFor.trim());
+}
+
+/** Reopen only the numbered receipt for this outline and the evidence it extended. */
+export function criticalOutlineReceipt(events: Events, research: ArtifactVersion, briefVersionId: string) {
+  const request = criticalOutlineAttempt(events, briefVersionId);
+  if (!request || request.projectId !== research.projectId || request.payload.researchVersionId !== research.id ||
+      request.projectSeq <= research.createdEventSeq || request.payload.actor !== 'outline' ||
+      !request.operationId.startsWith(operation(request.runId) + ':')) return [];
+  const results = events.filter(event => event.type === 'tool.completed' && event.runId === request.runId &&
+    event.projectId === request.projectId && event.projectSeq > request.projectSeq && event.operationId === request.operationId &&
+    asObject(event.payload.result)?.callId === request.operationId && asObject(event.payload.result)?.toolName === 'search_research_sources');
+  return results.length === 1 ? results : [];
+}
+
 /** Supplemented sources stay bound to the same run, research and brief. */
 function supplementalResearchReadings(storage: History, runId: string, research: ArtifactVersion): ResearchReading[] {
   const events = storage.listRunEvents(runId).filter(event => event.projectId === research.projectId &&
     event.operationId.startsWith(operation(runId) + ':'));
   const briefVersionId = storage.inspectProject(research.projectId)?.currentBriefVersionId;
   if (!briefVersionId) return [];
+  // The confirmed desktop workflow uses the same numbered passages as the
+  // first research pass. Never turn a search excerpt into a full source read.
+  const passages = savedNumberedSearchResults(criticalOutlineReceipt(events, research, briefVersionId)).flatMap((row): ResearchReading[] => {
+    const text = row.excerpt.slice(0, SELECTED_RESEARCH_EXCERPT_LIMIT);
+    if (!text.trim()) return [];
+    return [{ url: row.url, finalUrl: row.url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
+      truncated: true, instructionAuthority: 'none', sourceType: 'search_excerpt', sourceTitle: row.title,
+      ...(row.publishedDate ? { publishedDate: row.publishedDate } : {}),
+      useBoundary: '提纲补查的公开片段。仅按原文写明的对象、条件和适用范围选用。' }];
+  });
   const requests = new Set(events.filter(event => event.type === 'tool.requested' && event.payload.toolName === 'read_fact_source' &&
     event.payload.researchVersionId === research.id && event.payload.briefVersionId === briefVersionId).map(event => event.operationId));
-  return events.flatMap(event => {
+  return passages.concat(events.flatMap((event): ResearchReading[] => {
     if (event.type !== 'tool.completed' || !requests.has(event.operationId)) return [];
     const saved = asObject(event.payload.result);
     const reading = asObject(saved?.result);
@@ -162,7 +193,7 @@ function supplementalResearchReadings(storage: History, runId: string, research:
     return [{ url: reading.requestedUrl, finalUrl: reading.finalUrl, text: reading.text.slice(0, 6000),
       bodyHash: reading.bodyHash, truncated: reading.truncated === true || reading.text.length > 6000, instructionAuthority: 'none',
       ...(supplementEvidence ? { supplementEvidence } : {}) }];
-  });
+  }));
 }
 
 export function withResearchSupplement(storage: History, runId: string, research: ArtifactVersion,
@@ -177,14 +208,14 @@ export function withResearchSupplement(storage: History, runId: string, research
 
 export interface OutlineSupplement {
   (context: ToolExecutionContext, plan: PrewritingAssessment, readings: readonly ResearchReading[], research: ArtifactVersion,
-    focus?: ConfirmedWritingFocus): Promise<JsonValue | null> | undefined;
+    focus?: ConfirmedWritingFocus, criticalOnly?: boolean): Promise<JsonValue | null> | undefined;
 }
 
 export function createOutlineSupplement(storage: StoragePort & Pick<SessionStore, 'listRunEvents' | 'recordRunEvent' | 'getRun'>,
   projectId: string, search: ResearchSearch, source?: ToolDefinition<{ url: string }, JsonValue>): OutlineSupplement {
   const reader = source ?? createFactSourceTool({ storage, projectId, searchEnabled: search.enabled, isDiscoveredSource: search.isDiscoveredSource });
   const registry = ToolRegistry.create([...search.definitions, reader as unknown as ToolDefinition<never, JsonValue>]);
-  return (context, plan, readings, research, focus) => {
+  return (context, plan, readings, research, focus, criticalOnly) => {
     if (!search.automatic() || !context.permissionGrant.permissions.includes('network:https:read') ||
         !search.budget(context.runId).canSearch) return;
     const coverage = selectedSourceCoverage(plan, readings);
@@ -192,7 +223,7 @@ export function createOutlineSupplement(storage: StoragePort & Pick<SessionStore
     const events = storage.listRunEvents(runId);
     const searches = events.filter(event => event.type === 'tool.requested' && event.payload.toolName === 'search_research_sources');
     const attempted = new Set(searches.map(event => independentQueryKey(String(asObject(event.payload.arguments)?.query ?? ''))));
-    const candidates = supplementGaps(plan, focus).filter(gap =>
+    const candidates = supplementGaps(plan, criticalOnly ? undefined : focus).filter(gap =>
       !queryHasPrivateDetails.test(gap.query) && Array.from(gap.query).length <= 128 && !attempted.has(independentQueryKey(gap.query)));
     let sequence = searches.filter(event => event.payload.origin === OUTLINE_SEARCH_ORIGIN).length;
     const parent = events.findLast(event => event.operationId === context.operationId && event.type === 'tool.requested');
@@ -250,6 +281,16 @@ export function createOutlineSupplement(storage: StoragePort & Pick<SessionStore
         payload: { requestId, callId: operationId, result: result as unknown as JsonValue,
           ...(classification !== undefined ? { supplementEvidence: classification } : {}) } });
       return result;
+    }
+    if (criticalOnly) {
+      const gap = candidates.find(candidate => candidate.neededFor?.trim());
+      if (!gap || criticalOutlineAttempt(events, briefVersionId) || !search.budget(runId).remaining) return;
+      return (async () => {
+        await runTool('search_research_sources', `${operation(runId)}:${++sequence}`, { query: gap.query },
+          { angle: gap.angle, neededFor: gap.neededFor! });
+        if (withResearchSupplement(storage, runId, research, [...readings]).length === readings.length) return null;
+        return { message: '本轮补查已结束。对照主问题看新依据是否适用，有用的选入书签并更新提纲，仍无依据就收窄判断。不要再次补查。' };
+      })();
     }
     async function readCandidates() {
       for (const candidate of pendingReads(recentEvents())) {

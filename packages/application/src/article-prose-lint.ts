@@ -25,6 +25,30 @@ function studyDisclaimer(sentence: string) {
   return studyScope.test(text) && /研究|样本|实验|问卷|调查|结果|数据|关联|因果|相关性|全部|所有|普遍|一律|一定/u.test(text);
 }
 
+// A source's identity or a pending decision may be the story. Count a
+// separate classification of the previous fact, not the attribution itself.
+function reportingDisclaimer(sentence: string) {
+  const text = sentence.trim().replace(/^(?:但|不过|然而|目前|眼下|到目前为止)[，,]?/u, '');
+  if (/^(?:不宜|不能|无法|不可|不足以)(?:仅)?据此(?:断言|认定|断定|推定|下结论)/u.test(text))
+    return /(?:也|更|还)(?:不宜|不能|无法|不可)|[；，,](?:但|却|不过)/u.test(text);
+  if (/^(?:仅凭|只凭|单凭)[^。！？]*?(?:不能|无法|不足以)(?:判断|认定|断定|确定)[^。！？]*[，,；;](?:能确认的是|但|却)/u.test(text)) return true;
+  if (!/^(?:这(?:些|一|个|项|组|批|份)?|上述|以上|前述|那(?:些|个|份))/u.test(text)) return false;
+  if (/(?:画面|视频|影像|照片|片段|样本)(?:还|仍)?(?:不能作为|不等于|并?不是)(?:司法|官方|权威|最终)(?:定论|认定|结论|判决)[，,；;](?:但|却|不过)/u.test(text))
+    return true;
+  if (/^(?:这些|上述|这组|这批|以上)(?:异常|记录|数据|迹象|线索|现象)(?:并)?(?:不能|不足以|无法)(?:直接|单独)?(?:认定|证明|断言)[^。！？]*[，,；;](?:但|却)(?:已|仍)?足以(?:要求|说明|提示|让|表明|引起)/u.test(text)) return true;
+  if (/^(?:这些|上述|这组|这批|以上)(?:异常|记录|数据|迹象|线索|现象)(?:还|仍|尚|并)?(?:不能|不足以|无法)(?:直接|单独)?(?:认定|证明|断言)[^，,；;]*[，,；;](?:仍|还|但)?(?:调查|核查)(?:仍|还)?(?:要|需要|须)(?:说明|查明|解释)/u.test(text)) return true;
+  if (/^(?:这些|上述)(?:动作|进展|举措|安排)(?:只)?(?:说明|表明)[^，,；;]*[，,；;](?:却|但)(?:并)?不(?:说明|表明|意味)/u.test(text)) return true;
+  const lead = text.split(/[，,；;：:]/u, 1)[0]!;
+  if (/^(?:这|以上|上述)(?:还|只|依然)?是(?:一[种项个条])?(?:仍|尚|还)?(?:需(?:要)?|有待)(?:进一步)?(?:验证|核实|查证)的(?:判断|推测|解释|假设)$/u.test(lead.replace(/[。！!]+$/u, '')) &&
+      (lead === text || /[，,；;](?:并非|并?不是)(?:已(?:经)?(?:公布|确认|证实)的|最终|官方|调查)(?:事实|结论|定论)/u.test(text))) return true;
+  if (/(?:线索|说法|指控|报道|猜测|推测|画面|影像|视频|片段|照片)$/u.test(lead) &&
+      /(?:仍待|有待|还需|尚待|仍需)[^。！？]*(?:确认|证实|调查|认定|核实)|[，,；;](?:最终)?(?:认定|定论|结论)(?:仍|还)?(?:需|要|得)(?:看|等)(?:调查|核查|鉴定)结果/u.test(text)) return true;
+  if (/(?:是|属于)[^，,；;]*(?:结果|报道|线索|说法|记录|推测|估算|观察|画面|照片|视频|影像)$/u.test(lead) &&
+      /[，,；;](?:并非|并?不是|还不是|不等于|不能算作)(?:官方|正式|最终|权威|调查|司法|全部|完整)/u.test(text)) return true;
+  return /(?:^这|记录|数字|数据|报道|信息|说法|线索)(?:并?不是|并非|不等于)[^，,；;]*(?:官方|确认|核实|全部|完整)/u.test(lead) &&
+    /[，,；;](?:却|但|不过|仍然)(?:能|可以|也|足以)?(?:说明|表明|提示|证明|反映)/u.test(text);
+}
+
 // In a compressed ending the nearest noun is not always the object of
 // the action. Let the cold reader compare just the clause, not edit quotes.
 export function closingActionCues(body: string) {
@@ -32,6 +56,33 @@ export function closingActionCues(body: string) {
   const end = articleText(body).voice.split('\n').at(-1) ?? '';
   return end.split(/[。，,；;！？!?\n]/u).map(s => s.trim()).filter(s =>
     s.length <= 55 && /^\p{Script=Han}{1,20}被(?!子|动|告|褥|套|单|迫)\p{Script=Han}{2}/u.test(s)).slice(-2);
+}
+
+// A question about the recipient can silently turn a possible signal
+// into a message that was actually sent. Use this only to select evidence.
+export function receiptQuestions(body: string) {
+  const questions = articleText(body, true).voice.split(/[。！？；\n]/u).flatMap(sentence => {
+    if (/如果|若|假如|一旦|要是|能否|有没有|是否|何时才|未必|可能/u.test(sentence.split('谁')[0]!)) return [];
+    return Array.from(sentence.matchAll(/谁(?:收|接)到(?:了)?([\p{Script=Han}]+)(?=[，,](?:由)?谁(?:去|来|负责|处理|核|跟进|办))/gu),
+      match => ({ quote: match[0], object: match[1]! }));
+  });
+  return questions;
+}
+
+// A stated uncertainty and an explanation may refer to different steps.
+// Point the cold reader to both clauses. They never authorize an edit.
+export function mechanismCues(body: string) {
+  const clauses = articleText(body, true).voice.split(/[。！？；\n]/u).map(s => s.trim()).filter(Boolean);
+  const openSteps = clauses.filter(s => /是否|有没有|能否|谁/u.test(s) && (
+    /尚不清楚|仍不清楚|无法确认|未能确认|还不清楚|尚未查清|没有公开结论|尚无定论|有待(?:查明|确认|核实)|(?:仍|还)?(?:需|要|待)(?:要)?调查/u.test(s) ||
+    /(?:是否|有没有)[^，,]*[，,](?:是否|有没有)/u.test(s)));
+  if (!openSteps.length) return;
+  const conclusions = clauses.filter(s => {
+    if (/如果|假如|要是|倘若|一旦|可能|未必|也许|并非|不在|不是|若/u.test(s)) return false;
+    const claim = s.split(/是否|有没有/u, 1)[0]!;
+    return /(?:原因|问题|症结|根源|短板|麻烦|关键|差错)(?:就|出|落|恰恰|正)?在|(?:导致|造成)了|正?是因为|由此可见|缺的(?:就)?是|(?:为什么|为何|怎么)[^，,：:]*?(?:没|未)|谁(?:收|接)到[^，,]+[，,]谁(?:去|来|负责|处理|核)/u.test(claim);
+  });
+  if (conclusions.length) return { openSteps, conclusions };
 }
 
 // A correct quotation can still turn a reaction into a cause. Compare only
@@ -547,10 +598,10 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     // A reported study's own market conditions belong with the finding.
     const reported = /(?:作者|论文|调查|报告|研究).{0,16}(?:结论|指出|发现|显示|估计|记录)/u.test(sentence);
     // A high count of commercial conditions alone is not a reason to reject a
-    // manuscript. Only count standalone study disclaimers in the final check.
+    // manuscript. Only count standalone qualifications in the final check.
     const advisory = blocking ? 0 : [...sentence.matchAll(explicitCaveat)].length +
       (reported ? 0 : [...sentence.matchAll(marketCaveat)].length);
-    const hits = advisory || Number(studyDisclaimer(sentence));
+    const hits = advisory || Number(studyDisclaimer(sentence) || reportingDisclaimer(sentence));
     if (hits) {
       caveatHits += hits;
       caveats.push(original);

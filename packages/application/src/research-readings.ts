@@ -112,7 +112,7 @@ const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
 // Give editors a couple of actual sentences for each selected event, not the
 // entire ledger or the planner's interpretation. Include later lines even
 // when the evidence index stopped halfway through a sentence.
-export function eventReferences(reports: ReturnType<typeof eventReports>, body: string) {
+export function eventReferences(reports: ReturnType<typeof eventReports>, body: string, receiptObjects: readonly string[] = []) {
   const family = new Set(body.match(/父亲|母亲|父母|妻子|丈夫|儿子|女儿|子女|兄弟|姐妹/gu) ?? []);
   return reports.flatMap(({ source, evidenceId, note }) => {
     const terms = [...new Set([...note.matchAll(/(?=([\p{L}\p{N}]{3}))/gu)].map(m => m[1]!))];
@@ -123,9 +123,10 @@ export function eventReferences(reports: ReturnType<typeof eventReports>, body: 
         Math.min(2, [...family].filter(role => text.includes(role)).length) * 9 +
         (/(?:要求|提出|呼吁|发起|回应|举行|抵达|取消|延期|呼籲|舉行|planned|announced|turned out|cancelled)/iu.test(text) ? 4 : 0) +
         Math.min(4, [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!)).length);
-      return score ? [{ text, score, index: m.index }] : [];
+      const receipt = receiptObjects.some(object => text.includes(object));
+      return score || receipt ? [{ text, score, receipt, index: m.index }] : [];
     });
-    const selected = lines.sort((a, b) => b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
+    const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
     return selected.map(({ text }) => ({ evidence_id: evidenceId, text, publishedDate: searchDayHint(source.publishedDate) }));
   });
 }

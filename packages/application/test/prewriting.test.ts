@@ -87,6 +87,13 @@ it('repairs the saved outline response shape without asking for another model ou
   assert.deepEqual(fixed, { content: submitted.content, prewriting: { ...prewriting, narrativePlan, queries: [], questions: [], researchGaps: [] } });
   const conflict = { ...submitted, prewriting: { ...prewriting, narrativePlan: { ...narrativePlan, openingSituation: '另一处开头。' } } };
   assert.equal(normalizeOutlineSubmission(conflict, READING_SELECTION_JSON_SCHEMA), conflict);
+  const notes = { transitionBridge: { moment: 1, connection: '从招聘接到培训。' }, practicalFriction: { moment: 2, connection: '由谁带新人？' },
+    researchGap: { angle: 'rule', query: '带教 职责', neededFor: '谁负责分配任务？' } };
+  const nested = { ...submitted, narrativePlan: { ...narrativePlan, ...notes } };
+  assert.deepEqual(normalizeOutlineSubmission(nested, READING_SELECTION_JSON_SCHEMA).prewriting,
+    { ...fixed.prewriting as object, ...notes });
+  const ambiguous = { ...nested, practicalFriction: { ...notes.practicalFriction, moment: 3 } };
+  assert.equal(normalizeOutlineSubmission(ambiguous, READING_SELECTION_JSON_SCHEMA), ambiguous);
 });
 
 it('keeps an independent opening that cites the original as an example and rejects the old source-led opening', () => {
@@ -328,6 +335,11 @@ it('restores the stored link and exact text before remapping every dependent boo
     ] }, transitionBridge: { moment: 2, connection: '车次。' }, practicalFriction: { moment: 3, connection: '路线。' },
     guideSteps: [{ heading: '找入口', action: '看最新站牌。', moments: [1, 2, 3] }],
     researchGap: { angle: 'counterexample', query: '试运营后线路调整', effectOfMoment: 3 },
+    researchGaps: [
+      { angle: 'rule', query: '线路调整审批分工', effectOfMoment: 1 },
+      { angle: 'event', query: '新站客流调查', effectOfMoment: 3 },
+      { angle: 'counterexample', query: '失去原文的书签', effectOfMoment: 1 },
+    ],
   }, '', '', true, { direction, sources, practicalGuide: true });
   const plan = parse([first, second]);
   assert.deepEqual(plan.readingRoute!.moments, [book(first.url, '首班车上周\n 试开到了北站。'), book(second.url, second.text)]);
@@ -335,6 +347,10 @@ it('restores the stored link and exact text before remapping every dependent boo
   assert.equal(plan.practicalFriction?.moment, 2);
   assert.deepEqual(plan.guideSteps?.[0]?.moments, [1, 2]);
   assert.equal(plan.researchGap?.effectOfMoment, 2);
+  assert.deepEqual(plan.researchGaps, [
+    { angle: 'rule', query: '线路调整审批分工' },
+    { angle: 'event', query: '新站客流调查' },
+  ]);
   validateReadingRoute(plan, [first, second]);
   assert.equal(parse([first, { ...first, url: url + '?utm_source=elsewhere' }]).readingRoute!.moments.length, 0);
   assert.equal(parse([{ ...first, url: url + '?id=42' }, { ...first, url: 'https://other.org/report' }]).readingRoute!.moments.length, 0);

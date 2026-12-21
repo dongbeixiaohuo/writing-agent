@@ -274,7 +274,36 @@ function restoreEditorialSpan(body: string, quote: string): string {
   return locations.length === 1 && !locations[0]!.listItem && locations[0]!.text.includes(saved) ? saved : quote;
 }
 
-export function validateEditorialFindings(value: unknown, body: string): ReviewFinding[] {
+// The writer can only edit the locations authorized by findings. Ask the
+// editor to reconcile an explicit, quoted change rather than interpreting
+// free-form praise (or instructions quoted from an article) as permission.
+function checkEditorialHandoff(comment: string, body: string, findings: readonly ReviewFinding[]) {
+  if (!/(?:改|删|换成|移到)/u.test(comment)) return;
+  const paragraphs = articleParagraphs(body);
+  const targets = new Set(findings.flatMap(f => quoteParagraphIds(body, f.quote, paragraphs)));
+  const plain = (text: string) => text.replace(/[‘’“”「」『』"]/gu, '"');
+  for (const sentence of comment.split(/(?<=[。！？])|\n/u)) {
+    if (/(?:不用|不该|无需|不应|不建议|不宜|不必|不要|别|不能)(?:再|把|将)?(?:改|删|换|移|[「“"])|改了反而|改变原意|原意就变|原样保留/u.test(sentence)) continue;
+    for (const match of sentence.matchAll(/[“「"]([^”」"\n]+)[”」"]/gu)) {
+      const before = sentence.slice(0, match.index);
+      // Only the quoted target, never a different quote mentioned before it
+      // or the suggested replacement. Praise is not an editing instruction.
+      const after = sentence.slice(match.index + match[0].length).split(/[“「"]/u, 1)[0]!.trim();
+      const direct = /(?:建议|请|应该|不妨|可以|需|一并|顺手)(?:删掉|删去|删除|改掉|改写|修改)$/u.test(before)
+        || /^[，,]?\s*(?:建议|请|应该|不妨|可以|需)?(?:改成|改为|换成|删去|删掉|删除|改写|移到)/u.test(after);
+      const alternative = /[，,；;](?:建议|请|应该|不妨|可以|若)(?:改成|改为|换成)\s*$/u.test(after);
+      if (!direct && !alternative) continue;
+      const anchor = plain(match[1]!);
+      const matches = paragraphs.filter((p, i) => isArticleBodyBlock(p, i) && !p.listItem && plain(p.text).includes(anchor));
+      if (matches.length !== 1 || targets.has(matches[0]!.id)) continue;
+      const original = matches[0]!.text.slice(plain(matches[0]!.text).indexOf(anchor)).slice(0, anchor.length);
+      invalid('REVIEW_FINDINGS_INVALID', '评语要求修改「' + original + '」，但 findings 没有对应位置。只对齐评语和清单，不重新审稿。'
+        + '若确需修改，将该处原句列入 findings，同一处合并，优先保留影响主线或读者行动的问题，最多两条。否则删去未采纳的修改要求。', 'findings');
+    }
+  }
+}
+
+export function validateEditorialFindings(value: unknown, body: string, comment?: string): ReviewFinding[] {
   const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings')
     .map(row => ({ ...row, evidenceIds: row.evidenceIds ?? [],
       quote: row.kind === 'other' || row.kind === 'minor_repetition' ? restoreEditorialSpan(body, row.quote) : row.quote }));
@@ -306,6 +335,7 @@ export function validateEditorialFindings(value: unknown, body: string): ReviewF
       finding.severity = 'required';
     }
   }
+  if (comment) checkEditorialHandoff(comment, body, findings);
   return findings;
 }
 

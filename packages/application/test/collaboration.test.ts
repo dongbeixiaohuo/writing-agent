@@ -9,6 +9,9 @@ import { it } from "node:test";
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "../../runtime/llm/src/index.js";
 import { openWorkspaceStorage } from "../../storage/src/index.js";
 import { getRolePromptCatalog, WritingApplicationService } from "../src/index.js";
+import { createToolPermissionGrant } from '../../runtime/tools/src/index.js';
+import { createConversationIntent } from '../src/conversation-intent.js';
+import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import { collaborationState } from "./collaboration-fixture.js";
 import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
@@ -324,7 +327,7 @@ it('optional front research batches configured Tavily queries before selecting m
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /保留能对比差异的摘录。.*"selections"/su);
     assert.doesNotMatch(provider.researchRequests[0]!.messages[0]!.content, /按本题的材料缺口/u);
     assert.deepEqual(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1'), {
-      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, translateTitle: true, translateQuote: true,
+      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, sourceHost: 'example.com', translateTitle: true, translateQuote: true,
     });
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /titleZh.*quoteZh/u);
     const ledger = f.storage.listArtifactVersions('p', 'evidence', 'main').at(-1)!;
@@ -419,11 +422,77 @@ it('waits for desktop approval of the selected search result before outlining fr
     assert.match(outlineInput, /原始访谈记录了团队交接时具体核对的两件事/u);
     assert.deepEqual(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).sourceCautions, ['缺少完整原文。不能据此断言交接已完成。']);
     assert.match(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).outputGuidance.story, /同一件事写下去就省略 analysisSections.*小标题.*书签里的言行/u);
-    assert.match(outlineInput, /"canSupplementResearch":false/u);
+    assert.match(outlineInput, /"canSupplementResearch":true/u);
     assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
     assert.equal(f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
   } finally { globalThis.fetch = original; desktop?.dispose(); local?.dispose(); f.close(); }
 });
+
+for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'denied'] as const) {
+  it('desktop verifies a critical outline gap once and still waits for approval / ' + result, async () => {
+    const initial = '夜间车间 声音 实地走访';
+    const query = '图书馆 设备 夜间停运 交接办法';
+    const quote = '值班员在最后一位读者离开后关闭机器。';
+    const url = 'https://example.org/procedure';
+    const sent: string[] = [];
+    const planned: boolean[] = [];
+    const original = globalThis.fetch;
+    class GapProvider extends LightResearchProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (collaborationState(request)?.actor !== 'outline') { yield* super.providerStream(request); return; }
+        const state = JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+        planned.push(state.canSupplementResearch);
+        const found = state.sourceReadings.find((source: { url: string }) => source.url === url);
+        const gap = { angle: 'rule', query: found ? '另一份交班记录' : result === 'private' ? '密码 123' : result === 'repeated' ? initial : query,
+          ...(result === 'optional' ? {} : { neededFor: '不查明谁有权关机，就无法判断夜间安静是怎样实现的。' }) };
+        yield* researchJson({ content: '交班时的安静', prewriting: { decision: 'ready', promise: '安静', readerPayoff: '看懂是谁让房间安静下来。',
+          researchGaps: [gap, { ...gap, query: found ? '其他规则' : gap.query }],
+          readingRoute: { question: '安静', moments: found ? [{ sourceUrl: url, quote, interest: '由值班员关机。' }] : [] },
+          narrativePlan: { questionToAnswer: '安静', openingSituation: '夜里响着的机器', ending: { focus: '图书馆里最后的声音。' } },
+          reason: '按确认方向展开。', queries: [], questions: [] } });
+      }
+    }
+    const provider = new GapProvider(state => state.researchPhase === 'plan' ? researchJson({ queries: [initial] })
+      : researchJson({ selections: [{ id: 'Q1R1', claim_type: 'case_report', point: '夜里有人听见机器声。', boundary: '只描述现场。' }], gaps: [] }));
+    const f = setup(provider, 'co_creation', 0, 'deep');
+    globalThis.fetch = async (_url, init) => {
+      const q = JSON.parse(String(init?.body)).query;
+      sent.push(q);
+      return Response.json({ results: q === initial ? [{ title: '夜班记录', url: 'https://example.org/story', content: '夜里仍能听见机器的声音。' }]
+        : result === 'empty' ? [] : [{ title: '闭馆交接办法', url, content: quote }] });
+    };
+    try {
+      let disabled = false;
+      const open = () => new WritingApplicationService({ storage: f.storage, provider, researchConfirmationRequired: true,
+        factSearchConfiguration: () => ({ ...tavilyResearch(), tavilyEnabled: !disabled }) });
+      const first = await open().runDraft(f.input);
+      const wait = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage;
+      const resume = (stage: string) => open().resumeDraft(withCheckpointIntent(f.storage, {
+        ...f.input, runId: first.runId, operationId: stage, decision: 'resume', userInstruction: '继续',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision }, 'approve_checkpoint')).result;
+      assert.equal(wait(), 'research');
+      const evidence = f.storage.inspectProject('p')!.currentEvidenceVersionId!;
+      assert.deepEqual(sent, [initial]);
+      disabled = result === 'denied';
+      await resume('approve-research');
+      assert.equal(wait(), 'outline', JSON.stringify(f.storage.listRunEvents(first.runId).slice(-4).map(e => [e.type,e.payload])).slice(-1900));
+      assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, null);
+      assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, evidence);
+      assert.deepEqual(sent, result === 'found' || result === 'empty' ? [initial, query] : [initial]);
+      assert.deepEqual(planned, result === 'found' ? [true, false] : [result !== 'denied']);
+      if (result !== 'found') return;
+      await resume('approve-outline');
+      assert.equal(wait(), 'draft');
+      const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
+      assert.ok(draft.messages[1]!.content.includes(quote));
+      const body = f.storage.inspectProject('p')!.latestBodyVersionId!;
+      const sources = boundLocalFactSources(f.storage, 'p', evidence, body);
+      assert.equal(sources.find(item => item.url === url)?.text, quote);
+      assert.ok(!boundLocalFactSources(f.storage, 'p', evidence).some(item => item.url === url));
+      assert.deepEqual(sent, [initial, query]);
+    } finally { globalThis.fetch = original; f.close(); }
+  });
+}
 
 it('keeps saved numbered excerpts when selection times out and resumes writing without searching again', async () => {
   const quote = 'The report calls this “a limited sample”.';
@@ -567,6 +636,53 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
   } finally { f.close(); }
 });
 
+it('a hold before rewriting or a request for discussion never authorizes an outline change', async () => {
+  const f = setup(new CollaborationProvider(), 'co_creation', 0, 'deep');
+  try {
+    const run = await f.app.runDraft(f.input);
+    assert.equal(f.storage.listRunEvents(run.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'outline');
+    for (const [index, userMessage] of ['先别重新拟一版提纲，等我确认。', '重新拟一版提纲之前，等我确认。', '先讨论要不要重拟提纲，等我确认。',
+      '他提议“重新拟一版提纲”，等我确认。', '等我确认再重新拟一版提纲。'].entries()) {
+      const runId = 'hold-' + index;
+      f.storage.startRun({ projectId: 'p', sessionId: run.sessionId, runId, planVersion: 'test', displayInstruction: userMessage });
+      const intent = createConversationIntent({ storage: f.storage, projectId: 'p', sessionId: run.sessionId, userMessage,
+        context: {}, allowedIntents: ['discuss', 'revise_checkpoint'] });
+      await intent.definition.execute({ intent: 'revise_checkpoint', sourceQuote: userMessage, selectionIndex: null, reason: '模拟误判' },
+        { projectId: 'p', runId, operationId: runId + '-intent', abortSignal: new AbortController().signal,
+          expectedBodyVersionId: null, permissionGrant: createToolPermissionGrant({ projectId: 'p', runId, permissions: ['author:intent'] }) });
+      assert.equal(intent.result()?.intent, 'discuss', userMessage);
+      f.storage.finishRun({ projectId: 'p', runId, operationId: runId + '-done', status: 'completed', stopReason: null });
+    }
+  } finally { f.close(); }
+});
+
+it('keeps the approved outline when the author directs the writer and reserves changes for a real outline edit', async () => {
+  const f = setup(new CollaborationProvider(), 'co_creation', 0, 'deep');
+  try {
+    const run = await f.app.runDraft(f.input);
+    const examples = [
+      ['按这个提纲写正文，2000字左右，保持原来的口吻，重点把问题讲清楚。', 'approve_checkpoint'],
+      ['就照这版大纲写初稿，重点写租车人的处境。', 'approve_checkpoint'],
+      ['按这个提纲写正文之前，先把第二节换掉。', 'revise_checkpoint'],
+      ['按这个提纲写正文，先调整提纲，改完给我看。', 'revise_checkpoint'],
+      ['按这个提纲写正文，等我确认。', 'discuss'],
+      ['按这个提纲写正文，会不会重复？', 'discuss'],
+      ['如果按这个提纲写正文，效果如何？', 'discuss'],
+    ] as const;
+    for (const [i, [userMessage, expected]] of examples.entries()) {
+      const runId = 'next-draft-' + i;
+      f.storage.startRun({ projectId: 'p', sessionId: run.sessionId, runId, planVersion: 'test', displayInstruction: userMessage });
+      const intent = createConversationIntent({ storage: f.storage, projectId: 'p', sessionId: run.sessionId, userMessage,
+        context: {}, allowedIntents: ['discuss', 'revise_checkpoint', 'approve_checkpoint'] });
+      await intent.definition.execute({ intent: 'revise_checkpoint', sourceQuote: userMessage, selectionIndex: null, reason: '写作要求被误判成修改提纲' },
+        { projectId: 'p', runId, operationId: runId + '-intent', abortSignal: new AbortController().signal,
+          expectedBodyVersionId: null, permissionGrant: createToolPermissionGrant({ projectId: 'p', runId, permissions: ['author:intent'] }) });
+      assert.equal(intent.result()?.intent, expected, userMessage);
+      f.storage.finishRun({ projectId: 'p', runId, operationId: runId + '-done', status: 'completed', stopReason: null });
+    }
+  } finally { f.close(); }
+});
+
 it('passes only the replacement opening approved at the current outline checkpoint to the writer and publication reviewer', async () => {
   const oldOpening = '从第一次报价说起。';
   const approvedOpening = '以《中国汽车报》报道的4S店车间开篇。系统先提三个方向是下一段的条件式设想。';
@@ -628,7 +744,7 @@ it('passes only the replacement opening approved at the current outline checkpoi
         expectedProjectRevision: f.storage.inspectProject('p')!.revision }, decision)).result;
     const wait = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage;
     assert.equal(wait(), 'outline', JSON.stringify({ first, tail: f.storage.listRunEvents(first.runId).slice(-3) }));
-    const updated = await resume('改按报道中的车间开篇', 'revise_checkpoint', 'change-opening');
+    const updated = await resume('改按报道中的车间开篇，请按原选题方向重新拟一版提纲，等我确认。', 'revise_checkpoint', 'change-opening');
     assert.equal(wait(), 'outline', JSON.stringify({ updated, tail: f.storage.listRunEvents(first.runId).slice(-4).map(e => [e.type, e.payload]) }));
     assert.equal(outlineCount, 2);
     assert.equal(provider.requests.some(request => collaborationState(request)?.actor === 'draft'), false);

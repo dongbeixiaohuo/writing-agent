@@ -139,6 +139,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const proseFindings = articleProseFindings(reviewBody, body);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
   const paragraphs = articleParagraphs(body);
+  const listEchoes = scope || practicalGuide ? [] : parallelListEchoes(paragraphs);
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
   const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
   const openingRepeat = scope || practicalGuide ? undefined : openingReplay(paragraphs);
@@ -152,6 +153,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。前面已说清的，后面若只是换成一串提问、要求或口号，留下真正新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
@@ -161,7 +163,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
     ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。'] : []),
     ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。'] : []),
-    ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁参加、在什么条件下、实际观察到什么写进发现本身。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
+    ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁在什么条件下观察到什么写进原句。上一句已交代出处或用了条件句，就省去重复解释证据等级的尾句，别把长声明缩成一句短声明。保留线索和结论的区别。若删去一句后，前后文仍准确、读者也没少知道什么，就删掉它。别为反驳没人提出的指控引入新的过错。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
     ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 标出了取材备注。若问题后面只说手头材料够不够，直接用下文已有的区别来回答。具体报道没有公开什么本身就是新闻时保留。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
@@ -181,6 +183,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     : '请通读这篇稿件。';
   return { systemPrompt, userMessage: `${task}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
+    ...(listEchoes.length ? { listEchoes } : {}),
     ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
@@ -280,6 +283,53 @@ function repeatedList(earlier: string, later: string) {
     })) return true;
   }
   return false;
+}
+
+// Questions, prescriptions and summaries can repeat the same examples
+// without sharing a whole sentence. Only a reading cue, never a deletion.
+export function parallelListEchoes(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const result: { earlier: string; later: string; items: string[] }[] = [];
+  // A list in the introduction may return as questions and again as advice.
+  // Match different clauses in order and keep only the strongest pair per paragraph.
+  const prior: { id: string; text: string }[] = [];
+  const connective = /^(?:如果|必须|应当|还是|不能|需要|可以|有人|应该|已经|没有|这些|一个|时候|问题|为什么|怎么|不是|而是)$/u;
+  for (const [index, p] of paragraphs.entries()) {
+    if (!isArticleBodyBlock(p, index) || p.listItem || p.text.includes('`')) continue;
+    let cue: typeof result[number] | undefined;
+    const prose = p.text.slice(0, 1600).replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, ' ');
+    for (const text of prose.split(/[。！？\n]/u)) {
+      if (/[“”「」"]|据[^，。；]{1,30}(?:消息|报道|通报)|(?:指出|介绍|梳理|援引|披露)[^，。；]*[：:]/u.test(text)) continue;
+      const clauses = text.split(/[，、；：]/u);
+      if (clauses.length < 3) continue;
+      const pairs = clauses.map(clause => [...clause.matchAll(/(?=(\p{Script=Han}{2}))/gu)]);
+      for (const list of prior) {
+        if (list.id === p.id) continue;
+        const items: string[] = [];
+        let cursor = 0;
+        for (const hits of pairs) {
+          let best = '';
+          for (const hit of hits) {
+            const at = list.text.indexOf(hit[1]!, cursor);
+            if (at < 0) continue;
+            const clause = hit.input;
+            let n = 2;
+            while (hit.index + n < clause.length && list.text[at + n] === clause[hit.index + n] &&
+              /\p{Script=Han}/u.test(clause[hit.index + n]!)) n++;
+            const part = clause.slice(hit.index, hit.index + n);
+            if (part.length > best.length && !connective.test(part) && !items.includes(part)) best = part;
+          }
+          if (!best) continue;
+          items.push(best);
+          cursor = list.text.indexOf(best, cursor) + best.length;
+        }
+        if (items.length >= 3 && items.join('').length >= 10 && (!cue || items.length > cue.items.length))
+          cue = { earlier: list.id, later: p.id, items };
+      }
+      prior.push({ id: p.id, text });
+    }
+    if (cue) result.push(cue);
+  }
+  return result;
 }
 
 // A scene can recur across several paragraphs, reordered or in a quotation.

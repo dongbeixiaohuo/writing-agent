@@ -455,6 +455,12 @@ it('carries only an authorized intake search into the same project, session and 
   assert.equal(draft[0]?.publishedDate, undefined);
   assert.equal(outlineSourceReadings([indexed], ledger.content)[0]?.publishedDate, undefined);
   assert.ok(eventReferences(reports, text).every(r => !r.publishedDate));
+  const condition = '系统提示可以生成待办工单。';
+  const withContext = eventReports([{ ...indexed, text: text + '\n' + condition }], ledger.content);
+  const focused = eventReferences(withContext, text, ['工单']);
+  assert.equal(focused.length, eventReferences(reports, text).length);
+  assert.ok(focused.some(r => r.text === condition && r.evidence_id === 'E042'));
+  assert.ok(!eventReferences(withContext, text).some(r => r.text === condition));
   assert.equal(indexed.publishedDate, '2026-11-03T16:00:00+00:00');
   assert.deepEqual(eventReports(saved.map(r => ({ ...r, candidateOnly: true })), ledger.content), []);
   assert.deepEqual(eventReports(saved, JSON.stringify({ claims: [{...entry, source_quote: text + '擅自添加。'}] })), []);
@@ -471,6 +477,16 @@ it('does not project the searcher’s missing items into news as facts about the
   const ledger = { ...research, content: JSON.stringify({ notes: gaps.join('\n') }) };
   assert.deepEqual(selectedResearchGaps([receipt], ledger, true), {sourceCautions: [gaps[1]]});
   assert.deepEqual(selectedResearchGaps([receipt], ledger), {sourceCautions: gaps});
+  gaps.push('未披露转运中心各班组的具体分工和处置记录。');
+  assert.deepEqual(selectedResearchGaps([receipt], ledger, true), {sourceCautions: [gaps[1]]});
+  const saved = { ...ledger, content: JSON.stringify({ notes: gaps.join('\n') }) };
+  const scope = selectedResearchGaps([receipt], saved, true);
+  assert.match(scope.processEvidence!, /规定怎么做和这次实际做了什么/u);
+  assert.deepEqual(scope.sourceCautions, [gaps[1]]);
+  assert.doesNotMatch(JSON.stringify(scope), /转运中心/u);
+  assert.deepEqual(selectedResearchGaps([receipt], saved, true, true).questionsToCheck, gaps);
+  assert.equal(scope.questionsToCheck, undefined);
+  assert.deepEqual(selectedResearchGaps([receipt], ledger, true, true).questionsToCheck, gaps.slice(0, 2));
   assert.equal(writingDate(new Date(2026, 0, 1, 0, 2)), '2026-01-01');
 });
 

@@ -6,7 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { factCheckCompletionSummary } from '../../client-bridge/src/fact-summary.js';
 import { ModelProviderBase, type ModelError, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
-import { projectFactJudgment, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
+import { normalizeExtractionLocators, normalizeJudgmentCitations, projectFactJudgment, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
 import { fixedFactSearchReceipts, type FactSearchConfiguration } from '../src/fact-search.js';
 import { WritingApplicationService } from '../src/index.js';
 import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
@@ -26,6 +26,42 @@ type VerificationClaim = {
 };
 type VerificationInput = { factPhase: 'verify'; claims: VerificationClaim[] };
 type TestStorage = ReturnType<typeof openWorkspaceStorage>;
+
+test('canonicalizes same-paragraph sentence ranges and keeps independent facts on their own rows', () => {
+  const title = { paragraphId: 'T', bodyParagraphId: 'P9.2-P9.4', claimText: '场馆重开后，谁值夜班', matchedEvidenceIds: ['E042'] };
+  const body = { paragraphId: 'P9.2-P9.3', separateBodyFact: true, matchedEvidenceIds: ['E042'] };
+  const invalid = [{ paragraphId: 'P9.3-P10.4' }, { paragraphId: 'T', separateBodyFact: true },
+    { paragraphId: 'D', bodyParagraphId: 'P1', separateBodyFact: true }, { paragraphId: 'P4.2-P4.1' }];
+  const input = { claims: [{ ...title, separateBodyFact: true }, body, ...invalid], noFactualClaimsReason: '' };
+  const normalized = normalizeExtractionLocators(input);
+  assert.deepEqual(normalized, { claims: [{ ...title, bodyParagraphId: 'P9.2-4' }, { ...body, paragraphId: 'P9.2-3' }, ...invalid], noFactualClaimsReason: '' });
+  assert.deepEqual(normalizeExtractionLocators(normalized), normalized);
+  assert.equal(input.claims[0]?.separateBodyFact, true);
+});
+
+test('binds a source label to the cited claim only, including proof fields, and persists canonical ids', () => {
+  const claims = [
+    { claimId: 'C001', evidence: [{ id: 'E009', ref: 'S1' }] },
+    { claimId: 'C002', evidence: [{ id: 'E042', ref: 'S2' }, { id: 'C002.4', ref: 'S4' }] },
+  ];
+  const entry = { claimId: 'C002', evidenceIds: ['S4', 'E042'],
+    titleEvidence: { evidenceId: 'S4', sourceQuote: '看板显示暂缓。' },
+    blockerResolution: { evidenceId: 'S2', sourceQuote: '原始通报。', explanation: '原句' } };
+  const input = { judgments: [entry] };
+  const canonical = { judgments: [{ ...entry, evidenceIds: ['C002.4', 'E042'],
+    titleEvidence: { ...entry.titleEvidence, evidenceId: 'C002.4' },
+    blockerResolution: { ...entry.blockerResolution, evidenceId: 'E042' } }] };
+  assert.deepEqual(normalizeJudgmentCitations(input, claims), canonical);
+  assert.deepEqual(normalizeJudgmentCitations(canonical, claims), canonical);
+  assert.deepEqual(entry.evidenceIds, ['S4', 'E042']);
+  const ambiguous = [{ claimId: 'C002', evidence: [...claims[1]!.evidence, { id: 'C002.5', ref: 'S4' }] }];
+  const other = { judgments: [{ claimId: 'C002', evidenceIds: ['S1', 'S4', 'E009'] }] };
+  assert.deepEqual(normalizeJudgmentCitations(other, ambiguous), other);
+  const conflict = { judgments: [{ ...entry, evidenceIds: ['E042'] }] };
+  const [resolved] = normalizeJudgmentCitations(conflict, claims).judgments as typeof conflict.judgments;
+  assert.deepEqual(resolved!.evidenceIds, ['E042']);
+  assert.equal(resolved!.titleEvidence.evidenceId, 'C002.4');
+});
 
 test('sends one shared passage and restores each claim’s exact source from the dispatch', () => {
   const makeGroup = (claimId: string, sourceCallId: string, url: string): Group => ({

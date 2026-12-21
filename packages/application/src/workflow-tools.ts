@@ -300,7 +300,7 @@ const EDITORIAL_CAVEAT_PATTERNS = [
   /(?:不能|不宜|无法|难以|不足以)[^。！？；：\n]{0,8}(?:据此|凭[^。！？；：\n]{1,10}(?:材料|证据|报道|记载|回忆|转述|史料))[^。！？；：\n]{0,8}判断/u,
   /(?:细节|记载|记述|故事|传闻|传说|史料|记录|证据|材料|文本)[^。！？\n]{0,16}(?:不能|无法|难以)[^。！？\n]{0,12}告诉/u,
   /(?:不能|不宜|无法|难以)[^。！？\n]{0,6}据此[^。！？\n]{0,6}说/u,
-  /(?:材料|记述|记载|报道|回忆|细节|史料|记录|证据|文本)[^。！？\n]{0,20}(?:没有|并未|无从|无法|难以|不能)[^。！？\n]{0,20}(?:答案|留下|给出|回答|告诉|说明)/u,
+  /(?:材料|记述|记载|报道|回忆|细节|史料|(?<![\p{Script=Han}])记录|(?:现有|手头的?|上述|这份|本轮)记录|证据|文本)[^。！？\n]{0,20}(?:没有|并未|无从|无法|难以|不能)[^。！？\n]{0,20}(?:答案|留下|给出|回答|告诉|说明)/u,
   /(?:想法|感受|内心)[^。！？\n]{0,15}(?:无从|不可知|无法|难以|没有)(?:给出|留下|知道|判断|确认|答案)?/u,
   /是否[^。！？\n]{0,16}(?:很难|难以|无法|不能)[^。！？\n]{0,20}(?:断定|确认|核实)/u,
   /(?:^|\n)这是(?:一则|一段)?[^。！？\n]{0,16}(?:野史|传闻|传说|后人记述|后人转述|笔记)/u,
@@ -2689,7 +2689,6 @@ export function createWritingWorkflowTools(options: {
         try {
           prewriting = parsePrewriting(args.prewriting, research.content, content, readingSelection,
             confirmedDirection ? { direction: confirmedDirection, sources, authorWords, practicalGuide, ...(focus ? { focus } : {}),
-              ...(independentAnalysis ? { independentAnalysis } : {}),
               ...(sourceArticleUse === 'response' ? { responseSourceUrls: sourceArticles.map(article => article.url) } : {}) } : undefined);
           if (!confirmedDirection) validateReadingRoute(prewriting, sources, sourceArticleUse === 'inspiration');
           if (sourceArticleUse) assertSourceArticleOutline(prewriting, sourceArticleUse, sourceArticles, readingSelection);
@@ -2720,7 +2719,7 @@ export function createWritingWorkflowTools(options: {
             }
           }
         } else if (confirmedDirection && usesPublicSources(briefVersion?.brief)) {
-          const supplement = options.supplementOutline?.(context, prewriting, sources, research, focus);
+          const supplement = options.supplementOutline?.(context, prewriting, sources, research, focus, options.researchConfirmationRequired);
           // Re-entry skips already attempted queries.
           if (supplement) return supplement.then(result => result ?? submitWritingStage.execute(args, context));
         }
@@ -2755,8 +2754,9 @@ export function createWritingWorkflowTools(options: {
         stageArtifact(storage, projectId, context.runId, 'draft')!.content, Boolean(sourceArticleUse))
         : reviewStage && (finalPublication || reviewFindingsRequired(context.runId) || focused && args.stage === 'review_publish' || args.findings !== undefined)
         ? args.stage === 'review_editor'
-          ? (finalPublication ? validateEditorialFindings : validateColdReviewFindings)(
-            args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
+          ? finalPublication
+            ? validateEditorialFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, content)
+            : validateColdReviewFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
           : (focused ? validatePublicationFindings : validateReviewFindings)(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content,
             new Set(evidenceIdsFromLedger(stageArtifact(storage, projectId, context.runId, 'research')?.content ?? '')))
         : undefined;
@@ -2823,12 +2823,12 @@ export function createWritingWorkflowTools(options: {
         // Check the final, assembled article once. Individual anchored edits can
         // repair different hits in the same batch. Recovery replays already-saved receipts separately.
         const proseFindings = articleSourceFormFindings(content);
-        if (proseFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请改正标出的工作说明、来源写法或重复的研究限定。', true, {
+        if (proseFindings.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请改正标出的工作说明、来源写法或反复解释证据范围的句子。', true, {
           proseFindings, ...(lint?.rejected.length ? { lintRejectedEdits: lint.rejected } : {}), correction: (focusedLint
             ? '对照绑定原稿重新提交完整的 lintEdits，保留上一批仍需应用的修改。'
             : readOnlyAudit ? '将遗留问题作为 audit.newFindings 交回主笔，引用当前稿中的问题原句。' : '改好问题处并重新提交完整终稿。') +
             '把查阅过程留给作者。正文用已知的研究者、机构或报道自然归属，期刊名有明确出处才写。保留必要的研究条件。' +
-            (proseFindings.some(f => f.rule === 'caveat_budget') ? '把研究对象和限制放回结果句，独立的研究范围声明最多留两处，不得把相关改为因果。' : ''),
+            (proseFindings.some(f => f.rule === 'caveat_budget') ? '把出处、对象和限制放回事实句中，别把长声明缩成另一句声明。独立的范围声明全文最多留两处。保留实际发生的动作与尚未确认的区别，不得扩大结论。' : ''),
         });
       }
       const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);
