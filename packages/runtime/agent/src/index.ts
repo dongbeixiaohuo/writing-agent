@@ -355,11 +355,12 @@ function textOutputCall(tool: TextOutputTool, text: string, requestId: string): 
     if (tool.format === 'json_object') {
       const trimmed = text.trim();
       const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(trimmed);
+      const jsonText = fenced?.[1] ?? trimmed;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(fenced?.[1] ?? trimmed);
+        parsed = JSON.parse(jsonText);
       } catch {
-        parsed = tool.recoverJson?.(trimmed);
+        parsed = tool.recoverJson?.(jsonText);
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'STAGE_OUTPUT_JSON_INVALID';
       const submitted = parsed as Readonly<Record<string, JsonValue>>;

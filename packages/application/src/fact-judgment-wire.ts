@@ -21,6 +21,7 @@ export type Group = {
   searchLimitations: string[];
   omittedLedgerIds?: string[];
   previousBlockerFinding?: string;
+  recheck?: { articleQuote: string; evidenceId: string; statusDates?: { asOf: string; notice: string } };
   /** Previously read context only. Its ids cannot be cited as new gap proof. */
   priorSources?: { ledgerId?: string; sourceLabel?: string; citationHeader?: string; quote: string; useBoundary?: string }[];
   sameDocument?: { evidenceId: string; priorLedgerId: string; priorQuote: string };
@@ -107,6 +108,41 @@ export function normalizeExtractionLocators(submitted: Readonly<Record<string, M
       delete claim.separateBodyFact;
     return claim;
   }) };
+}
+
+// Only a redundant closing brace between two complete judgment objects is
+// unambiguous. Leave every string, field and id intact. The ordinary tool
+// schema, per-claim citation checks and exact coverage checks still run.
+export function recoverFactJudgmentJson(raw: string): unknown {
+  if (!/^\s*\{\s*"judgments"\s*:\s*\[/u.test(raw)) return;
+  const stack: string[] = [];
+  let quoted = false, extra = -1, last = '';
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i]!;
+    if (quoted) {
+      if (char === '\\') i++;
+      else if (char === '"') { quoted = false; last = char; }
+      continue;
+    }
+    if (/\s/u.test(char)) continue;
+    if (char === '"') quoted = true;
+    if (char === '{' || char === '[') stack.push(char);
+    if (char === '}' || char === ']') {
+      if (stack.at(-1) === (char === '}' ? '{' : '[')) {
+        stack.pop();
+        if (stack.length === 1 && !/^\s*\}\s*$/u.test(raw.slice(i + 1))) return;
+      } else {
+        if (extra !== -1 || char !== '}' || last !== '}' || stack.join('') !== '{[' ||
+            !/^\s*,\s*\{/u.test(raw.slice(i + 1))) return;
+        extra = i;
+      }
+    }
+    last = char;
+  }
+  if (extra === -1 || quoted || stack.length) return;
+  try {
+    return JSON.parse(raw.slice(0, extra) + raw.slice(extra + 1));
+  } catch { return; }
 }
 
 // Source labels are local to this exact request. Some models echo the

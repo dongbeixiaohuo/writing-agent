@@ -36,7 +36,7 @@ type WorkflowStorage = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRe
 
 type ContentStage = Exclude<WritingWorkflowStage, "fact_check">;
 type StageWriteContext = Pick<ToolExecutionContext, 'projectId' | 'runId' | 'operationId' | 'expectedBodyVersionId'>;
-import { canonicalJson, contentHash, withoutPrivatePostscript, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
+import { canonicalJson, contentHash, withoutPrivatePostscript, finalLockedTitle, FactClaimStatusSchema, FactClaimTypeSchema, createFactCheckInputSnapshot, evaluateFactCheck } from '../../writing-core/src/index.js';
 import { defaultFactTitleContent, isPublicationSelectionCurrent, selectedPublicationContext, publicationTitleSupport, exampleDurations } from './publication-choice.js';
 import { COMPACT_RESEARCH_SCHEMA, mergeResearchSupplement, prepareResearchEvidence } from './research-evidence.js';
 import { factPreparation, factSubmissionError, normalizeFactVerification, type FactBinding, type FactPreparation } from './fact-context.js';
@@ -991,6 +991,12 @@ export function deliveredFactArtifacts(storage: WorkflowStorage, projectId: stri
   })?.projectSeq;
   const ledger = new Map(ledgerEntries(binding.evidence.content).map(row => [row.ledgerId, row]));
   if (!run || preparedAt === undefined) return [];
+  // Autonomous checks dispatch the manuscript heading before its title artifact is saved.
+  // Read it only from the exact default selection used to prepare this version.
+  const title = binding.finalTitle ?? (preparation.defaultTitleContent !== undefined &&
+    (binding.titleVersionId === null || binding.generatedTitleContent === preparation.defaultTitleContent) &&
+    preparation.defaultTitleContent === defaultFactTitleContent(binding.body.content)
+    ? finalLockedTitle(preparation.defaultTitleContent) : undefined);
   for (const event of events) {
     if (event.type !== 'request.dispatch_attempted' || event.projectSeq <= preparedAt ||
         typeof event.payload.snapshotId !== 'string' || event.payload.actor !== 'fact_check') continue;
@@ -1011,7 +1017,7 @@ export function deliveredFactArtifacts(storage: WorkflowStorage, projectId: stri
       const delivered = restoreFactJudgment({ claims: sent.claims, sources: sent.sources }, event.payload.fixedFactEvidence);
       if (!delivered) continue;
       const allClaimsDelivered = preparation.claims.every(claim => {
-        const article = claim.location === 'title' ? binding.finalTitle : claim.location === 'distributionCopy' ? binding.distributionCopy : binding.body.content;
+        const article = claim.location === 'title' ? title : claim.location === 'distributionCopy' ? binding.distributionCopy : binding.body.content;
         const item = delivered.find(candidate => candidate?.claimId === claim.claimId);
         return Boolean(item && article?.includes(claim.articleQuote) && item.articleQuote === claim.articleQuote && item.claimText === claim.claimText &&
           Array.isArray(item.evidence) && claim.matchedEvidenceIds.every(id => {

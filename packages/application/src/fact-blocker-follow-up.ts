@@ -2,7 +2,7 @@ import type { SessionStore } from '../../runtime/session/src/index.js';
 import { blocksPublication, contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
 import type { FactBinding, FactPreparation } from './fact-context.js';
 import { restoreFactJudgment } from './fact-judgment-wire.js';
-import { ledgerEntries } from './fact-ledger-comparison.js';
+import { factClaimText, ledgerEntries } from './fact-ledger-comparison.js';
 import { defaultFactTitleContent } from './publication-choice.js';
 
 type Store = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRequestSnapshot'>;
@@ -18,6 +18,7 @@ export type FactBlocker = {
 const normalized = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
 const evidenceText = (text: string) => normalized(text).replace(/[^\p{L}\p{N}]/gu, '');
 const blockerKey = (claim: FactClaim) => JSON.stringify([claim.location, claim.articleQuote ?? '', normalized(claim.claimText)]);
+const followUpKey = (claim: FactClaim) => JSON.stringify([claim.location, claim.articleQuote, factClaimText(claim.claimText)]);
 const identity = (snapshotId: string, claimId: string) => JSON.stringify([snapshotId, claimId]);
 const words = new Intl.Segmenter('zh', { granularity: 'word' });
 const abstractWords = new Set(['文章', '正文', '核查', '文中', '材料', '断言', '内容', '证明', '具体', '明确', '支持', '依据', '证据', '问题', '原句']);
@@ -143,9 +144,33 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
   return { preparation, groups };
 }
 
-/** Track each publication field independently. A retry cannot inherit its own report. */
+// A new extraction is a sample, not evidence that an earlier uncertainty
+// disappeared. Re-use only the locator and candidate ids, never a verdict.
+type FollowUp = { claim: FactClaim; prepared: Prepared | undefined };
+function priorChecks(pending: Map<string, FollowUp>) {
+  type Locator = Pick<Prepared, 'articleQuote' | 'claimText' | 'location' | 'bodyQuote' | 'matchedEvidenceIds'> &
+    { suggestedQuery: string; previousGapQuote?: string };
+  return [...pending.values()].flatMap<Locator>(({ claim, prepared }) => {
+    const { articleQuote, claimText, location, bodyQuote } = claim;
+    if (!articleQuote || (location !== 'body' && location !== 'title' && location !== 'distributionCopy')) return [];
+    const gap = claim.externalGap;
+    return [{ articleQuote, claimText, location, ...(bodyQuote ? { bodyQuote } : {}),
+      ...(gap?.status === 'UNSUPPORTED' ? { previousGapQuote: gap.articleQuote } : {}),
+      matchedEvidenceIds: [...new Set([...(prepared?.candidateEvidenceIds ?? []), ...(prepared?.matchedEvidenceIds ?? []),
+        ...(claim.matchedEvidenceId ? [claim.matchedEvidenceId] : [])])],
+      suggestedQuery: prepared?.suggestedQuery || claimText.slice(0, 280) }];
+  });
+}
+
 export function activeFactBlockers(storage: Store, projectId: string, runId: string, binding: FactBinding): FactBlocker[] {
+  return factFollowUps(storage, projectId, runId, binding).blockers;
+}
+
+/** Track each publication field independently. A retry cannot inherit its own report. */
+export function factFollowUps(storage: Store, projectId: string, runId: string, binding: FactBinding) {
+  const incomplete = new Map<string, FollowUp>();
   const bodyHash = contentHash(binding.body.content);
+  const evidenceHash = contentHash(binding.evidence.content);
   const finalTitle = binding.finalTitle ?? finalLockedTitle(defaultFactTitleContent(binding.body.content));
   const copy = binding.distributionCopy ?? '';
   const articleAt = (location: string) => location === 'body' ? binding.body.content : location === 'title' ? finalTitle :
@@ -185,8 +210,26 @@ export function activeFactBlockers(storage: Store, projectId: string, runId: str
       const blocker = resolved ? pending.get(resolved) : undefined;
       if (resolved && blocker?.snapshotId === followUp.snapshotId && blocker.claim.claimId === followUp.claimId) pending.delete(resolved);
     }
-    if (!red.length) continue;
+    // Keep an unresolved locator across independent title/copy edits and
+    // same-content body restores. Candidate ids still belong to one ledger.
+    const sameLedger = snapshot.evidenceVersionId === binding.evidence.id && snapshot.evidenceHash === evidenceHash;
+    const unchanged = sameLedger ? comparable.filter(claim => claim.location === 'body' ? sameBody :
+      claim.location === 'title' ? sameTitle : claim.location === 'distributionCopy' && sameCopy) : [];
+    for (const claim of unchanged) {
+      if (claim.status !== 'UNSUPPORTED' || blocksPublication(claim)) incomplete.delete(followUpKey(claim));
+    }
+    const unresolved = unchanged.filter(claim => claim.status === 'UNSUPPORTED' && !blocksPublication(claim));
+    if (!red.length && !unresolved.length) continue;
     const { preparation, groups } = historicalInput(storage, assessment, snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId);
+    for (const claim of unresolved) {
+      const key = followUpKey(claim);
+      if (!claim.articleQuote || !articleAt(claim.location)?.includes(claim.articleQuote) ||
+          (claim.bodyQuote && !binding.body.content.includes(claim.bodyQuote))) continue;
+      const prepared = preparation?.claims.find(c => c.claimId === claim.claimId &&
+        c.location === claim.location && c.claimText === claim.claimText && c.articleQuote === claim.articleQuote);
+      incomplete.set(key, { claim, prepared });
+    }
+    if (!red.length) continue;
     const ledger = ledgerEntries(storage.getArtifactVersion(snapshot.evidenceVersionId)?.content ?? '');
     for (const claim of red) {
       const prepared = preparation?.claims.find(item => item.claimId === claim.claimId && item.claimText === claim.claimText && item.location === claim.location);
@@ -220,5 +263,6 @@ export function activeFactBlockers(storage: Store, projectId: string, runId: str
       references.set(identity(snapshot.snapshotId, claim.claimId), key);
     }
   }
-  return [...pending.values()];
+  for (const unresolved of pending.values()) incomplete.delete(followUpKey(unresolved.claim));
+  return { blockers: [...pending.values()], incomplete: priorChecks(incomplete) };
 }

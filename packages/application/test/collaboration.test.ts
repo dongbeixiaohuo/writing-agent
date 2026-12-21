@@ -557,8 +557,95 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   const saved = app.saveWritingBrief({ operationId: "brief", projectId: "p", expectedProjectRevision: storage.inspectProject("p")!.revision, baseVersionId: null, actor, brief: { schemaVersion: 1, topic: "安静", genre: "narrative_observation", audience: "读者", lengthTarget: { targetCharacters: 800 }, materialIds: Array.from({ length: materialCount }, (_, i) => `m-${i}`), constraints: [], interactionMode, authorAuthorization: { voice: "克制", styleReference: null, styleDecision: "user_confirmed", directionDecision: "user_confirmed", firsthandMaterialIds: [] }, platform: null, publicationGoal: "not_applicable", confirmationStatus: "confirmed" } });
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const project = storage.inspectProject("p")!;
-  return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
+  return { storage, app, workspacePath: path, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
 }
+
+it('resumes a rejected title binding and then fills a separate ledger gap once in a collaborative run', async t => {
+  const line = '市图书馆上月登记120人。';
+  const gap = '大学档案馆的年报';
+  const date = '图书馆于2025年开馆。';
+  const story = '# 市图书馆上月登记120人\n\n' + line + '\n\n' + gap + '记载，' + date;
+  const sources = [line, '西区分馆上月登记120人。', date].map((quote, i) => ({ ...contradictionEvidence,
+    evidence_id: 'E04' + (i + 2), claim_text: quote, source_quote: quote, source_title: '开馆简讯',
+    use_boundary: '仅据简讯', source_url: 'https://example.org/branch/' + i }));
+  const batches: string[][] = [];
+  class Provider extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.factPhase === 'extract') {
+        yield* researchJson({ claims: [
+          { paragraphId: 'T', bodyParagraphId: 'P2', claimText: line, matchedEvidenceIds: ['E042', 'E043'] },
+          { paragraphId: 'P3', claimText: gap + '记载，' + date, matchedEvidenceIds: ['E044'] },
+        ], noFactualClaimsReason: '' });
+        return;
+      }
+      if (state?.factPhase === 'verify') {
+        const claims: { claimId: string; articleQuote: string; evidence: { id: string; text?: string }[] }[] =
+          factInputForModel(request.messages[1]!.content).claims;
+        batches.push(claims.map(c => c.claimId));
+        yield* researchJson({ judgments: claims.map(c => {
+          const row = { claimId: c.claimId, status: 'SUPPORTED', important: true, summary: '已查到原文。', action: '无须修改。' };
+          if (c.claimId === 'C001') return { ...row, evidenceIds: [batches.length === 1 ? 'E043' : 'E042'],
+            titleEvidence: { evidenceId: 'E042', sourceQuote: line } };
+          if (c.articleQuote === gap) {
+            assert.match(c.evidence[0]!.text!, /年报/u);
+            return { ...row, evidenceIds: [c.evidence[0]!.id] };
+          }
+          return { ...row, status: 'UNSUPPORTED', summary: '简讯只提到开馆年份。', evidenceIds: ['E044'],
+            partial: true, gapQuote: gap, uncoveredPoint: '年报的出处', supplementQuery: '大学档案馆 年报 图书馆 开馆' };
+        }) });
+        return;
+      }
+      if (state && ['research', 'draft', 'central_revision', 'language_review'].includes(state.actor)) {
+        const content = state.actor === 'research' ? JSON.stringify({ claims: sources, notes: '开馆简讯' }) : story;
+        const args = { stage: state.stage, content };
+        const events = publicStageFixtureEvents(request, 'submit_writing_stage', args);
+        if (events) yield* events;
+        else {
+          yield { type: 'tool_call_delta', index: 0, name: 'submit_writing_stage', id: request.requestId, argumentsDelta: JSON.stringify(args) };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        }
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new Provider();
+  const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  let storage = f.storage;
+  t.after(() => { storage.close(); rmSync(f.workspacePath, { recursive: true, force: true }); });
+  let searches = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    searches++;
+    return Response.json({ results: [{ title: '大学档案馆年报', url: 'https://example.org/annual', content: gap + '记载，' + date }] });
+  });
+  const settle = storage.settleRuntimeOperation.bind(storage);
+  storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    const receipt = input.eventPayload.result as { toolName?: string; result?: { checkedBindings?: boolean } } | undefined;
+    if (receipt?.toolName === 'record_fact_judgment' && receipt.result?.checkedBindings) throw new Error('interrupted at binding receipt');
+    return result;
+  };
+  // The first process uses only the ledger. The new process can search for the outstanding gap.
+  const run = f.app.startDraft(f.input);
+  await assert.rejects(run.result, /interrupted at binding receipt/);
+  assert.deepEqual(batches, [['C001', 'C002']]);
+  assert.equal(searches, 0);
+  storage.close();
+  storage = openWorkspaceStorage({ workspacePath: f.workspacePath });
+  const service = new WritingApplicationService({ storage, provider: new Provider(), factSearchConfiguration: () => tavilyResearch() });
+  service.recoverWorkspace();
+  const result = await service.resumeDraft({ ...f.input, runId: run.runId, operationId: 'resume-bindings', decision: 'resume',
+    expectedProjectRevision: storage.inspectProject('p')!.revision }).result;
+  assert.ok(result.ok, JSON.stringify(storage.listRunEvents(run.runId).at(-1)?.payload));
+  assert.deepEqual(batches, [['C001', 'C002'], ['C001'], ['C002']]);
+  assert.equal(searches, 1);
+  const report = storage.getFactCheckStatus('p').assessment!;
+  assert.deepEqual(report.blockers, []);
+  assert.equal(report.payload.claims[1]!.externalGap?.status, 'SUPPORTED');
+  assert.equal(storage.listRunEvents(run.runId).filter(e => e.type === 'tool.completed' &&
+    (e.payload.result as { toolName?: string })?.toolName === 'submit_fact_check').length, 1);
+});
 
 for (const interrupted of [false, true]) it(`runs editorial review, final polish, publication and fact checking in the new application order (interrupted=${interrupted})`, async () => {
   class FinalPublicationProvider extends CollaborationProvider {
