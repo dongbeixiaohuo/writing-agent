@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
 import { exampleDurations, manuscriptForNaming, publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
@@ -381,6 +382,17 @@ it('replaces a stock contrast in the lead slot only, on both first and conversat
     storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
       kind: 'body', logicalKey: 'main', baseVersionId: null, content, reason: 'test', actor });
     const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const bulletin = '图书馆开始夜间开放：该如何看待？';
+    const alternatives = [bulletin, '夜读时段：谁替晚归的读者留灯？', '夜读卡能带几个孩子？', '读者多了，夜班怎么排？']
+      .map(title => ({ title, rationale: '读者关心的事', distributionCopy: null, opening: null }));
+    assert.throws(() => savePublicationCandidates(storage, 'p', 'notice', bodyVersionId, alternatives), error => {
+      assert.ok(error instanceof ToolExecutionFault);
+      assert.equal(error.code, 'PUBLICATION_TITLE_TEMPLATE');
+      assert.deepEqual((error.details as { templates: { index: number }[] }).templates.map(t => t.index), [1]);
+      return true;
+    });
+    assert.equal(savePublicationCandidates(storage, 'p', 'manual', bodyVersionId, [alternatives[0]!], undefined,
+      '指定保留「' + bulletin + '」').candidates[0]?.title, bulletin);
     const candidates = [title, 'AI 会做，不等于你可以不练', '你交给 AI 的，是任务还是判断？', '工具撤走以后'].map((title, i) =>
       ({ title, rationale: '角度' + i, opening: null, distributionCopy: '配文' + i }));
     for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {

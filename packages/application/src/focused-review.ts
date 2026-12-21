@@ -39,7 +39,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述，别把几条修改逐一拼进末段。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
   '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
-  '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
+  '有 originQuote，或只改一条完整原句就够时，用 sentence。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
 
 export const FOCUSED_REVISION_CONTRACT = [
@@ -139,7 +139,28 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const proseFindings = articleProseFindings(reviewBody, body);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
   const paragraphs = articleParagraphs(body);
-  const listEchoes = scope || practicalGuide ? [] : parallelListEchoes(paragraphs);
+  // A partial pass only sees the scoped text. Use the original paragraph
+  // IDs, and never recommend editing or even comparing an invisible passage.
+  const visible = scope && new Map(scope.map(p => [p.id, p.text]));
+  const listEchoes = practicalGuide ? [] : parallelListEchoes(visible
+    ? paragraphs.filter(p => visible.get(p.id) === p.text) : paragraphs);
+  // A list may return to introduce a new consequence. Point to the
+  // repeated questions, not the rest of the paragraph that follows.
+  const questionEchoes = listEchoes.flatMap(({ earlier, later, items }) => {
+    const text = paragraphs.find(p => p.id === later)!.text;
+    const question = /谁|是否|有没有|哪一|何时|如何|怎么|什么/u;
+    const quote = text.match(/[^。！？\n]+[。！？]?/gu)?.find(line => {
+      if (/[“”「」"]|(?:如果|假如|反过来|不同于)/u.test(line)) return false;
+      // A recap before the colon may introduce genuinely different questions.
+      return line.split(/[：:]/u).some(part => {
+        if (!items.every(term => part.includes(term))) return false;
+        const clauses = part.split(/[，、；]/u);
+        const first = clauses.findIndex(clause => question.test(clause));
+        return first >= 0 && clauses.slice(first + 1).some(clause => question.test(clause));
+      });
+    });
+    return quote ? [{ earlier, later, quote }] : [];
+  });
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
   const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
   const openingRepeat = scope || practicalGuide ? undefined : openingReplay(paragraphs);
@@ -153,7 +174,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
-    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。前面已说清的，后面若只是换成一串提问、要求或口号，留下真正新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。分工或步骤讲清一遍就够。后文又按相同顺序逐项提问、重列要求或换说法时，压掉重列的部分，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
@@ -181,8 +202,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
         : '通常保留第一处，删去后面换句话重讲的经过和解释。后面有更完整的原话或现场，则删去前面的复述。') +
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
-  return { systemPrompt, userMessage: `${task}\nCOLLABORATION_STATE=${JSON.stringify({
+  const priority = [
+    ...(questionEchoes.length ? ['先对照 questionEchoes 的原句和前段。已说清步骤或分工，又逐项发问的，优先用 wording 压掉重列的部分，直接接上后面最有用的追问或动作。紧跟着的解释、新事实、条件变化和反例保留。'] : []),
+    ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),
+  ].join('');
+  return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
+    ...(questionEchoes.length ? { questionEchoes } : {}),
     ...(listEchoes.length ? { listEchoes } : {}),
     ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
@@ -1661,7 +1687,13 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
           if (deniesOpenQuestion(content.slice(change.start, change.end), change.replacement)) {
             fail('这条润色把尚不能确定的事改成了否定断言。保留原句的判断强度。');
           }
-          const credit = anonymizedCredit(revised, candidate, content.slice(change.start, change.end), change.replacement);
+          const prior = content.slice(change.start, change.end);
+          if (/之所以[^。！？]*?是因为/u.test(change.replacement) &&
+              !/之所以|因为|由于|原因是|导致|造成/u.test(prior) &&
+              /可能|或许|看来|有.{0,2}道理|有.{0,2}考虑|不难理解|可以理解/u.test(prior)) {
+            fail('这条润色把一种解释改成了确定的原因。保留原判断，别替当事人确定动机。');
+          }
+          const credit = anonymizedCredit(revised, candidate, prior, change.replacement);
           if (credit) fail('这条修改保留了原来的说法，却删掉了出处' + credit + '。保留首次题名，精简后面的解释即可。');
         }
         const label = introducedReviewLabel(revised, candidate);

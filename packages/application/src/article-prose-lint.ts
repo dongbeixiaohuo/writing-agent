@@ -27,6 +27,14 @@ function studyDisclaimer(sentence: string) {
 
 // A source's identity or a pending decision may be the story. Count a
 // separate classification of the previous fact, not the attribution itself.
+// The narrator commenting on what can be written is distinct from someone
+// describing an actual missing record or a still-pending decision.
+const writingAside = /^(?:(?:这里|此处)有(?:一)?个分寸[：:][^。！？]*(?:不能|不该|不宜)(?:直接)?写成|(?:目前|现在|至今)?(?:还|尚)?没有(?:公开)?(?:材料|证据|信息)证明这(?:些|几个)[“「‘]如果[”」’]都?(?:已经|已)?发生)/u;
+
+// A pending investigation on its own is news. Look for the narrator
+// warning against reaching a verdict in advance.
+const pendingVerdict = /(?:^|[；;])(?:在)?(?:调查结论|调查结果|调查|核查|认定|裁决|鉴定)(?:出来|公布|作出|完成|结束)?(?:之)?前[，,](?:还|尚)?不能(?:先|直接|提前|就)?(?:认定|断定|下结论|把[^，。！？；]*当(?:作|成)结论)/u;
+
 function reportingDisclaimer(sentence: string) {
   const text = sentence.trim().replace(/^(?:但|不过|然而|目前|眼下|到目前为止)[，,]?/u, '');
   if (/^(?:不宜|不能|无法|不可|不足以)(?:仅)?据此(?:断言|认定|断定|推定|下结论)/u.test(text))
@@ -38,6 +46,8 @@ function reportingDisclaimer(sentence: string) {
   if (/^(?:这些|上述|这组|这批|以上)(?:异常|记录|数据|迹象|线索|现象)(?:并)?(?:不能|不足以|无法)(?:直接|单独)?(?:认定|证明|断言)[^。！？]*[，,；;](?:但|却)(?:已|仍)?足以(?:要求|说明|提示|让|表明|引起)/u.test(text)) return true;
   if (/^(?:这些|上述|这组|这批|以上)(?:异常|记录|数据|迹象|线索|现象)(?:还|仍|尚|并)?(?:不能|不足以|无法)(?:直接|单独)?(?:认定|证明|断言)[^，,；;]*[，,；;](?:仍|还|但)?(?:调查|核查)(?:仍|还)?(?:要|需要|须)(?:说明|查明|解释)/u.test(text)) return true;
   if (/^(?:这些|上述)(?:动作|进展|举措|安排)(?:只)?(?:说明|表明)[^，,；;]*[，,；;](?:却|但)(?:并)?不(?:说明|表明|意味)/u.test(text)) return true;
+  if (/^(?:这些|上述|这组|这批)(?:画面|影像|视频|照片|样本|记录)(?:来自|是|由)[^，,。！？]*(?:记者|媒体|当事人|受访者)[^，,。！？]*[，,](?:不能(?:当成|视为|算作)|并?不是|并非|不等于)[^，,。！？]*(?:认定|结论|定论)[。！]?$/u.test(text)) return true;
+  if (/^(?:这些|上述)(?:是|只是)?(?:异常信号|疑点|迹象|线索)(?:仍|还|尚)?(?:需要?|有待)?(?:调查|进一步)?(?:核实|核查|查证)?[，,](?:尚|仍|还)?(?:不能认定为|并?不是|并非)(?:已(?:经)?认定的)?(?:违法|违规|犯罪|违纪)?事实[。！]?$/u.test(text)) return true;
   const lead = text.split(/[，,；;：:]/u, 1)[0]!;
   if (/^(?:这|以上|上述)(?:还|只|依然)?是(?:一[种项个条])?(?:仍|尚|还)?(?:需(?:要)?|有待)(?:进一步)?(?:验证|核实|查证)的(?:判断|推测|解释|假设)$/u.test(lead.replace(/[。！!]+$/u, '')) &&
       (lead === text || /[，,；;](?:并非|并?不是)(?:已(?:经)?(?:公布|确认|证实)的|最终|官方|调查)(?:事实|结论|定论)/u.test(text))) return true;
@@ -601,7 +611,11 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     // manuscript. Only count standalone qualifications in the final check.
     const advisory = blocking ? 0 : [...sentence.matchAll(explicitCaveat)].length +
       (reported ? 0 : [...sentence.matchAll(marketCaveat)].length);
-    const hits = advisory || Number(studyDisclaimer(sentence) || reportingDisclaimer(sentence));
+    // 'voice' blanks quoted spans without changing offsets. Only inspect a
+    // narrator's own sentence, including the quoted conditional it mentions.
+    const aside = /^\p{Script=Han}/u.test(sentence) && writingAside.test(original);
+    if (aside) sources.push(original);
+    const hits = advisory || Number(aside || pendingVerdict.test(sentence) || studyDisclaimer(sentence) || reportingDisclaimer(sentence));
     if (hits) {
       caveatHits += hits;
       caveats.push(original);
@@ -622,7 +636,7 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
   add('padded_qualification', padded);
   add('sourcing_aside', asides);
   if (caveatHits > caveatBudget) add('caveat_budget', caveats, caveatHits);
-  else if (caveats.length === 2 && caveats[0] === caveats[1]) add('repeated_caveat', caveats);
+  else if (caveats.length === 2 && (caveats[0] === caveats[1] || caveats.every(text => pendingVerdict.test(text)))) add('repeated_caveat', caveats);
   add('ending_causes', endings);
   return findings;
 }

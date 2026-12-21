@@ -883,6 +883,50 @@ test('a list can recur after a heading without repeating a sentence', () => {
   assert.equal(state(text.replace(intro, '货没到，谁签收，谁核对。')).listEchoes, undefined);
 });
 
+test('newsroom directions and detached disclaimers are visible before and after polishing', () => {
+  const lines = [
+    '这里有个分寸：档案没找到，不能直接写成从未申请。',
+    '这些照片来自当事人，不能当成仲裁机构的最终认定。',
+    '这些疑点需要进一步核实，尚不能认定为违规事实。',
+    '现在没有公开材料证明这些“如果”已经发生，问题在于怎样交接。',
+  ];
+  for (const scan of [articleProseFindings, articleSourceFormFindings]) {
+    const hits = scan(lines.join('\n\n'));
+    assert.deepEqual(hits.find(x => x.rule === 'caveat_budget')?.examples, lines);
+    assert.deepEqual(hits.find(x => x.rule === 'source_form')?.examples, [lines[0], lines[3]]);
+    assert.deepEqual(scan(lines.map(line => '她说：“' + line.replace('“如果”', '‘如果’') + '”').join('\n\n')), []);
+    assert.deepEqual(scan('这份判决没有回答费用由谁承担。这里有个分寸：急事先办。调查组尚未认定责任。'), []);
+  }
+  assert.equal(articleSourceFormFindings(lines.slice(1, 3).join('\n\n')).length, 0);
+});
+
+test('light editing leaves the author’s explanation tentative and still applies independent edits', () => {
+  const before = '这样的安排有它的道理，周末来借书的家长更多。';
+  const content = '# 开门时间\n\n' + before + '\n\n门口有有一把椅子。';
+  const edited = applyLintEdits(content, 'draft', { baseBodyVersionId: 'draft', edits: [
+    { kind: 'wording', quote: before, replacement: '图书馆之所以这么安排，是因为周末家长更多。', reason: '改短' },
+    { kind: 'wording', quote: '有有', replacement: '有', reason: '删重' },
+  ] }, []);
+  assert.equal(edited.content, content.replace('有有', '有'));
+  assert.match(edited.rejected[0]!.message, /确定的原因/u);
+});
+
+test('the lint pass points to re-listed questions but preserves the next step and purposeful callbacks', () => {
+  const prior = '出发前核对装箱封条，登记出库时间，确认到站情况。';
+  const repeated = '装箱封条谁核对，出库时间谁登记，到站情况谁确认？';
+  const state = (second: string, guide = false) => JSON.parse(finalLintMessages(
+    ['# 展品运输', prior, second].join('\n\n'), 'draft', guide, []).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(state(repeated + '司机却拿出了另一张单据。').questionEchoes,
+    [{ earlier: 'p2', later: 'p3', quote: repeated }]);
+  assert.equal(state(repeated, true).questionEchoes, undefined);
+  assert.equal(state('管理员问：“' + repeated + '”').questionEchoes, undefined);
+  assert.equal(state('装箱封条、出库时间、到站情况都对上了：仓库是谁开的，钥匙在哪一班丢的？').questionEchoes, undefined);
+  const verdicts = '调查结束前，不能先认定谁失职。\n\n在认定前，不能把谁有过错当成结论。';
+  assert.equal(articleProseFindings(verdicts)[0]?.rule, 'repeated_caveat');
+  assert.deepEqual(articleSourceFormFindings(verdicts), []);
+  assert.deepEqual(articleProseFindings('调查结束前，不能先认定谁失职。\n\n调查结束前，现场还留着巡查人员。'), []);
+});
+
 test('parallel lists in different wording are localized for review without forcing a deletion', () => {
   const body = ['# 展品运输', '装箱封条，谁检查；出库时间，谁登记；到站情况，谁核对。',
     '接下来，装箱封条要完整，出库时间要登记，到站情况要核对。'].join('\n\n');
@@ -891,6 +935,10 @@ test('parallel lists in different wording are localized for review without forci
   assert.deepEqual(state(false).listEchoes, [{ earlier: 'p2', later: 'p3', items: ['装箱封条', '出库时间', '到站情况'] }]);
   assert.equal(state(true).listEchoes, undefined);
   assert.equal(state(false, [{id: 'p3', text: '只复查这里。'}]).listEchoes, undefined);
+  const pair = articleParagraphs(body).slice(1);
+  assert.deepEqual(state(false, pair).listEchoes, state(false).listEchoes);
+  assert.equal(state(false, pair.slice(1)).listEchoes, undefined);
+  assert.equal(state(true, pair).listEchoes, undefined);
   assert.deepEqual(articleSourceFormFindings(body), []);
 });
 

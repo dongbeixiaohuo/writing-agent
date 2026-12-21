@@ -56,6 +56,9 @@ function headingText(node: HeadingText): string {
 const headingKey = (text: string) => comparableTitle(text).replace(/[\s\p{P}]/gu, '');
 
 type TitleRepair = { index: number; title: string } & ({ heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string });
+// A generic question appended to a bulletin repeats the news without
+// identifying a particular action, decision or consequence the article explains.
+const bulletinQuestion = /[：:，,]\s*(?:[^，,：:？?]*(?:事件|事故|风波|问题|争议|案件))?(?:接下来|今后|下一步)?(?:应当|应该|该|要|需)?(?:如何看待|怎么看|(?:如何|怎么|怎样)(?:查清|厘清|追究|认定|界定|落实|追查|解决|处理|应对|问责|追责|整改|看待|办)(?:责任|问题|此事|真相)?|(?:查清|查明|查|追问|关注)什么)[呢吗]?[？?]?$/u;
 const stockContrast = /不是[^。！？]{1,52}(?:而是|[，,、]是)|不等于|不在(?:于)?[^。！？]{1,52}而在/u;
 
 // Avoid seeding the first candidate with a working title that the headline
@@ -170,6 +173,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
   const templates: TitleRepair[] = [];
   const durations = new Set(examples.flatMap(text => listFactDurations(text).map(d => d.key)));
   let retainedContrast = false;
+  const requestedBulletin = /(?:请用|写成|采用|保留|指定)(?:新闻)?通稿(?:体|式|标题|风格)/u.test(authorRequest);
   const requestedStyle = /(?:^|[，。！？\s]|请|(?<!不)要|就|都|指定|首推)(?:用|写成|采用|保留)[「《“"『]?(?:不是.{0,16}而是|不等于|对称辨析)/u.test(authorRequest);
   for (const [i, candidate] of candidates.entries()) {
     const { title } = candidate;
@@ -192,6 +196,8 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
     if (detail) offTopic.push({ index: i + 1, title, detail });
     if (!detail && !prescribed && !hasPracticalAnswer(candidate, answers)) {
       offTopic.push({ index: i + 1, title, unanswered: true });
+    } else if (!heading && !detail && !prescribed && !requestedBulletin && bulletinQuestion.test(title)) {
+      templates.push({ index: i + 1, title, template: true });
     } else if (!heading && !detail && !requestedStyle && stockContrast.test(title)) {
       if (!prescribed && (i === 0 || retainedContrast)) templates.push({ index: i + 1, title, template: true });
       else if (!prescribed) retainedContrast = true;
@@ -364,8 +370,8 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
     distributionCopy: candidate.distributionCopy?.replace(/[\t ]*[\r\n]+[\t \r\n]*/gu, ' ').trim() || null }));
   if (new Set(candidates.map(c => c.title.trim().normalize('NFKC'))).size !== candidates.length) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_AMBIGUOUS', '候选标题不能同名；请为不同方案使用不同标题，避免误选分发文案。');
   const { collisions, offTopic, templates } = titleProblems(body.content, candidates, authorRequest, examples);
-  if (templates.length) throw new ToolExecutionFault('PUBLICATION_TITLE_TEMPLATE', '首推套用了对称句式，或同组多次套用。只重拟列出的编号。', true,
-    { bodyVersionId, templates, collisions, offTopic, correction: '只交 replacements。用正文主线中的动作或追问替换对称句，同步更新说明与导语。' });
+  if (templates.length) throw new ToolExecutionFault('PUBLICATION_TITLE_TEMPLATE', '标题只在消息后追加泛问，或套用了对称句式。只重拟列出的编号。', true,
+    { bodyVersionId, templates, collisions, offTopic, correction: '只交 replacements。用正文主线中的动作或追问替换泛问或对称句，同步更新说明与导语。' });
   if (offTopic.length) throw new ToolExecutionFault('PUBLICATION_TITLE_OFF_TOPIC', '有候选偏离了全文主线，或标题许诺的做法没有对应的正文原句。只重拟列出的编号。', true,
     { bodyVersionId, collisions, offTopic, correction: '只交 replacements。偏题的条目重写 title、rationale 和 distributionCopy。撞小标题的条目只换 title。' });
   if (collisions.length) throw new ToolExecutionFault('PUBLICATION_TITLE_HEADING_COLLISION', '发布标题与正文小标题重复。只重出列出的候选标题。', true,
@@ -449,7 +455,7 @@ export function titleReplacementInstruction(repair: TitleRepairRequest) {
     ? '只补列出的空位。上次拿了一个段落的插曲当主题。这次从全文主线与结尾的回答另起，标题本身就要看出主问题，同步重写 rationale 和 distributionCopy。避开 avoidDetail 中的局部细节，先看 retainedTitles 已经用了哪些切口，换一个读者关心的问题或具体画面，不能把保留项换个说法。若标了 heading，只换撞小标题的标题文字。'
     : repair.items.some(item => item.heading) ? '只为这些撞到正文小标题的候选重拟标题。' : '';
   const style = repair.items.some(item => item.avoidTemplate)
-    ? '标有 avoidTemplate 的候选换掉对称辨析句，沿全文主线写一个具体动作或追问，同步改说明和导语。不要拿单段数字代替主线。' : '';
+    ? '标有 avoidTemplate 的候选换掉通稿后的泛问或对称辨析句，写出正文主线里的具体动作或追问，和保留项换个切口，同步改说明和导语。不要拿单段数字代替主线。' : '';
   const illustrative = repair.items.some(item => item.illustrativeDuration)
     ? 'illustrativeDuration 来自假设场景。标题和导语都去掉这个时长，换用人物的动作或困惑，避开已有候选的句式。' : '';
   const outcome = repair.items.some(item => item.unsupportedOutcome)

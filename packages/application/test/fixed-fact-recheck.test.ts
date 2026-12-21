@@ -9,7 +9,7 @@ import { WritingApplicationService } from '../src/index.js';
 import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
 import { ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
-import { datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
 import { matchesLocalPassage } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
@@ -83,6 +83,49 @@ test('an approved original is rebound to the old gap, never borrowed by id or us
   assert.deepEqual(normalizeJudgmentCitations(alias, wire.claims).judgments, [verdict]);
   assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['C006.1'] }]));
   assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['E042', 'C007.1'] }]));
+});
+
+test('a short title can locate a unique body event on the same source without inheriting other details', () => {
+  const title = { location: 'title' as const, articleQuote: '图书馆恢复夜读，谁来值班？',
+    claimText: '图书馆恢复夜读', matchedEvidenceIds: ['E042'], suggestedQuery: '夜读' };
+  const row = { ...title, location: 'body' as const, articleQuote: '3月20日图书馆恢复夜读，当晚开放二楼。',
+    claimText: '图书馆恢复夜读，当晚开放二楼', separateBodyFact: true as const };
+  assert.equal(titleEventLocator(title, [row]), row.articleQuote);
+  assert.equal(titleEventLocator(title, [{ ...row, matchedEvidenceIds: ['E077'] }]), undefined);
+  assert.equal(titleEventLocator(title, [row, { ...row, articleQuote: '4月20日图书馆恢复夜读。' }]), undefined);
+  assert.equal(titleEventLocator(title, [{ ...row, claimText: '图书馆更换借书卡' }]), undefined);
+  assert.equal(titleEventLocator({ ...title, bodyQuote: '保留原定位' }, [row]), undefined);
+});
+
+test('a title quote may drop only CJK line breaks, never digits, words, punctuation or skipped text', () => {
+  const original = '市图书馆于3月20日恢复夜间借阅。\n少儿区暂不开放，读者可在东门领卡。';
+  const joined = original.replace('\n', '');
+  const rowFor = (text: string, id: string) => ({ ...ledgerEntries(ledgerFor(source(text, id)))[0]!, id, claimId: 'C100' });
+  const group: Group = { route: 'ledger', claimId: 'C100', articleQuote: '3月20日市图书馆恢复夜间借阅',
+    claimText: '市图书馆恢复夜间借阅', titleClaim: true, searchLimitations: [], evidence: [rowFor(original, 'E042')] };
+  const verdict = { claimId: 'C100', evidenceIds: ['E042'], status: 'SUPPORTED' as const, important: true,
+    summary: '标题所述事实有原文支持。', action: '这一条标题事实无需修改。',
+    titleEvidence: { evidenceId: 'E042', sourceQuote: joined } };
+  const judge = (g: Group, v: typeof verdict) => [pairVerdicts([g], [v])[0]!.verdict.status, judgmentNeedsReview(g, v)] as const;
+  const withQuote = (quote: string) => ({ ...verdict, titleEvidence: { evidenceId: 'E042', sourceQuote: quote } });
+  assert.deepEqual(judge(group, verdict), ['SUPPORTED', false]);
+  assert.equal(pairVerdicts([group], [verdict])[0]!.verdict.titleEvidence?.sourceQuote, original);
+  assert.deepEqual(judge(group, withQuote(original)), ['SUPPORTED', false]);
+  const crlf: Group = { ...group, evidence: [rowFor(original.replace('\n', '\r\n'), 'E042')] };
+  assert.deepEqual(judge(crlf, verdict), ['SUPPORTED', false]);
+  for (const bad of [joined.replace('3月20日', '3月21日'), joined.replace('。', ''),
+    joined.replace('少儿区暂不开放，', ''), '市图书馆于3月20日恢复夜间借阅。…读者可在东门领卡。']) {
+    assert.deepEqual(judge(group, withQuote(bad)), ['UNSUPPORTED', false]);
+  }
+  const flat: Group = { ...group, evidence: [rowFor(joined, 'E042')] };
+  assert.deepEqual(judge(flat, withQuote(original)), ['UNSUPPORTED', false]);
+  const digits: Group = { ...group, evidence: [rowFor('预约人数为12\n0人，活动照常举行。', 'E042')] };
+  assert.deepEqual(judge(digits, withQuote('预约人数为120人，活动照常举行。')), ['UNSUPPORTED', false]);
+  const word: Group = { ...group, evidence: [rowFor('据Open\nAI通报，活动照常举行。', 'E042')] };
+  assert.deepEqual(judge(word, withQuote('据OpenAI通报，活动照常举行。')), ['UNSUPPORTED', false]);
+  const two: Group = { ...group, evidence: [...group.evidence, { ...rowFor('另一分馆另行发布通知。', 'E077'), ledgerId: 'E077' }] };
+  const misbound = { ...verdict, evidenceIds: ['E077'], titleEvidence: { evidenceId: 'E077', sourceQuote: joined } };
+  assert.deepEqual(judge(two, misbound), ['UNSUPPORTED', true]);
 });
 
 test('a dated prior notice must quote the same statement, not just a similar event or a dated URL', () => {

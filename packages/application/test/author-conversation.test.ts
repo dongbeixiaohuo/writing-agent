@@ -12,7 +12,7 @@ import { buildExpertInstructions } from '../../writing-pack/src/expert-instructi
 import { savePublicationCandidates, getPublicationCandidates, choosePublicationCandidate, publicationSelectionIndex, selectedPublicationContext } from '../src/publication-choice.js';
 import { withIntentFixture } from './intent-fixture.js';
 import { getApprovedAuthorPreferences } from '../src/author-preferences.js';
-import { authorConversationHistory } from '../src/author-conversation.js';
+import { authorConversationHistory, revisionPreviewNotes } from '../src/author-conversation.js';
 import { pendingWorkflowHandoffs } from '../src/workflow-handoff.js';
 import { verifyAuthorFactRevision } from '../src/author-fact-revision.js';
 import { ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
@@ -1044,6 +1044,20 @@ it('shows the exact sentence and reason when no fact revision can safely be prep
     assert.equal(f.storage.listRevisionProposals('p').length, 0);
     assert.deepEqual(pendingWorkflowHandoffs(f.storage, 'p'), []);
   } finally { f.close(); }
+});
+
+it('shows a severed section ending and an extra lead edit only in the local preview', () => {
+  const fact = '读者周末在门外排了队。';
+  const blocks = ['# 夜读', '有人从城北赶来。', '## 谁要多等一小时', fact + '这说明周末必须延长开放时间。',
+    '## 值班表', '一人值夜班。'].map((content, i) => ({ id: String(i), content }));
+  const edits = [{ blockId: '1', content: '一位读者从城北赶来。' }, { blockId: '3', content: fact }];
+  const notes = revisionPreviewNotes(blocks, edits, '只改第一节，删去无依据的推论。');
+  assert.equal(notes.length, 2);
+  assert.match(notes[0]!, /开头/u);
+  assert.match(notes[1]!, /谁要多等一小时/u);
+  assert.deepEqual(revisionPreviewNotes(blocks, [{ ...edits[1]!, content: fact + '他们等到九点。' }], '只改第一节'), []);
+  assert.deepEqual(revisionPreviewNotes(blocks, [edits[0]!], '只改第一节和开头'), []);
+  assert.deepEqual(revisionPreviewNotes(blocks, [{ blockId: '3', content: null }], '删整段'), []);
 });
 
 const humanValueReplayPath = process.env.WRITING_AGENT_HUMAN_VALUE_REPLAY_DB;
