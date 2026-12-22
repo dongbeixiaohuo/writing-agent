@@ -105,6 +105,63 @@ class TwoStopProvider extends ModelProviderBase {
 }
 
 describe("AgentRuntime", () => {
+  it('bounds optional text refinement, accounts for it and saves the original on failure', async () => {
+    for (const mode of ['accepted', 'malformed', 'offline', 'budget', 'unneeded', 'changed-binding', 'truncated']) {
+      const dir = mkdtempSync(join(tmpdir(), 'refine-text-'));
+      const storage = openWorkspaceStorage({ workspacePath: dir });
+      const requests: ModelRequest[] = [];
+      const saves: unknown[] = [];
+      class Provider extends ModelProviderBase {
+        constructor() { super('refiner', '1', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'reported' }); }
+        protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+          requests.push(request);
+          if (requests.length > 1 && mode === 'offline') {
+            yield { type: 'error', error: { code: 'RATE_LIMITED', message: 'busy', retryable: true } };
+            return;
+          }
+          yield { type: 'text_delta', delta: requests.length === 1 ? '{"content":"original"}' : 'answer' };
+          yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12, cacheReadTokens: null, reasoningTokens: null } };
+          yield { type: 'completed', finishReason: requests.length > 1 && mode === 'truncated' ? 'max_tokens' : 'stop' };
+        }
+      }
+      try {
+        storage.createProject({ operationId: 'p', projectId: 'p', mode: 'quick', name: 'refine', actor: runtimeActor });
+        const runtime = new AgentRuntime({ provider: new Provider(), sessions: storage,
+          tools: ToolRegistry.create([{ name: 'record', version: '1.0.0', description: 'save', effect: 'local_idempotent', permissions: [],
+            inputSchema: { type: 'object', properties: { content: { type: 'string' }, version: { type: 'string' } }, required: ['content', 'version'] },
+            execute(args) { saves.push(args); return {}; } }]),
+          requestPolicy: () => ({ scopeId: 'same-body', actor: 'language_review', systemPrompt: 'role', userMessage: 'other paragraphs',
+            allowedTools: ['record'], modelTools: [], toolChoice: 'none', lightReasoning: true, disableConfiguredThinking: true,
+            textOutputTool: { name: 'record', format: 'json_object', arguments: { version: 'original' } },
+            refineTextOutput: args => mode === 'unneeded' ? undefined : {
+              messages: [{ role: 'user', content: 'only this paragraph' }],
+              accept: value => mode === 'malformed' ? undefined : { ...args, content: value, version: mode === 'changed-binding' ? 'different' : 'original' },
+            },
+          }),
+          pauseAfterTool: () => ({ reason: 'CO_CREATION_CHECKPOINT', payload: { stage: 'language_review' } }),
+        });
+        const result = await runtime.run({ projectId: 'p', purpose: 'local rewrite', model: 'mock', parameters: {},
+          grantedPermissions: [], expectedBodyVersionId: null, systemPrompt: 'role', userMessage: 'start',
+          budget: { maxModelRequests: mode === 'budget' ? 1 : 4, maxToolCalls: 1, maxRetriesPerRequest: 2, maxMajorRevisions: 0 } });
+        const count = ['unneeded', 'budget'].includes(mode) ? 1 : 2;
+        assert.equal(requests.length, count, mode);
+        assert.deepEqual(saves, [{ content: mode === 'accepted' ? 'answer' : 'original', version: 'original' }], mode);
+        assert.equal(storage.listRequestSnapshots(result.runId).length, count);
+        const usage = storage.getRun(result.runId)!.usage;
+        assert.equal(usage.modelRequests, count);
+        assert.equal(usage.missingUsageReports, mode === 'offline' ? 1 : 0);
+        assert.equal(usage.totalTokens, mode === 'offline' ? null : count * 12);
+        if (count === 2) {
+          assert.deepEqual(requests[1]!.parameters, requests[0]!.parameters);
+          assert.deepEqual(requests[1]!.messages, [{ role: 'user', content: 'only this paragraph' }]);
+          assert.equal(requests[1]!.tools, undefined);
+          assert.equal(storage.listRunEvents(result.runId).filter(e => e.type === 'request.dispatch_attempted' &&
+            e.payload.refinementOf === requests[0]!.requestId).length, 1);
+        }
+      } finally { storage.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+
   it("FH-01 rejects duplicate streamed call IDs before any tool executes", async (t) => {
     const workspacePath = mkdtempSync(join(tmpdir(), "writing-agent-duplicate-call-"));
     const storage = openWorkspaceStorage({ workspacePath });

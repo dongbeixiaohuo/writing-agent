@@ -163,7 +163,7 @@ const caveatBudget = 2;
 const endingCharacters = 200;
 
 export type ProseFinding = {
-  rule: 'source_form' | 'research_wording' | 'sourcing_aside' | 'caveat_budget' | 'repeated_caveat' | 'padded_qualification' | 'ending_causes';
+  rule: 'source_form' | 'research_wording' | 'sourcing_aside' | 'caveat_budget' | 'repeated_caveat' | 'padded_qualification' | 'stance_check' | 'ending_causes';
   count: number;
   examples: string[];
 };
@@ -579,6 +579,19 @@ function hasClosingCauseList(sentence: string, previous: string): boolean {
     parts.every(part => /^[\p{L}\p{N}]{1,10}[。！？!?]?$/u.test(part));
 }
 
+// These constructions can be useful distinctions. Only ask the language
+// editor to test the sentence in context. Never count them against the budget.
+function possibleRedundantStance(sentence: string, previous: string, voice: string, end: number) {
+  const alternatives = /(?:可能|或许|也许|或者).*(?:可能|或许|也许|或者)/u;
+  if (/^(?:仅凭|单凭|只看|光看|只凭|据此)/u.test(sentence) && /不能|无法|没法|难以/u.test(sentence) &&
+      alternatives.test(previous) && /^[^。！？!?\n]*(?:要|得|须|先|看|查|分辨|区分)/u.test(voice.slice(end))) return true;
+  // A narrator rebuts an extreme charge before pivoting to an actual effect.
+  if (/本身(?:并非|并?不是|不等于|不能说明)[^，；。]*(?:理由|依据|证据|过错|违法|失职|失败|错误)[，；](?:可|但|却)/u.test(sentence)) return true;
+  return /^(?:这些|上述|这组|这番|这串|这样|如此)/u.test(sentence) &&
+    /(?:不预设|不替|无意|不打算|不是替|不为)/u.test(sentence) &&
+    /(?:结论|定性|担责|认错|定责|归因|下判断|辩护|开脱)/u.test(sentence);
+}
+
 function collectProseFindings(body: string, blocking: boolean, wholeArticle = body): ProseFinding[] {
   const { prose, voice } = articleText(body);
   const tail = Array.from(prose.slice(-2 * endingCharacters)).slice(-endingCharacters).join('');
@@ -587,6 +600,7 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     orphanedStudyReferences(wholeArticle).filter(reference => voice.includes(reference));
   const research: string[] = [];
   const padded: string[] = [];
+  const stance: string[] = [];
   const asides: string[] = [];
   const caveats: string[] = [];
   const endings: string[] = [];
@@ -596,6 +610,7 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     const sentence = match[0];
     const start = match.index;
     const original = prose.slice(start, start + sentence.length).trim();
+    if (!blocking && possibleRedundantStance(sentence, previous, voice, start + sentence.length)) stance.push(original);
     for (const pattern of [sourceInventory, sourceForm, relayedStudy, researchNote, researchAccessForm, searchPlatformAsVenue, editorialDirection]) {
       for (const form of sentence.matchAll(pattern)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
     }
@@ -634,6 +649,7 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
   }
   add('research_wording', research);
   add('padded_qualification', padded);
+  add('stance_check', stance);
   add('sourcing_aside', asides);
   if (caveatHits > caveatBudget) add('caveat_budget', caveats, caveatHits);
   else if (caveats.length === 2 && (caveats[0] === caveats[1] || caveats.every(text => pendingVerdict.test(text)))) add('repeated_caveat', caveats);

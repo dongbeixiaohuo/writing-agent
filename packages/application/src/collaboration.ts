@@ -31,7 +31,7 @@ import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } f
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
 import { borrowedVoiceCues, closingActionCues, mechanismCues, receiptQuestions, untracedSpeechCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, narrativePurposeCues, simultaneousActionCues, storyOrderCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
-import { finalLintMessages, bindModelEdits, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_REPLY_SCHEMA,
+import { finalLintMessages, questionRefinement, bindModelEdits, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_REPLY_SCHEMA,
   REVIEW_EXCERPT_REPLY, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay, parallelListEchoes } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
@@ -1404,6 +1404,8 @@ export function createWritingCollaboration(options: {
         disableConfiguredThinking: true,
         ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
           expertInstructions(storage, 'language_review', projectId), writingBrief?.audience, scope),
+        ...(!practicalGuide && !scope ? { refineTextOutput: (args: Readonly<Record<string, ModelJsonValue>>) =>
+          questionRefinement(body.content, args, edits => workflow.currentLintSubmission(runId, body, edits), workflow.protectedHypotheses(runId)) } : {}),
         allowedTools: ['submit_writing_stage'], modelTools: [], toolChoice: 'none',
         textOutputTool: { name: 'submit_writing_stage', arguments: { stage: 'language_review', content: body.content }, format: 'json_object',
           completeArguments: submitted => bindModelEdits(normalizeFinalLintResponse(submitted), 'lintEdits', body.id, isStoredVersion) },

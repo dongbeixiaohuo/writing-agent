@@ -151,6 +151,7 @@ export interface WritingWorkflowTools {
   lintSources(runId: string, requested?: { evidenceIds: readonly string[]; text: string }): LintSource[];
   protectedHypotheses(runId: string): string[];
   finalReviewGroups(runId: string, body: ArtifactVersion): ReturnType<typeof linkedRevisionParagraphs>;
+  currentLintSubmission(runId: string, base: ArtifactVersion, edits: unknown): ReturnType<typeof applyLintEdits>;
   pendingRevisionReturn(runId: string): ArtifactVersion | null;
   hasRevisionReturnForAssignment(runId: string, dispatchSeq: number, bodyVersionId: string | null, events: readonly RuntimeEvent[]): boolean;
   readonly definitions: readonly ToolDefinition<never, JsonValue>[];
@@ -3242,6 +3243,7 @@ export function createWritingWorkflowTools(options: {
     lintSources,
     protectedHypotheses,
     finalReviewGroups,
+    currentLintSubmission,
     pendingRevisionReturn,
     hasRevisionReturnForAssignment,
     recoverCentralRevision,
