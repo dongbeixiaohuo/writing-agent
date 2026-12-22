@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -75,6 +75,15 @@ class FactProvider extends ModelProviderBase {
           { paragraphId: 'P19', claimText: '职业由多项任务组成', matchedEvidenceIds: [] },
           { paragraphId: 'P19.2', claimText: '任务自动化未必导致岗位自动化', matchedEvidenceIds: [] },
           { paragraphId: 'P23', claimText: '丹麦研究不能外推到十年之后', matchedEvidenceIds: [] },
+        ] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      if (this.scenario === 'work-title') {
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [
+          { paragraphId: 'P2.2', claimText: '图书馆增加两场讲座', matchedEvidenceIds: ['E042'] },
+          { paragraphId: 'P3.2', claimText: '展厅改在周二闭馆', matchedEvidenceIds: [] },
+          { paragraphId: 'P2.4', claimText: '两场讲座均为免费', matchedEvidenceIds: [] },
         ] }) };
         yield { type: 'completed', finishReason: 'stop' };
         return;
@@ -157,6 +166,18 @@ it('restores two independent claims in the same paragraph and retries an invalid
   ]);
   const prepared = receipts(f.storage, run.runId, 'prepare_fact_check')[0]?.payload.result as { result: { claims: { suggestedQuery: string }[] } };
   assert.deepEqual(prepared.result.claims.map(claim => claim.suggestedQuery), ['Xinghai Institute sample included 54 participants', '星海研究院数据采集在2025年结束']);
+});
+
+it('keeps both halves of a work title in the quoted sentence without renumbering the next fact', async t => {
+  const a = '周刊报道《今晚去哪儿？图书馆夜读指南》提到，图书馆增加两场讲座。';
+  const b = '通讯《别跑空！展厅开放时间》提到，展厅改在周二闭馆。';
+  const f = fixture('# 夜读\n\n现在有了新选择。' + a + '两场讲座均为免费。\n\n' + b + '最后一天不开放。');
+  t.after(() => f.close());
+  const provider = new FactProvider('work-title');
+  assert.ok((await f.start(provider).result).ok);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(claim => claim.articleQuote), [a, b, '两场讲座均为免费。']);
+  assert.match(provider.requests[0]!.system, /设定的读者处境.*普遍结论/u);
 });
 
 it('accepts bare multi-sentence paragraphs and preserves an explicit sentence anchor in the same paragraph', async t => {

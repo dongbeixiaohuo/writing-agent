@@ -12,6 +12,8 @@ export type Group = {
   claimId: string;
   articleQuote: string;
   attributionContext?: string;
+  /** Editorial intent in the manuscript. Never a source for a factual claim. */
+  adviceContext?: string;
   sequenceObject?: string;
   groupObservation?: string;
   bodyQuote?: string;
@@ -102,6 +104,10 @@ export function normalizeExtractionLocators(submitted: Readonly<Record<string, M
       const range = /^(P[1-9]\d*)\.([1-9]\d*)-\1\.([1-9]\d*)$/u.exec(id);
       if (range && Number(range[2]) <= Number(range[3])) claim[field] = range[1] + '.' + range[2] + '-' + range[3];
     }
+    // A body row sometimes echoes its own locator in the title-only link.
+    // Distinct locators must still reach validation as a conflict.
+    if (typeof claim.paragraphId === 'string' && /^P[1-9]\d*(?:\.[1-9]\d*(?:-[1-9]\d*)?)?$/u.test(claim.paragraphId) &&
+        claim.bodyParagraphId === claim.paragraphId) delete claim.bodyParagraphId;
     // This flag only prevents deduplication of a separate body row. It
     // cannot add a body fact to a linked title or waive a title check.
     if (claim.paragraphId === 'T' && typeof claim.bodyParagraphId === 'string' && claim.separateBodyFact === true)

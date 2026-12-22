@@ -44,7 +44,7 @@ async function withLocalServer(
   }
 }
 
-function createProvider(baseURL: string): OpenAICompatibleProvider {
+function createProvider(baseURL: string, toolModel = "mock-tool-model"): OpenAICompatibleProvider {
   return new OpenAICompatibleProvider({
     id: "local-openai-compatible",
     baseURL,
@@ -56,7 +56,7 @@ function createProvider(baseURL: string): OpenAICompatibleProvider {
     allowInsecureHttp: true,
     timeoutMs: 2_000,
     models: {
-      "mock-tool-model": { tools: "supported", usage: "reported" },
+      [toolModel]: { tools: "supported", usage: "reported" },
       "mock-text-model": { tools: "supported", usage: "reported" },
     },
   });
@@ -106,6 +106,52 @@ const readMaterialTool = {
     additionalProperties: false,
   },
 } as const;
+
+
+for (const model of ["deepseek-v4.1-flash", "bailian-token-plan/deepseek-v4.1-flash-1214"]) {
+  it('accepts nullable streamed tool fields without losing fragments for ' + model, async () => {
+    const pieces = [
+      { role: 'assistant', reasoning_content: 'private draft', tool_calls: null },
+      { tool_calls: [{ index: 0, id: 'lookup', function: { name: 'read_material', arguments: '{"material' } }] },
+      { content: null, tool_calls: null },
+      { tool_calls: [{ index: 0, id: null, function: { name: null, arguments: 'Id":"E042"}' } }] },
+      null,
+    ];
+    await withLocalServer((_request, response) => sendSse(response, pieces.map(delta => ({
+      id: 'response', choices: [{ index: 0, delta, finish_reason: delta === null ? 'tool_calls' : null }],
+    }))), async baseURL => {
+      const events = await collectModelEvents(createProvider(baseURL, model).stream({
+        requestId: 'nullable', model, messages: [{ role: 'user', content: '读取材料' }],
+        tools: [readMaterialTool], parameters: { toolChoice: 'required' },
+      }));
+      assert.equal(events.at(-1)?.type, 'completed', JSON.stringify(events.at(-1)));
+      assert.doesNotMatch(JSON.stringify(events), /private draft/);
+      const calls = events.filter(e => e.type === 'tool_call_complete');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.call.id, 'lookup');
+      assert.deepEqual(calls[0]!.call.arguments, { materialId: 'E042' });
+    });
+  });
+}
+
+for (const [name, delta, finish] of [
+  ['wrong container', { tool_calls: {} }, 'stop'],
+  ['missing chunk', null, null],
+  ['no tool', { tool_calls: null }, 'tool_calls'],
+  ['missing arguments', { tool_calls: [{ index: 0, id: 'id', function: { name: 'read_material', arguments: '{}' } }] }, 'tool_calls'],
+] as const) it('rejects invalid streamed tool data: ' + name, async () => {
+  await withLocalServer((_req, res) => sendSse(res, [{ choices: [{ index: 0, delta, finish_reason: finish }] }]),
+    async baseURL => {
+      const events = await collectModelEvents(createProvider(baseURL).stream({
+        requestId: 'malformed', model: 'mock-tool-model', messages: [{ role: 'user', content: '读取材料' }],
+        tools: [readMaterialTool], parameters: { toolChoice: 'required' },
+      }));
+      assert.ok(!events.some(e => e.type === 'tool_call_complete'));
+      const end = events.at(-1);
+      assert.ok(end?.type === 'error');
+      assert.equal(end.error.code, 'MODEL_RESPONSE_INVALID');
+    });
+});
 
 describe("OpenAI-compatible provider", () => {
   it("applies Magpie DeepSeek compatibility per request model, respecting explicit settings", () => {

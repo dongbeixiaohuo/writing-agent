@@ -168,6 +168,11 @@ export async function replayReadingHandoff(fixture: ReadingHandoffFixture,
           yield { type: 'usage', usage: { inputTokens, outputTokens: 10, totalTokens: inputTokens + 10,
             cacheReadTokens: null, reasoningTokens: null } };
         }
+        if (postDraft?.draftAnswer && request.messages[0]?.content.startsWith('只修初稿中标明的段落')) {
+          yield { type: 'text_delta', delta: postDraft.draftAnswer(request) };
+          yield { type: 'completed', finishReason: 'stop' };
+          return;
+        }
         const reader = readerSimulationFixtureEvents(request);
         if (reader) { yield* reader; return; }
         if (postDraft?.factAnswer && request.messages[1]?.content.startsWith('{"factPhase":')) {

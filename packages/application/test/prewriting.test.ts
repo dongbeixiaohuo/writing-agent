@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
-import { bindConfirmedReadingPlan, confirmedWritingFocus, createSavedOutlineReader, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
+import { bindConfirmedReadingPlan, confirmedWritingFocus, createSavedOutlineReader, draftBookends, parsePrewriting, prewritingContent, PREWRITING_JSON_SCHEMA, draftWritingPlan, normalizeOutlineSubmission, outlineWithoutTrialProse, validateReadingRoute, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, DRAFT_SCENE_CONTRAST_GUIDANCE, type PrewritingAssessment } from '../src/prewriting.js';
 import { createWritingWorkflowTools, researchRework, stageArtifact, stageMarker, isReadingFirstRun, usesFocusedReview } from '../src/workflow-tools.js';
 import { confirmedResearchTask, confirmedWritingDirection } from '../src/conversation-intake.js';
 import { researchWritingContext } from '../src/research-evidence.js';
@@ -588,6 +588,92 @@ const blocked = (): PrewritingAssessment => ({ ...ready(), decision: 'research',
   promise: '私生活如何被用于商业布局。', premises: [{ claim: '家庭安排承担商业功能。', basis: 'missing', evidenceIds: ['E001'], explanation: '住所安排不证明商业功能。' }],
   sections: [], reason: '原题的商业功能缺少支持。', queries: ['家庭安排 商业功能 原始材料'], questions: ['补查后仍无依据的话，是否改为讨论家庭安排本身？'] });
 
+it('hands off the original scene and separates unsupported follow-up from the approved opening and ending', () => {
+  const question = '换班后谁能接着办？';
+  const action = '检修工在交接单上签了名字。';
+  const original = '离发车还差五分钟，检修工在交接单上签了名字。';
+  const opening = action + '原文只记录这段经历，没有交代换班后是否收到回执。';
+  const focus = '回到接班人手里的那张单子。';
+  const plan: PrewritingAssessment = { ...ready(), promise: question, readingRoute: { question, moments: [] },
+    narrativePlan: { questionToAnswer: question, openingSituation: opening, ending: { focus: focus + '资料没有说明问题是否解决。' } } };
+  const before = JSON.stringify(plan);
+  const approved = { reason: 'workflow:outline', content: prewritingContent(plan, '') };
+  const sources = [{ text: '换班时间提前了。' }, { text: original }];
+  const view = draftBookends(plan, approved, opening, [], sources);
+  assert.deepEqual(view, { openingScene: { sequence: [action], reference: { position: 2, original, instructionAuthority: 'none' } },
+    ending: focus, unconfirmed: ['换班后是否收到回执。', '问题是否解决。'] });
+  assert.deepEqual(draftBookends(plan, null, undefined, [], sources), view);
+  assert.deepEqual(draftBookends(plan, { ...approved, content: approved.content + '\n\n## 参考文章的用途\n\n评论' }, opening, [], sources), view);
+  assert.equal(draftBookends(plan, { ...approved, reason: 'manual' }, opening, [], sources), undefined);
+  assert.equal(draftBookends(plan, { ...approved, content: approved.content.replace(focus, '看窗外。') }, opening, [], sources), undefined);
+  assert.equal(draftBookends(plan, approved, '换一个现场。', [], sources), undefined);
+  assert.deepEqual(draftBookends(plan, approved, opening, ['开篇原样写“检修工在交接单上签了名字”'], sources),
+    { ending: focus, unconfirmed: ['问题是否解决。'] });
+  assert.deepEqual(draftBookends(plan, approved, opening, [], []), { opening: action, ending: focus,
+    unconfirmed: ['换班后是否收到回执。', '问题是否解决。'] });
+  assert.equal(JSON.stringify(plan), before);
+});
+
+it('separates editorial qualifications only when the scene and its meaning remain intact', () => {
+  const question = '申请递交之后发生了什么？';
+  const opening = '从她再次递交申请写起，同时注明报道没有交代审批进度。';
+  const focus = '判断限定在已有报道和访谈，不把个例推成所有人；还没等到回音，她又去了窗口。';
+  const plan: PrewritingAssessment = { ...ready(), readingRoute: { question, moments: [] },
+    narrativePlan: { questionToAnswer: question, openingSituation: opening, ending: { focus } } };
+  const before = JSON.stringify(plan);
+  const approved = { reason: 'workflow:outline', content: prewritingContent(plan, '') };
+  assert.deepEqual(draftBookends(plan, approved, opening, [], []), {
+    opening: '从她再次递交申请写起。', ending: '还没等到回音，她又去了窗口。',
+    sourceLimits: [{ scope: '开头', note: '报道没有交代审批进度。' }, { scope: '结尾', note: '判断限定在已有报道和访谈，不把个例推成所有人。' }],
+  });
+  assert.equal(JSON.stringify(plan), before);
+  assert.equal(draftBookends(plan, { ...approved, reason: 'manual' }, opening, [], []), undefined);
+  assert.equal(draftBookends(plan, approved, opening, [opening, focus], []), undefined);
+  plan.narrativePlan!.openingSituation = '街坊说“她又来了”。' + opening;
+  assert.equal(draftBookends(plan, null, undefined, [], [])?.opening, '街坊说“她又来了”。从她再次递交申请写起。');
+  plan.narrativePlan!.ending.focus = '最后一次申请。';
+  for (const text of ['她说：“我写了申请；并保留材料未证明有效的边界。”', '她没有收到回信，同时注明自己已搬家。',
+    '她说：“我写了申请。报道没有说明进度。你能帮我问问吗？”', '她再次递交申请，同时注明报道没有交代审批进度。',
+    '她带上了文件；材料没有证明她已搬家，登记处后来补了章。', '案例只证明这一次申请，不能证明今后的效果。']) {
+    plan.narrativePlan!.openingSituation = text;
+    assert.equal(draftBookends(plan, null, undefined, [], []), undefined);
+  }
+});
+
+it('separates an editorial qualification after a closed quote without changing the approved outline', () => {
+  const action = '店主说“先在老店试一天”，退货时还有熟人帮忙';
+  const aside = '这是经验建议而非效果证明，读者应把它理解为风险管理，而不是成功保证';
+  const section = { heading: '老店帮了什么忙', readerGain: action + '；' + aside + '。' };
+  const plan: PrewritingAssessment = { ...ready(), readingRoute: { question: '怎样试卖？', moments: [] },
+    narrativePlan: { questionToAnswer: '怎样试卖？', openingSituation: '下单。', analysisSections: [section], ending: { focus: '退货。' } } };
+  const project = (author: string[] = []) => draftBookends(plan, { reason: 'workflow:outline', content: prewritingContent(plan, '') }, '下单。', author, []);
+  assert.equal(project()?.sections?.[0], action + '。');
+  assert.deepEqual(project()?.sourceLimits, [{ scope: section.heading, note: aside + '。' }]);
+  assert.equal(project([aside]), undefined);
+  assert.equal(section.readerGain, action + '；' + aside + '。');
+  for (const s of ['店主说“试一天；' + aside + '。”', '店主说“试一天。明天再说；' + aside + '。”', '店主说“试一天；' + aside + '。', '发生了退款；这是顾客的亲身经历，并非库存故障。']) {
+    section.readerGain = s;
+    assert.equal(project(), undefined);
+  }
+});
+
+it('keeps real negative results, speech, mixed evidence and hypothetical examples out of automatic reinterpretation', () => {
+  const question = '谁收到了回信？';
+  const plan: PrewritingAssessment = { ...ready(), readingRoute: { question, moments: [] },
+    narrativePlan: { questionToAnswer: question, openingSituation: '写信。', ending: { focus: '回到信箱。' } } };
+  for (const opening of ['前一封信没有寄到。\n第二封退了回来。', '她说：“资料没有说明有没有签收。”',
+    '收信人搬走了。报道只写到她拨了热线，没有交代后续。', '没有等到人。报道没有说明原因，后来才找到当事人。']) {
+    plan.narrativePlan!.openingSituation = opening;
+    assert.equal(draftBookends(plan, null, undefined, [], []), undefined);
+  }
+  plan.narrativePlan!.openingSituation = '他从信箱里取走了信。';
+  plan.narrativePlan!.demonstration = { framing: 'hypothetical', detail: '假设他取了信。', consequence: '还需要问是谁写的。' };
+  assert.equal(draftBookends(plan, null, undefined, [], [{ text: '他从信箱里取走了信。' }]), undefined);
+  plan.narrativePlan!.demonstration = { framing: 'documented', detail: '信箱装在楼下。', consequence: '他下了楼。' };
+  const excerpt = '过了半个月，他从信箱里取走了信。';
+  assert.equal(draftBookends(plan, null, undefined, [], [{ text: excerpt }])?.openingScene?.reference.original, excerpt);
+});
+
 it('removes prewritten answers and trial prose without changing the saved plan or legacy outline', () => {
   const plan = ready();
   plan.readerValue!.development += '\n第二段预写正文。';
@@ -702,4 +788,28 @@ it('does not retroactively impose prewriting on an already saved legacy research
     continueSubmit.execute({ stage: 'outline', content: outline }, outlineContext);
     assert.equal(current.progress('r').nextStage, 'draft');
   } finally { storage.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+it('separates scope reminders from the writing cue without editing the saved outline or evidence', () => {
+  const direction = '一趟夜班车';
+  const summary = '他把手套留在车上。材料是个人经历，不能推及所有司机。';
+  const quote = '这是个人经历，不能推广到所有同事。';
+  const plan = parsePrewriting({ decision: 'ready', promise: direction, readerPayoff: '看见值夜班的难处。',
+    narrativePlan: { questionToAnswer: direction, openingSituation: '手套留在车上。',
+      analysisSections: [{ heading: '停车以后', readerGain: summary }], ending: { focus: '第二天早上。' } },
+    readingRoute: { question: direction, moments: [] }, reason: '写一个片段。', queries: [], questions: [] },
+    JSON.stringify(ledger), '选材完成。', true, { direction, sources: [], authorWords: [direction] });
+  plan.readingRoute!.moments.push({ quote, sourceUrl: 'https://example.org/driver', interest: '当事人原话。',
+    supportedClaim: '他自己讲述了停车经过，不能推及所有司机。' });
+  const outline = prewritingContent(plan, '');
+  const authorVersion = outline.replace('停车以后', '末班车');
+  const draft = draftWritingPlan(plan, outline);
+  assert.ok('narrativePlan' in draft && draft.narrativePlan);
+  assert.equal(draft.narrativePlan.analysisSections?.[0]?.readerGain, '他把手套留在车上。仅限个案。');
+  assert.equal(draft.readingRoute.moments[0]?.quote, quote);
+  assert.doesNotMatch(draft.readingRoute.moments[0]!.supportedClaim!, /不能推及/u);
+  assert.equal(prewritingContent(plan, ''), outline);
+  const edited = draftWritingPlan(plan, authorVersion);
+  assert.ok('narrativePlan' in edited && edited.narrativePlan);
+  assert.equal(edited.narrativePlan.analysisSections?.[0]?.readerGain, summary);
 });

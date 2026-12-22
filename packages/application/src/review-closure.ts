@@ -254,22 +254,30 @@ export function validateColdReviewFindings(value: unknown, body: string, reading
   return validateReviewFindings(parseContract(coldFindingsSchema, value, 'REVIEW_FINDINGS_INVALID', 'findings'), body, new Set(), reading);
 }
 
-// Restore one dropped particle in a long, otherwise literal editorial
-// locator. Never change revision text, fact quotes or heading permissions.
-function restoreEditorialSpan(body: string, quote: string): string {
+// Restore the saved editorial locator only, never revision text, fact quotes
+// or heading permissions. An optional cut can echo the first sequencing
+// marker. Require intact sentences on both sides and an exact remainder.
+function restoreEditorialSpan(body: string, quote: string, repetition: boolean): string {
   if (quote.length < 32 || quote.length >= 900 || /[\r\n“”「」『』"《》]/u.test(quote) || body.includes(quote)) return quote;
   const prefix = quote.slice(0, 12);
   const start = body.indexOf(prefix);
   if (start < 0 || start !== body.lastIndexOf(prefix)) return quote;
-  const saved = body.slice(start, start + quote.length + 1);
-  if (saved.length !== quote.length + 1) return quote;
+  let saved = body.slice(start, start + quote.length + 1);
   let at = 12;
   while (at < quote.length && saved[at] === quote[at]) at++;
-  if (at > quote.length - 8 || saved.slice(at + 1) !== quote.slice(at)) return quote;
-  if (!/\p{Script=Han}[的地也而]\p{Script=Han}/u.test(saved.slice(at - 1, at + 2))) return quote;
-  // A character inside a word (e.g. a place name) is not a particle.
-  const word = new Intl.Segmenter('zh', { granularity: 'word' }).segment(saved).containing(at);
-  if (word?.index !== at || !/^(?:[的地]|[也而][不是会有能可要]?)$/u.test(word.segment)) return quote;
+  if (at > quote.length - 8) return quote;
+  if (repetition && quote[at] === '先' && saved[at] === '再' &&
+      /[。！？][^。！？]*先\p{Script=Han}+[、，]$/u.test(quote.slice(0, at)) &&
+      /^\p{Script=Han}[^。！？]*[。！？].+[。！？]$/u.test(quote.slice(at + 1)) &&
+      saved.slice(at + 1, quote.length) === quote.slice(at + 1)) {
+    saved = saved.slice(0, quote.length);
+  } else {
+    if (saved.slice(at + 1) !== quote.slice(at)) return quote;
+    if (!/\p{Script=Han}[的地也而]\p{Script=Han}/u.test(saved.slice(at - 1, at + 2))) return quote;
+    // A character inside a word (e.g. a place name) is not a particle.
+    const word = new Intl.Segmenter('zh', { granularity: 'word' }).segment(saved).containing(at);
+    if (word?.index !== at || !/^(?:[的地]|[也而][不是会有能可要]?)$/u.test(word.segment)) return quote;
+  }
   const locations = reviewTargetParagraphs(body, saved, articleParagraphs(body));
   return locations.length === 1 && !locations[0]!.listItem && locations[0]!.text.includes(saved) ? saved : quote;
 }
@@ -306,7 +314,7 @@ function checkEditorialHandoff(comment: string, body: string, findings: readonly
 export function validateEditorialFindings(value: unknown, body: string, comment?: string): ReviewFinding[] {
   const findings = parseContract(editorialFindings, value, 'REVIEW_FINDINGS_INVALID', 'findings')
     .map(row => ({ ...row, evidenceIds: row.evidenceIds ?? [],
-      quote: row.kind === 'other' || row.kind === 'minor_repetition' ? restoreEditorialSpan(body, row.quote) : row.quote }));
+      quote: row.kind === 'other' || row.kind === 'minor_repetition' ? restoreEditorialSpan(body, row.quote, row.kind === 'minor_repetition') : row.quote }));
   assertFindingQuotes(findings, body, new Set(), 'REVIEW_FINDINGS_INVALID', 'findings');
   for (const [index, finding] of findings.entries()) {
     if (finding.kind === 'audience_mismatch') {

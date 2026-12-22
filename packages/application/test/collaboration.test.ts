@@ -883,19 +883,27 @@ it('sends the selected role text to each writing stage and preserves its actual 
   for (const id of ['workflow.column_sketch', 'workflow.column_outline']) {
     assert.equal(catalog.get(id)?.group, '提纲师段小纲');
   }
+  assert.match(catalog.get('workflow.column_sketch')!.text, /解释不了.*当事人怎么解释/u);
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /前一个故事哪里变得不同.*不同选择/u);
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /读者还在犹豫.*代价.*退路.*改变他的选择/u);
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection', 'workflow.column_outline']) {
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
+    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
     assert.match(prompt, /隔天还会记住什么/u, id);
     assert.match(prompt, /讲给谁听.*还愿意读这位作者.*别预测流量.*not_applicable/u, id);
     assert.match(prompt, /修改应回答作者原来问的事/u, id);
+    assert.match(prompt, /后半篇.*能照亮彼此的对照.*最早脱节/u, id);
+    assert.match(prompt, /已试过什么.*改变了哪个条件.*必改/u, id);
+    assert.match(prompt, /换了答题的人.*原句/u, id);
     assert.doesNotMatch(prompt, /读完记得住哪一句/u, id);
   }
   assert.deepEqual([...catalog.values()].filter(row => row.group === '标题策划何起名').map(row => row.id), ['expert.title']);
+  assert.match(catalog.get('expert.title')!.text, /读者不认识.*关系或动作/u);
   assert.deepEqual([...catalog.values()].filter(row => row.group === '终审林顺句').map(row => [row.id, row.name]),
     [['expert.language_review', '去 AI 味']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
@@ -4774,5 +4782,42 @@ it('keeps a truncated research submission out of both the ledger and the stage-c
     assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, null);
     assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${result.runId}:research`), []);
     assert.ok(!provider.requests.some(r => collaborationState(r)?.actor === 'outline'));
+  } finally { f.close(); }
+});
+
+it('final-publication draft repairs only the flagged paragraph, without replaying the full draft', async () => {
+  const stop = new AbortController();
+  const draft = '# 夏天的末班车\n\n小陈每天夜里十点下班。\n\n他把一张时刻表贴在车棚。\n\n手头的材料不能说明乘客是谁。\n\n下一班车快进站了。\n\n红伞还靠在最后一排。';
+  const replacement = '司机只记得那把红伞。';
+  let first = 0;
+  let corrected = 0;
+  class LocalDraft extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (request.messages[0]?.content.includes('只修初稿中标明的段落')) {
+        const message = request.messages.map(m => m.content).join('');
+        assert.match(message, /手头的材料/u);
+        assert.doesNotMatch(message, /小陈每天夜里|红伞还靠/u);
+        corrected++;
+        yield { type: 'text_delta', delta: JSON.stringify({ p4: replacement }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      const state = collaborationState(request);
+      if (state?.stage === 'draft') {
+        first++;
+        yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'draft', content: draft })!;
+        return;
+      }
+      if (state?.actor === 'review_editor') { stop.abort(); return; }
+      yield* super.providerStream(request);
+    }
+  }
+  const f = setup(new LocalDraft(), 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  try {
+    const run = await f.app.runDraft({ ...f.input, signal: stop.signal });
+    assert.equal(f.storage.getRun(run.runId)?.status, 'cancelled');
+    assert.deepEqual([first, corrected], [1, 1]);
+    assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)?.content,
+      draft.replace('手头的材料不能说明乘客是谁。', replacement));
   } finally { f.close(); }
 });

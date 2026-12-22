@@ -167,6 +167,8 @@ export interface AgentRequestPolicy {
   readonly optionalHelperTools?: readonly string[];
   readonly expectedBodyVersionId?: string | null;
   readonly scopeId: string;
+  /** Replace stale model history on a narrower correction without replenishing the assignment's retry budget. */
+  readonly contextId?: string;
   /** Optional application-owned semantic task state for progress detection.
    * Include author instructions and bound input versions, excluding changing
    * receipt IDs/counters. Without it the complete user message is compared. */
@@ -1220,6 +1222,7 @@ export class AgentRuntime {
       { role: "user", content: input.userMessage },
     ];
     let scopeId: string | undefined;
+    let contextId: string | undefined;
     let outputRecoveryCount = 0;
     let schemaCorrectionCount = 0;
     let emptyToolFinishRetries = 0;
@@ -1353,6 +1356,10 @@ export class AgentRuntime {
         toolFailureCounts.clear();
         successfulReadCounts.clear();
         remindProgress = false;
+        messages = [{ role: "system", content: policy.systemPrompt }, { role: "user", content: policy.userMessage }];
+        contextId = policy.contextId;
+      } else if (policy !== undefined && contextId !== policy.contextId) {
+        contextId = policy.contextId;
         messages = [{ role: "system", content: policy.systemPrompt }, { role: "user", content: policy.userMessage }];
       } else if (policy !== undefined) {
         // Refresh authoritative state after each tool without sharing another

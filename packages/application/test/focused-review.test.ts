@@ -4,7 +4,7 @@ import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
-import { assertCleanBodyStageContent } from '../src/workflow-tools.js';
+import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
 test('model edits bind to the requested draft, preserving real version conflicts and exact anchor checks', () => {
@@ -233,6 +233,20 @@ test('story reading cues point to the narrator’s words, not quotations, withou
   assert.equal(cues.length, 3);
   assert.match(cues[0]!, /第2次/u);
   assert.ok(cues.every(cue => cue.length <= 96));
+});
+
+test('flags editorial self-defence for rewriting but preserves real caveats, quotations and commitments', () => {
+  const parts = ['这是经验建议，不是效果证明。', '这些只是她这段经历里的条件，不能保证所有人成功。',
+    '不能据此说老方法一定导致失败，也不能说培训单独解决了问题。', '这是他的个人经验，不是对所有人的保证。',
+    '研究观察的是一般问题解决，并非对所有工人的统计；它提供一种机制，不能当成所有人的命运。'];
+  const body = parts.join('\n\n');
+  const expected = [{ rule: 'padded_qualification', count: parts.length, examples: parts }];
+  assert.deepEqual(articleProseFindings(body), expected);
+  assert.deepEqual(JSON.parse(finalLintMessages(body, 'draft', false).userMessage.split('COLLABORATION_STATE=')[1]!).proseFindings, expected);
+  assert.deepEqual(articleSourceFormFindings(body), []);
+  for (const s of ['合同不能保证所有订单都能准时发货。','随访只做了两周，不能据此说半年后有效。','有人说：“这是经验建议，不是效果证明。”','> ' + parts[0]]) {
+    assert.deepEqual(articleProseFindings(s), []);
+  }
 });
 
 test('language review sees a redundant scope preface with its qualification, without blocking the article', () => {
@@ -1129,7 +1143,10 @@ test('the desktop draft and language handoffs recover a dropped numerical source
       drafts++;
       if (drafts === 1) return article.replace(credit, '');
       assert.match(JSON.stringify(request.messages), /E001.*仓库分拣实验研究/u);
-      return article;
+      assert.doesNotMatch(JSON.stringify(request.messages), /轮到小方/u);
+      const repair = JSON.parse(request.messages[1]!.content);
+      assert.deepEqual(repair.ids, ['p2']);
+      return JSON.stringify({ p2: credit + text });
     },
     answer(request, stage) {
       const state = JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
@@ -1883,8 +1900,12 @@ test('final lint reconnects a missing premise in its own paragraph, including af
     consequence: '主管可能会拒绝' }]), anchors, sources, true);
   const context = { kind: 'context', quote: '员工要求定规矩', replacement: paragraph.replacement,
     reason: '前面的修改删掉了要约定的具体事。' };
-  assert.equal(applyLintEdits(legacy.content, 'body', patch([context]), sources, legacy.protectedHypotheses).content,
-    draft.replace(ending, paragraph.replacement));
+  assert.deepEqual(rejectedIndexes(applyLintEdits(legacy.content, 'body', patch([context]), sources, legacy.protectedHypotheses)), [1]);
+  const whole = { ...context, quote: legacy.content.split('\r\n\r\n').at(-1)! };
+  assert.deepEqual(rejectedIndexes(applyLintEdits(legacy.content, 'body', patch([whole]), sources, legacy.protectedHypotheses)), [1]);
+  // Reconstructing the saved body of an older run must still work.
+  assert.equal(applyLintEdits(legacy.content, 'body', patch([context]), sources, legacy.protectedHypotheses,
+    { legacyContextEdits: true }).content, draft.replace(ending, paragraph.replacement));
   for (const change of [{ ...context, quote: title }, { ...context, replacement: '' },
     { ...context, replacement: '这是一段。\n\n这是下一段。' }]) {
     assert.deepEqual(rejectedIndexes(applyLintEdits(legacy.content, 'body', patch([change]), sources, legacy.protectedHypotheses)), [1]);
@@ -2882,4 +2903,124 @@ for (const severity of ['required', 'suggestion', null] as const) test(`the save
   assert.equal(replay.reviewRequests.length, 3);
   assert.equal(replay.bodyVersions.length, noEdits ? 1 : 3);
   assert.equal(replay.finalBody, noEdits ? body : body.replace(claim, correction).replace(materialEdit.quote, materialEdit.replacement));
+});
+
+test('context 半段引文无论是否带段号都不能覆盖原段，且不影响同批合法 wording', () => {
+  const body = [
+    '# 渡口夜校',
+    '窗边的登记册记着每组收纳办法，大家照表归还工具。',
+    '课后，林澈把备用钥匙挂回木钩，又逐格检查了标签。',
+    '灯灭以前，林澈在黑板留下最后一句：守门不是把人心隔开，而是让每把钥匙都有归处。',
+  ].join('\n\n');
+  const original = '课后，林澈把备用钥匙挂回木钩，又逐格检查了标签。';
+  const paragraphId = articleParagraphs(body).find(paragraph => paragraph.text === original)?.id;
+  assert.ok(paragraphId);
+  const expected = body.replace('又逐格检查了标签', '并逐格核对了标签');
+
+  for (const id of [undefined, paragraphId]) {
+    const result = applyLintEdits(body, 'body', patch([
+      {
+        kind: 'context',
+        quote: '林澈把备用钥匙挂回木钩',
+        replacement: '课后，林澈只把备用钥匙挂回木钩，其余安排从此不必再问。',
+        reason: '试图用半句引文改写整段',
+        ...(id ? { paragraphId: id } : {}),
+      },
+      { kind: 'wording', quote: '又逐格检查了标签', replacement: '并逐格核对了标签', reason: '核对动作更准确' },
+    ]), []);
+
+    assert.equal(result.content, expected);
+    assert.deepEqual(result.rejected.map(item => item.index), [1]);
+  }
+});
+
+test('context 完整原段可以替换或合法删除，空串删除不波及有力收尾', () => {
+  const original = '午后的阳光移过窗台，她把开裂的竹片单独收起，留给下次试刀。';
+  const removed = '最后一位客人离开后，许棠关好院门，把没编完的流苏压进软布。';
+  const revised = '午后的阳光移过窗台，许棠先沿纹路查看裂痕，再把能修的竹片放回小篮。';
+  const opening = '每天开门前，许棠先把待修的竹片按厚薄排开，再把细绳浸进温水。';
+  const ending = '许棠熄灯前把窗闩扣好。风还没来，她已经把明天挂上了檐角。';
+  const body = ['# 风铃修补铺', opening, original, removed, ending].join('\n\n');
+  const removedId = articleParagraphs(body).find(paragraph => paragraph.text === removed)?.id;
+  assert.ok(removedId);
+
+  const result = applyLintEdits(body, 'body', patch([
+    { kind: 'context', quote: original, replacement: revised, reason: '补足修补顺序' },
+    { kind: 'context', quote: removed, replacement: '', paragraphId: removedId, reason: '删除重复收尾' },
+  ]), []);
+
+  assert.equal(result.content, ['# 风铃修补铺', opening, revised, ending].join('\n\n'));
+  assert.deepEqual(result.rejected, []);
+});
+
+test('重复引文、错段和不准 wording 均被拒绝，准确 wording 落地而陈旧版本不放行', () => {
+  const first = '搬梯前，小岚检查墙脚的青苔，提醒同伴绕开湿处。';
+  const second = '休息时，小岚检查墙脚的青苔，把新发现记进册页。';
+  const body = [
+    '# 北坡护栏',
+    first,
+    second,
+    '下山前，两人把松动的绳结逐个收紧，再将旧木牌立回原位。',
+    '余晖退到沟底，那块重新立稳的木牌替后来人守住第一步。',
+  ].join('\n\n');
+  const firstId = articleParagraphs(body).find(paragraph => paragraph.text === first)?.id;
+  assert.ok(firstId);
+
+  const duplicate = applyLintEdits(body, 'body', patch([
+    { kind: 'wording', quote: '小岚检查墙脚的青苔', replacement: '小岚查看墙脚的青苔', reason: '精简表达' },
+  ]), []);
+  assert.equal(duplicate.content, body);
+  assert.deepEqual(duplicate.rejected.map(item => item.index), [1]);
+
+  const wrongParagraph = applyLintEdits(body, 'body', patch([
+    {
+      kind: 'context',
+      quote: second,
+      replacement: '休息时，小岚只记下天气，不再查看墙脚。',
+      paragraphId: firstId,
+      reason: '故意绑定另一段',
+    },
+  ]), []);
+  assert.equal(wrongParagraph.content, body);
+  assert.deepEqual(wrongParagraph.rejected.map(item => item.index), [1]);
+
+  const inaccurate = applyLintEdits(body, 'body', patch([
+    { kind: 'wording', quote: '把松动的绳结一一收紧', replacement: '把松动的绳结重新收紧', reason: '引文并不逐字' },
+  ]), []);
+  assert.equal(inaccurate.content, body);
+  assert.deepEqual(inaccurate.rejected.map(item => item.index), [1]);
+
+  const accurate = applyLintEdits(body, 'body', patch([
+    { kind: 'wording', quote: '把松动的绳结逐个收紧', replacement: '把松动的绳结逐一收紧', reason: '只调整准确引文' },
+  ]), []);
+  assert.equal(accurate.content, body.replace('把松动的绳结逐个收紧', '把松动的绳结逐一收紧'));
+  assert.deepEqual(accurate.rejected, []);
+
+  assert.throws(() => applyLintEdits(body, 'body-current', {
+    baseBodyVersionId: 'body-stale',
+    edits: [{
+      kind: 'context',
+      quote: second,
+      replacement: '休息时，小岚把墙脚的新发现逐条记进册页。',
+      reason: '完整段落本身合法，但版本已经陈旧',
+    }],
+  }, []));
+});
+
+test('reading drafts keep ordinary uncertainty and only repair flagged work notes', () => {
+  const original = '# 去向\n\n每一份包裹都签过字，不能据此说每份都已送达。\n\n## 最后一站\n\n报道没有说明接收人是谁。';
+  assert.doesNotThrow(() => assertCleanBodyStageContent('draft', original, undefined, 'reader_review'));
+  const note = '手头的材料不能说明接收人是谁。';
+  const draft = original.replace('报道没有说明接收人是谁。', note);
+  assert.throws(() => assertCleanBodyStageContent('draft', draft, undefined, 'reader_review'),
+    (error: any) => error.code === 'BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS' && error.details.draftRepairHash &&
+      error.details.repairNeighborhoods[0].flaggedParagraphId === 'p4');
+  const repair = { p4: '报道没有说明接收人是谁。' };
+  assert.deepEqual(assembleDraftRepair(draft, ['p4'], repair), { content: original });
+  for (const changed of [{ ...repair, p2: '都送到了。' }, { p4: '## 换掉标题' }, { p4: '一段。\n\n另起一段。' },
+    { p4: note }, { p4: '' }, { content: original }, { p4: null }]) {
+    assert.equal(assembleDraftRepair(draft, ['p4'], changed), undefined);
+  }
+  assert.equal(assembleDraftRepair(draft, ['p3'], { p3: '改小标题' }), undefined);
+  assert.equal(assembleDraftRepair(draft, ['p2', 'p4'], repair), undefined);
 });

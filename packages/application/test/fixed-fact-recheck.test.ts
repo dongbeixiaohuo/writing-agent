@@ -7,9 +7,9 @@ import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '
 import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
 import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
-import { ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
+import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
-import { datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
 import { matchesLocalPassage } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
@@ -166,6 +166,23 @@ test('a prior notice and a later status are a reason to revisit the conflicting 
   assert.ok(judgmentNeedsReview(group, mismatch));
   assert.equal(judgmentNeedsReview(group, { ...mismatch, summary: '分馆不符。', action: '核对分馆名称。' }), false);
   assert.equal(pairVerdicts([group], [mismatch])[0]!.verdict.status, 'CONTRADICTED');
+});
+
+test('a title can recover its own requested source from an exact linked body finding, never a neighbouring case or verdict', () => {
+  const text = '图书馆读者第一次借阅时需要重新设置密码，忘带证件的读者可到前台登记。';
+  const original = source(text, 'library');
+  const ledger = ledgerEntries(ledgerFor(original));
+  const title = { articleQuote: '首次借阅，怎样重新设置密码', claimText: '读者第一次借阅需要重新设置密码', bodyQuote: text,
+    location: 'title' as const, requireTitleSupport: true as const, claimId: 'C001', matchedEvidenceIds: [], candidateEvidenceIds: ['E042'], ledgerMatches: [] };
+  const body = { articleQuote: text, claimText: text, location: 'body' as const, claimId: 'C002',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: text }] };
+  const link = (t: typeof title, b: typeof body, originals = [original]) => linkedTitleLedger(t, [t,b], ledger, originals);
+  assert.deepEqual(link(title,body).matchedEvidenceIds, ['E042']);
+  assert.deepEqual(link(title,{...body, articleQuote: '读者先登记。'}), title);
+  assert.deepEqual(link(title,{...body, ledgerMatches: [{...body.ledgerMatches[0]!, ...{ caseKey: 'A' }}]}), title);
+  assert.deepEqual(link({...title,candidateEvidenceIds:['E099']},body).matchedEvidenceIds, []);
+  assert.deepEqual(link({...title,claimText:'图书馆涨价了',articleQuote:'借阅要涨价？'},body).matchedEvidenceIds, []);
+  assert.deepEqual(link(title,body,[{...original,text:'相同网址，报道已更换。'}]),title);
 });
 
 test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {
@@ -377,4 +394,72 @@ test('a date can be restored from the same original, never another actor or a la
   assert.equal(datedStatusPassage(prepared, quote, ledger, [first, other]), undefined);
   const withdrawn = source(original.text + '次日因暴雨已取消并全部撤回。', 'withdrawn');
   assert.equal(datedStatusPassage(prepared, quote, ledger, [first, withdrawn]), undefined);
+});
+
+test('legacy unresolved locators include the rest of the cited title only in the original unique sentence', () => {
+  const partial = '市报《车站去哪了？';
+  const full = partial+'记者走访东区》称，站点已经搬迁。';
+  assert.equal(completeCitationLocator('周二开会。'+full+'下一次听证另行安排。', partial), full);
+  assert.equal(completeCitationLocator(full+full, partial), partial);
+  assert.equal(completeCitationLocator(partial+'\n记者走访东区》称，站点已经搬迁。', partial), partial);
+  assert.equal(completeCitationLocator(partial+'尚未查明。', partial), partial);
+});
+
+test('a new byline resolves a wrongly targeted search only alongside the original interview', () => {
+  const line = '记者宋晓走访市图书馆时，徐女士说她每周都来借书。';
+  const quote = '徐女士说她每周都来借书。';
+  const point = '摘录无法确认记者姓名为宋晓。';
+  const credit = '本报讯（记者宋晓）';
+  const gap = '记者宋晓走访市图书馆时';
+  assert.equal(gapStatement(gap, point), gap);
+  assert.equal(gapStatement(gap, '缺少证据证明采访发生在当天。'), gap);
+  assert.equal(gapStatement(gap, '记者未到场。'), '记者未到场。');
+  const priorReview = { originalQuotes: [quote], gapTarget: point };
+  const b: FactBlocker = { prepared: undefined, snapshotId: 's', knownProofs: [{quote}], priorReview,
+    claim: { articleQuote: line, claimText: line, claimId: 'C007', location: 'body', claimType: 'other',
+      status: 'CONTRADICTED', risk: 'red', supportScope: 'partial', matchedEvidenceId: null, sourceReference: null,
+      evidenceSummary: point, recommendedAction: '核对作者',
+      externalGap: { articleQuote: gap, point, status: 'CONTRADICTED', verificationRecordIds: [], summary: point } } };
+  const group: Group = { articleQuote: line, claimText: line, claimId: 'C001', route: 'external',
+    evidence: [{ ...source(credit + quote, 'paper'), claimId: 'C001', start: 0, id: 'C001.1', callId: 'call-paper' }], searchLimitations: [] };
+  assert.ok(correctedReviewContext(b, group, credit, line));
+  assert.ok(!correctedReviewContext(b, group, '本报讯（记者张明）', line));
+  assert.ok(!correctedReviewContext(b, { ...group, evidence: [] }, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, gapTarget: gap } }, group, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, originalQuotes: [credit + quote] } }, group, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, originalQuotes: ['其他采访。'] } }, group, credit, line));
+});
+
+test('only a newly supplied explicit suggestion can disambiguate a script in a headline', () => {
+  const title = '孩子换班后，先问“午休怎么过”';
+  const tip = '我建议先问“午休怎么过”。';
+  const fact = '班主任回忆，换班后很多学生不习惯新教室。';
+  const body = fact + '\n\n' + tip;
+  assert.equal(titleAdviceContext(title, body), tip);
+  assert.equal(titleAdviceContext(title + '提高了成绩', body), undefined);
+  assert.equal(titleAdviceContext('校长说“午休怎么过”', body), undefined);
+  assert.equal(titleAdviceContext(title, fact), undefined);
+  assert.equal(titleAdviceContext(title, tip + '\n' + tip), undefined);
+  const point = '缺少证据证明家长问过“午休怎么过”。';
+  const priorReview = { originalQuotes: [fact] };
+  const b: FactBlocker = { prepared: undefined, snapshotId: 's', knownProofs: [{quote: fact}], priorReview,
+    claim: { articleQuote: title, claimText: fact, bodyQuote: fact, claimId: 'C003', location: 'title', claimType: 'other',
+      status: 'UNSUPPORTED', risk: 'red', supportScope: 'partial', matchedEvidenceId: 'E042', sourceReference: null,
+      evidenceSummary: point, recommendedAction: '确认标题',
+      externalGap: { articleQuote: title, point, status: 'UNSUPPORTED', verificationRecordIds: [], summary: point } } };
+  const group: Group = { articleQuote: title, bodyQuote: fact, adviceContext: tip, claimText: fact, claimId: 'C001',
+    titleClaim: true, route: 'external', searchLimitations: [],
+    evidence: [{ ...source(fact, 'teacher'), claimId: 'C001', start: 0, id: 'C001.1', callId: 'call-teacher' }] };
+  assert.ok(!correctedReviewContext(b, { ...group, evidence: [] }, fact, body));
+  assert.ok(correctedReviewContext(b, group, fact, body));
+  const withNote = (note: string) => ({ ...b, claim: { ...b.claim, externalGap: { ...b.claim.externalGap!, point: note } } });
+  assert.ok(correctedReviewContext(withNote('缺少证据证明家长问过“怎么过”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长问过“怎么去”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长问过“过”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长实际执行过。'), group, fact, body));
+  assert.ok(!correctedReviewContext(b, group, '这个学校有食堂。', body));
+  assert.ok(!correctedReviewContext(b, group, fact, fact));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, adviceContext: tip } }, group, fact, body));
+  assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, status: 'CONTRADICTED' } }, group, fact, body));
+  assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, claimText: tip } }, { ...group, claimText: tip }, fact, body));
 });

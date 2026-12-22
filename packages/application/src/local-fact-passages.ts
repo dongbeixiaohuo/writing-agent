@@ -5,7 +5,7 @@ import { chooseFactGapWindows, type FactWindow } from './fact-evidence-windows.j
 import { savedNumberedSearchResults, searchDayHint } from './fact-search.js';
 import { criticalOutlineReceipt } from './research-supplement.js';
 import { intakeSearchReceipts } from './intake-research.js';
-import type { LedgerEntry } from './fact-ledger-comparison.js';
+import { articleSentences, listFactDurations, sharesFactContext, type LedgerEntry } from './fact-ledger-comparison.js';
 import type { PrewritingAssessment } from './prewriting.js';
 
 type Store = Pick<StoragePort, 'getArtifactVersion' | 'getMaterial'> & Pick<SessionStore, 'listRunEvents'>;
@@ -404,6 +404,19 @@ export function precedingStudy(body: string, quote: string): string | undefined 
   return previous?.includes('《') && previous.length <= 300 ? previous : undefined;
 }
 
+// If the draft names the reporter, keep the credit with the interview.
+// Use only the same contiguous source and the existing passage allowance.
+function includeByline(w: FactWindow, source: Source, claim: Claim): FactWindow {
+  if (source.localKind !== 'research' || !claim.articleQuote.includes('记者')) return w;
+  const before = source.text.slice(0, w.start);
+  const credit = [...before.matchAll(/(?:^|\n)[^\n]*?[（(【]?\s*记者\s*(\p{Script=Han}+)(?=[)）】\s])/gu)];
+  if (credit.length !== 1 || !claim.articleQuote.includes('记者' + credit[0]![1])) return w;
+  const start = credit[0]!.index;
+  const end = w.start + w.text.length;
+  if (end - start > 1200 || /\n#{1,3}\s/u.test(before.slice(start).trim())) return w;
+  return { ...w, start, text: source.text.slice(start, end) };
+}
+
 // Search saved originals with corpus term rarity and continuous local context.
 export function localFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[] = []): FactWindow | undefined {
   const focus = focusFor(claim, sources, preferredUrls);
@@ -437,7 +450,7 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
       }
     }
   }
-  return best && withSpeakerLabels(includeQualifiedHeading(best.window, best.source, focus), best.source);
+  return best && withSpeakerLabels(includeByline(includeQualifiedHeading(best.window, best.source, focus), best.source, claim), best.source);
 }
 export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
   'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
@@ -522,6 +535,41 @@ export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], 
     }
   }
   return result;
+}
+
+// A duration by itself can select an unrelated person. Recover the literal
+// interview passage only when the article independently identifies the same
+// speaker, duration and subject. This is a locator, never a verdict.
+export function titleDurationExample(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  body: string): FactWindow | undefined {
+  if (claim.location !== 'title' || !claim.requireTitleSupport || !claim.bodyQuote || !bookmarks.length) return;
+  const durations = listFactDurations(claim.articleQuote);
+  const span = durations[0];
+  if (!span || durations.length !== 1 || span.key.startsWith('approx:')) return;
+  const same = (text: string) => listFactDurations(text).find(d => d.key === span.key);
+  if (!same(claim.claimText) || !same(claim.bodyQuote)) return;
+  const focus = focusFor(claim, sources);
+  const candidates = articleSentences(body).flatMap(({ segment }) => {
+    const d = same(segment);
+    return d ? [d.context.replace(d.text, '')] : [];
+  });
+  let match: FactWindow | undefined;
+  for (const { sourceUrl, quote } of bookmarks) {
+    const speech = /“([^“”]+)”([\p{Script=Han}]+?)(?:说|坦言|表示|回忆|告诉|提到)/u.exec(quote);
+    if (!speech || !claim.suggestedQuery?.split(/\s+/u).includes(speech[2]!)) continue;
+    const d = same(speech[1]!);
+    if (!d || !candidates.some(text => text.includes(speech[2]!) &&
+      sharesFactContext(text, d.context.replace(d.text, '')))) continue;
+    for (const source of sources) {
+      if (source.localKind !== 'research' || source.url !== sourceUrl || !sourceMatches(focus, source)) continue;
+      const start = source.text.indexOf(quote);
+      if (start < 0) continue;
+      if (start !== source.text.lastIndexOf(quote) || quote.length > 1200 ||
+          (match && (match.url !== source.url || match.text !== quote))) return;
+      match = { ...source, claimId: claim.claimId, start, text: quote };
+    }
+  }
+  return match;
 }
 
 // A candidate ledger id is a routing hint. A title may quote a different

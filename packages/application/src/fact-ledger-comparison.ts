@@ -397,3 +397,28 @@ export function verifyLedgerCandidates(articleQuote: string, claimText: string, 
   }
   return matches;
 }
+
+export function citedSentenceRange(text: string, segment: ReturnType<typeof articleSentences>, first: number, last: number) {
+  // Keep the sentence IDs already sent to the model. ICU can put a
+  // boundary inside a cited work's name. Include both pieces only when
+  // the pair closes in this paragraph, without swallowing the next fact.
+  const titles = [...text.matchAll(/《[^《》\r\n]+》/gu)];
+  const inside = (offset: number) => titles.some(t => t.index < offset && offset < t.index + t[0].length);
+  while (first > 0 && inside(segment[first]!.index)) first--;
+  while (last + 1 < segment.length && inside(segment[last + 1]!.index)) last++;
+  return text.slice(segment[first]!.index, segment[last]!.index + segment[last]!.segment.length).trim();
+}
+
+// A saved unresolved check can predate the citation fix. Only repair a
+// unique, verbatim sentence locator in an unchanged paragraph.
+export function completeCitationLocator(body: string, quote: string) {
+  if (!/《[^《》\r\n]*[！？!?]$/u.test(quote)) return quote;
+  const pos = body.indexOf(quote);
+  if (pos < 0 || pos !== body.lastIndexOf(quote)) return quote;
+  const line = body.slice(body.lastIndexOf('\n', pos) + 1).split(/\r?\n/u, 1)[0]!.trim();
+  const spans = articleSentences(line);
+  const i = spans.findIndex(s => s.segment.trim() === quote);
+  if (i < 0) return quote;
+  const full = citedSentenceRange(line, spans, i, i);
+  return full.startsWith(quote) && full.length <= 1200 ? full : quote;
+}

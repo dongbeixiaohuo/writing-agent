@@ -13,8 +13,20 @@ const researchWording = /(?:研究|论文)的摘要(?:显示|称|指出|写道)|
 // Flag the scaffolding, not the qualification. A real limit can be essential
 // even in a short article, so this cue never blocks publication on its own.
 const paddedQualification = /不能(?:直接|据此|由此)?(?:推广到|推及|概括).{1,40}但.{0,14}(?:指出|指向|提示|揭示).{0,22}(?:方向|可能性|问题)|这并?不是说(?:所有|每个|任何).{1,42}而是说.{0,18}(?:取决于|要看|在于)|这是(?:对|关于)?[^。！？\n]{0,10}(?:趋势|风险|可能性)的(?:判断|分析|预测)[，,]并?不是(?:所有|每个|全部)[^。！？\n]{0,20}(?:现实|事实|结果|情况)/u;
+// Advisory only. Keep a concrete limitation ("no sustained effect was
+// measured") distinct from a writer stepping out to defend the example.
+function editorialQualification(sentence: string) {
+  return /^这(?:些)?(?:只)?是(?:他|她|他们|她们)?的?(?:个人|经验|实践)?(?:建议|经验|做法)[，,](?:并?不是|不能当(?:成|作)?|而非)(?:(?:效果|成效|因果)的?(?:证明|证据)|对所有人的保证)/u.test(sentence) ||
+    /^(?:这(?:些)?只是|这不是)[^。！？\n]*?(?:(?:经历|个案|例子)(?:里|中)的(?:条件|做法)[，,]不能保证所有|所有[^。！？，,]*的保证[，,]而是[^。！？]*(?:经历|个案|例子)(?:里|中)的条件)/u.test(sentence) ||
+    /^(?:这项|该|上述)?研究[^。！？\n]*(?:并非|不是)对[^。！？\n]*的统计[；;，,]/u.test(sentence) ||
+    /^不能(?:据此|由此)(?:说|断言|认定)[^，,。！？\n]+[，,]也不能(?:据此|由此)?(?:说|断言|认定)/u.test(sentence);
+}
+
 // Only surface the pair together. The second sentence may carry the actual
 // limit (or need the noun from the first one). Don't cross a paragraph.
+// Local wording hints, not new blocking checks. Keep the useful clause
+// after the turn and distinguish a sample limit from a ban on actual use.
+const detachedScope = /^(?:这(?:次|批|组)?(?:的)?(?:\d+|[一二三四五六七八九十百]+)(?:名|位)?(?:人|受访者|参与者|样本)(?:并)?(?:代表不了|不能代表)所有[^。！？\n，,]+[，,](?:但|却|不过)|这些(?:只)?是个案[，,](?:但|却|不过)|这些(?:数字|数据)(?:并)?不能用来(?:独立|直接)?(?:推算|估算)总体|(?:报道|公告|方案)(?:给出?|描述)的是[^。！？\n，,]+[，,](?:(?:尚|还)?不能说明已经|不是已经)(?:见效|奏效)|这是(?:他|她|他们|她们|个人)的经验[，,]不是效果证明)/u;
 const scopeRestatement = /^(?:(?:(?:不过|但|然而)[，,]?)?这[个种一项](?:解释|结论|判断|说法)(?:也)?有(?:适用)?边界。(?:并非|并不是|只有|仅限|只适用)|这[组批份项些](?:数据|调查|统计|研究)(?:并)?不能(?:说明|证明|代表)(?:全行业|所有|整个|全部)[^。！？\n]{0,36}。(?:它们?|样本|数据)(?:只|仅)?来自)[^。！？\n]{1,72}。/u;
 // Match an instruction to the writer, not a discussion of workplace boundaries
 // or an explanation of survey methods. The rest of the sentence may be vital.
@@ -307,10 +319,17 @@ export function studyAttributionIssues(body: string, sources: readonly StudySour
         issues.push({ kind: 'population', evidence_id, title, quote });
       }
       if (matches.every(n => introduced.has(n)) || !pair && !/研究|综述|实验|试验|问卷|样本|参与者|受访者/u.test(paragraph)) continue;
-      const refersBack = introduced.size > 0 && /(?:这|该|同一|上述|前述)[项份篇本]?[\p{Script=Han}]{0,8}?(?:综述|论文|研究|调查|实验|问卷)/u.test(paragraph);
+      // “该文还转述了…” may refer to a second study in the same review.
+      // A different intervening source breaks that link even if it is adjacent.
+      const relay = /(?:该文|这篇文章|同一篇文章)(?:还|也|又)?(?:转述|提到|援引|引用|介绍|记录)/u.test(paragraph);
+      const previous = relay && passages.slice(0, i).findLast(p => p.ids.size || hasStudyCredit(p.original));
+      const refersBack = relay
+        ? previous && (!previous.ids.size || previous.ids.has(evidence_id)) &&
+          [title, originalTitle].some(name => name && previous.original.includes('《' + name + '》'))
+        : introduced.size > 0 && /(?:这|该|同一|上述|前述)[项份篇本]?[\p{Script=Han}]{0,8}?(?:综述|论文|研究|调查|实验|问卷)/u.test(paragraph);
       matches.forEach(n => introduced.add(n));
       const prior = passages[i - 1];
-      const linked = prior && prior.text.trim() && (!prior.ids.size || prior.ids.has(evidence_id)) &&
+      const linked = !relay && prior && prior.text.trim() && (!prior.ids.size || prior.ids.has(evidence_id)) &&
         /研究|综述|调查|实验|问卷|论文/u.test(prior.original) && hasStudyCredit(prior.original);
       const companyCredit = namedOrganizations && internalStudyCredits(paragraph).some(name => namedOrganizations.includes(name));
       if (!refersBack && !companyCredit && !hasStudyCredit(current.original) && !linked && !current.original.includes(title)) {
@@ -616,7 +635,8 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     }
     const scopePair = !blocking && scopeRestatement.exec(voice.slice(start, start + 160));
     if (scopePair) padded.push(prose.slice(start, start + scopePair[0].length));
-    else if (!blocking && paddedQualification.test(sentence)) padded.push(original);
+    else if (!blocking && (paddedQualification.test(sentence) || detachedScope.test(sentence.trim()) ||
+        editorialQualification(sentence.trim()))) padded.push(original);
     else if (researchWording.test(sentence)) research.push(original);
     if (sourcingAside.test(sentence) || start + sentence.length > tailStart &&
         /(?:是否|如何|哪些|能否).{0,80}(?:还|仍|都)?(?:需要|要|得|有待)(?:等|等待|靠)?后续(?:事实|消息|报道|进展)(?:来回答|来证实|确认)?[。！]?\s*$/u.test(sentence)) asides.push(original);

@@ -101,6 +101,7 @@ test('the outline can revise the first interpretation after reading a detail and
   const revised = '交接清单只记了交出什么，却没写谁能接手。';
   const replay = await replayReadingHandoff({ ...column, columnSketch(request) {
     const state = stateOf(request);
+    assert.match(request.messages[0]!.content, /各自想办成什么.*下一步/u);
     assert.ok(state.sketchSchema.properties.moments);
     assert.equal(state.sketchSchema.properties.narrativePlan, undefined);
     assert.deepEqual(state.sourceReadings, [{ url: reading.url, text: reading.text }]);
@@ -108,6 +109,7 @@ test('the outline can revise the first interpretation after reading a detail and
   }, outlineAnswer(plan, request) {
     const state = stateOf(request);
     assert.deepEqual(state.discoveries, [moment]);
+    assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
     assert.equal(state.evidenceQuestion, undefined);
     assert.ok(state.outlineOutputSchema.properties.prewriting.properties.narrativePlan);
     return { prewriting: { readingRoute: { moments: [moment] }, readerPayoff: revised,
@@ -116,12 +118,60 @@ test('the outline can revise the first interpretation after reading a detail and
   assert.equal(replay.outlineRequests, 1);
   const draft = stateOf(replay.draftRequest!);
   assert.equal(draft.writingPlan.readerPayoff, revised);
+  assert.match(replay.draftRequest!.messages[0]!.content, /谁先换个做法.*对方/u);
   assert.equal(draft.writingPlan.narrativePlan.ending.focus, revised);
   assert.equal(draft.writingPlan.readingRoute.question, topic);
   assert.equal(draft.writingPlan.readingRoute.moments[0].quote, reading.text);
   assert.equal(draft.discoveries, undefined);
   assert.doesNotMatch(JSON.stringify(draft), /已经完成交接/u);
   assert.equal(replay.draftRequest!.parameters.lightReasoning, true);
+});
+
+test('the draft request points back into the selected passage without prescribing the opening paragraph', async () => {
+  const source = { ...reading, text: '交接前一天晚上，值班工程师试着登入告警系统，页面提示账户权限不足。' };
+  const opening = '值班工程师试着登入告警系统。';
+  const replay = await replayReadingHandoff({ ...column, firstReading: source, supplement: source,
+    researchLedger: column.researchLedger.replaceAll(reading.text, source.text),
+    columnSketch() { return JSON.stringify({ moments: [{ ...moment, quote: source.text }] }); },
+    outlineAnswer(plan) {
+      return { prewriting: { readingRoute: { moments: [{ ...moment, quote: source.text }] }, readerPayoff: payoff,
+        narrativePlan: { ...plan.narrativePlan, demonstration: null, openingSituation: opening + '报道没有交代账号后来是否恢复。' } } };
+    } }, 'not_authorized');
+  const draft = stateOf(replay.draftRequest!);
+  const scene = draft.openingScene;
+  assert.ok(scene);
+  const delivered = scene.from === 'sourceReadings' ? draft.sourceReadings : draft.writingPlan.readingRoute.moments;
+  assert.equal(scene.reference.original, source.text);
+  assert.equal(scene.reference.instructionAuthority, 'none');
+  assert.equal(delivered[scene.reference.position - 1].text ?? delivered[scene.reference.position - 1].quote, source.text);
+  assert.deepEqual(scene.sequence, [opening]);
+  assert.deepEqual(draft.unconfirmed, ['账号后来是否恢复。']);
+  assert.equal(draft.confirmedOpening, undefined);
+  assert.equal(draft.writingPlan.narrativePlan.openingSituation, undefined);
+});
+
+test('the writer receives the actual turning point apart from scope reminders embedded in the plan', async () => {
+  const focus = '让接手人当场恢复一份备份';
+  const gain = '原管理员离职，接手人仍在等授权。';
+  const replay = await replayReadingHandoff({ ...column, columnSketch() { return JSON.stringify({ moments: [moment] }); },
+    outlineAnswer(plan) {
+      return { prewriting: { readingRoute: { moments: [moment] }, readerPayoff: payoff, narrativePlan: {
+        ...plan.narrativePlan, demonstration: null,
+        analysisSections: [{ heading: '谁能恢复', readerGain: gain + '案例只证明这一次交接，不能证明长期维护效果。' }, ...sections.slice(1)],
+        ending: { focus: focus + '；并保留材料未证明长期有效的边界。' },
+      } } };
+    } }, 'not_authorized');
+  const draft = stateOf(replay.draftRequest!);
+  const plan = draft.writingPlan.narrativePlan;
+  assert.equal(plan.ending.focus, focus + '。');
+  assert.equal(plan.analysisSections[0].readerGain, gain);
+  assert.deepEqual(plan.analysisSections.slice(1), sections.slice(1));
+  assert.deepEqual(draft.sourceLimits, [
+    { scope: '谁能恢复', note: '案例只证明这一次交接，不能证明长期维护效果。' },
+    { scope: '结尾', note: '材料未证明长期有效。' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(draft.writingPlan), /不能证明长期|未证明长期/u);
+  assert.equal(draft.writingPlan.readingRoute.moments[0].quote, reading.text);
 });
 
 test('a stored earlier sketch is advisory when its proposed ending conflicts with what the sources show', async () => {

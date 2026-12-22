@@ -4,8 +4,8 @@ import type { SessionStore } from '../../runtime/session/src/index.js';
 import { ToolExecutionFault, ToolRegistry, type ToolDefinition, type ToolExecutionContext } from '../../runtime/tools/src/index.js';
 import { createFactSearchTools, factSearchResultUrls, independentQueryKey, OUTLINE_SEARCH_ORIGIN, savedNumberedSearchResults, type FactSearchResult } from './fact-search.js';
 import { createFactSourceTool } from './fact-web.js';
-import type { ConfirmedWritingFocus, PrewritingAssessment } from './prewriting.js';
-import { hasBonusCalculationDetails, SELECTED_RESEARCH_EXCERPT_LIMIT, type ResearchReading } from './research-readings.js';
+import { describesExchange, type ConfirmedWritingFocus, type PrewritingAssessment } from './prewriting.js';
+import { hasCalculationDetails, SELECTED_RESEARCH_EXCERPT_LIMIT, type ResearchReading } from './research-readings.js';
 
 type ResearchSearch = ReturnType<typeof createFactSearchTools>;
 type History = Pick<SessionStore, 'listRunEvents'> & Pick<StoragePort, 'inspectProject'>;
@@ -60,10 +60,9 @@ type SupplementEvidence = NonNullable<ResearchReading['supplementEvidence']>;
 const MAX_SOURCE_READS = 6;
 function supplementGaps(plan: PrewritingAssessment, focus?: ConfirmedWritingFocus): ResearchGap[] {
   const requested = [...(plan.researchGaps ?? []), ...(plan.researchGap ? [plan.researchGap] : [])];
-  if (!focus?.workplacePay) return requested;
-  return requested.filter(({ query }) => /老板|主管|上司|员工|职工|公司|企业/u.test(query) &&
-    /奖金|绩效工资|加薪|调薪|谈钱|谈薪|待遇/u.test(query) &&
-    /提问|问|谈|解释|回应|反馈|争议|质疑|拒绝|回避|对待|分配|公开|告知|协商|格局|在乎/u.test(query));
+  // For a question about unequal treatment, a blank form cannot
+  // establish how the other party actually responded.
+  return focus?.comparison ? requested.filter(({ query }) => !/模板|空白表格/u.test(query)) : requested;
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -85,20 +84,16 @@ function officialPublication(url: string) {
   return /(?:^|\.)(?:szse\.cn|sse\.com\.cn|neeq\.com\.cn|court\.gov\.cn|hshfy\.sh\.cn)$/u.test(host);
 }
 
-function bonusConversation(text: string) {
-  return /奖金|绩效工资|加薪|调薪|谈钱|谈薪|工资待遇/u.test(text) && /(?:员工|职工).{0,16}(?:问|质疑|申诉|不清楚|协商)|(?:主管|老板|公司).{0,16}(?:回答|叮嘱|回避|解释|回应|告知|拒绝)/u.test(text);
-}
-
-function bonusEvidence(url: string, text: string): SupplementEvidence | null {
-  if (hasBonusCalculationDetails(text)) {
+function comparisonEvidence(url: string, text: string): SupplementEvidence | null {
+  if (hasCalculationDetails(text)) {
     // A named employer in a vendor story or a forum proposal is not proof of adoption.
     if (officialPublication(url) && /本院(?:认为|查明|认定)|法院(?:审理|查明|认定)|董事会.{0,14}(?:审议|通过)|招股说明书|问询函.{0,16}回复|公司编制有/u.test(text) &&
         !/初步构思|请大家帮我看看|拟定的算例/u.test(text)) {
-      return { kind: 'documented_rule', useBoundary: '仅说明这份原文所载企业、岗位和期间的口径。判决的当事人说法与法院认定分别归属，不推及其他公司的奖金。' };
+      return { kind: 'documented_rule', useBoundary: '仅说明原文所载对象和期间的口径。区分当事人说法与裁判认定。' };
     }
-    return { kind: 'calculation_example', useBoundary: '只可用作算法示意或方案草稿。不能据此说某公司已经实行，也不能用它推算报道人物的奖金。' };
+    return { kind: 'calculation_example', useBoundary: '仅说明计算方法，不能由算例推定已实际执行。' };
   }
-  if (bonusConversation(text)) return { kind: 'reported_context', useBoundary: '只说明原文记载的沟通、回应或争议，不能据此补出实际计算规则。' };
+  if (describesExchange(text)) return { kind: 'reported_context', useBoundary: '只说明原文记载的沟通、回应或争议，不能据此补出实际计算规则。' };
   return null;
 }
 
@@ -112,7 +107,7 @@ function matchingExcerpt(left: string, right: string) {
   }
   return false;
 }
-function rankedCandidates(events: ReturnType<SessionStore['listRunEvents']>, bonusFocused: boolean) {
+function rankedCandidates(events: ReturnType<SessionStore['listRunEvents']>, comparison: boolean) {
   const candidates = events.flatMap(event => {
     if (event.type !== 'tool.completed') return [];
     const found = asObject(event.payload.result)?.result as FactSearchResult | undefined;
@@ -131,15 +126,15 @@ function rankedCandidates(events: ReturnType<SessionStore['listRunEvents']>, bon
     }) : urls.map(url => ({ url, title: '', excerpt: found.evidenceText }));
     return rows.map(row => {
       const sample = `${row.title}\n${row.excerpt}`;
-      const hasCalculation = hasBonusCalculationDetails(sample);
+      const hasCalculation = hasCalculationDetails(sample);
       const official = officialPublication(row.url);
-      const rank = !bonusFocused ? 1 : bonusConversation(sample) ? (official ? 6 : 5) : hasCalculation ? (official ? 4 : 2) :
-        official && /奖金|绩效工资/u.test(sample) ? 1 : 0;
+      const rank = !comparison ? 1 : describesExchange(sample) ? (official ? 6 : 5) : hasCalculation ? (official ? 4 : 2) :
+        official ? 1 : 0;
       return { ...row, rank, operationId };
     });
   });
   return candidates.filter(candidate => candidate.rank > 0).sort((a, b) => b.rank - a.rank ||
-    (bonusFocused ? Number(pdfLink(a.url)) - Number(pdfLink(b.url)) : 0));
+    (comparison ? Number(pdfLink(a.url)) - Number(pdfLink(b.url)) : 0));
 }
 
 type Events = ReturnType<SessionStore['listRunEvents']>;
@@ -247,7 +242,7 @@ export function createOutlineSupplement(storage: StoragePort & Pick<SessionStore
       const titles = new Set(read.map(event => event.payload.sourceTitle).filter(Boolean));
       const selected: Candidate[] = [];
       const excerpts: { url: string; text: string }[] = [];
-      for (const candidate of rankedCandidates(history.filter(event => event.operationId === latestSearch), Boolean(focus?.workplacePay))) {
+      for (const candidate of rankedCandidates(history.filter(event => event.operationId === latestSearch), Boolean(focus?.comparison))) {
         if (selected.length === remaining) break;
         const key = sourceKey(candidate.url);
         const title = candidate.title.split(' - ')[0]!.trim();
@@ -275,8 +270,8 @@ export function createOutlineSupplement(storage: StoragePort & Pick<SessionStore
         { ...context, operationId });
       if (!stillRunning()) throw new ToolExecutionFault('ABORTED', '写前补查已停止。');
       const raw = result.ok && toolName === 'read_fact_source' ? asObject(result.result) : undefined;
-      const classification = focus?.workplacePay && typeof raw?.text === 'string' && typeof raw.finalUrl === 'string'
-        ? bonusEvidence(raw.finalUrl, raw.text.slice(0, 6000)) : undefined;
+      const classification = focus?.comparison && typeof raw?.text === 'string' && typeof raw.finalUrl === 'string'
+        ? comparisonEvidence(raw.finalUrl, raw.text.slice(0, 6000)) : undefined;
       storage.recordRunEvent({ projectId, runId, operationId, type: result.ok ? 'tool.completed' : 'tool.failed',
         payload: { requestId, callId: operationId, result: result as unknown as JsonValue,
           ...(classification !== undefined ? { supplementEvidence: classification } : {}) } });

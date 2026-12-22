@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, bookmarkedGapPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
+import { titleDurationExample, additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, bookmarkedGapPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
 import { ledgerEntries } from '../src/fact-ledger-comparison.js';
 import { bookmarkedEventPassage, linkedTitlePassage, linkedTitleSentence, prepareWithLocalSources, quotedReadingClaims, quotedStatusInTitle } from '../src/fixed-fact-check.js';
 
@@ -475,4 +475,26 @@ it('uses the bound original for translated fund and experiment claims instead of
   }
   const unsupported = claim('这项实验发现失业者申请了失业保险。', 'Spain UBI experiment unemployment insurance applications deadlines');
   assert.equal(localFactPassage(unsupported, [background, spanish], [spanish.url]), undefined);
+});
+
+it('uses the same speaker and duration in the article and a literal bookmark to locate a title example', () => {
+  const url = 'https://example.org/profiles';
+  const quote = '“三个月的高原训练让我重新学会分配体力。”夏云说，她在第一次比赛后才懂得调整节奏。';
+  const mark = { sourceUrl: url, quote };
+  const title: Claim = { ...claim('训练三个月后比赛仍有难处', '训练 夏云', '训练三个月后比赛还难在哪'),
+    requireTitleSupport: true, location: 'title', bodyQuote: '训练三个月后，她仍要重新适应比赛。' };
+  const body = '夏云谈起了3个月的高原训练，体能是她首先提到的困难。';
+  const row = source(url, '这些队员在比赛后接受采访。' + quote);
+  const lookup = (text = body, rows = [row], marks = [mark]) => titleDurationExample(title, rows, marks, text);
+  const match = lookup()!;
+  assert.equal(match.text, quote);
+  assert.ok(matchesLocalPassage(match, [row]));
+  assert.equal(lookup(body.replace('夏云', '李然')), undefined);
+  assert.equal(lookup(body.replace('3个月', '4个月')), undefined);
+  assert.equal(lookup(body.replace('高原训练', '游轮假期')), undefined);
+  assert.equal(lookup(body, [source(url, quote + quote)]), undefined);
+  assert.equal(lookup(body, [source(url, quote.replace('夏云', '李然'))]), undefined);
+  assert.equal(lookup(body, [row, source(url+'b', quote)], [mark, { ...mark, sourceUrl: url+'b' }]), undefined);
+  assert.equal(lookup(body, [row], [{ ...mark, sourceUrl: url+'b' }]), undefined);
+  assert.equal(titleDurationExample({ ...title, bodyQuote: '一次训练以后' }, [row], [mark], body), undefined);
 });

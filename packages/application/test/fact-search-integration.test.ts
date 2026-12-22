@@ -761,3 +761,13 @@ test('cold resume preserves successful search and preparation under the same run
   assert.equal(toolRequests(storage, initial.runId).filter(name => name === 'prepare_fact_check').length, 1);
   assert.throws(() => rebuilt.resumeFactCheck({ ...resume, ...scenario.input(), operationId: 'resume-completed-facts' }), { code: 'RUN_NOT_RESUMABLE' });
 });
+
+test('ignores a redundant self-link on a body fact without changing distinct links or claim ids', () => {
+  const body = { paragraphId: 'P5.2-4', claimText: '车站夜间开放。', matchedEvidenceIds: ['E042'], separateBodyFact: true };
+  const title = { paragraphId: 'T', bodyParagraphId: 'P5.2-4', matchedEvidenceIds: ['E042'] };
+  const conflict = { ...body, bodyParagraphId: 'P5.3' };
+  const duplicate = { ...body, bodyParagraphId: 'P5.2-P5.4' };
+  const input = { claims: [title, duplicate, conflict] };
+  assert.deepEqual(normalizeExtractionLocators(input), { claims: [title, body, conflict] });
+  assert.equal(duplicate.bodyParagraphId, 'P5.2-P5.4');
+});

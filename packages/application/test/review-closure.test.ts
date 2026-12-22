@@ -64,6 +64,23 @@ test('only a unique long editorial locator may recover a single omitted particle
   assert.throws(() => validatePublicationFindings([{ ...row, evidenceIds: [] }], original, new Set()), /verbatim/u);
 });
 
+test('a repetition suggestion can rebind a duplicated sequence marker between intact sentences only', () => {
+  const original = '他把培训时用的那张纸递给接班人。旧流程要求先点货、再封箱，时间都记在纸上。送货的人还在门外等。';
+  const quote = original.replace('再封箱', '先封箱');
+  const row = { kind: 'minor_repetition', quote, issue: '操作顺序前文已讲过。', severity: 'suggestion', repairTarget: '保留等在门外的人。' };
+  assert.equal(validateEditorialFindings([row], original + '车子还没到。')[0]?.quote, original);
+  assert.equal(row.quote, quote);
+  for (const body of [original + '\n\n' + original, original.replace('再封箱', '不封箱'),
+    original.replace('再封箱', '先装箱'), original.replace('再封箱', '先封仓'), original.replace('再封箱', '再封仓'),
+    original.replace('旧流程', '\n\n旧流程'), '## ' + original, original.replace('再封箱', '3封箱')]) {
+    assert.throws(() => validateEditorialFindings([row], body), /verbatim/u);
+  }
+  assert.throws(() => validateEditorialFindings([{ ...row, kind: 'other' }], original), /verbatim/u);
+  assert.throws(() => validateEditorialFindings([{ ...row, kind: 'section_repetition' }], original), /verbatim/u);
+  assert.throws(() => validateEditorialFindings([{ ...row, quote: quote.split('。').slice(0, 2).join('。') + '。' }], original), /verbatim/u);
+  assert.throws(() => validatePublicationFindings([{ ...row, kind: 'other', evidenceIds: [] }], original, new Set()), /verbatim/u);
+});
+
 test('an editorial cold read has no sources to cite, so an omitted empty list needs no second model call', () => {
   const finding = { kind: 'minor_repetition', quote: oldInference, issue: '重复前一段。', severity: 'suggestion', repairTarget: '删去重述。' };
   const accepts = new Ajv().compile(EDITORIAL_FINDINGS_JSON_SCHEMA);

@@ -2,7 +2,7 @@ import type { SessionStore } from '../../runtime/session/src/index.js';
 import { blocksPublication, contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
 import type { FactBinding, FactPreparation } from './fact-context.js';
 import { restoreFactJudgment } from './fact-judgment-wire.js';
-import { factClaimText, ledgerEntries } from './fact-ledger-comparison.js';
+import { completeCitationLocator, factClaimText, ledgerEntries } from './fact-ledger-comparison.js';
 import { defaultFactTitleContent } from './publication-choice.js';
 
 type Store = StoragePort & Pick<SessionStore, 'listRunEvents' | 'getRequestSnapshot'>;
@@ -13,6 +13,8 @@ export type FactBlocker = {
   claim: FactClaim;
   prepared: Prepared | undefined;
   knownProofs: Proof[];
+  /** Actual prior judgment inputs, not the current extractor's interpretation. */
+  priorReview?: { gapTarget?: string; adviceContext?: string; originalQuotes: string[] };
 };
 
 const normalized = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
@@ -137,7 +139,7 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
       if (input?.factPhase !== 'verify' || input.bodyVersionId !== bodyId || input.evidenceVersionId !== evidenceId ||
           input.titleVersionId !== preparation.titleVersionId || !Array.isArray(input.claims)) return [];
       const delivered = restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
-      return delivered as { claimId: string; articleQuote: string; claimText: string; route?: string;
+      return delivered as { claimId: string; articleQuote: string; claimText: string; route?: string; adviceContext?: string;
         evidence: { text?: string; source_quote?: string; url?: string }[] }[];
     } catch { return []; }
   });
@@ -203,6 +205,11 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
     for (const claim of comparable) {
       const followUp = claim.priorBlocker;
       if (followUp?.status !== 'resolved_by_evidence' || !followUp.evidence || claim.status !== 'SUPPORTED' || claim.risk !== 'green') continue;
+      // A recommendation was disambiguated by its wording in that draft.
+      // A changed body must establish the scope anew.
+      if (!sameBody && claim.location === 'title' && historicalInput(storage, assessment,
+        snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId).groups
+          .some(g => g.claimId === claim.claimId && g.adviceContext)) continue;
       const proof = followUp.evidence;
       if (proof.ledgerId && !currentLedger.some(row => row.ledgerId === proof.ledgerId && row.source_quote.includes(proof.quote) &&
         sourceKey(row.url || undefined) === sourceKey(proof.sourceReference))) continue;
@@ -222,12 +229,13 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
     if (!red.length && !unresolved.length) continue;
     const { preparation, groups } = historicalInput(storage, assessment, snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId);
     for (const claim of unresolved) {
-      const key = followUpKey(claim);
       if (!claim.articleQuote || !articleAt(claim.location)?.includes(claim.articleQuote) ||
           (claim.bodyQuote && !binding.body.content.includes(claim.bodyQuote))) continue;
       const prepared = preparation?.claims.find(c => c.claimId === claim.claimId &&
         c.location === claim.location && c.claimText === claim.claimText && c.articleQuote === claim.articleQuote);
-      incomplete.set(key, { claim, prepared });
+      const located = claim.location === 'body'
+        ? { ...claim, articleQuote: completeCitationLocator(binding.body.content, claim.articleQuote) } : claim;
+      incomplete.set(followUpKey(located), { claim: located, prepared });
     }
     if (!red.length) continue;
     const ledger = ledgerEntries(storage.getArtifactVersion(snapshot.evidenceVersionId)?.content ?? '');
@@ -259,7 +267,19 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
         const knownKeys = new Set(existing.knownProofs.map(proof => JSON.stringify([sourceKey(proof.sourceReference), evidenceText(proof.quote)])));
         existing.knownProofs.push(...knownProofs.filter(proof => !knownKeys.has(JSON.stringify([sourceKey(proof.sourceReference), evidenceText(proof.quote)]))));
       }
-      else pending.set(key, { snapshotId: snapshot.snapshotId, claim: anchored, prepared, knownProofs });
+      else {
+        const original = groups.find(g => g.claimId === claim.claimId && g.route !== 'gap' &&
+          g.articleQuote === articleQuote && g.claimText === claim.claimText);
+        const gap = groups.find(g => g.claimId === claim.claimId && g.route === 'gap' &&
+          g.articleQuote === claim.externalGap?.articleQuote);
+        const priorReview = original && sameBody ? {
+          ...(original.adviceContext ? { adviceContext: original.adviceContext } : {}),
+          ...(gap ? { gapTarget: gap.claimText } : {}),
+          originalQuotes: original.evidence.map(e => e.source_quote ?? e.text ?? ''),
+        } : undefined;
+        pending.set(key, { snapshotId: snapshot.snapshotId, claim: anchored, prepared, knownProofs,
+          ...(priorReview ? { priorReview } : {}) });
+      }
       references.set(identity(snapshot.snapshotId, claim.claimId), key);
     }
   }

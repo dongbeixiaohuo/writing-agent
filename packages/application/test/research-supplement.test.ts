@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
-import { parsePrewriting } from '../src/prewriting.js';
-import type { ResearchReading } from '../src/research-readings.js';
+import { confirmedWritingFocus, parsePrewriting } from '../src/prewriting.js';
+import { discoveryPreviews, type ResearchReading } from '../src/research-readings.js';
 import { selectedSourceCoverage } from '../src/research-supplement.js';
 
 const direction = '老板说员工在乎钱，奖金规则却说不清。';
@@ -374,4 +374,25 @@ test('counts selected excerpts, grouping copies of the same article across hostn
     { independentSources: 2, selected: 5, largestShare: 0.6 });
   assert.deepEqual(selectedSourceCoverage(plan, [first, reprint]),
     { independentSources: 1, selected: 3, largestShare: 1 });
+});
+
+test('a discovery preview can follow a late case quote without changing the receipt or using unselected sources', () => {
+  const quote = '天快亮时，值班员把自己的折叠床搬给了等车的老人。';
+  const text = '站台简介。'.repeat(250) + quote + '大巴晚点了。'.repeat(100);
+  const ledger = JSON.stringify({ claims: [{ source_url: publicUrl, source_quote: quote, claim_text: '仅作定位的转述',
+    claim_type: 'case_report', evidence_id: 'E042' }] });
+  const reading = source(publicUrl, text);
+  const preview = discoveryPreviews([reading, { ...reading, candidateOnly: true }], ledger);
+  assert.equal(preview.length, 1);
+  assert.equal(preview[0]!.text.length, 900);
+  assert.ok(text.includes(preview[0]!.text) && preview[0]!.text.includes(quote));
+  assert.equal(reading.text, text);
+  assert.equal(discoveryPreviews([source(supplementalUrl, text)], ledger)[0]?.text, text.slice(0, 900));
+});
+
+test('an unequal rule must be grounded in both the original speaker and the selected question', () => {
+  const question = '准时的约定为什么只对家长生效？';
+  assert.deepEqual(confirmedWritingFocus(question, ['老师总说接送要准时，自己却经常拖堂']).comparison?.sides, ['老师', '家长']);
+  assert.equal(confirmedWritingFocus(question, ['介绍接送安排']).comparison, undefined);
+  assert.equal(confirmedWritingFocus('接送时间怎么安排？', ['老师总说放学不要迟到']).comparison, undefined);
 });

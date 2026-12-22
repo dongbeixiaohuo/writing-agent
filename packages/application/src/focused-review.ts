@@ -275,7 +275,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(repeatedExamples.length ? ['repeatedExamples 标出隔着小标题可能重复举例的段落。若前面已经讲过这组类比，后面直接接着讲新的发现。换了条件、有新进展或有意呼应时保留。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
     ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。'] : []),
-    ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。'] : []),
+    ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。若只是为讲这个例子辩解，整句拿掉，别换个否定词再说一遍。若是当事人建议，直接写谁建议、在什么条件下。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。样本、个案后紧接转折时，保留转折后的发现。计划和成效分开，保留真实进度，别把尚未证实改成已经见效。'] : []),
     ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁在什么条件下观察到什么写进原句。上一句已交代出处或用了条件句，就省去重复解释证据等级的尾句，别把长声明缩成一句短声明。保留线索和结论的区别。若删去一句后，前后文仍准确、读者也没少知道什么，就删掉它。别为反驳没人提出的指控引入新的过错。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
     ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 标出了取材备注。若问题后面只说手头材料够不够，直接用下文已有的区别来回答。具体报道没有公开什么本身就是新闻时保留。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
@@ -283,7 +283,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(revisionEchoes.length ? ['revisionEchoes 是修订后与前文重复的条件。前文已经讲过、后来只换种说法时，让后段接着讲主角，别把旁人的处境再带回来。条件或后果有变化时保留。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
-    '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
+    '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，整段改写用 context，quote 须逐字引用完整原段，有无段号都一样。删除整段时 replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
   const task = scope ? '请润色本次返工涉及的句段。' : openingRepeat
     ? '请先用前几条 edits 处理 openingRepeat，再润色全文。把 earlier 和 later 对照着读，同一动作和结果只讲一次。' +
@@ -295,11 +295,10 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
   const priority = [
-    ...(questionRuns.length ? ['逐段看 questionRuns 里的原句。同段多轮连问时，用 context 交整段。把已有分工写清，去掉随即重问分工的清单，只留能改变读者理解的关键追问或核对办法。改后再读一遍，若仍能逐个勾选原清单，就把重复项删净，不能把几轮合成一句、换成顿号或一串要求。真实对话、各有具体答案的不同问题照留。'] : []),
-    ...(questionLinks.length ? ['对照 questionLinks 两处。acrossHeading 为真时，上一节刚问完，下一节又列问题。若后者只泛化前者，删去重复句，让新一节直接从新内容开始。整段都在重问就用 context 删整段。结尾同理。保留各处独有的条件、事实和推进。'] : []),
-    ...(headingQuestions.length ? ['headingQuestions 标出小标题旁边重复的问句，只改重复的部分。'] : []),
-    ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。前文已列出几种可能，后面又写了区分办法，中间的自我辩白可省。前文无人主张的指控不必先反驳，直接接实际影响。删后若改变事实、条件、判断强弱或归属，保留必要限定。'] : []),
-    ...(questionEchoes.length ? ['先对照 questionEchoes 的原句和前段。已说清步骤或分工，又逐项发问的，优先用 wording 压掉重列的部分，直接接上后面最有用的追问或动作。紧跟着的解释、新事实、条件变化和反例保留。'] : []),
+    ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
+      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。跨节看后一处有无新发现，只改重复部分。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
+    ] : []),
+    ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。别删改变事实、条件、归属或判断强弱的限定。'] : []),
     ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),
   ].join('');
   return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
@@ -1756,7 +1755,7 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     if (options.allowedParagraphIds && (!paragraph || !options.allowedParagraphIds.has(paragraph.id))) {
       return fail('这条修改超出了本次返工涉及的段落。');
     }
-    if (bound && change.quote !== bound.text) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段。`);
+    if (bound && change.quote !== bound.text) return fail('context 的 quote 须逐字引用完整正文段。只改局部时用 wording。');
     if (change.kind === 'section_heading') {
       const heading = sectionHeadingLine.exec(change.quote);
       subheadingOffsets ??= new Set(markdown.parse(content).children
@@ -1805,8 +1804,12 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     if (change.kind === 'context') {
       const replacement = change.replacement.trim();
       if (paragraph.listItem && !replacement) return fail('列表项须保留本项内容和原有编号。');
-      if (!replacement && (change.quote !== paragraph.text || touchesProtected(paragraph.start, paragraph.end))) {
-        return fail('删除整段须逐字引用完整段落，保留已绑定的假设。');
+      // Historical receipts are used only to reconcile a body already on disk.
+      if ((!options.legacyContextEdits || !replacement) && change.quote !== paragraph.text) {
+        return fail('context 的 quote 须逐字引用完整正文段。只改局部时用 wording。');
+      }
+      if ((!options.legacyContextEdits || !replacement) && touchesProtected(paragraph.start, paragraph.end)) {
+        return fail('保留修订时绑定的假设句。只改同段其他文字时用 wording。');
       }
       if (replacement === paragraph.text.trim() || isArticleHeading({ ...paragraph, text: replacement }, index)) {
         return fail('请提交接好上下文的完整段落，保留文章标题。');

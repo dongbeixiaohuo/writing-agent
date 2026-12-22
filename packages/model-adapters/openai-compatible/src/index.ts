@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
+import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, PROVIDER_STREAM_ERROR, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -571,7 +571,7 @@ export function openAIStreamError(error: Record<string, unknown>, redact: readon
     return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false,
       ...(providerDetail === undefined ? {} : { providerDetail }) };
   }
-  return { code, message: '模型服务在流中报告错误', retryable: code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE',
+  return { code, message: PROVIDER_STREAM_ERROR, retryable: code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE',
     ...(providerDetail === undefined ? {} : { providerDetail }) };
 }
 
@@ -720,6 +720,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
       }
 
       yield { type: "response_activity", phase: "headers" };
+      let sawDelta = false;
       let finishReason:
         | "stop"
         | "max_tokens"
@@ -752,9 +753,17 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
         }
         for (const choice of wireChoices(chunk.choices)) {
           if (choice.index !== 0) continue;
+          const mappedFinish = mapFinishReason(choice.finish_reason);
+          // Some compatible gateways send an explicit null instead of an
+          // empty final delta. Never infer completion from null alone.
+          if (choice.delta === null && mappedFinish && sawDelta) {
+            finishReason = mappedFinish;
+            continue;
+          }
           if (!isRecord(choice.delta)) {
             throw invalidResponse("模型 choice.delta 结构无效", providerRequestId);
           }
+          sawDelta = true;
           const content = choice.delta.content;
           if (content !== undefined && content !== null) {
             if (typeof content !== "string") {
@@ -778,7 +787,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
           }
 
           const toolCalls = choice.delta.tool_calls;
-          if (toolCalls !== undefined) {
+          if (toolCalls !== undefined && toolCalls !== null) {
             if (!Array.isArray(toolCalls) || !toolCalls.every(isRecord)) {
               throw invalidResponse("模型工具调用增量结构无效", providerRequestId);
             }
@@ -824,7 +833,6 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
             }
           }
 
-          const mappedFinish = mapFinishReason(choice.finish_reason);
           if (mappedFinish !== undefined) finishReason = mappedFinish;
         }
         if (chunk.usage !== undefined && chunk.usage !== null) {
