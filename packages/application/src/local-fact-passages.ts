@@ -1,10 +1,11 @@
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import type { StoragePort } from '../../writing-core/src/index.js';
 import type { FactPreparation } from './fact-context.js';
-import type { FactWindow } from './fact-evidence-windows.js';
+import { chooseFactGapWindows, type FactWindow } from './fact-evidence-windows.js';
 import { savedNumberedSearchResults, searchDayHint } from './fact-search.js';
+import { criticalOutlineReceipt } from './research-supplement.js';
 import { intakeSearchReceipts } from './intake-research.js';
-import type { LedgerEntry } from './fact-ledger-comparison.js';
+import { articleSentences, listFactDurations, sharesFactContext, type LedgerEntry } from './fact-ledger-comparison.js';
 import type { PrewritingAssessment } from './prewriting.js';
 
 type Store = Pick<StoragePort, 'getArtifactVersion' | 'getMaterial'> & Pick<SessionStore, 'listRunEvents'>;
@@ -76,7 +77,10 @@ const conditional = /\b(?:if|unless|except|although|without)\b|即使|即便|除
 const explicitQualification = /\b(?:may|might|could|can)\b[^.!?]{0,25}\b(?:may|might|could|can) not\b|\b(?:even if|not necessarily|not equivalent)\b|未必|不一定|不必然|不等于|不代表/iu;
 
 function focusFor(claim: FocusClaim, sources: readonly FocusSource[], preferredUrls: readonly string[] = []) {
-  const title = claim.claimText.match(/《([^》]+)》/u)?.[1];
+  // A reporting byline is not the work's title. Only relax this match
+  // within the claim's selected URLs; preserve any named work that follows.
+  const byline = preferredUrls.length && /^(?:据|根据|按照)?《[^《》\n]+(?:报|刊|新闻|新聞|通讯社|杂志)》(?=的?(?:转述|转载|报道|援引|记者|刊发))/u.exec(claim.claimText);
+  const title = claim.claimText.slice(byline ? byline[0].length : 0).match(/《([^》]+)》/u)?.[1];
   const domains = new Set(sources.map(source => organizationDomain(source.url)));
   const asserted = explicitPublisher(claim.claimText) ?? explicitPublisher(claim.articleQuote);
   const named = namedSourceDomains(claim.claimText + ' ' + claim.articleQuote).find(word => domains.has(word));
@@ -88,7 +92,7 @@ function focusFor(claim: FocusClaim, sources: readonly FocusSource[], preferredU
   const hints = [...new Set(words(claim.suggestedQuery ?? '').map(word => word.term)
     .filter(term => term !== publisher && term !== hintPublisher))];
   const study = /(?:研究|论文|调查|统计|调研|报告|更新)(?:[，的]|限于|在|认为|采用|以|发现|称|中|结果|结论|样本|对象|范围|未|没有|使用)|(?:相关|该|这项|一项|上述|早期)(?:[\p{Script=Han}]{0,7})(?:研究|论文|调查|统计|调研|报告)/u.test(claim.claimText);
-  return { publisher, hintPublisher, title: title && normalizedTitle(title), native, draft, hints, identifiers,
+  return { publisher, hintPublisher, byline: !!byline, title: title && normalizedTitle(title), native, draft, hints, identifiers,
     study, preferredUrls,
     qualified: qualifier.test(claim.claimText) };
 }
@@ -141,6 +145,7 @@ function withSpeakerLabels(w: FactWindow, source: Source): FactWindow {
 }
 
 function sourceMatches(focus: Focus, source: FocusSource) {
+  if (focus.byline && (!focus.preferredUrls.includes(source.url) || source.localKind !== 'research')) return false;
   if (focus.publisher && organizationDomain(source.url) !== focus.publisher) return false;
   if (!focus.title && focus.study && source.localKind === 'material') return false;
   return !focus.title || normalizedTitle(source.sourceLabel ?? source.text.slice(0, 180)).includes(focus.title);
@@ -289,10 +294,11 @@ export function bilingualLedgerAnchor(claim: FocusClaim,
   return sharedCount >= 3 && new Set(hit.map(word => word.term)).size >= 4
     ? row.claim_text.slice(shared[0]!.index, shared[0]!.index + 60) : undefined;
 }
-export function boundLocalFactSources(storage: Store, projectId: string, versionId: string, bodyVersionId?: string): Source[] {
+export function boundLocalFactSources(storage: Store & Pick<StoragePort, 'inspectProject'>, projectId: string, versionId: string, bodyVersionId?: string): Source[] {
   let version = storage.getArtifactVersion(versionId);
   if (!version || version.projectId !== projectId || version.kind !== 'evidence' || version.actor.kind !== 'agent' ||
       version.actor.id !== 'writing-pack/researcher') return [];
+  const evidence = version;
   const cutoffs = new Map<string, number>();
   // Follow only the parent explicitly bound by a saved research supplement.
   while (version.actor.kind === 'agent') {
@@ -308,13 +314,17 @@ export function boundLocalFactSources(storage: Store, projectId: string, version
   const sources: Source[] = [];
   // A reading draft can be the first step to open a supplied article. Only
   // extend the cut for material reads in this workflow before the bound body.
-  // Search results still belong to the exact time the ledger was saved.
+  // Later searches stay excluded except for the outline's own receipt below.
   const body = bodyVersionId ? storage.getArtifactVersion(bodyVersionId) : null;
   for (const [runId, before] of cutoffs) {
     const materialCut = body?.projectId === projectId && body.kind === 'body' ? body.createdEventSeq : before;
-    const events = storage.listRunEvents(runId).filter(e => e.projectId === projectId && e.runId === runId &&
-      (e.projectSeq < before || e.projectSeq < materialCut && e.type === 'tool.completed' &&
-        (e.payload.result as {toolName?: string} | undefined)?.toolName === 'read_material'));
+    const history = storage.listRunEvents(runId).filter(e => e.projectId === projectId && e.runId === runId && (e.projectSeq < before || e.projectSeq < materialCut));
+    const events = history.filter(e => e.projectSeq < before || e.type === 'tool.completed' &&
+      (e.payload.result as {toolName?: string} | undefined)?.toolName === 'read_material');
+    if (materialCut > before && before === evidence.createdEventSeq) {
+      const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
+      if (briefId) events.push(...criticalOutlineReceipt(history, evidence, briefId));
+    }
     sources.push(...sourcesFromResearchRun(storage, projectId, runId, events, before));
   }
   return sources;
@@ -394,6 +404,19 @@ export function precedingStudy(body: string, quote: string): string | undefined 
   return previous?.includes('《') && previous.length <= 300 ? previous : undefined;
 }
 
+// If the draft names the reporter, keep the credit with the interview.
+// Use only the same contiguous source and the existing passage allowance.
+function includeByline(w: FactWindow, source: Source, claim: Claim): FactWindow {
+  if (source.localKind !== 'research' || !claim.articleQuote.includes('记者')) return w;
+  const before = source.text.slice(0, w.start);
+  const credit = [...before.matchAll(/(?:^|\n)[^\n]*?[（(【]?\s*记者\s*(\p{Script=Han}+)(?=[)）】\s])/gu)];
+  if (credit.length !== 1 || !claim.articleQuote.includes('记者' + credit[0]![1])) return w;
+  const start = credit[0]!.index;
+  const end = w.start + w.text.length;
+  if (end - start > 1200 || /\n#{1,3}\s/u.test(before.slice(start).trim())) return w;
+  return { ...w, start, text: source.text.slice(start, end) };
+}
+
 // Search saved originals with corpus term rarity and continuous local context.
 export function localFactPassage(claim: Claim, sources: readonly Source[], preferredUrls: readonly string[] = []): FactWindow | undefined {
   const focus = focusFor(claim, sources, preferredUrls);
@@ -427,10 +450,36 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
       }
     }
   }
-  return best && withSpeakerLabels(includeQualifiedHeading(best.window, best.source, focus), best.source);
+  return best && withSpeakerLabels(includeByline(includeQualifiedHeading(best.window, best.source, focus), best.source, claim), best.source);
 }
 export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
   'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
+
+// The first comparison can match an older ledger entry on topic alone.
+// For its missing point, also consider the originals selected from other
+// sources in the approved outline. A planning note is never proof.
+export function bookmarkedGapPassage(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  previousUrls: readonly string[]): FactWindow | undefined {
+  const candidates = sources.filter(s => s.localKind === 'research' && !previousUrls.includes(s.url) &&
+    bookmarks.some(b => b.sourceUrl === s.url && b.quote.trim() && s.text.includes(b.quote.trim())));
+  if (!candidates.length) return;
+  const located = localFactPassage(claim, candidates);
+  if (!located || !chooseFactGapWindows(claim, [located], previousUrls).length) return;
+  const source = candidates.find(s => matchesLocalPassage(located, [s]));
+  if (!source) return;
+  // Keep the date or speaker in the matched window and the end of the
+  // authorized quote, including qualifications in its last sentence.
+  for (const mark of bookmarks) {
+    if (mark.sourceUrl !== source.url || !mark.quote.trim()) continue;
+    const literal = mark.quote.trim();
+    const index = source.text.indexOf(literal);
+    const end = located.start + located.text.length;
+    if (index < 0 || index !== source.text.lastIndexOf(literal) || index >= end || index + literal.length <= located.start) continue;
+    const start = Math.min(index, located.start);
+    const finish = Math.max(index + literal.length, end);
+    if (finish - start <= 1200) return { ...located, start, text: source.text.slice(start, finish) };
+  }
+}
 
 // A short title can lack enough terms to locate a passage on its own.
 // Use its linked body sentence as a second locator, never as evidence.
@@ -486,6 +535,41 @@ export function bookmarkedFactPassage(claim: Claim, sources: readonly Source[], 
     }
   }
   return result;
+}
+
+// A duration by itself can select an unrelated person. Recover the literal
+// interview passage only when the article independently identifies the same
+// speaker, duration and subject. This is a locator, never a verdict.
+export function titleDurationExample(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  body: string): FactWindow | undefined {
+  if (claim.location !== 'title' || !claim.requireTitleSupport || !claim.bodyQuote || !bookmarks.length) return;
+  const durations = listFactDurations(claim.articleQuote);
+  const span = durations[0];
+  if (!span || durations.length !== 1 || span.key.startsWith('approx:')) return;
+  const same = (text: string) => listFactDurations(text).find(d => d.key === span.key);
+  if (!same(claim.claimText) || !same(claim.bodyQuote)) return;
+  const focus = focusFor(claim, sources);
+  const candidates = articleSentences(body).flatMap(({ segment }) => {
+    const d = same(segment);
+    return d ? [d.context.replace(d.text, '')] : [];
+  });
+  let match: FactWindow | undefined;
+  for (const { sourceUrl, quote } of bookmarks) {
+    const speech = /“([^“”]+)”([\p{Script=Han}]+?)(?:说|坦言|表示|回忆|告诉|提到)/u.exec(quote);
+    if (!speech || !claim.suggestedQuery?.split(/\s+/u).includes(speech[2]!)) continue;
+    const d = same(speech[1]!);
+    if (!d || !candidates.some(text => text.includes(speech[2]!) &&
+      sharesFactContext(text, d.context.replace(d.text, '')))) continue;
+    for (const source of sources) {
+      if (source.localKind !== 'research' || source.url !== sourceUrl || !sourceMatches(focus, source)) continue;
+      const start = source.text.indexOf(quote);
+      if (start < 0) continue;
+      if (start !== source.text.lastIndexOf(quote) || quote.length > 1200 ||
+          (match && (match.url !== source.url || match.text !== quote))) return;
+      match = { ...source, claimId: claim.claimId, start, text: quote };
+    }
+  }
+  return match;
 }
 
 // A candidate ledger id is a routing hint. A title may quote a different

@@ -1,4 +1,5 @@
 import { canonicalJson, contentHash, type JsonValue } from '../../writing-core/src/index.js';
+import type { JsonValue as ModelJson } from '../../runtime/llm/src/index.js';
 import type { FactWindow } from './fact-evidence-windows.js';
 import type { LedgerEntry } from './fact-ledger-comparison.js';
 import { reportTime } from './report-time.js';
@@ -11,6 +12,8 @@ export type Group = {
   claimId: string;
   articleQuote: string;
   attributionContext?: string;
+  /** Editorial intent in the manuscript. Never a source for a factual claim. */
+  adviceContext?: string;
   sequenceObject?: string;
   groupObservation?: string;
   bodyQuote?: string;
@@ -20,6 +23,7 @@ export type Group = {
   searchLimitations: string[];
   omittedLedgerIds?: string[];
   previousBlockerFinding?: string;
+  recheck?: { articleQuote: string; evidenceId: string; statusDates?: { asOf: string; notice: string } };
   /** Previously read context only. Its ids cannot be cited as new gap proof. */
   priorSources?: { ledgerId?: string; sourceLabel?: string; citationHeader?: string; quote: string; useBoundary?: string }[];
   sameDocument?: { evidenceId: string; priorLedgerId: string; priorQuote: string };
@@ -85,6 +89,92 @@ export function projectFactJudgment(groups: readonly Group[]) {
     return { ...identity, evidence, ...(searchLimitations.length ? {searchLimitations} : {}) };
   });
   return { claims, sources, trace };
+}
+
+// The model sometimes repeats the paragraph number on both ends of a
+// range. Keep the same start/end; a cross-paragraph span must fail validation.
+export function normalizeExtractionLocators(submitted: Readonly<Record<string, ModelJson>>) {
+  if (!Array.isArray(submitted.claims)) return submitted;
+  return { ...submitted, claims: submitted.claims.map(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+    const claim: Record<string, ModelJson> = { ...row };
+    for (const field of ['paragraphId', 'bodyParagraphId']) {
+      const id = claim[field];
+      if (typeof id !== 'string') continue;
+      const range = /^(P[1-9]\d*)\.([1-9]\d*)-\1\.([1-9]\d*)$/u.exec(id);
+      if (range && Number(range[2]) <= Number(range[3])) claim[field] = range[1] + '.' + range[2] + '-' + range[3];
+    }
+    // A body row sometimes echoes its own locator in the title-only link.
+    // Distinct locators must still reach validation as a conflict.
+    if (typeof claim.paragraphId === 'string' && /^P[1-9]\d*(?:\.[1-9]\d*(?:-[1-9]\d*)?)?$/u.test(claim.paragraphId) &&
+        claim.bodyParagraphId === claim.paragraphId) delete claim.bodyParagraphId;
+    // This flag only prevents deduplication of a separate body row. It
+    // cannot add a body fact to a linked title or waive a title check.
+    if (claim.paragraphId === 'T' && typeof claim.bodyParagraphId === 'string' && claim.separateBodyFact === true)
+      delete claim.separateBodyFact;
+    return claim;
+  }) };
+}
+
+// Only a redundant closing brace between two complete judgment objects is
+// unambiguous. Leave every string, field and id intact. The ordinary tool
+// schema, per-claim citation checks and exact coverage checks still run.
+export function recoverFactJudgmentJson(raw: string): unknown {
+  if (!/^\s*\{\s*"judgments"\s*:\s*\[/u.test(raw)) return;
+  const stack: string[] = [];
+  let quoted = false, extra = -1, last = '';
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i]!;
+    if (quoted) {
+      if (char === '\\') i++;
+      else if (char === '"') { quoted = false; last = char; }
+      continue;
+    }
+    if (/\s/u.test(char)) continue;
+    if (char === '"') quoted = true;
+    if (char === '{' || char === '[') stack.push(char);
+    if (char === '}' || char === ']') {
+      if (stack.at(-1) === (char === '}' ? '{' : '[')) {
+        stack.pop();
+        if (stack.length === 1 && !/^\s*\}\s*$/u.test(raw.slice(i + 1))) return;
+      } else {
+        if (extra !== -1 || char !== '}' || last !== '}' || stack.join('') !== '{[' ||
+            !/^\s*,\s*\{/u.test(raw.slice(i + 1))) return;
+        extra = i;
+      }
+    }
+    last = char;
+  }
+  if (extra === -1 || quoted || stack.length) return;
+  try {
+    return JSON.parse(raw.slice(0, extra) + raw.slice(extra + 1));
+  } catch { return; }
+}
+
+// Source labels are local to this exact request. Some models echo the
+// displayed label in place of the citation id. Resolve only a one-to-one
+// reference in this claim, before persisting arguments for replay.
+export function normalizeJudgmentCitations(submitted: Readonly<Record<string, ModelJson>>,
+  claims: readonly Pick<WireGroup, 'claimId' | 'evidence'>[]) {
+  if (!Array.isArray(submitted.judgments)) return submitted;
+  return { ...submitted, judgments: submitted.judgments.map(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || !Array.isArray(row.evidenceIds)) return row;
+    const group = claims.find(c => c.claimId === row.claimId);
+    if (!group) return row;
+    const resolve = (value: ModelJson) => {
+      if (typeof value !== 'string' || !/^S\d+$/u.test(value) || group.evidence.some(e => e.id === value)) return value;
+      const matches = group.evidence.filter(e => e.ref === value);
+      return matches.length === 1 ? matches[0]!.id : value;
+    };
+    const normalized: Record<string, ModelJson> = { ...row, evidenceIds: row.evidenceIds.map(resolve) };
+    for (const key of ['titleEvidence', 'blockerResolution']) {
+      const proof = row[key];
+      if (proof && typeof proof === 'object' && !Array.isArray(proof) && typeof proof.evidenceId === 'string') {
+        normalized[key] = { ...proof, evidenceId: resolve(proof.evidenceId) };
+      }
+    }
+    return normalized;
+  }) };
 }
 
 /** The source text must appear in the exact dispatched request. The trace

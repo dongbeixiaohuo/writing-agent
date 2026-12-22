@@ -4,7 +4,7 @@ import { unified } from 'unified';
 import { MAX_SEARCH_LIMIT } from '../../writing-core/src/search-limits.js';
 import type { ArtifactVersion, StoragePort, WritingBrief } from '../../writing-core/src/index.js';
 import type { JsonValue } from '../../runtime/llm/src/index.js';
-import { hasBonusCalculationDetails, type ResearchReading } from './research-readings.js';
+import { hasCalculationDetails, openingSourceLine, writingScopeNote, type ResearchReading } from './research-readings.js';
 import { needsOutlineTranslation } from './outline-language.js';
 
 const text = (max: number) => z.string().trim().min(1).max(max);
@@ -26,7 +26,8 @@ const GuideStepsSchema = z.array(z.strictObject({
 const ResearchGapSchema = z.strictObject({
   angle: z.enum(['event', 'rule', 'counterexample']),
   query: text(128),
-  effectOfMoment: z.number().int().min(1).max(6).optional(),
+  neededFor: z.string().trim().optional().describe('只有主问题缺少关键依据时填写。写明缺了它就无法回答的具体问题。留在本地，不进公开检索词。'),
+  effectOfMoment: z.number().int().min(1).max(6).optional().describe('仅 counterexample 引用 readingRoute.moments 中从 1 开始的书签序号。event 和 rule 省略。'),
 });
 const SceneParticipantSchema = z.strictObject({
   firstAction: text(250).describe('这个人为了核实 detailToConfirm 先去哪里、找谁或查哪份记录，以及要从中确认什么。'),
@@ -48,16 +49,16 @@ const DemonstrationSchema = z.strictObject({
 const NarrativePlanSchema = z.strictObject({
   core_keyword_from_title: text(40).optional(),
   questionToAnswer: text(300),
-  openingSituation: text(400),
+  openingSituation: text(400).describe('安排从哪一刻进入。真人经历保留原文里改变理解的动作和条件。只写场景安排，不代写引子或附查证笔记。'),
   demonstration: DemonstrationSchema.nullable().optional().catch(undefined),
   sceneContrast: SceneContrastSchema.optional().catch(undefined),
   analysisSections: z.array(z.strictObject({
     heading: text(80),
-    readerGain: text(240),
+    readerGain: text(240).describe('接住前面还没想通的事，用哪一笔让人改变看法？只写本节的新发现，证据限制另存。'),
   })).min(1).max(6).optional().catch(undefined).describe('分析稿的可选分节。每节用一个短标题，说清本节单独给读者增加什么。'),
   ending: z.strictObject({
     mode: z.enum(['structural_critique', 'actionable_heuristic']).optional(),
-    focus: text(300),
+    focus: text(300).describe('把后文的发现放回开头，原来最难的那一步现在怎么看？只交代收在哪里，末句由主笔写。查证备注另存。'),
   }),
 });
 const endingGuidance = {
@@ -122,13 +123,13 @@ export const READING_SELECTION_JSON_SCHEMA = selectionDefinition;
 const columnPlan = z.strictObject({
   readerPayoff: selectionSchema.shape.readerPayoff.describe('说清读者原来可能怎么想，哪一笔让他多懂了什么。别承诺读者的情绪。'),
   narrativePlan: NarrativePlanSchema.omit({ sceneContrast: true }).extend({
-    openingSituation: NarrativePlanSchema.shape.openingSituation.describe('从值得追问的一句话、一件事或一个发现进入。只安排起笔那一刻，后续变化留到正文揭开。'),
+    openingSituation: NarrativePlanSchema.shape.openingSituation,
     demonstration: DemonstrationSchema.required({ alternative: true }).nullable().describe('只有需要具体展开的细节才填。真实经过必须能在书签定位，不虚构另一种做法。没有就填 null。'),
     analysisSections: z.array(z.strictObject({
       heading: text(80),
-      readerGain: text(240).describe('写到这里才知道的细节，和它怎样改变了我们对当事人的理解。'),
+      readerGain: text(240).describe('写到这里才知道的细节，和它怎样改变了我们对当事人的理解。具体代价要留，资料能否推广、如何引用等备忘不填在这里。'),
     })).min(1).max(6).optional().describe('按读者的问题分节，通常两三节就够。同一件事里的反差和解释合起来写，别让每项研究各占一节。单纯转场或总结不占一节。'),
-    ending: z.strictObject({ focus: text(300).describe('回到开头的动作，让人终于看懂它。只写已有的处境，不另编前因后果、采访对话、成功转变。题目求办法才列建议。') }),
+    ending: NarrativePlanSchema.shape.ending.pick({ focus: true }),
   }),
   readingRoute: ReadingRouteSchema.omit({ question: true }),
   ...selectionSchema.pick({ transitionBridge: true, practicalFriction: true, researchGap: true, researchGaps: true }).shape,
@@ -220,6 +221,19 @@ export function normalizeOutlineSubmission(submitted: Readonly<Record<string, Js
     plan[field] = value;
     delete outer[field];
   }
+  // Only relocate recognized siblings. A conflicting bookmark or search
+  // request must not be silently replaced by another one.
+  const narrative = plan.narrativePlan;
+  if (narrative && typeof narrative === 'object' && !Array.isArray(narrative)) {
+    const nested = { ...narrative } as Record<string, JsonValue>;
+    for (const field of ['transitionBridge', 'practicalFriction', 'researchGap', 'researchGaps']) {
+      if (!Object.hasOwn(nested, field) || !Object.hasOwn(schema.properties ?? {}, field)) continue;
+      if (Object.hasOwn(plan, field) && JSON.stringify(plan[field]) !== JSON.stringify(nested[field])) return submitted;
+      plan[field] = nested[field]!;
+      delete nested[field];
+    }
+    plan.narrativePlan = nested;
+  }
   // A ready plan has no missing-input questions or research dispatches.
   return { ...outer, prewriting: plan.decision === 'ready' ? { queries: [], questions: [], ...plan } : plan };
 }
@@ -233,7 +247,7 @@ type ResearchGap = z.infer<typeof ResearchGapSchema>;
 export interface ConfirmedWritingFocus {
   question: string;
   boundary: string;
-  workplacePay?: true;
+  comparison?: { sides: [string, string]; terms: string[] };
   linkedTerms?: string[];
 }
 
@@ -265,10 +279,18 @@ function repeatedPair(question: string, authorWords: readonly string[]) {
 }
 
 export function confirmedWritingFocus(question: string, authorWords: readonly string[]): ConfirmedWritingFocus {
-  if (question.includes('谈钱伤感情') && question.includes('只对员工生效') &&
-      authorWords.some(word => word.includes('老板') && word.includes('在乎钱') && word.includes('奖金'))) {
-    return { question, workplacePay: true,
-      boundary: '原问题在老板和员工之间：老板谈成本和奖金，员工问自己的待遇时，同样的在乎钱为什么会被两套标准评价。奖金是切入场景。员工互问工资、密薪制、公开区间和同工同酬只可用来解释这段关系，不能成为文章主问题或结尾解法。' };
+  // Bind a contrast only when both parties are named by the author
+  // and the confirmed direction. Never infer a missing party.
+  const subject = /(?:只对|唯独对|偏偏对)(\p{Script=Han}+?)(?:生效|适用|有效|管用|有用|成立)/u.exec(question)?.[1];
+  const counterpart = subject && authorWords.flatMap(text => {
+    const speaker = /^(?:我们|我的?)?(\p{Script=Han}+?)(?:总是|总说|常说|老说|要求|批评|指责|规定)/u.exec(text.trim())?.[1];
+    return speaker && speaker !== subject && !question.includes(text) ? [{ speaker, text }] : [];
+  }).find(Boolean);
+  if (subject && counterpart) {
+    const terms = [...focusWords.segment(counterpart.text)].filter(w => w.isWordLike &&
+      w.segment.length > 1 && !/^(?:但是|总是|时候|我们|总说|还是|要求|认为|因为|所以)$/u.test(w.segment)).map(w => w.segment);
+    return { question, comparison: { sides: [counterpart.speaker, subject], terms },
+      boundary: '保留' + counterpart.speaker + '和' + subject + '之间的关系。同一件事换个人做，评价和后果有何不同？旁支只用来解释这层差异。' };
   }
   const linkedTerms = repeatedPair(question, authorWords);
   return { question, ...(linkedTerms ? { linkedTerms } : {}),
@@ -276,9 +298,12 @@ export function confirmedWritingFocus(question: string, authorWords: readonly st
       '守住作者选的主问题、人物关系与明确立场，材料中的邻近议题只能服务于主问题。选题里为了说明问题而举的数字、比较和推测，不自动成为已知事实。根据具体经过作答。' };
 }
 
-function isWorkplacePayMoment(quote: string) {
-  return /老板|主管|上司|管理层/u.test(quote) && /奖金|加薪|涨薪|待遇|工资|薪酬/u.test(quote) &&
-    /(?:与|和|跟|向|找|问).{0,12}(?:老板|主管|上司)|(?:老板|主管|上司).{0,14}(?:沟通|说|问|答|回应|叮嘱|指责|评价)|说.{0,9}在乎钱/u.test(quote);
+export function describesExchange(text: string) {
+  return /沟通|协商|申诉|质疑|叮嘱|被告知|回应|解释|拒绝|追问|答复|反问|反对|批评|指责|评价|要求|对话|对方说/u.test(text);
+}
+
+function comparisonMoment(quote: string, comparison: NonNullable<ConfirmedWritingFocus['comparison']>) {
+  return describesExchange(quote) && [...comparison.sides, ...comparison.terms].some(term => quote.includes(term));
 }
 const withoutWhitespace = (value: string) => value.replace(/\s/gu, '');
 type ReadingMoment = z.infer<typeof ReadingRouteSchema>['moments'][number];
@@ -474,6 +499,102 @@ const openingMarkdown = unified().use(remarkParse);
 
 const payoffBlock = (text: string) => `\n\n**读者收获**　${text}`;
 
+const outlineSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+// Only detach complete, explicitly editorial clauses. An absence of proof
+// inside a reported event may itself be the point of the story.
+function outlineScopeClause(clause: string) {
+  // Distinguish advice about the strength of the evidence from a condition
+  // on the reader's choice. The latter stays in the section.
+  if (/^这(?:只)?是(?:个人|经验|实践)?(?:建议|做法|经验)(?:而非|[，,]并?不是)(?:效果|成效|因果)(?:的)?(?:证明|证据)(?:[，,]读者应把它理解为[^；;。！？\n]+)?$/u.test(clause) ||
+      /^(?:同时|并)?(?:说明|注明|交代)(?:研究对象|样本|调查对象)[^。；;！？\n]+[，,]避免把[^。；;！？\n]+写成[^。；;！？\n]+$/u.test(clause)) return clause;
+  const directive = /^(?:并|同时|但)?(?:保留|注明|标明|交代)((?:现有|这份|该)?(?:材料|原文|报道|资料|报告)(?:尚|并)?(?:未|没有)(?:证明|说明|交代|记录|提及)[^，,；;。！？\n]+?)(?:的(?:证据)?边界)?$/u.exec(clause);
+  if (directive) return directive[1];
+  if (/^(?:该|这个|这一)?(?:案例|个案|材料|报道)只(?:能)?(?:证明|说明|记录)[^，,；;。！？\n]+[，,](?:不能|不足以)(?:据此)?(?:证明|推及|推断|说明)[^，,；;。！？\n]+$/u.test(clause) ||
+      /^判断限定在[^，,；;。！？\n]+[，,]不把(?:个例|个案)[^，,；;。！？\n]+$/u.test(clause)) return clause;
+}
+
+function separateOutlineScope(part: string) {
+  const sentence = part.trim().replace(/。$/u, '');
+  const note = outlineScopeClause(sentence);
+  if (note) return { text: '', note };
+  // Split on a comma only between an instruction about the writing and a note.
+  const split = sentence.split(/[；;]|(?<=写起|起笔|切入|收尾|落笔)[，,](?=(?:并|同时)(?:保留|注明|标明))/u);
+  if (split.length !== 2 || split.some(clause => !clause.trim())) return;
+  const [left, right] = split.map(clause => outlineScopeClause(clause.trim()));
+  if (left && !right) return { text: split[1]!.trim() + '。', note: left };
+  if (right && !left) return { text: split[0]!.trim() + '。', note: right };
+}
+
+// Project generated notes only. A manual outline or a sentence the author
+// supplied verbatim must never be parsed as a researcher's aside.
+export function draftBookends(plan: PrewritingAssessment, outline: Pick<ArtifactVersion, 'reason' | 'content'> | null,
+  opening: string | undefined, author: readonly string[],
+  readings: readonly { text?: string | undefined; quote?: string | undefined }[]) {
+  const narrative = plan.narrativePlan;
+  if (!narrative || !plan.readingRoute || plan.guideSteps?.length ||
+      (outline && (outline.reason !== 'workflow:outline' || opening !== narrative.openingSituation))) return;
+  if (outline) {
+    const rendered = prewritingContent(plan, '');
+    if (outline.content !== rendered && !outline.content.startsWith(rendered.trimEnd() + '\n\n## 参考文章的用途\n\n')) return;
+  }
+  const notes: string[] = [];
+  const sourceLimits: { scope: string; note: string }[] = [];
+  function beats(value: string, scope: string) {
+    const parts = [...outlineSentences.segment(value)].map(({ segment }) => segment);
+    const lines = parts.map(part => part.trim().replace(/[。！？]$/u, '')).filter(Boolean);
+    if (author.some(text => lines.some(line => text.includes(line)))) return;
+    const quote = /[“”「」『』"《》]/u;
+    // A quotation can span multiple sentences. Leave the whole span alone,
+    // including any complete sentence between the opening and closing marks.
+    const firstQuote = parts.findIndex(part => quote.test(part));
+    const lastQuote = parts.findLastIndex(part => quote.test(part));
+    const kept: string[] = [];
+    const limits: string[] = [];
+    const scoped: string[] = [];
+    for (const [index, part] of parts.entries()) {
+      const quoted = index >= firstQuote && index <= lastQuote;
+      // A closed quotation may precede an independent instruction. Never
+      // split inside dialogue, across sentences or at an unmatched mark.
+      const afterQuote = quoted && firstQuote === lastQuote &&
+        /^[^“”「」『』"《》；;]*(?:“[^“”]+”|「[^「」]+」|『[^『』]+』|《[^《》]+》)[^“”「」『』"《》；;]*[；;][^“”「」『』"《》；;]+$/u.test(part);
+      const aside = !quoted || afterQuote ? separateOutlineScope(part) : undefined;
+      if (aside && !author.some(text => text.includes(aside.note))) {
+        scoped.push(aside.note + '。');
+        if (aside.text) kept.push(aside.text);
+        continue;
+      }
+      const missing = /^(?:这份|该)?(?:原文|材料|报道|资料|书签)(?:只(?:写到|记下|记录|提到)(?:这|那|当时)(?:一?[段次件个场]|的)?(?:经过|经历|情形|情况|过程|动作|细节|事)，)?(?:并|尚)?(?:未|没有)(?:交代|说明|提及|记录|写明)([^，,；;。！？\n]+。?)$/u.exec(part.trim());
+      if (missing && !quoted) limits.push(missing[1]!);
+      else kept.push(part);
+    }
+    const text = kept.join('');
+    if (!text.trim()) return;
+    notes.push(...limits);
+    sourceLimits.push(...scoped.map(note => ({ scope, note })));
+    return { text, sequence: kept.map(part => part.trim()).filter(Boolean) };
+  }
+  // A documented detail can sit alongside the opening in a column. Never
+  // make a hypothetical or an author's observation look like a sourced event.
+  const documented = !narrative.demonstration || narrative.demonstration.framing === 'documented';
+  const start = !narrative.sceneContrast && documented ? beats(narrative.openingSituation, '开头') : undefined;
+  const sections = narrative.analysisSections?.map(({ heading, readerGain }) => {
+    const clean = beats(readerGain, heading);
+    return clean && clean.text !== readerGain ? writingScopeNote(clean.text) : undefined;
+  });
+  const end = beats(narrative.ending.focus, '结尾');
+  const reference = start && openingSourceLine(start.text, readings);
+  if (!reference && !notes.length && !sourceLimits.length) return;
+  return {
+    ...(start && reference ? { openingScene: { reference, sequence: start.sequence } } : {}),
+    ...(start && !reference && start.text !== narrative.openingSituation ? { opening: start.text } : {}),
+    ...(end && end.text !== narrative.ending.focus ? { ending: end.text } : {}),
+    ...(sections?.some(Boolean) ? { sections } : {}),
+    ...(sourceLimits.length ? { sourceLimits } : {}),
+    ...(notes.length ? { unconfirmed: notes } : {}),
+  };
+}
+
 /** Only pass a narrative takeaway when the author saw it in the approved outline.
  * Older hidden takeaways can contradict the chosen ending. */
 export function draftWritingPlan(plan: PrewritingAssessment, approvedOutline?: string) {
@@ -482,6 +603,11 @@ export function draftWritingPlan(plan: PrewritingAssessment, approvedOutline?: s
     ...(!narrative || approvedOutline?.includes(payoffBlock(plan.readerPayoff) + '\n\n')
       ? { readerPayoff: plan.readerPayoff } : {}),
     ...(narrative ? { narrativePlan: { ...narrative,
+      ...(narrative.analysisSections && (!approvedOutline || approvedOutline === prewritingContent(plan, '')) ? {
+        analysisSections: narrative.analysisSections.map(section => ({
+          ...section, readerGain: writingScopeNote(section.readerGain),
+        })),
+      } : {}),
       ...(narrative.demonstration && approvedOutline !== undefined && !approvedOutline.includes(demonstrationBlock(narrative.demonstration))
         ? { demonstration: undefined } : {}),
       ending: { ...narrative.ending,
@@ -494,7 +620,7 @@ export function draftWritingPlan(plan: PrewritingAssessment, approvedOutline?: s
     ...(plan.guideSteps?.length ? { guideSteps: plan.guideSteps } : {}),
     readingRoute: { question: plan.readingRoute.question,
     moments: plan.readingRoute.moments.map(({ sourceUrl, quote, supportedClaim }) =>
-      ({ sourceUrl, quote, ...(supportedClaim ? { supportedClaim } : {}) })) } };
+      ({ sourceUrl, quote, ...(supportedClaim ? { supportedClaim: writingScopeNote(supportedClaim) } : {}) })) } };
   return { promise: plan.promise,
     readerValue: plan.readerValue ? { question: plan.readerValue.question,
       evidenceIds: plan.readerValue.evidenceIds } : undefined };
@@ -520,12 +646,11 @@ type ConfirmedSelection = {
   approvedIntakePlan?: boolean;
   practicalGuide?: boolean;
   responseSourceUrls?: readonly string[];
-  independentAnalysis?: boolean;
 };
 
 /** The confirmed question owns the handoff even when reopening a saved outline. */
-export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide, responseSourceUrls, approvedIntakePlan,
-  independentAnalysis }: ConfirmedSelection): PrewritingAssessment {
+export function bindConfirmedReadingPlan(result: PrewritingAssessment, { direction, sources, focus, authorWords, practicalGuide,
+  responseSourceUrls, approvedIntakePlan }: ConfirmedSelection): PrewritingAssessment {
   const originalMoments = result.readingRoute?.moments ?? [];
   // Earlier direct confirmations used the intake transcript as the topic.
   // Recover bookmarks only on an already-approved outline bound to this
@@ -534,13 +659,14 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
     result.readingRoute?.question === result.promise;
   const acceptsAuthorQuestion = result.readingRoute?.question === direction || legacyQuestion;
   const bound = originalMoments.map(moment => bindBookmark(moment, sources, true));
+  const comparison = focus?.comparison;
+  const hasExchange = comparison && bound.some(item => item && comparisonMoment(item.quote, comparison));
   const moments = bound.filter((moment): moment is ReadingMoment => {
-    if (!moment) return false;
-    if (acceptsAuthorQuestion && responseSourceUrls?.includes(moment.sourceUrl)) return true;
-    if (!focus?.workplacePay) return acceptsAuthorQuestion;
-    if (isWorkplacePayMoment(moment.quote)) return true;
+    if (!moment || !acceptsAuthorQuestion) return false;
+    if (!comparison || responseSourceUrls?.includes(moment.sourceUrl) || !hasExchange) return true;
+    if (comparisonMoment(moment.quote, comparison)) return true;
     const kind = sources.find(source => source.url === moment.sourceUrl)?.supplementEvidence?.kind;
-    return (kind === 'documented_rule' || kind === 'calculation_example') && hasBonusCalculationDetails(moment.quote);
+    return kind === 'reported_context' || ((kind === 'documented_rule' || kind === 'calculation_example') && hasCalculationDetails(moment.quote));
   });
   const boundMoment = (index: number) => {
     const reference = bound[index - 1];
@@ -563,17 +689,18 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
   }) : undefined;
   const bindGap = (gap: ResearchGap | undefined) => {
     if (!gap || gap.effectOfMoment === undefined) return gap;
+    // A standalone query does not inherit the authority of a bookmark. Some
+    // providers populate this optional field on every entry in the array.
+    if (gap.angle !== 'counterexample') return { query: gap.query, angle: gap.angle, ...(gap.neededFor ? { neededFor: gap.neededFor } : {}) };
     const index = boundMoment(gap.effectOfMoment);
-    if (gap.angle === 'counterexample' && index) return { ...gap, effectOfMoment: index };
-    // For a standalone public search, an extraneous bookmark number carries no authority.
-    return independentAnalysis && gap.angle !== 'counterexample' ? { query: gap.query, angle: gap.angle } : undefined;
+    return index ? { ...gap, effectOfMoment: index } : undefined;
   };
   const researchGap = acceptsAuthorQuestion ? bindGap(result.researchGap) : undefined;
   const researchGaps = acceptsAuthorQuestion ? result.researchGaps?.flatMap(gap => {
     const bound = bindGap(gap);
     return bound ? [bound] : [];
   }) : undefined;
-  const workplaceBridge = focus?.workplacePay ? 1 + moments.findIndex(item => /与主管沟通年度绩效和奖金/u.test(item.quote)) : 0;
+  const bridge = comparison && !moment ? 1 + moments.findIndex(item => comparisonMoment(item.quote, comparison)) : 0;
   const narrativePlan = acceptsAuthorQuestion ? result.narrativePlan : undefined;
   // A narrower paraphrase can otherwise displace the approved question in
   // both the displayed outline and the writer's condensed reading plan.
@@ -584,8 +711,8 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
     /^《([^《》\r\n]+)》$/u.exec(word.trim())?.[1] ?? /^(?:文章|工作)?标题[：:][ \t]*(\S[^\r\n]*)/mu.exec(word)?.[1],
   ).filter(Boolean).at(-1);
   return {
-    decision: 'ready', promise: direction, readerPayoff: focus?.workplacePay
-      ? '看清老板怎么谈分配、员工怎么问自己的待遇，为什么同样在乎钱会被用两套标准评价。'
+    decision: 'ready', promise: direction, readerPayoff: comparison && !comparison.sides.some(side => result.readerPayoff.includes(side))
+      ? '看清' + comparison.sides.join('和') + '做同一件事，是否面对两套标准，差别在哪里。'
       : acceptsAuthorQuestion ? result.readerPayoff : direction,
     reason: '沿作者确认的方向，使用当前可用材料。',
     readingRoute: { question: direction, ...(!legacyQuestion && acceptsAuthorQuestion && result.readingRoute?.questionZh
@@ -593,9 +720,8 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
     ...(narrativePlan ? { narrativePlan: { ...narrativePlan,
       ...(keepQuestion ? { questionToAnswer: direction } : {}),
       core_keyword_from_title: titleKeyword && authorTitle?.includes(titleKeyword) ? titleKeyword : undefined } } : {}),
-    ...(workplaceBridge ? { transitionBridge: { moment: workplaceBridge,
-      connection: '员工跟主管谈自己的绩效和奖金，接着收到的是别把奖金告诉同事的叮嘱。用这个片段看分配问题怎样被转成关系问题。' } } :
-      !focus?.workplacePay && acceptsAuthorQuestion && moment && result.transitionBridge ? { transitionBridge: { ...result.transitionBridge, moment } } : {}),
+    ...(bridge ? { transitionBridge: { moment: bridge, connection: moments[bridge - 1]!.interest } } :
+      acceptsAuthorQuestion && moment && result.transitionBridge ? { transitionBridge: { ...result.transitionBridge, moment } } : {}),
     ...(frictionMoment && result.practicalFriction ? { practicalFriction: { ...result.practicalFriction, moment: frictionMoment } } : {}),
     ...(guideSteps?.length ? { guideSteps } : {}),
     ...(researchGap ? { researchGap } : {}),
@@ -677,18 +803,18 @@ export const READING_SELECTION_INSTRUCTIONS = [
 export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   '沿作者的问题选材，以已确认的directionToAssess和明确补充的要求为准。从sourceReadings挑至多六处，不把片段分配给预定结论。题目若问受限制时怎样达到目的，优先找换了做法仍在推进的人。把这一步的原文选进书签，用同一段经过串起他改了什么、守住了什么、原来的事因此走到了哪一步。只有失败或相似压力的例子只能解释一处，别拿它领着整篇走。缺合适实例就从目标读者面临的具体选择入手，推演不同做法会怎样影响下一步，不编结果。其他题型按自身追问取舍。',
   '选题确认的是写作方向。sourceCautions 只提示哪些说法缺依据，不能当资料引用。写人物或事件，先给改变故事走向的后续、能认出这个人的一件小事各留一处原文，把人物原话放回前后几句，分清哪件事引出这句话，之后又发生什么。可以倒叙，不能颠倒先后或把别人的话写成他的理解。别擅自补动机或因果，小标题也一样。caseLeads 提示具体案例，actionLeads 提示可以怎么做。两者只帮你找到原文，建议不能写成已有效。判断仍以原文动词为准。书签、章节收获和结尾都要分清：当事人尝试了什么，别人作了什么回应，最终有什么结果。行动只到尝试，把它写成尝试。有人表态，就写他怎样说，听者接受、事情办成或谁抢先一步都需要相应的经过。选题里的比喻和猜想也要由正文检验。',
-  '通览各条再选。哪一笔让你修正了开头对人的印象？把它放到最能改变读者理解的地方。动作有几种合理解释时，别替人选一个动机。同样切题时，写人的处境优先挑看得见选择和代价的现场或当事人原话，谈规模与变化优先找原始调查和统计。同一篇访谈或研究里，按人名或编号分清谁经历了什么、说了什么。书签引句连同发言者标记一起取，换人时在提纲里说清另一个人，不能拼成同一段经历。研究有多个结果，只选与本题直接相关的，不能用相近的指标替代本题要说的事。能辨认原调查或当事人的报道可用，保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据。',
+  '通览各条再选。哪个人做了一件按常理说不通的事？跟到他怎样解释、后来付了什么代价。优先选让读者改变看法的那一步，把动作和让人看懂它的条件一起取进书签。再选一例前，想想它让前一个故事哪里变得不同。能解释难处、对照不同选择或推翻猜想就留。人物已经走过去，读者还在犹豫时，找找哪笔代价、可用的条件或退路会改变他的选择。把这一笔放进相应段落，换个领域重复同一道理就舍掉。不要硬添建议或另列清单。不必用遍资料。',
+  '报道开头的概述、匿名场景不能直接安到下文具名者身上。按人名或编号分清谁经历了什么、说了什么。书签引句连同发言者标记一起取，换人时在提纲里说清另一个人，不能拼成同一段经历。动作有几种合理解释时，别替人选一个动机。谈规模与变化优先找原始调查和统计，只选与本题直接相关的结果，不能用相近的指标替代。保留转引归属和样本范围。媒体评论自身的意见只作背景，不能作为核心论据。',
   CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT,
   '需要填写 readingRoute.question 时，原样复制 directionToAssess。confirmedFocus 说明要保留的关系。把选题里的假定和材料说明的结果分开，证据没回答的效果，作为问题往下追，不当成开头既成的事实。用它检查选材、readerPayoff、过渡和结尾：如果一条材料主要解答的是另一个问题，只在能帮助回答原问题时用作例子。readerPayoff说清这篇能让读者多懂什么，不能另开题。transitionBridge仅把作者起点接到一条真正相关的书签（moment 从1起）；接不上时省略。',
   '在 narrativePlan 安排读者怎样进入并读懂这个问题。authorWords 中有作者自己给出的标题时，把最需要正面回答的情绪词或动词原样放进 core_keyword_from_title；没有明确题眼时省略该字段。questionToAnswer 贴着已确认的题目写。作者确实在问 linkedTerms 的关系时，讲清它们怎样影响同一个结果。作者指定的材料和写法用来完成文章，除非题目本身就在讨论写法，别用它们替代主题。',
-  '按公众号等平台的阅读节奏安排正文。较长且信息密的观点评论或说明分析，在 narrativePlan.analysisSections 填短标题和各节独有的读者收获，约两千字可用 3–4 节。标题写这一节实际会讲清的事。每节给一个此前没展开的新处境、发现或后果。叙事随笔顺着人物和动作走，按需留空。guideSteps 留给实用指南。遵守作者明确给的排法。',
-  'openingSituation 选最能带出本题问题的入口。先想读者会在哪个动作上认出自己。大众观点稿从一个小到能看清的动作起笔。用日常例子时，把人眼前要解决的那件事点明。论文留到能解开疑问时。作者指定或专讲该研究时依题意安排。写人的困境时，开头安排谁正为哪一步犯难、做了又要付什么代价。读者即使不懂这个行业，也能感到这件事和自己有关。把这件事写明白就停，别评说这段有吸引力。一句有出处的原话、一个值得追问的问题、实际发生的动作，都可以直接开篇。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。群体比较仍写样本和条件，不能给某个人安上整组数字、补造经历和时长。',
+  '信息密的评论或分析才在 narrativePlan.analysisSections 安排小标题。遮住这一节，读者会少懂哪件事？没有损失就合并。标题写本节真正讲清的事。叙事随笔可以顺着动作走，guideSteps 留给实用指南。遵守作者指定的排法。',
+  'openingSituation 只安排起笔那一刻，交给主笔写成段落。选一个让读者认出自己处境的动作、原话或问题。有现场时，优先选人物身份和当下举动最出乎意料的那一刻，别让履历和概念走在它前面。人物做了什么，难在哪一步？从原文连同当时的条件一起选，拿掉就看不出差别的时间、物件和措辞留在书签和安排里。只写实际有的，没交代的后续留白，勿附核查说明。论文留到能解开疑问时，专讲该研究时依题意安排。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。群体比较仍写样本和条件，不能给某个人安上整组数字、补造经历和时长。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
   EVIDENCE_SELECTION,
-  'readerGain、readerPayoff 和 ending.focus 只写读者能看出的变化、原因或感受。小标题写清谁在做什么，比较时两边说的是同一件事。材料的检索、限制与待补处留在书签或 researchGaps。观点稿里，上一节讲完，读者还有什么想不通，这节又多看懂了什么？开头和首节共用一个人时，分开安排两步。开头写到他碰上的难处，首节从他实际做了什么、付了什么代价或改变了什么接上。别把开头的细节再列作首节内容。别把几篇研究各排成一节。',
-  'ending.focus 写清怎样接回作者的主问题。结尾涉及人物能做什么时，核对前文给他的选择空间；前文讲的是受限处境，收在这个限制怎样影响结果，或回到有铺垫的动作。只有确实要讲结构性困境时才选 structural_critique。风险由谁承担只在它直接帮助回答原题且有具体材料支持时才写。作者希望读者作决定时才用 actionable_heuristic，给一个有材料支撑的判断标准。也可省略 mode，自然收束。',
-  '同一套判断或动作步骤只在最能回答原题的一节完整展开。分情况写时，各段分别写新动作、新限制或后果。正文已交代判断标准，结尾回到它改变的处境，别另开“一个简单的分辨方法”重述一遍。',
-  '当已有材料足以写好原题，researchGaps留空。只有缺某个具体场景、动作、回应或后果时，才在researchGaps提出最直接的公开检索词（event事件、rule规则、counterexample反例）。找不到就沿原题写。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
+  'readerPayoff 写全篇读完能多明白什么。readerGain 只写这一节新解开的疑问。写清谁做了什么，读者因此会改变哪个判断。凡是靠人物的选择推进，就把当时的原话或动作连同条件取进书签。证据能证明什么、不能外推到哪里只留在资料使用范围，不把资料使用提醒排进章节。开头和首节共用一个人时，开头写到难处，首节接他做了什么、付出什么。读者已经知道的规则和分工不重列，用它解释下一件出乎意料的事。研究按问题放在一起。',
+  'ending.focus 写清怎样接回作者的主问题。把后半篇的发现放回开头那个人最为难的那一刻，哪一步现在看得不一样了？提做法前先看他已经试过什么、阻力还在不在。别把他试过却没用的办法原样还给他。写清前文哪一笔让人改变了理解，别预写总结句或附核查说明。确实要讲结构性困境时才选 structural_critique。作者希望读者作决定时才用 actionable_heuristic，给有依据的判断标准。也可省略 mode。',
+  '当已有材料足以写好原题，researchGaps留空。只有主问题缺少关键经过、分工依据或实际效果时，才在 researchGaps 提出能补上它的公开检索词（event 事件、rule 规则、counterexample 反例）。优先找能解释已有事实的依据。未知的后续若不影响主问题就略去。找不到依据就收窄判断，不靠追加问句撑满一节。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
   '文章要写制度与现实的落差时，挑一项能看清当事人卡在哪一步、哪种代价由谁承担的调查或真实例子。practicalFriction.moment 填该书签编号（从1起），connection 写它如何回答作者的问题，并区分材料报道的事实和文章的解释。一个够用的片段就可以停。只有规则或评论时，为缺少的实际动作、回应或后果提出定向补查。仍找不到就省略此项，沿原题使用已有材料，不把个例推成普遍现象。',
   '已选的制度或方案如果只是参照规则，可以直接用。只有文章要靠它的实施效果推进判断、现有材料却只说规则时，才提出一条针对落地效果或阻力的 counterexample 查询。effectOfMoment 填这项制度所在的书签编号（从1起），查询指向同一制度、地区和实际受影响的人。结果没有回答那个缺口时，回到原题，制度只写到材料支持的范围。',
   '补查原文的 supplementEvidence 标明用途。仅在它能帮助读者看清原题时选用。documented_rule 只用于原文所载企业和期间；calculation_example 只用来示意；reported_context 可提供实际场景。不要用算例或奖金总额替报道人物补出实际奖金。',
@@ -703,8 +829,8 @@ export const NARRATIVE_DRAFT_GUIDANCE = '先写能让读者改观的那一幕。
 export const STORY_MATERIAL_GUIDANCE = NARRATIVE_DRAFT_GUIDANCE + '说过一次就写那一次。小标题也对照原文里的主语和日期，计划写成计划。一个人做了什么就写什么，没说为何而来，别把他的用意写成悬念。数字只取直接说到本人的那条，不拿结果的日期倒推开始。有新进展时别把旧消息写成定局。没有后续就留白，连解释为何留白、列举没发生的画面也省掉。提过的事只完整讲一次，材料少就短写。';
 
 export const READING_MATERIAL_GUIDANCE = [
-  '书签里的 supportedClaim 只帮你定位。按选中的原句写清谁在什么条件下有了什么结果。旁边另一项研究的数字、转述者对原因的猜测不能写成这项研究的发现。问卷写人怎么回答，推论由作者自己讲。研究没帮读者解开眼前的疑问，就连同样本数一起略过。',
-  '按 sourceTitle、题名译文 sourceTitleZh 或原署名 citationHeader 认准出处。转述时按该篇发稿时间把相对年份换成具体年份（见 relativeYears），分清事件日和发稿日。外文机构译名拿不准，用有把握的中文题名或作者，不拼凑半截外文。只知道题名就用《作品名》作主语，后文称“该文”。网站、出版机构和学会名称不能当作刊名。只见转述就保留转引，辨不清出处可不用。对象和条件放进结果本身，别另补一句免责。',
+  '读原句，别顺着书签的概括扩写。supportedClaim、useBoundary 和 sourceCautions 只管哪些话可以说。把范围落在“谁在什么条件下做了什么”里，不替每个例子补一段自我辩解。旁边另一项研究的数字、转述者对原因的猜测不能写成这项研究的发现。问卷写人怎么回答，推论由作者自己讲。研究没帮读者解开眼前的疑问，就连同样本数一起略过。',
+  '按 sourceTitle、题名译文 sourceTitleZh 或原署名 citationHeader 认准出处。面向普通读者，能用一处准确的中文短称就不串列所有单位。转述时按该篇发稿时间把相对年份换成具体年份（见 relativeYears），分清事件日和发稿日。外文机构译名拿不准，用有把握的中文题名或作者，不拼凑半截外文。只知道题名就用《作品名》作主语。有中文译题优先用它，后文称“该文”，不要中英文全名并列。网站、出版机构和学会名称不能当作刊名。只见转述就保留转引，辨不清出处可不用。一项发现用一个最贴近的出处交代清楚。分清谁做了什么、谁讲述和谁转载，没写转载来源就别猜。范围放进主语和动作，别在句末重复声明。',
   '分清制度怎么规定和实行后发生了什么。只用来参照时，说清谁可以做什么、争议由谁处理即可。只有现有原文记载了对应地区和人群的实施情况，才写联系频率、员工处境等实际上怎么变了。没有这类材料就沿原题写。',
   '若写作交接给了 practicalFriction，按对应书签的事实和范围交代现实中的具体卡点，从它展开作者的问题。媒体评论提出的判断可供理解背景，不能当独立事实或核心论据，也不能去掉归属后当作已证实的判断。能定位的调查或真实事例按实际出处写。',
 ].join('\n');
@@ -722,8 +848,8 @@ export const GUIDE_MATERIAL_GUIDANCE =
   '按 guideSteps 的顺序安排各步，moments 是该步主讲材料。一个定义或规则在对应步骤讲透一次，后续用短回指或用它说明新情况。按已有出处写入口及所需信息，材料没给出的按钮和处理结果不补造。结尾按提纲收住。';
 
 export const READING_DRAFT_INSTRUCTIONS = [
-  '按作者确认的问题写完整中文文章。用已有的具体动作、处境和结果立住判断，个案只能说明一面时，沿作者的原问题往下写。问人在限制下怎样达到目的时，让读者看见同一个人换了做法，眼前的事才可能怎么往前走，实际进展和推演分清。谈人的取舍时，把最难的一步放慢。写出让人改主意的那个细节，别只说他发现了问题。日常推演用“比如”自然引入，人物的念头留在假设里。保留作者自己的观察、取舍和节奏。同一个判断讲清一次，后面只接新细节、关系或后果。',
-  'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。前后报道有进展，写清当时与后来。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，直接用能说清事情的那一条。预计和已经发生分开，别把不同时间的名单拼起来。选题给了一个前提，材料没有验证时，写人碰上这件事会怎样选择，别断言所有人已经遇到了这种变化。提纲里的 readerPayoff 和各节安排供你理解，落笔时换成读者看得见的细节。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。同一个人办几件事，结果要分清。即使到结尾也别把甲办成、乙打算办又作罢，串成乙办成后又撤销。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
+  '按作者确认的问题写完整中文文章，每节真正回答自己的问题。用已有的具体动作、处境和结果立住判断。找出让人看懂他为什么这样做的那一笔。和概括重复时，留细节。让读者跟着这个人走到下一次选择。写到新办法、新规则，回头看它能帮这个人解决哪一步、哪一步仍然为难。结尾的发现留到读者见过这一步之后再说。写人怎样在限制下办成事，放慢最难的一步，写清他换了什么做法、事情推到哪里。分清实际进展和推演。日常推演让人看出是假设，别反复套用同一个开场。保留作者自己的观察、取舍和节奏。同一个判断或制度分工讲清一次，后文拿规则解释新动作、新关系或新结果，别换成连问重列一遍。',
+  'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，分清当时与后来、计划与结果。未经证实的前提用假设。readerPayoff 和 readerGain 只给写作方向。写给普通人，试着把发现讲给有同样难处的朋友。能帮他开口的一句话、能让他换个做法的情形，往往比顺次讲完所有材料更有用。提建议直接说，不自称“作者”，不虚构对话。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。同一个人办几件事，结果要分清。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 
 export const DRAFT_SCENE_CONTRAST_GUIDANCE = '按 sceneContrast 写同一个任务和两人都要核对的那条判断或承诺。依次写清两人各自先做了什么、在哪一步卡住、已有的后续动作，保留具体差异。framing=hypothetical 时，用自然的假设语境引入；framing=documented 时，按材料或作者提供的实际经过写。';

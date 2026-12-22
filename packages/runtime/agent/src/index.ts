@@ -154,6 +154,12 @@ export interface AgentRequestPolicy {
   /** Application-owned binding: save a complete text response through the normal
    * tool pipeline, without asking the model to reproduce it as JSON. */
   readonly textOutputTool?: TextOutputTool;
+  /** One optional, tool-free pass over a validated text submission. The
+   * application can replace only the fields it has independently checked. */
+  readonly refineTextOutput?: (args: CompletedToolCall['arguments']) => {
+    readonly messages: readonly ModelMessage[];
+    readonly accept: (text: string) => CompletedToolCall['arguments'] | undefined;
+  } | undefined;
   /** Opt in to a different submission format before retrying a rejected
    * single-tool response. No operation from the rejected batch was executed. */
   readonly recoverSubmission?: (feedback: NonNullable<ModelError['toolSchemaFeedback']> | 'empty') => boolean;
@@ -161,6 +167,8 @@ export interface AgentRequestPolicy {
   readonly optionalHelperTools?: readonly string[];
   readonly expectedBodyVersionId?: string | null;
   readonly scopeId: string;
+  /** Replace stale model history on a narrower correction without replenishing the assignment's retry budget. */
+  readonly contextId?: string;
   /** Optional application-owned semantic task state for progress detection.
    * Include author instructions and bound input versions, excluding changing
    * receipt IDs/counters. Without it the complete user message is compared. */
@@ -355,11 +363,12 @@ function textOutputCall(tool: TextOutputTool, text: string, requestId: string): 
     if (tool.format === 'json_object') {
       const trimmed = text.trim();
       const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(trimmed);
+      const jsonText = fenced?.[1] ?? trimmed;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(fenced?.[1] ?? trimmed);
+        parsed = JSON.parse(jsonText);
       } catch {
-        parsed = tool.recoverJson?.(trimmed);
+        parsed = tool.recoverJson?.(jsonText);
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'STAGE_OUTPUT_JSON_INVALID';
       const submitted = parsed as Readonly<Record<string, JsonValue>>;
@@ -958,6 +967,50 @@ export class AgentRuntime {
       ...(deadlineController?.signal.aborted ? { researchDeadlineExceeded: true } : {}) };
   }
 
+  async #refineTextOutput(active: ActiveRun, policy: AgentRequestPolicy, binding: ModelRoute,
+    primary: ModelRequest, call: CompletedToolCall): Promise<CompletedToolCall> {
+    const { projectId, sessionId, runId } = active;
+    const run = this.#sessions.getRun(runId);
+    if (!run || run.status !== 'running' || !policy.refineTextOutput || !policy.textOutputTool) return call;
+    const events = this.#sessions.listRunEvents(runId);
+    const used = loopBudgetUsage(run, events);
+    if (used.modelRequests >= run.budget.maxModelRequests || used.toolCalls >= run.budget.maxToolCalls ||
+        events.some(e => e.type === 'request.dispatch_attempted' && e.payload.refinementScope === policy.scopeId)) return call;
+    const refinement = policy.refineTextOutput(call.arguments);
+    if (!refinement) return call;
+    const requestId = this.#idFactory(), snapshotId = this.#idFactory(), operationId = this.#idFactory();
+    const request: ModelRequest = { requestId, model: primary.model, parameters: structuredClone(primary.parameters),
+      messages: [...refinement.messages] };
+    Object.defineProperty(request, 'signal', { value: active.controller.signal, enumerable: false });
+    let snapshot;
+    try { snapshot = binding.provider.snapshotRequest(request); } catch { return call; }
+    this.#sessions.saveRequestSnapshot({ snapshotId, projectId, sessionId, runId, request,
+      ...(binding.connectionProfile ? { connectionProfile: binding.connectionProfile } : {}),
+      provider: { id: binding.provider.id, adapterVersion: binding.provider.adapterVersion, ...snapshot },
+      toolSchemas: [], assemblyVersion: REQUEST_ASSEMBLY_VERSION, contentReferences: contentReferences(request.messages) });
+    const meta = { requestId, snapshotId, attemptIndex: 0, refinementOf: primary.requestId,
+      refinementScope: policy.scopeId, ...(policy.actor ? { actor: policy.actor } : {}) };
+    this.#sessions.prepareRuntimeOperation({ projectId, runId, operationId, kind: 'model_request', effect: 'external_side_effect', input: meta });
+    const dispatched = this.#sessions.dispatchRuntimeOperation({ projectId, runId, operationId,
+      eventType: 'request.dispatch_attempted', eventPayload: meta, budgetUse: { modelRequests: 1 } });
+    if (!dispatched.dispatched) return call;
+    const reply = await this.#collectModelAttempt(request, binding.provider, active, undefined, policy.actor);
+    if (this.#sessions.getRun(runId)?.status !== 'running') return call;
+    const ok = !reply.error && reply.finishReason === 'stop' && !reply.completedToolCalls.length;
+    const args = ok ? refinement.accept(reply.text) : undefined;
+    const checked = args && textOutputCall(policy.textOutputTool, canonicalJson(args), primary.requestId);
+    const revised = checked && typeof checked !== 'string' ? checked : undefined;
+    const error = { code: reply.error?.code ?? 'MODEL_RESPONSE_INVALID',
+      message: '局部改写没有完成，已保留本次原有修改。', retryable: false };
+    const responseTextHash = contentHash(reply.text);
+    this.#sessions.settleRuntimeOperation({ projectId, runId, operationId, state: ok ? 'completed' : 'failed',
+      eventType: ok ? 'request.completed' : 'request.failed', tokenUsage: reply.usage,
+      eventPayload: { ...meta, stream: reply.stream, ...usagePayload(reply.usage), refinementApplied: !!revised,
+        ...(ok ? { finishReason: 'stop', responseText: reply.text, responseTextHash, toolCallIds: [] } : { error }) },
+      ...(ok ? { result: { responseTextHash } } : { error }) });
+    return revised ?? call;
+  }
+
   async #collectParallelText(input: AgentRunInput, active: ActiveRun, policy: AgentRequestPolicy): Promise<
     { readonly ok: true; readonly attempt: CollectedModelAttempt; readonly requestId: string; readonly snapshotId: string } |
     { readonly ok: false; readonly result: AgentRunResult }> {
@@ -1169,6 +1222,7 @@ export class AgentRuntime {
       { role: "user", content: input.userMessage },
     ];
     let scopeId: string | undefined;
+    let contextId: string | undefined;
     let outputRecoveryCount = 0;
     let schemaCorrectionCount = 0;
     let emptyToolFinishRetries = 0;
@@ -1302,6 +1356,10 @@ export class AgentRuntime {
         toolFailureCounts.clear();
         successfulReadCounts.clear();
         remindProgress = false;
+        messages = [{ role: "system", content: policy.systemPrompt }, { role: "user", content: policy.userMessage }];
+        contextId = policy.contextId;
+      } else if (policy !== undefined && contextId !== policy.contextId) {
+        contextId = policy.contextId;
         messages = [{ role: "system", content: policy.systemPrompt }, { role: "user", content: policy.userMessage }];
       } else if (policy !== undefined) {
         // Refresh authoritative state after each tool without sharing another
@@ -1763,7 +1821,7 @@ export class AgentRuntime {
       if (policy?.fixedFactBinding && !localTool && attempt.completedToolCalls.length) {
         return this.#failRun(active, 'FACT_TEXT_RESPONSE_REQUIRED', '核查模型返回了未提供的工具调用，请检查该角色的模型设置。', true);
       }
-      const localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined
+      let localCall = attempt.finishReason === 'stop' && textOutputTool !== undefined
         ? parsedResearchTextOutput ?? fixedFactOutput ?? textOutputCall(textOutputTool, attempt.text, requestId) : null;
       if (typeof localCall === 'string') {
         if (this.#sessions.getRun(runId)?.status === 'cancelled') return this.#cancelledResult(active);
@@ -1780,6 +1838,9 @@ export class AgentRuntime {
             : '程序未保存本次结果。请用普通回复重新输出一个完整、合法的 JSON 对象，不加 Markdown 代码围栏、前后说明或工具调用。' });
         }
         continue executionLoop;
+      }
+      if (localCall && policy?.refineTextOutput && binding && !request.tools?.length && !attempt.completedToolCalls.length) {
+        localCall = await this.#refineTextOutput(active, policy, binding, request, localCall);
       }
       const harnessTextOutput = localCall !== null;
       const origin = localTool ? 'harness_workflow' : harnessTextOutput ? 'harness_text_output' : undefined;

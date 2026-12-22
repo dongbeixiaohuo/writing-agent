@@ -245,7 +245,7 @@ export interface ModelFailureEvidence {
   connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused'
   retryAfterMs?: number
   /** Safe structured classification for MODEL_RESPONSE_INVALID (no raw secrets or transcripts). */
-  responseIssue?: 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid'
+  responseIssue?: 'provider_stream_error' | 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid'
   toolName?: string
   invalidFields?: readonly string[]
   itemRefs?: readonly string[]

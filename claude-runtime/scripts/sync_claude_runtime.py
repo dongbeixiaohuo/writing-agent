@@ -181,6 +181,7 @@ def build_plugin_package(project_root: Path) -> dict:
         "type": "module",
         "engines": dict(root_package.get("engines", {"node": ">=18.17.0"})),
         "dependencies": dependencies,
+        **({"overrides": root_package["overrides"]} if root_package.get("overrides") else {}),
     }
 
 

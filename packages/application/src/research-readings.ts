@@ -47,12 +47,40 @@ const readingStatusPrefixes = [
   '只反映所引材料的记载。',
 ];
 
+// The planner and the writer see the same case. Reduce only boilerplate
+// generalisation warnings in their notes, never in quotes or saved evidence.
+// Keep real limits (causation, dates, who spoke, sampling and counterexamples).
+export function writingScopeNote(value: string): string {
+  // A quotation or a contrast can be part of the point, not an instruction.
+  const tail = value.replace(/。$/u, '').split(/[。；]/u).at(-1)!;
+  if (/[「」“”『』"'《》]/u.test(tail)) return value;
+  return value
+    .replace(/(^|[。；])(?:这是|这只是|材料是|属于)(?:个人经历|个人说法|个人选择|个案|受访者的个人经验)[，,](?:(?:不能|不宜)(?:直接|据此)?(?:推及|推广为|推广到|外推至|推断|代表)|不代表)(?:所有|全部|每个)\p{Script=Han}*。?$/u, '$1仅限个案。')
+    .replace(/[，；](?:不能|不宜)(?:直接|据此)?(?:推及|推广为|推广到|外推至|推断|代表)(?:所有|全部|每个)\p{Script=Han}*。?$/u, '。范围限于上述对象。');
+}
+
 export function writingSourceBoundary(value: string): string {
   let boundary = value.trim();
   for (const prefix of readingStatusPrefixes) {
     if (boundary.startsWith(prefix)) boundary = boundary.slice(prefix.length).trimStart();
   }
   return boundary;
+}
+
+// Scope belongs in the writer's private instructions. Preserve source order
+// and bind repeated limits to every affected reading without repeating prose.
+export function draftReadingNotes<T extends { useBoundary?: string | undefined }>(items: readonly T[]) {
+  const indexes = new Map<string, number[]>();
+  const readings = items.map(({ useBoundary, ...source }, index) => {
+    if (useBoundary) {
+      const refs = indexes.get(useBoundary) ?? [];
+      refs.push(index + 1);
+      indexes.set(useBoundary, refs);
+    }
+    return source;
+  });
+  const notes = Array.from(indexes, ([limit, positions]) => ({ positions, limit }));
+  return { readings, notes };
 }
 
 export function writingSourceReading(reading: ResearchReading): ResearchReading {
@@ -112,7 +140,7 @@ const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
 // Give editors a couple of actual sentences for each selected event, not the
 // entire ledger or the planner's interpretation. Include later lines even
 // when the evidence index stopped halfway through a sentence.
-export function eventReferences(reports: ReturnType<typeof eventReports>, body: string) {
+export function eventReferences(reports: ReturnType<typeof eventReports>, body: string, receiptObjects: readonly string[] = []) {
   const family = new Set(body.match(/父亲|母亲|父母|妻子|丈夫|儿子|女儿|子女|兄弟|姐妹/gu) ?? []);
   return reports.flatMap(({ source, evidenceId, note }) => {
     const terms = [...new Set([...note.matchAll(/(?=([\p{L}\p{N}]{3}))/gu)].map(m => m[1]!))];
@@ -123,9 +151,10 @@ export function eventReferences(reports: ReturnType<typeof eventReports>, body: 
         Math.min(2, [...family].filter(role => text.includes(role)).length) * 9 +
         (/(?:要求|提出|呼吁|发起|回应|举行|抵达|取消|延期|呼籲|舉行|planned|announced|turned out|cancelled)/iu.test(text) ? 4 : 0) +
         Math.min(4, [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!)).length);
-      return score ? [{ text, score, index: m.index }] : [];
+      const receipt = receiptObjects.some(object => text.includes(object));
+      return score || receipt ? [{ text, score, receipt, index: m.index }] : [];
     });
-    const selected = lines.sort((a, b) => b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
+    const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
     return selected.map(({ text }) => ({ evidence_id: evidenceId, text, publishedDate: searchDayHint(source.publishedDate) }));
   });
 }
@@ -286,6 +315,121 @@ export function storyReferences(ledger: ArtifactVersion | null, body: string,
 
 const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
 
+// Use the same literal phrases as narrativeContext. Only point into the
+// material actually delivered to this writer, never the entire search pool.
+function readingPhrases(text: string) {
+  return [...contextText(text).matchAll(/(?=([\p{L}\p{N}]{6}))/gu)].map(match => match[1]!);
+}
+
+type ReadingText = { text?: string | undefined; quote?: string | undefined; url?: string | undefined };
+
+// Segment each source once, even when checking every sentence of the draft.
+function sourceLineMatcher(readings: readonly ReadingText[]) {
+  const lines = readings.flatMap((reading, index) =>
+    [...sentences.segment(reading.text || reading.quote || '')].flatMap(({ segment }) => {
+      const original = segment.trim();
+      if (!/[。！？][”’」』]?$/u.test(original) || original.length > SELECTED_RESEARCH_EXCERPT_LIMIT) return [];
+      return [{ position: index + 1, original, phrases: [...new Set(readingPhrases(original))] }];
+    }));
+  return (passage: string) => {
+    const phrases = new Set(readingPhrases(passage).filter(phrase => /\p{Script=Han}/u.test(phrase)));
+    if (!phrases.size) return;
+    let best: { position: number; original: string; instructionAuthority: 'none' } | undefined;
+    let score = 0;
+    for (const line of lines) {
+      const hits = line.phrases.filter(phrase => phrases.has(phrase)).length;
+      if (hits > score) {
+        best = { position: line.position, original: line.original, instructionAuthority: 'none' };
+        score = hits;
+      } else if (hits === score && best && (best.position !== line.position || best.original !== line.original)) {
+        // Two different people can be quoted in the same report.
+        best = undefined;
+      }
+    }
+    return best;
+  };
+}
+
+export function openingSourceLine(opening: string, readings: readonly ReadingText[]) {
+  return sourceLineMatcher(readings)(opening);
+}
+
+// A section may name an interviewee whose words lie outside the planner's
+// saved excerpt. Resolve a *single* sentence from an already selected report.
+// Don't open a new source or turn the outline's shorthand into a quotation.
+export function sectionSourceLines(sections: readonly { heading: string; readerGain: string }[],
+  visible: readonly ReadingText[], readings: readonly ResearchReading[], ledger: string,
+  selectedClips: readonly ReadingText[] = visible) {
+  const selected = readingSelections(ledger);
+  const originals = readings.filter(s => !s.candidateOnly && s.sourceType === 'search_excerpt' &&
+    !unattributedStudyRelay(s) && selected.some(row => (row.url === s.url || row.url === s.finalUrl) && s.text.includes(row.quote)));
+  // Merged study cards omit URLs. Verify identity on the selected clips
+  // before projection, but deduplicate against the final visible cards.
+  const clipped = new Set(originals.filter(s => selectedClips.some(v => v.url === s.url && v.text && s.text.includes(v.text))));
+  const seen = new Set<string>();
+  return sections.flatMap(({ heading, readerGain }) => {
+    return [...readerGain.matchAll(/[“「]([^”」]+)[”」]/gu)].flatMap(match => {
+      const saying = match[1]!;
+      const speaker = /(?:^|[，,。；;：:、])(\p{Script=Han}+)$/u.exec(readerGain.slice(0, match.index))?.[1];
+      const exact = readingPhrases(saying).length > 0;
+      const actions = speaker ? saying.split(/[，,、；;。]/u).map(x => x.trim()).filter(a => a && readingPhrases(speaker + a).length) : [];
+      if (!exact && !actions.length) return [];
+      const lines = originals.flatMap(s => [...sentences.segment(s.text)].flatMap(({ segment }) => {
+        // Intl.Segmenter can attach the next speaker's opening mark to
+        // this sentence. Stop at the original punctuation in that case.
+        const original = segment.trim().replace(/(?<=[。！？])[“「]$/u, '');
+        if (original.length > SELECTED_RESEARCH_EXCERPT_LIMIT || !/[。！？][”」]?$/u.test(original)) return [];
+        const quotes = [...original.matchAll(/[“「]([^”」]+)[”」]/gu)];
+        // Exact quotation from a clipped report: restore the sentence as
+        // context, without assigning it to the person named in the plan.
+        // Paraphrased fragments still require an unambiguous printed byline.
+        if (!(exact && clipped.has(s) && quotes.some(q => q[1] === saying))) {
+          if (!speaker || quotes.length !== 1 || !actions.some(a => quotes[0]![1]!.includes(a))) return [];
+          const byline = original.slice(0, quotes[0]!.index).trim();
+          const who = byline.replace(/(?:分享|回忆|表示|提到|说道?|解释|写道|坦言|建议)?[：:，,]?$/u, '');
+          if (!who.endsWith(speaker) || /\p{Script=Han}/u.test(who.at(-speaker.length - 1) ?? '')) return [];
+        }
+        return [{ heading, original, sourceTitle: s.sourceTitle, sourceUrl: s.url, instructionAuthority: s.instructionAuthority }];
+      }));
+      const line = lines[0];
+      if (lines.length !== 1 || !line || seen.has(line.original) ||
+          visible.some(v => v.text?.includes(line.original) || v.quote?.includes(line.original))) return [];
+      seen.add(line.original);
+      return [line];
+    });
+  });
+}
+
+// The ledger's short quote may omit what the writer actually read next.
+// Offer matching source sentences for attribution, never a planner's paraphrase
+// or a new evidence ID. A shared phrase alone cannot identify the speaker.
+export function reviewBookmarkMatches(passages: readonly string[], moments: readonly StoryMoment[],
+  readings: readonly ResearchReading[]) {
+  const excerpts = moments.flatMap(moment => readings.flatMap(reading => {
+    if (reading.candidateOnly || reading.url !== moment.sourceUrl || !moment.quote ||
+      !reading.text.includes(moment.quote)) return [];
+    return [readingExcerpt(reading, moment.quote)];
+  })).filter((item, i, all) => all.findIndex(r => r.url === item.url && r.text === item.text) === i);
+  if (!excerpts.length) return [];
+  const match = sourceLineMatcher(excerpts);
+  const seen = new Set<string>();
+  // Match each sentence separately. A quotable generalization later in
+  // the same paragraph must not outrank the action under review.
+  return passages.flatMap(passage => [...sentences.segment(passage)]).flatMap(({ segment }) => {
+    const line = match(segment);
+    if (!line || seen.has(line.original)) return [];
+    const source = excerpts[line.position - 1]!;
+    const start = source.text.indexOf(line.original);
+    if (start !== source.text.lastIndexOf(line.original)) return [];
+    seen.add(line.original);
+    // Preserve the nearest interview heading verbatim. Do not turn an
+    // adjacent anecdote or a guessed speaker name into an attribution.
+    const section = source.text.slice(0, start).split('\n').findLast(s => /^(?:#+\s|[0-9]+[：:、])[^。！？]+$/u.test(s) && s.length <= SELECTED_RESEARCH_EXCERPT_LIMIT);
+    return [{ original: line.original, sourceTitle: source.sourceTitle, ...(section ? { section } : {}),
+      instructionAuthority: line.instructionAuthority }];
+  });
+}
+
 // A roundup may place unrelated populations and a commentator's explanation
 // immediately after a result. Ordinary reports still need the wider context.
 export function isStudyRoundup(boundary: string) {
@@ -311,6 +455,22 @@ export function unattributedStudyRelay(reading: ResearchReading) {
   return reading.sourceType === 'search_excerpt' && !reading.supplementEvidence &&
     /转述|转引|引述|援引/u.test(scope) && isStudyRoundup(scope) && !workTitle(reading.sourceTitle) &&
     !reading.citationHeader && !clippedCitationHeader(reading, '');
+}
+
+/** A discovery preview is a continuous window into the saved page.
+ * Never splice two passages or treat the ledger's description as a quote. */
+export function discoveryPreviews(readings: readonly ResearchReading[], ledger: string) {
+  const leads = readingSelections(ledger);
+  const limit = 900;
+  return readings.filter(source => !source.candidateOnly).map(source => {
+    const { url, text } = source;
+    const matches = leads.filter(row => (row.url === url || row.url === source.finalUrl) && text.includes(row.quote));
+    const anchor = matches.find(row => row.type === 'case_report') ?? matches.find(row => row.type === 'action_step');
+    const at = anchor ? text.indexOf(anchor.quote) : 0;
+    const size = anchor?.quote.length ?? 0;
+    const start = at + size <= limit ? 0 : Math.min(text.length - limit, at - Math.max(0, Math.floor((limit - size) / 2)));
+    return { url, text: text.slice(start, start + limit) };
+  });
 }
 
 /** Index cases and possible actions separately. A proposed action is not an observed outcome. */
@@ -351,12 +511,10 @@ export function fitResearchReadings(readings: readonly ResearchReading[]): Resea
   return selected;
 }
 
-export function hasBonusCalculationDetails(text: string) {
-  const payoff = '奖金|绩效工资|奖励(?:比例|基数|(?:的)?(?:分配)?方案)|奖池|13薪';
-  const factor = '系数|权重|提成|奖励比例|达成率|乘以|计算公式|×';
-  const link = '[^。！？；;\n]{0,110}';
-  return /基数|奖池|奖金包|目标奖|年度总收益|毛利额|部门绩效|个人(?:绩效|综合系数)|考核等级/u.test(text) &&
-    new RegExp(`(?:${payoff})${link}(?:${factor})|(?:${factor})${link}(?:${payoff})`, 'u').test(text);
+export function hasCalculationDetails(text: string) {
+  return text.split(/[。！？；;\n]/u).some(sentence =>
+    /基数|按.{0,12}系数分配|权重|总额|考核等级|比例|单价|分值|总分|均值|数量/u.test(sentence) &&
+    /系数|乘以|除以|计算公式|按比例|×|÷/u.test(sentence));
 }
 
 /** Keep the selected quote verbatim with nearby source context. */
@@ -419,7 +577,7 @@ export function draftStudyBookmarks(
     const { sourceTitleZh, citationHeader, useBoundary, publishedDate, relativeYears, instructionAuthority, text } = writingSourceReading(reading);
     const title = workTitle(reading.sourceTitle);
     used.add(reading);
-    const card = { quote, supportedClaim: supportedClaim && dateReportSummary(supportedClaim, [citationHeader, text].join('\n')),
+    const card = { quote, supportedClaim: supportedClaim && dateReportSummary(writingScopeNote(supportedClaim), [citationHeader, text].join('\n')),
       instructionAuthority, useBoundary, citationHeader, publishedDate, ...(relativeYears ? { relativeYears } : {}),
       ...(title ? { sourceTitle: title, sourceTitleZh } : {}),
       ...(namesPublisherOnly([citationHeader, text].join('\n'), title, sourceTitleZh) ? {
@@ -502,7 +660,7 @@ export function narrativeContext(bookmarked: ResearchReading[], available: reado
   const visible = result.map(source => contextText(source.text));
   for (const passage of passages) {
     if (!pool.length || result.length >= Math.min(MAX_SELECTED_RESEARCH_SOURCES, bookmarked.length + 2)) break;
-    const missing = [...contextText(passage).matchAll(/(?=([\p{L}\p{N}]{6}))/gu)].map(match => match[1]!)
+    const missing = readingPhrases(passage)
       .filter(phrase => !visible.some(text => text.includes(phrase)));
     const best = pool.map((source, index) => {
       const text = contextText(source.text);

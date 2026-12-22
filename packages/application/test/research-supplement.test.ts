@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
-import { parsePrewriting } from '../src/prewriting.js';
-import type { ResearchReading } from '../src/research-readings.js';
+import { confirmedWritingFocus, parsePrewriting } from '../src/prewriting.js';
+import { discoveryPreviews, type ResearchReading } from '../src/research-readings.js';
 import { selectedSourceCoverage } from '../src/research-supplement.js';
 
 const direction = '老板说员工在乎钱，奖金规则却说不清。';
@@ -91,6 +91,44 @@ test('rebinds optional writing connections after pruning invalid bookmarks and o
   assert.equal(plan(7).decision, 'ready');
 });
 
+test('event commentary follows the reported process through the handoffs and sends open causes for a scoped comparison', async () => {
+  const topic = '失物招领中断在哪里？';
+  const url = 'https://local.example.org/story';
+  const report = '12月3日，现场工作人员向记者出示了空白的交接单。';
+  const initialQuery = '失物招领 交接工作 现场';
+  const event: ReadingHandoffFixture = {
+    ...fixture, brief: { ...fixture.brief, topic, genre: 'argument_commentary', publicationGoal: 'primary' },
+    rawAuthorText: [topic], authorReplies: [], columnSketch: () => '{"moments":[]}',
+    researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: report }] }),
+    recordedResearch: { queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: report }]]]),
+      followupQueries: [], readings: [] },
+    assessment: { ...fixture.assessment, promise: topic, readerPayoff: '分清谁交出东西，谁能签收。',
+      researchGap: undefined, transitionBridge: undefined,
+      readingRoute: { question: topic, moments: [{ sourceUrl: url, quote: report, interest: '为什么空着？' }] } },
+  };
+  const unknown = '物品是否送到，谁接的，仍需调查';
+  const assertive = '这里的问题在接收端';
+  const copy = ['# 失物去了哪儿', report, unknown + '。', assertive + '。'].join('\n\n');
+  const read = (request: { messages: readonly {content: string}[] }) => JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+  const replay = await replayReadingHandoff(event, 'missing', {
+    body: copy, finalPublication: true,
+    answer(request, stage) {
+      if (stage === 'review_editor') return { content: '交接单上的空白值得追问。', findings: [] };
+      const patch = { baseBodyVersionId: read(request).baseBodyVersionId, edits: [] };
+      return stage === 'central_revision' ? { reviewEdits: patch } : { lintEdits: patch };
+    },
+  });
+  assert.deepEqual(replay.publicQueries, [initialQuery]);
+  assert.match(read(replay.outlineRequest!).outputGuidance.event, /小标题也别预设/u);
+  const state = read(replay.draftRequest);
+  assert.match(state.materialGuidance, /实际经过、通行做法和作者建议/u);
+  assert.equal(state.exampleFocus, undefined);
+  const review = replay.reviewRequests.map(read).find(state => state.stage === 'review_publish');
+  assert.deepEqual(review?.mechanism, { openSteps: [unknown], conclusions: [assertive] });
+  assert.match(review.mechanismCheck, /交回主笔/u);
+  assert.equal(replay.finalBody, copy);
+});
+
 test('narrative observation uses an attributed survey or searches a concrete gap and keeps the topic if nothing turns up', async () => {
   const topic = '为什么请年假难开口？';
   const reportUrl = 'https://reports.example.org/leave-study';
@@ -122,7 +160,7 @@ test('narrative observation uses an attributed survey or searches a concrete gap
   const missing = await replayReadingHandoff({
     ...narrative, recordedResearch: { ...narrative.recordedResearch!, queries: new Map() },
     assessment: { ...narrative.assessment, practicalFriction: undefined, readingRoute: { question: topic, moments: [] },
-      researchGaps: [{ angle: 'event', query: gapQuery }] },
+      researchGaps: [{ angle: 'event', query: gapQuery, effectOfMoment: 1 }] },
   }, 'missing');
   assert.deepEqual(missing.publicQueries, [gapQuery]);
   const missingInput = JSON.parse(missing.draftRequest.messages[1]!.content.split('\nCOLLABORATION_STATE=').at(-1)!);
@@ -336,4 +374,25 @@ test('counts selected excerpts, grouping copies of the same article across hostn
     { independentSources: 2, selected: 5, largestShare: 0.6 });
   assert.deepEqual(selectedSourceCoverage(plan, [first, reprint]),
     { independentSources: 1, selected: 3, largestShare: 1 });
+});
+
+test('a discovery preview can follow a late case quote without changing the receipt or using unselected sources', () => {
+  const quote = '天快亮时，值班员把自己的折叠床搬给了等车的老人。';
+  const text = '站台简介。'.repeat(250) + quote + '大巴晚点了。'.repeat(100);
+  const ledger = JSON.stringify({ claims: [{ source_url: publicUrl, source_quote: quote, claim_text: '仅作定位的转述',
+    claim_type: 'case_report', evidence_id: 'E042' }] });
+  const reading = source(publicUrl, text);
+  const preview = discoveryPreviews([reading, { ...reading, candidateOnly: true }], ledger);
+  assert.equal(preview.length, 1);
+  assert.equal(preview[0]!.text.length, 900);
+  assert.ok(text.includes(preview[0]!.text) && preview[0]!.text.includes(quote));
+  assert.equal(reading.text, text);
+  assert.equal(discoveryPreviews([source(supplementalUrl, text)], ledger)[0]?.text, text.slice(0, 900));
+});
+
+test('an unequal rule must be grounded in both the original speaker and the selected question', () => {
+  const question = '准时的约定为什么只对家长生效？';
+  assert.deepEqual(confirmedWritingFocus(question, ['老师总说接送要准时，自己却经常拖堂']).comparison?.sides, ['老师', '家长']);
+  assert.equal(confirmedWritingFocus(question, ['介绍接送安排']).comparison, undefined);
+  assert.equal(confirmedWritingFocus('接送时间怎么安排？', ['老师总说放学不要迟到']).comparison, undefined);
 });

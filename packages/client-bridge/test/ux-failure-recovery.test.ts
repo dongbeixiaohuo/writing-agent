@@ -31,6 +31,13 @@ async function waitUntil(condition: () => boolean, timeoutMs = 4000): Promise<vo
 
 describe('异常诊断与一键重试体验（不笼统归类、不丢原话、防重复提交与重启恢复）', () => {
   it('区分不同类型的模型失败，不再笼统归为“模型回复格式不正确”', () => {
+    const streamError = extractModelFailureEvidence({
+      error: { code: 'MODEL_RESPONSE_INVALID', message: '模型服务在流中报告错误', providerDetail: 'private-payload' },
+    });
+    const explanation = modelServiceFailure('MODEL_RESPONSE_INVALID', undefined, streamError)!;
+    assert.match(explanation.title, /模型服务.*出错/);
+    assert.doesNotMatch(JSON.stringify(explanation), /private-payload|回复格式没对上/);
+
     const emptyToolEvidence = extractModelFailureEvidence({
       error: { code: 'MODEL_RESPONSE_INVALID', message: EMPTY_TOOL_FINISH },
     });

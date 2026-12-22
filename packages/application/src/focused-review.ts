@@ -6,7 +6,7 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
-import { articleProseFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
+import { articleProseFindings, articleSourceFormFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
 export const MAX_PERSUASION_FINDINGS = 2;
@@ -39,7 +39,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述，别把几条修改逐一拼进末段。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
   '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
-  '有 originQuote，或只改一条完整原句就够时，用 sentence。无依据的断言能直接删时用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
+  '有 originQuote，或只改一条完整原句就够时，用 sentence。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
 
 export const FOCUSED_REVISION_CONTRACT = [
@@ -132,6 +132,94 @@ function nearbyRevisionEchoes(paragraphs: ReturnType<typeof articleParagraphs>, 
   return echoes;
 }
 
+const questionWord = /谁|是否|有没有|哪一|何时|如何|怎么|什么/u;
+const parallelListSize = 3;
+
+// A parallel question can be spread over sentences, or compressed into a
+// single enumeration. Supply the exact questions, excluding adjacent answers.
+function questionRunsIn(text: string) {
+  const runs: { quote: string; questions: string[] }[] = [];
+  let pending: string[] = [];
+  const flush = () => {
+    if (pending.length >= parallelListSize) runs.push({ quote: pending.join(''), questions: pending });
+    pending = [];
+  };
+  const voice = text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, s => ' '.repeat(s.length));
+  for (const match of voice.matchAll(/[^。！？!?\n]+[。！？!?]?/gu)) {
+    if (/[“”「」『』"]|(?<!追)(?:问|说|指出|表示|写道)[：:]/u.test(match[0])) { flush(); continue; }
+    const line = text.slice(match.index, match.index + match[0].length).trim();
+    const questions = match[0].split(/[，,、；;：:]/u).filter(part => questionWord.test(part));
+    if (questions.length && questions.length < parallelListSize && /[？?]$/u.test(match[0])) {
+      pending.push(line);
+      continue;
+    }
+    flush();
+    if (questions.length >= parallelListSize) runs.push({ quote: line, questions });
+  }
+  flush();
+  return runs;
+}
+
+function questionRunCues(paragraphs: ReturnType<typeof articleParagraphs>, visible?: Map<string, string>) {
+  const questionRuns: { id: string; quotes: string[] }[] = [];
+  const questionLinks: { earlier: string; later: string; acrossHeading: boolean }[] = [];
+  const first = new Map<string, string>();
+  for (const [i, p] of paragraphs.entries()) {
+    if ((visible && visible.get(p.id) !== p.text) || !isArticleBodyBlock(p, i) || p.listItem || p.text.includes('`')) continue;
+    const runs = questionRunsIn(p.text);
+    if (!runs.length) continue;
+    const earlier = new Set<string>();
+    for (const part of runs.flatMap(run => run.questions)) {
+      const question = plainSentences(part.slice(part.search(questionWord)))[0];
+      if (!question) continue;
+      const id = first.get(question);
+      if (id && id !== p.id) earlier.add(id);
+      else first.set(question, p.id);
+    }
+    // A heading can separate two takes on the same question with no literal match.
+    const preceding = paragraphs[i - 2];
+    const heading = paragraphs[i - 1];
+    const across = preceding && preceding.id === questionRuns.at(-1)?.id && heading?.title &&
+      (!visible || visible.get(heading.id) === heading.text) ? preceding.id : undefined;
+    if (across) earlier.add(across);
+    for (const id of earlier) questionLinks.push({ earlier: id, later: p.id, acrossHeading: id === across });
+    questionRuns.push({ id: p.id, quotes: runs.map(run => run.quote) });
+  }
+  return { questionRuns, questionLinks };
+}
+
+// Exact question echoes at a section break. Do not match a shared subject,
+// an answer after the heading, or a question in reported speech.
+function headingQuestionEchoes(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const hits: { heading: string; paragraph: string; phrase: string }[] = [];
+  const plain = (line: string) => line.trim().replace(/[。？！?!]+$/u, '');
+  const tail = (line: string) => {
+    const parts = plain(line).split(/[，,、；;：:]/u);
+    const a = parts.at(-2)?.match(/(?:谁|何时|如何|怎么|是否).+$/u)?.[0];
+    const b = parts.at(-1);
+    return a && b && /^(?:谁|何时|如何|怎么|是否).+/u.test(b) ? a + '、' + b : undefined;
+  };
+  for (const [i, h] of paragraphs.entries()) {
+    if (!h.title || h.protected || h.listItem) continue;
+    const title = sectionHeadingLine.exec(h.text)?.[2]?.replace(sectionOrdinal, '');
+    if (!title || !questionWord.test(title) || /[“”「」『』"`]/u.test(title)) continue;
+    for (const index of [i - 1, i + 1]) {
+      const p = paragraphs[index];
+      if (!p || p.title || p.protected || p.listItem || p.text.includes('`')) continue;
+      const lines = p.text.match(/[^。！？!?\n]+[。！？!?]?/gu);
+      const sentence = lines?.at(index < i ? -1 : 0);
+      if (!sentence || /[“”「」『』"]/u.test(sentence)) continue;
+      const pair = tail(title);
+      if (plain(title) === plain(sentence) && /[？?]$/u.test(sentence)) {
+        hits.push({ heading: h.id, paragraph: p.id, phrase: plain(title) });
+      } else if (pair && pair === tail(sentence) && /^(?:接下来|下一步|下面|再看|要看|问题是|还要问)|[？?]$/u.test(sentence)) {
+        hits.push({ heading: h.id, paragraph: p.id, phrase: pair });
+      }
+    }
+  }
+  return hits;
+}
+
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
   humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[]) {
@@ -139,6 +227,31 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const proseFindings = articleProseFindings(reviewBody, body);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
   const paragraphs = articleParagraphs(body);
+  // A partial pass only sees the scoped text. Use the original paragraph
+  // IDs, and never recommend editing or even comparing an invisible passage.
+  const visible = scope && new Map(scope.map(p => [p.id, p.text]));
+  const listEchoes = practicalGuide ? [] : parallelListEchoes(visible
+    ? paragraphs.filter(p => visible.get(p.id) === p.text) : paragraphs);
+  // A list may return to introduce a new consequence. Point to the
+  // repeated questions, not the rest of the paragraph that follows.
+  const questionEchoes = listEchoes.flatMap(({ earlier, later, items }) => {
+    const text = paragraphs.find(p => p.id === later)!.text;
+    const quote = text.match(/[^。！？\n]+[。！？]?/gu)?.find(line => {
+      if (/[“”「」"]|(?:如果|假如|反过来|不同于)/u.test(line)) return false;
+      // A recap before the colon may introduce genuinely different questions.
+      return line.split(/[：:]/u).some(part => {
+        if (!items.every(term => part.includes(term))) return false;
+        const clauses = part.split(/[，、；]/u);
+        const first = clauses.findIndex(clause => questionWord.test(clause));
+        return first >= 0 && clauses.slice(first + 1).some(clause => questionWord.test(clause));
+      });
+    });
+    return quote ? [{ earlier, later, quote }] : [];
+  });
+  const { questionRuns, questionLinks } = practicalGuide ? { questionRuns: [], questionLinks: [] }
+    : questionRunCues(paragraphs, visible);
+  const headingQuestions = practicalGuide ? [] : headingQuestionEchoes(paragraphs)
+    .filter(hit => !visible || (visible.has(hit.heading) && visible.has(hit.paragraph)));
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
   const repeatedExamples = scope || practicalGuide ? [] : examplesAcrossHeadings(paragraphs);
   const openingRepeat = scope || practicalGuide ? undefined : openingReplay(paragraphs);
@@ -152,6 +265,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       ? [{ id: p.id, startsWith: p.text.slice(0, 80) }] : []);
   const systemPrompt = [
     humanizer,
+    '提交前按所有改动拼起来的结果连读上段末句、小标题和下段开头。转场和标题在问同一个问题时，留标题，让前一段停在具体进展上。后段直接回答，别把题再问一次。',
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。分工或步骤讲清一遍就够。后文又按相同顺序逐项提问、重列要求或换说法时，压掉重列的部分，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
@@ -160,15 +275,15 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(repeatedExamples.length ? ['repeatedExamples 标出隔着小标题可能重复举例的段落。若前面已经讲过这组类比，后面直接接着讲新的发现。换了条件、有新进展或有意呼应时保留。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
     ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。'] : []),
-    ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。'] : []),
-    ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁参加、在什么条件下、实际观察到什么写进发现本身。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
+    ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。若只是为讲这个例子辩解，整句拿掉，别换个否定词再说一遍。若是当事人建议，直接写谁建议、在什么条件下。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。样本、个案后紧接转折时，保留转折后的发现。计划和成效分开，保留真实进度，别把尚未证实改成已经见效。'] : []),
+    ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁在什么条件下观察到什么写进原句。上一句已交代出处或用了条件句，就省去重复解释证据等级的尾句，别把长声明缩成一句短声明。保留线索和结论的区别。若删去一句后，前后文仍准确、读者也没少知道什么，就删掉它。别为反驳没人提出的指控引入新的过错。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
     ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 标出了取材备注。若问题后面只说手头材料够不够，直接用下文已有的区别来回答。具体报道没有公开什么本身就是新闻时保留。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
     ...(proseFindings.length || packedParagraphs.length ? ['相同整段出现多次时，用 context 逐字引用完整正文段，并用 paragraphId 指定要改的一段。原有编号按空行分隔的非空块顺序（含标题）；紧邻标题的段落和列表项以 packedParagraphs 中提供的编号为准。列表项的引用从正文开始，保留列表标记。'] : []),
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     ...(revisionEchoes.length ? ['revisionEchoes 是修订后与前文重复的条件。前文已经讲过、后来只换种说法时，让后段接着讲主角，别把旁人的处境再带回来。条件或后果有变化时保留。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
     '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
-    '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，要接顺整段才用 context。删除整段用 context，quote 逐字引用整段、replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
+    '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，整段改写用 context，quote 须逐字引用完整原段，有无段号都一样。删除整段时 replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
   const task = scope ? '请润色本次返工涉及的句段。' : openingRepeat
     ? '请先用前几条 edits 处理 openingRepeat，再润色全文。把 earlier 和 later 对照着读，同一动作和结果只讲一次。' +
@@ -179,8 +294,20 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
         : '通常保留第一处，删去后面换句话重讲的经过和解释。后面有更完整的原话或现场，则删去前面的复述。') +
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
-  return { systemPrompt, userMessage: `${task}\nCOLLABORATION_STATE=${JSON.stringify({
+  const priority = [
+    ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
+      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。跨节看后一处有无新发现，只改重复部分。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
+    ] : []),
+    ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。别删改变事实、条件、归属或判断强弱的限定。'] : []),
+    ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),
+  ].join('');
+  return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
+    ...(questionRuns.length ? { questionRuns } : {}),
+    ...(questionLinks.length ? { questionLinks } : {}),
+    ...(headingQuestions.length ? { headingQuestions } : {}),
+    ...(questionEchoes.length ? { questionEchoes } : {}),
+    ...(listEchoes.length ? { listEchoes } : {}),
     ...(scope ? { paragraphIds: scope.map(paragraph => paragraph.id) } : {}),
     ...(audience ? { audience } : {}),
     ...(repeatedContrasts ? { repeatedContrasts } : {}),
@@ -280,6 +407,53 @@ function repeatedList(earlier: string, later: string) {
     })) return true;
   }
   return false;
+}
+
+// Questions, prescriptions and summaries can repeat the same examples
+// without sharing a whole sentence. Only a reading cue, never a deletion.
+export function parallelListEchoes(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const result: { earlier: string; later: string; items: string[] }[] = [];
+  // A list in the introduction may return as questions and again as advice.
+  // Match different clauses in order and keep only the strongest pair per paragraph.
+  const prior: { id: string; text: string }[] = [];
+  const connective = /^(?:如果|必须|应当|还是|不能|需要|可以|有人|应该|已经|没有|这些|一个|时候|问题|为什么|怎么|不是|而是)$/u;
+  for (const [index, p] of paragraphs.entries()) {
+    if (!isArticleBodyBlock(p, index) || p.listItem || p.text.includes('`')) continue;
+    let cue: typeof result[number] | undefined;
+    const prose = p.text.slice(0, 1600).replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, ' ');
+    for (const text of prose.split(/[。！？\n]/u)) {
+      if (/[“”「」"]|据[^，。；]{1,30}(?:消息|报道|通报)|(?:指出|介绍|梳理|援引|披露)[^，。；]*[：:]/u.test(text)) continue;
+      const clauses = text.split(/[，、；：]/u);
+      if (clauses.length < parallelListSize) continue;
+      const pairs = clauses.map(clause => [...clause.matchAll(/(?=(\p{Script=Han}{2}))/gu)]);
+      for (const list of prior) {
+        if (list.id === p.id) continue;
+        const items: string[] = [];
+        let cursor = 0;
+        for (const hits of pairs) {
+          let best = '';
+          for (const hit of hits) {
+            const at = list.text.indexOf(hit[1]!, cursor);
+            if (at < 0) continue;
+            const clause = hit.input;
+            let n = 2;
+            while (hit.index + n < clause.length && list.text[at + n] === clause[hit.index + n] &&
+              /\p{Script=Han}/u.test(clause[hit.index + n]!)) n++;
+            const part = clause.slice(hit.index, hit.index + n);
+            if (part.length > best.length && !connective.test(part) && !items.includes(part)) best = part;
+          }
+          if (!best) continue;
+          items.push(best);
+          cursor = list.text.indexOf(best, cursor) + best.length;
+        }
+        if (items.length >= parallelListSize && items.join('').length >= 10 && (!cue || items.length > cue.items.length))
+          cue = { earlier: list.id, later: p.id, items };
+      }
+      prior.push({ id: p.id, text });
+    }
+    if (cue) result.push(cue);
+  }
+  return result;
 }
 
 // A scene can recur across several paragraphs, reordered or in a quotation.
@@ -712,6 +886,96 @@ const lintEdit = z.discriminatedUnion('kind', [
 ]);
 const maxLintEdits = 100;
 const lintSubmission = z.strictObject({ baseBodyVersionId: shortText(200), edits: z.array(z.unknown()).max(maxLintEdits) });
+// The rewritten question may silently turn an unknown into its premise.
+// Restore only a verbatim clause missing its modal in an unambiguous slot.
+function retainOpenPremises(original: string, rewrite: string) {
+  for (const clause of original.split(/[：:，,、；;。！？!?]/u)) {
+    const parts = clause.match(/^(\p{Script=Han}+?)(是否|能否)(\p{Script=Han}+)$/u);
+    if (!parts || rewrite.includes(clause)) continue;
+    const assertion = parts[1]! + parts[3]!;
+    const i = rewrite.indexOf(assertion);
+    if (i < 0) continue;
+    if (rewrite.lastIndexOf(assertion) !== i) return;
+    const prefix = rewrite.slice(0, i), suffix = rewrite.slice(i + assertion.length);
+    // In “能否…核对甲与乙对应？”, correspondence is still being checked.
+    const checking = prefix.match(/(是否|能否)[^，,？?]*(?:核对|核实|检查|查明)[^，,？?]*$/u);
+    if (/^[？?]$/u.test(suffix) && checking?.[1] === parts[2]) continue;
+    if (!/(?:以|把|将|拿)$/u.test(prefix) || !/^(?:(?:和|及|与)[^，,？?]*)?(?:作为|当作|为)/u.test(suffix)) return;
+    rewrite = rewrite.replace(assertion, clause);
+  }
+  return rewrite;
+}
+
+// Only a whole-paragraph edit that splices questions from different rounds
+// into one list is eligible. Keep the surrounding assertions out of the patch.
+function mergedQuestion(edit: z.infer<typeof lintEdit>) {
+  if (edit.kind !== 'context') return;
+  const before = questionRunsIn(edit.quote);
+  if (before.length < 2) return;
+  const after = questionRunsIn(edit.replacement);
+  if (after.length !== 1) return;
+  const { quote, questions } = after[0]!;
+  if (/[“”「」『』"‘’\d]|如果|假如|除非|一旦|只有|倘若|必须|不得|据.+报道/u.test(quote)) return;
+  const clauses = quote.replace(/^(?:接下来|下一步|还|再)?(?:要|得)?(?:查|问|看|追问|核对)(?:的是)?[：:]/u, '')
+    .split(/[，,；;]/u);
+  if (!clauses.every(s => /谁|是否|有没有|哪一|何时|如何|怎么|什么|能否|怎样/u.test(s))) return;
+  const key = (s: string) => s.trim().replace(/[。？?！!]+$/u, '');
+  const shared = new Set(questions.map(key));
+  const matched = before.filter(run => run.questions.some(q => shared.has(key(q))));
+  if (matched.length < 2 || edit.replacement.indexOf(quote) !== edit.replacement.lastIndexOf(quote)) return;
+  return quote;
+}
+
+export function questionRefinement(body: string, args: Readonly<Record<string, JsonValue>>,
+  validate: (input: unknown) => ReturnType<typeof applyLintEdits>, protectedHypotheses: readonly string[]) {
+  const parsed = lintSubmission.safeParse(args.lintEdits);
+  if (!parsed.success || args.content !== body) return;
+  const paragraphs = articleParagraphs(body);
+  const targets = parsed.data.edits.flatMap((raw, index) => {
+    const decoded = lintEdit.safeParse(raw);
+    if (!decoded.success || decoded.data.kind !== 'context') return [];
+    const edit = decoded.data;
+    const question = mergedQuestion(edit);
+    if (!question || protectedHypotheses.some(h => h && (edit.quote.includes(h) || h.includes(edit.quote)))) return [];
+    const p = paragraphs.find((p, i) => isArticleBodyBlock(p, i) && !p.listItem && p.text === edit.quote &&
+      (!edit.paragraphId || edit.paragraphId === p.id));
+    return p ? [{ id: p.id, index, edit, question }] : [];
+  });
+  if (!targets.length) return;
+  const check = (patch: unknown) => {
+    try { return validate(patch); } catch (e) {
+      if (!(e instanceof ToolExecutionFault)) throw e;
+      return undefined;
+    }
+  };
+  const original = check(parsed.data);
+  if (!original || targets.some(t => !original.appliedIndexes.includes(t.index + 1))) return;
+  const messages = [
+    { role: 'system' as const, content: '你是林顺句。段落仅供阅读。只把 question 中合并后仍在逐项点名的追问，改成一个更短、更具体的问题。抓住最能说明问题的动作和原有核对办法，保留必要条件。不要复述已写明的分工，不添事实，不预设结果。只写一句，问号结尾，不用冒号、分号、顿号或数字，不再罗列。无法保真时返回 {"edits":[]}。' },
+    { role: 'user' as const, content: '只返回 JSON {"edits":[{"id":"原段编号","question":"一句问句？"}]}。程序只替换原连问，其余文字原样保留。\n' +
+      JSON.stringify(targets.map(({ id, edit, question }) => ({ id, paragraph: edit.replacement, question }))) },
+  ];
+  return { messages, accept(text: string): Readonly<Record<string, JsonValue>> | undefined {
+    let reply: unknown;
+    try { reply = JSON.parse(text); } catch { return; }
+    const result = z.strictObject({ edits: z.array(z.strictObject({ id: z.string(), question: revisedParagraph })) }).safeParse(reply);
+    if (!result.success || result.data.edits.length !== targets.length) return;
+    const edits = [...parsed.data.edits];
+    for (const { id, index, edit, question } of targets) {
+      const reply = result.data.edits.find(e => e.id === id)?.question;
+      const revised = reply && retainOpenPremises(question, reply);
+      if (!revised || revised.length >= question.length || !/^[^。！？!?；;：:\n\d<>#[\]]+[？?]$/u.test(revised) ||
+          questionRunsIn(revised).length || /、|谁.*谁|已经|已被|一定|必定|为何|为什么|究竟是|导致/u.test(revised) ||
+          [...revised.matchAll(/《[^》]+》|“[^”]+”/gu)].some(m => !edit.replacement.includes(m[0])) ||
+          ![...revised.matchAll(/(?=(\p{Script=Han}{2}))/gu)].some(m => question.includes(m[1]!))) return;
+      edits[index] = { ...edit, replacement: edit.replacement.replace(question, () => revised), reason: '保留已写明的分工，将重复追问收成一个具体问题。' };
+    }
+    const patch = { ...parsed.data, edits };
+    const updated = check(patch);
+    if (!updated || updated.appliedIndexes.join() !== original.appliedIndexes.join() || articleSourceFormFindings(updated.content).length) return;
+    return { ...args, lintEdits: patch as JsonValue };
+  } };
+}
 // Leave item validation to the save handler so one malformed edit cannot block the others.
 const { $schema: _submissionSchema, ...lintSubmissionSchema } = z.toJSONSchema(lintSubmission, { target: 'draft-07' });
 export const LINT_SUBMISSION_SCHEMA = lintSubmissionSchema;
@@ -1491,7 +1755,7 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     if (options.allowedParagraphIds && (!paragraph || !options.allowedParagraphIds.has(paragraph.id))) {
       return fail('这条修改超出了本次返工涉及的段落。');
     }
-    if (bound && change.quote !== bound.text) return fail(`context 的 quote 须逐字引用 ${paragraphId} 里的完整正文段。`);
+    if (bound && change.quote !== bound.text) return fail('context 的 quote 须逐字引用完整正文段。只改局部时用 wording。');
     if (change.kind === 'section_heading') {
       const heading = sectionHeadingLine.exec(change.quote);
       subheadingOffsets ??= new Set(markdown.parse(content).children
@@ -1540,8 +1804,12 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
     if (change.kind === 'context') {
       const replacement = change.replacement.trim();
       if (paragraph.listItem && !replacement) return fail('列表项须保留本项内容和原有编号。');
-      if (!replacement && (change.quote !== paragraph.text || touchesProtected(paragraph.start, paragraph.end))) {
-        return fail('删除整段须逐字引用完整段落，保留已绑定的假设。');
+      // Historical receipts are used only to reconcile a body already on disk.
+      if ((!options.legacyContextEdits || !replacement) && change.quote !== paragraph.text) {
+        return fail('context 的 quote 须逐字引用完整正文段。只改局部时用 wording。');
+      }
+      if ((!options.legacyContextEdits || !replacement) && touchesProtected(paragraph.start, paragraph.end)) {
+        return fail('保留修订时绑定的假设句。只改同段其他文字时用 wording。');
       }
       if (replacement === paragraph.text.trim() || isArticleHeading({ ...paragraph, text: replacement }, index)) {
         return fail('请提交接好上下文的完整段落，保留文章标题。');
@@ -1611,7 +1879,13 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
           if (deniesOpenQuestion(content.slice(change.start, change.end), change.replacement)) {
             fail('这条润色把尚不能确定的事改成了否定断言。保留原句的判断强度。');
           }
-          const credit = anonymizedCredit(revised, candidate, content.slice(change.start, change.end), change.replacement);
+          const prior = content.slice(change.start, change.end);
+          if (/之所以[^。！？]*?是因为/u.test(change.replacement) &&
+              !/之所以|因为|由于|原因是|导致|造成/u.test(prior) &&
+              /可能|或许|看来|有.{0,2}道理|有.{0,2}考虑|不难理解|可以理解/u.test(prior)) {
+            fail('这条润色把一种解释改成了确定的原因。保留原判断，别替当事人确定动机。');
+          }
+          const credit = anonymizedCredit(revised, candidate, prior, change.replacement);
           if (credit) fail('这条修改保留了原来的说法，却删掉了出处' + credit + '。保留首次题名，精简后面的解释即可。');
         }
         const label = introducedReviewLabel(revised, candidate);
@@ -1621,10 +1895,21 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
         }
       }
       options.validateBody?.(candidate, nextBaseline);
-      if (edit.kind !== 'section_heading' && candidate !== revised) {
+      if (candidate !== revised) {
         const before = articleParagraphs(revised);
         const after = articleParagraphs(candidate);
-        if (options.checkDetachedReferences !== false) {
+        if (options.checkIntroducedRepeats !== false && !options.legacySentenceChecks && change.replacement) {
+          const prior = headingQuestionEchoes(before);
+          const added = headingQuestionEchoes(after).find(hit => !prior.some(old =>
+            old.heading === hit.heading && old.paragraph === hit.paragraph && old.phrase === hit.phrase));
+          if (added) {
+            rejected.push({ index, code: 'FINAL_LINT_ADJACENT_REPEAT',
+              message: `这条修改让正文和相邻小标题重复追问「${added.phrase}」。`,
+              paragraphPairs: [[added.paragraph, added.heading]] });
+            continue;
+          }
+        }
+        if (edit.kind !== 'section_heading' && options.checkDetachedReferences !== false) {
           const reference = detachedComparison(before, after);
           if (reference) {
             rejected.push({ index, code: 'FINAL_LINT_DETACHED_REFERENCE',
@@ -1632,7 +1917,7 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
             continue;
           }
         }
-        if (options.checkIntroducedRepeats !== false) {
+        if (edit.kind !== 'section_heading' && options.checkIntroducedRepeats !== false) {
           const candidates = findAdjacentRepeatCandidates(after, options.legacySentenceChecks);
           const prior = options.legacySentenceChecks ? new Set(findAdjacentRepeatCandidates(before, true).map(repeatKey)) : null;
           // Removing an entire paragraph brings surviving language together
@@ -1682,9 +1967,12 @@ function removableStudyLeads(original: string) {
 // paragraph. Keep the uncertainty. Never recast a named source's limitation.
 const rhetoricalAside = /^(?:那么[，,])?(?:是不是)?只要[^。？！\n“”「」『』《》"]{1,48}就(?:一定|必然)[^。？！\n“”「」『』《》"]{1,32}？((?:现有|手头的?|所给)材料不足以支持这(?:个|一)(?:结论|判断|说法)。)(?=[^？！\n]{0,72}(?:关键要看|关键在于|还要看|取决于))/u;
 type EditorialCut = { paragraphId: string; removed: string; replacement?: string };
+// Remove only a generic interjection between explicit alternatives and
+// the original instruction for telling them apart. Keep both other sentences.
+const choiceAside = /(?:仅凭|单凭|只看|光看|只凭)(?:这个|这些)?(?:结果|现象|表象)[，,](?:不能|无法|没法)(?:(?:判断|确定|分辨)(?:到底|究竟)?是哪一种|替(?:其中)?任何一种(?:认错|归因|下结论))。/u;
 function findEditorialAsides(body: string, originalBody?: string) {
   const cuts: EditorialCut[] = [];
-  if (!/(?:拆开|拆清|拆分|细分|所有人|材料不足以支持)/u.test(body)) return cuts;
+  if (!/(?:拆开|拆清|拆分|细分|所有人|材料不足以支持)/u.test(body) && !choiceAside.test(body)) return cuts;
   const leads = removableStudyLeads(originalBody ?? '');
   const blocks = articleParagraphs(body);
   const paragraphs = new Map(blocks.map((p, i) => [p.start, { p, i }]));
@@ -1695,6 +1983,15 @@ function findEditorialAsides(body: string, originalBody?: string) {
     if (!block) continue;
     const { p, i } = block;
     const previous = blocks[i - 1];
+    const choice = originalBody && choiceAside.exec(p.text);
+    if (choice && isArticleBodyBlock(p, i) && !/[：:「」『』"]|“[^”]*[。！？]/u.test(p.text)) {
+      const before = p.text.slice(0, choice.index).match(/[^。！？\n]+。$/u)?.[0];
+      const after = p.text.slice(choice.index + choice[0].length).match(/^要(?:分清|区分|分辨|辨别)[，,](?:得|要|须|需要|先)/u)?.[0];
+      if (before && after && /(?:可能|或许|也许).+[，,].*(?:可能|或许|也许)/u.test(before) &&
+          originalBody.includes(before + choice[0] + after)) {
+        cuts.push({ paragraphId: p.id, removed: choice[0] });
+      }
+    }
     const aside = originalBody && rhetoricalAside.exec(p.text);
     if (aside && originalBody.includes(aside[0])) {
       cuts.push({ paragraphId: p.id, removed: aside[1]!, replacement: '未必。' });
@@ -1735,7 +2032,7 @@ export function applyLintEdits(content: string, bodyVersionId: string, input: un
   for (let start = 0; start < candidates.length; start += maxLintEdits) {
     const batch = candidates.slice(start, start + maxLintEdits);
     const edits = batch.map(({ removed, replacement }) => ({ kind: 'wording', quote: removed, replacement: replacement ?? '',
-      reason: replacement ? '保留对绝对判断的质疑，接回原段的具体条件。' : '原句后半已写清统计范围，可直接保留。' }));
+      reason: replacement ? '保留对绝对判断的质疑，接回原段的具体条件。' : '前后文已交代必要限定，保留具体条件。' }));
     const trimmed = applyLocalEdits(lint.content, bodyVersionId, { baseBodyVersionId: bodyVersionId, edits },
       sources, protectedHypotheses, { ...options, validateBody: (candidate) => options.validateBody?.(candidate, headingBaseline) });
     batch.forEach((cut, i) => {

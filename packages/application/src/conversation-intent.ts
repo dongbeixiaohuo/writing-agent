@@ -183,8 +183,31 @@ function guardAuthorIntent(
   if (checkpoint?.stage === 'review_reader' && isRejectRetestIntent(text) && intent !== 'revise_body') {
     return advanceUnchanged && !isPauseOrHoldIntent(text) ? 'approve_checkpoint' : 'discuss';
   }
-  if (isPauseOrHoldIntent(text)) return 'discuss';
+  if (isPauseOrHoldIntent(text)) {
+    // A request for a fresh outline followed by a hold is authorization
+    // to replace only that outline. Never turn the hold into approval.
+    if (intent === 'revise_checkpoint' && checkpoint?.stage === 'outline' && checkpoint.nextStage === 'draft' && !readOnly) {
+      const beforeHold = text.replace(/[，,。；;]\s*(?:然后)?(?:等|待)我(?:确认|点头|同意|看过)[。.!！\s]*$/u, '');
+      if (beforeHold !== text && !isPauseOrHoldIntent(beforeHold) &&
+          !/不|别|勿|禁止|先说|讨论|假如|如果|能否|[?？]/u.test(beforeHold) &&
+          /(?:重新|重|再)(?:拟|写|列|做|出|整理|设计)(?:一[版份个遍次])?(?:新的?)?(?:提纲|大纲)$/u.test(beforeHold)) return intent;
+    }
+    return 'discuss';
+  }
   if (readOnly) return checkpoint && advanceUnchanged ? 'approve_checkpoint' : 'discuss';
+  // Some providers call a request to draft a "revision" because it contains
+  // writing instructions. Only redirect an explicit, unconditional handoff.
+  if (checkpoint?.stage === 'outline' && checkpoint.nextStage === 'draft' &&
+      (intent === 'revise_checkpoint' || intent === 'approve_checkpoint')) {
+    const draft = /^(?:就|请|那就)?(?:按(?:照)?|照着?|沿用|根据)(?:这(?:个|版|份|一版|一份)?|当前|现有|刚才|上面)的?(?:提纲|大纲)[，,]?(?:直接|继续|开始)?(?:写|起草|撰写|生成)(?:一版)?(?:正文|初稿|全文)(?=[，,。；;！!？?]|$)/u.exec(text.replace(/\s+/gu, ''));
+    if (draft) {
+      const rest = draft.input.slice(draft[0].length);
+      if (/[?？]|(?:不|别|暂缓)(?:动笔|写|执行|开始|起草)|如果|前提|等到|再说|写前|暂停|先看|先发|先给/u.test(rest)) return 'discuss';
+      if (intent === 'revise_checkpoint' && rest.split(/[，,。；;！!]/u).every(part => !part ||
+          (/^(?:约|大约|全篇|篇幅|控制在|[0-9一二三四五六七八九十两千]|保持|沿用|口吻|语气|风格|重点|着重|侧重)/u.test(part) &&
+           !/提纲|大纲|改|删|补|换|调整|重写|先|查|记住|保存|确认|讨论|等我|建议|能否|暂缓|请勿|等等/u.test(part)))) return 'approve_checkpoint';
+    }
+  }
   if (intent === 'approve_checkpoint' || intent === 'revise_checkpoint' || intent === 'revise_fact_check') return intent;
 
   if (/(?:只|仅)(?:修改?|改动?|修正|换)(?:一下)?(?:主)?标题/u.test(text)) return 'discuss';
@@ -317,6 +340,7 @@ export function createConversationIntent(options: {
           ? '继续使用本轮已保存的写作要求。' : '作者明确选中了本轮已展示的写作方向。' } } } : {}),
       systemPrompt: rolePrompt(storage, AUTHOR_INTENT_PROMPT, projectId) + AUTHOR_INTENT_CONTRACT,
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
+        ...(checkpoint?.stage === 'outline' && checkpoint.nextStage === 'draft' ? { outlineCheckpointPolicy: '明确按当前提纲写正文或初稿，选 approve_checkpoint。篇幅、语气和正文重点交给主笔，保留原话。只有明确要改提纲本身才选 revise_checkpoint。要求改后再确认时停在新提纲，讨论、暂缓或有未解决的前提时选 discuss。' } : {}),
         ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '明确要求继续找材料时才选 revise_checkpoint。作者说文章重点写什么、追问什么，不等于要求再查。只讨论写法、来源或取舍时选 discuss。明确同意用这版资料做提纲时选 approve_checkpoint，保留作者附带的写作重点。' } : {}),
         ...(readerToRevisionCheckpoint ? { readerCheckpointPolicy: '读者试读结果已在对话中展示。读者反馈不会自动改稿，完全按作者本轮真实意思处理：(1) 作者说继续/就这样往下写，或表示不用改、按原思路继续 -> 选 approve_checkpoint（不按读者意见改稿）；(2) 作者明确要求按全部或部分读者意见改稿，或提出具体修改/保留要求（如“按试读意见改……”“只采用第二位的意见改一下”“开头改短一点，第三节不要动”） -> 选 revise_body；如果作者要求“先看改稿对比，等我确认再动正文”，也选 revise_body，程序会自动走不改动当前稿的预览对比；(3) 只有作者明确要求重新找模拟读者再试读一遍 -> 选 revise_checkpoint；(4) 暂停、暂不推进、追问原因、分析改动影响、仅表达认同（如只说“第二位说得有道理”而未要求改稿）、拒绝重测、要求先别动笔，或点名专家先看某节但不改稿 -> 选 discuss。' } : {}),
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',

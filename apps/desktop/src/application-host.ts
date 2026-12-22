@@ -66,7 +66,9 @@ import {
 } from "./provider-profile.js";
 
 import { failureAnalysisContext, parseFailureAnalysisTarget, requestFailureAnalysis } from "./failure-analysis.js";
-import { requestNextPrompt } from './next-prompt.js';
+import { predictionStage, requestNextPrompt } from './next-prompt.js';
+import { NextPromptHistory } from './next-prompt-history.js';
+import { NEXT_PROMPT_BUDGET, type NextPromptOutcome, type NextPromptUsage } from '../../../packages/client-bridge/src/model-groups.js';
 import { NEXT_PROMPT } from '../../../packages/application/src/next-prompt-instruction.js';
 
 export interface DesktopProviderStatus extends DesktopProviderStatusView {
@@ -107,6 +109,7 @@ export class DesktopApplicationHost {
   readonly #applicationVersion: string;
   readonly #failureAnalysisModelPath: string;
   readonly #nextPromptPath: string;
+  readonly #promptHistory: NextPromptHistory;
   #nextPromptSettings: NextPromptSettings;
   #nextPrompt: { turnId: string; controller: AbortController; result: Promise<string | null> } | null = null;
   #dismissedPrompt: string | undefined;
@@ -137,6 +140,7 @@ export class DesktopApplicationHost {
     this.#applicationVersion = options.applicationVersion ?? "development";
     this.#failureAnalysisModelPath = join(dirname(this.#providerProfilePath), 'failure-analysis-model.json');
     this.#nextPromptPath = join(dirname(this.#providerProfilePath), 'next-prompt.json');
+    this.#promptHistory = new NextPromptHistory(this.#workspacePath);
     this.#nextPromptSettings = readLocalSettings(this.#nextPromptPath, 'nextPrompt', DEFAULT_NEXT_PROMPT_SETTINGS,
       value => nextPromptSettingsSchema.parse(value), this.#settingsRecovery, { enabled: false, selection: null });
     this.#authorWebFetcher = options.authorWebFetcher;
@@ -346,6 +350,13 @@ export class DesktopApplicationHost {
     this.#dismissedPrompt = turnId;
   }
 
+  async nextPromptHistory(projectId: unknown, sessionId: unknown) {
+    if (this.#closed || typeof projectId !== 'string' || typeof sessionId !== 'string') return [];
+    const snapshot = this.#bridge.getSnapshot();
+    if (!projectId || !sessionId || projectId !== snapshot.selectedProjectId || sessionId !== snapshot.selectedSessionId) return [];
+    return this.#promptHistory.read(projectId, sessionId);
+  }
+
   // The renderer supplies only a live turn ID. A remount or repeated notification
   // reuses the same request, including an empty answer. Never hold a writing lock.
   async nextPromptSuggestion(turnId: unknown, action: unknown): Promise<string | null> {
@@ -356,19 +367,32 @@ export class DesktopApplicationHost {
     if (action !== 'predict' || !this.#nextPromptSettings.enabled) return null;
     if (this.#nextPrompt?.turnId === turnId) return this.#nextPrompt.result;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]);
-    const cancelled = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }));
-    const predict = async () => {
+    const started = Date.now();
+    const attempts: NextPromptUsage[] = [];
+    let model: string | null = null;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(NEXT_PROMPT_BUDGET.timeoutMs)]);
+    const cancelled = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    const predict = async (): ReturnType<typeof requestNextPrompt> => {
       const selection = this.#nextPromptSettings.selection ??
         loadDesktopProviderCatalog(this.#providerProfilePath).modelGroups?.planning;
-      if (!selection) return null;
+      if (!selection) return { outcome: 'unavailable' };
+      model = selection.model;
       const config = await this.#verifiedProviderConfig(selection, 'NEXT_PROMPT_MODEL_UNAVAILABLE');
-      if (signal.aborted) return null;
+      if (signal.aborted) return { outcome: 'cancelled' };
       const rules = getApprovedAuthorPreferences(this.#storage).rules.map(rule => rule.text);
       return requestNextPrompt(this.#providerFactory(config, this.#credentials), config.model, snapshot, signal, rules,
-        this.#storage.getRolePromptOverride(NEXT_PROMPT.id));
+        this.#storage.getRolePromptOverride(NEXT_PROMPT.id), attempts);
     };
-    const result = Promise.race([predict(), cancelled]).catch(() => null);
+    const result = Promise.race([predict(), cancelled]).catch(() => undefined).then(answer => {
+      const outcome: NextPromptOutcome = signal.aborted
+        ? (signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled')
+        : answer?.outcome ?? (attempts.length ? 'failed' : 'unavailable');
+      this.#promptHistory.append(snapshot.selectedProjectId, snapshot.selectedSessionId, {
+        startedAt: new Date(started).toISOString(), elapsedMs: Date.now() - started,
+        model, stage: predictionStage(snapshot), outcome, attempts,
+      });
+      return !signal.aborted && answer?.outcome === 'suggested' ? answer.text : null;
+    });
     this.#nextPrompt = { turnId, controller, result };
     return result;
   }
@@ -713,6 +737,12 @@ export class DesktopApplicationHost {
     if (!deleted.ok) {
       throw Object.assign(new Error(deleted.code), { code: deleted.code });
     }
+    if (this.#bridge.getSnapshot().selectedProjectId === projectId && this.#nextPrompt) {
+      const { result } = this.#nextPrompt;
+      this.#dismissPrompt();
+      await result;
+    }
+    await this.#promptHistory.remove(projectId);
     await this.#bridge.refresh();
     return deleted.result;
   }

@@ -1957,6 +1957,7 @@ export function WritingAgentShell({
             hostConfiguration={hostConfiguration}
           /></div>}
         </> : <div className={css.runRecordsScroll}><RunRecords key={`${snapshot.selectedProjectId}:${snapshot.selectedSessionId}`} records={snapshot.runRecords} taskName={selectedProject?.name} activeRunId={snapshot.activeRunId} liveActivity={snapshot.liveActivity} workflowContext={snapshot}
+          loadPredictions={hostConfiguration?.nextPromptHistory}
           loadDetail={loadTraceDetail} analyzeFailure={analyzeFailure} openFailureSettings={() => openSettings('data')}
           recoveryRunId={selectedRecoveries.findLast(run => run.modelFailure || run.interruption?.source === 'model')?.runId}
           verifyModel={hostConfiguration?.testProviderConnection ? target => openSettings('models', target) : undefined}

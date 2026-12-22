@@ -145,6 +145,21 @@ test('flags formulaic hedges even under budget without suppressing the actual co
   assert.deepEqual(articleProseFindings('这项研究不能证明因果关系。能否独立处理订单，取决于有没有上岗资格。'), []);
 });
 
+test('point out detached scope boilerplate without weakening evidence or blocking delivery', () => {
+  const lines = ['这18人代表不了所有员工，却说出了各自的难处。', '这些只是个案，却让人看到另一种选择。',
+    '这些数字不能用来独立推算总体人群比例，却能解释为什么店铺关门更早了。',
+    '报道给的是方案推出后的能力，尚不能说明已经见效。', '公告描述的是落地后的预期，不是已经见效的结果。', '这是他的经验，不是效果证明。'];
+  const body = lines.join('\n\n');
+  assert.deepEqual(articleProseFindings(body).find(f => f.rule === 'padded_qualification')?.examples, lines);
+  assert.deepEqual(articleSourceFormFindings(body), []);
+  const request = finalLintMessages(body, 'body', false);
+  assert.match(request.userMessage, /这些只是个案/u);
+  for (const sentence of [...lines.map(line => '他说：“' + line + '”'), '这些是个案记录，原件需要封存。', '这些数字不能用来计算单人剂量。',
+    '调查只问了在场的员工。', '一张发票代表不了所有人的意见。', '她说的经验来自自己的车间。']) {
+    assert.equal(articleProseFindings(sentence).some(f => f.rule === 'padded_qualification'), false);
+  }
+});
+
 test('a space between a Latin name and a Chinese institutional suffix does not remove the credit', () => {
   const sources = boundStudySources(moments, ledger);
   for (const name of ['Alpha Research 学会', 'Alpha Research学会']) {
@@ -283,4 +298,14 @@ test('cutting a late English review credit cannot strand later references or era
   assert.throws(() => assertStudyHandoff('central_revision', single, sources, [single, late].join('\n\n')), /E042/u);
   assert.doesNotThrow(() => assertStudyHandoff('central_revision', [group, second].join('\n\n'), sources, before));
   assert.doesNotThrow(() => assertStudyHandoff('language_review', before + '\n\n时间到了。', sources, before));
+});
+
+test('follows an explicit relay to the same named review but never borrows a different source', () => {
+  const sources = boundStudySources(moments, ledger);
+  const next = '该文还转述了一项限时实验，超过 30% 的参与者改了答案。';
+  const gap = '\n\n暂停以后，这些人怎么选择？\n\n## 时间紧，答案会变吗\n\n';
+  assert.doesNotThrow(() => assertStudyHandoff('draft', group + gap + next, sources));
+  assert.throws(() => assertStudyHandoff('draft', next, sources), /E042/u);
+  assert.throws(() => assertStudyHandoff('draft', group + gap + '《另一份通勤调查》讨论过班车。\n\n' + next, sources), /E042/u);
+  assert.throws(() => assertStudyHandoff('draft', group + gap + poll.replace('一项', '该文还转述了一项'), sources), /E123/u);
 });

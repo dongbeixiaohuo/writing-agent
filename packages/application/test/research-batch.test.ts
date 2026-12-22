@@ -64,6 +64,13 @@ it('keeps valid selections when a gap is returned as a note with its own local i
     const ordinary = await select({ selections, gaps: ['没有送达时间。出发不能写成已送达。', '缺少收据。'] });
     assert.ok(ordinary.ok);
     assert.deepEqual(ordinary.result, result.result);
+    const otherPoint = { ...selections[0], point: '司机换了交接地点。', boundary: '没有收货签名。' };
+    const duplicate = await select({ selections: [selections[0], otherPoint, otherPoint, ...selections.slice(1)], gaps: [] });
+    assert.ok(duplicate.ok);
+    assert.deepEqual(duplicate.result, { selections: [
+      { ...selections[0], point: '货车当天已出发。\n司机换了交接地点。', boundary: '到达时间未知。\n没有收货签名。' },
+      ...selections.slice(1),
+    ], gaps: [] });
     assert.equal((await select({ selections: [{ ...selections[0], id: 42 }], gaps: [note] })).ok, false);
   } finally { f.close(); }
 });
@@ -117,17 +124,25 @@ it('keeps independent results and only the new anchored passage from mixed cover
       { url: source, title: '公共收入试点评估', content: quote },
     ] }));
     const assignment = f.storage.listRunEvents(run.runId)[0]!;
-    const policy = () => lightResearchPolicy({ storage: f.storage, events: f.storage.listRunEvents(run.runId), assignment, expectedBodyVersionId: null,
-      ready: true, unreadArtifacts: [], topic: '全民基本收入如何影响议价？', audience: '做临时工的人', task: '', directionFixed: true,
+    const policy = (topic = '全民基本收入如何影响议价？') => lightResearchPolicy({ storage: f.storage, events: f.storage.listRunEvents(run.runId), assignment, expectedBodyVersionId: null,
+      ready: true, unreadArtifacts: [], topic, audience: '做临时工的人', task: '', directionFixed: true,
       materials: f.storage.listMaterials('p'), search, sourceArticleUse: 'inspiration', reserveIndependentSearch: true });
     assert.equal(JSON.parse(policy().userMessage.split('COLLABORATION_STATE=')[1]!).audience, '做临时工的人');
+    const queryContext = (topic: string) => JSON.parse(policy(topic).userMessage.split('COLLABORATION_STATE=')[1]!);
+    const process = '夜间交接为什么会失灵，谁能决定重新派车？';
+    assert.equal(queryContext('换个城市租房的第一个晚上').processQuestion, undefined);
+    assert.match(queryContext(process).processQuestion, /原始调查.*规程/u);
     record('plan_research_queries', { queries: [query, '其他两地试点', '财政资金来源', '超出预留额度'] });
     assert.deepEqual(policy().localTool?.arguments.queries, [query, '其他两地试点', '财政资金来源']);
     record('run_research_searches', await executeResearchBatch({ storage: f.storage, search, queries: [query] }, context()));
     const selectionPrompt = JSON.parse(policy().userMessage.split('COLLABORATION_STATE=')[1]!);
     assert.equal(selectionPrompt.audience, '做临时工的人');
+    assert.match(queryContext(process).processQuestion, /职责和触发条件/u);
     assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R1').coversReference, true);
     assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R2').coversReference, true);
+    assert.equal(selectionPrompt.passages.find((p: any) => p.id === 'Q1R2').sourceHost, 'example.org');
+    assert.match(policy().systemPrompt!, /每个 id 只选一次/u);
+    assert.match(policy().systemPrompt!, /互相补足/u);
     const selection = (id: string, independentQuote?: string) => ({ id, point: '材料的要点', boundary: '限原摘录。',
       ...(independentQuote ? { independentQuote } : {}) });
     record('select_research_materials', { selections: [selection('Q1R1', copied), selection('Q1R2', newQuote), selection('Q1R3')], gaps: [] });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -11,7 +11,7 @@ import { CredentialBroker } from '../../../packages/runtime/credentials/src/inde
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../../packages/runtime/llm/src/index.js';
 import { DesktopApplicationHost } from '../src/application-host.js';
 import { markDesktopProviderVerified, saveDesktopProviderProfile, saveModelGroups } from '../src/provider-profile.js';
-import { nextPromptContext, readNextPrompt } from '../src/next-prompt.js';
+import { nextPromptContext, predictionStage, readNextPrompt } from '../src/next-prompt.js';
 
 const hint = '把晚班那一段展开，先写最后一趟车上的人。';
 const reply = '提纲里写了通勤的时间成本，晚班回家这一段还只有一句。';
@@ -31,16 +31,29 @@ async function fixture(t: TestContext) {
   const groups = { writing: selection('writer'), planning: selection('balanced'), review: selection('fast') };
   saveModelGroups(path, groups);
   const predictions: ModelRequest[] = [];
-  const state = { mode: 'normal' as 'normal' | 'stall' | 'fail' | 'empty', suggestion: hint };
+  const state = { mode: 'normal' as 'normal' | 'stall' | 'fail' | 'empty' | 'malformed' | 'timeout', suggestion: hint, truncate: 0 };
   class Probe extends ModelProviderBase {
     constructor() { super('test', 'probe', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
     protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
       if (request.requestId.startsWith('desktop-next-prompt-')) {
         predictions.push(request);
+        if (state.truncate > 0) {
+          state.truncate--;
+          // Even valid-looking JSON is unsafe once the provider reports max_tokens.
+          yield { type: 'text_delta', delta: '{"suggestion":"不要让这段残缺内容进入下一次请求。"}' };
+          yield { type: 'usage', usage: { inputTokens: 1400, outputTokens: 4096, totalTokens: 5496, cacheReadTokens: null, reasoningTokens: null } };
+          yield { type: 'completed', finishReason: 'max_tokens' };
+          return;
+        }
         if (state.mode === 'stall') await new Promise<void>(resolve => request.signal!.addEventListener('abort', () => resolve(), { once: true }));
         if (state.mode === 'fail') throw new Error('simulated disconnect');
+        if (state.mode === 'timeout') {
+          yield { type: 'error', error: { code: 'TIMEOUT', message: 'simulated timeout', retryable: true } };
+          return;
+        }
         yield { type: 'text_delta', delta: '{"suggestion":' };
-        yield { type: 'text_delta', delta: JSON.stringify(state.mode === 'empty' ? null : state.suggestion) + '}' };
+        if (state.mode !== 'malformed') yield { type: 'text_delta', delta: JSON.stringify(state.mode === 'empty' ? null : state.suggestion) + '}' };
+        yield { type: 'usage', usage: { inputTokens: 620, outputTokens: 94, totalTokens: 714, cacheReadTokens: 0, reasoningTokens: null } };
         yield { type: 'completed', finishReason: 'stop' };
         return;
       }
@@ -54,6 +67,10 @@ async function fixture(t: TestContext) {
   t.after(() => { host.close(); rmSync(root, { force: true, recursive: true }); });
   return {
     get host() { return host; }, root, groups, selection, predictions, state,
+    history() {
+      const s = host.bridge.getSnapshot();
+      return host.nextPromptHistory(s.selectedProjectId, s.selectedSessionId);
+    },
     reopen() { host.close(); host = open(); },
     async turn(input = '写写夜班通勤，开头别讲大道理') {
       await host.bridge.startConversation(input);
@@ -90,6 +107,7 @@ test('live turn uses balanced model once, has no tools, history, draft or workfl
   assert.equal(predictions.length, 1);
   const request = predictions[0]!;
   assert.equal(request.model, 'balanced');
+  assert.deepEqual(request.parameters, { maxOutputTokens: 4096, disableConfiguredThinking: true, lightReasoning: true });
   assert.equal(request.tools, undefined);
   assert.equal(request.messages[0]!.content, NEXT_PROMPT.text);
   const context = JSON.stringify(request.messages);
@@ -118,6 +136,7 @@ test('independent override persists, toggle survives restart, follow mode tracks
   assert.deepEqual((await app.host.providerStatus()).modelGroups, app.groups);
   await app.host.nextPromptSuggestion(await app.turn(), 'predict');
   assert.equal(app.predictions[0]?.model, 'fast');
+  assert.equal(app.predictions[0]?.parameters.maxOutputTokens, 4096);
   await app.host.configureNextPrompt({ ...custom, enabled: false });
   app.reopen();
   const disabled = await app.turn();
@@ -158,16 +177,113 @@ test('a slow prediction cannot lock writing, leak across projects, or survive ty
   }
 });
 
+test('only a provider-confirmed truncation gets one shorter attempt within the same turn', async t => {
+  const app = await fixture(t);
+  app.state.truncate = 1;
+  const id = await app.turn();
+  const predict = () => app.host.nextPromptSuggestion(id, 'predict');
+  assert.deepEqual(await Promise.all([predict(), predict()]), [hint, hint]);
+  assert.equal(await predict(), hint);
+  assert.equal(app.predictions.length, 2);
+  const first = app.predictions[0]!;
+  const second = app.predictions[1]!;
+  assert.notEqual(first.requestId, second.requestId);
+  assert.equal(first.signal, second.signal);
+  assert.equal(first.model, second.model);
+  assert.equal(second.tools, undefined);
+  assert.deepEqual(first.parameters, second.parameters);
+  assert.equal(first.messages[0]!.content, second.messages[0]!.content);
+  assert.ok(second.messages[1]!.content.length < first.messages[1]!.content.length);
+  assert.match(second.messages[1]!.content, /开头别讲大道理/);
+  assert.doesNotMatch(second.messages[1]!.content, /残缺内容/);
+  const log = await app.history();
+  assert.equal(log.length, 1);
+  assert.equal(log[0]?.outcome, 'suggested');
+  assert.equal(log[0]?.model, 'balanced');
+  assert.deepEqual(log[0]?.attempts, [{ outputTokens: 4096, totalTokens: 5496 }, { outputTokens: 94, totalTokens: 714 }]);
+  app.state.truncate = 3;
+  const next = await app.turn();
+  assert.equal(await app.host.nextPromptSuggestion(next, 'predict'), null);
+  assert.equal(await app.host.nextPromptSuggestion(next, 'predict'), null);
+  assert.equal(app.predictions.length, 4);
+  assert.equal((await app.history())[0]?.outcome, 'truncated');
+  assert.equal(app.host.bridge.getSnapshot().lastError, null);
+});
+
+test('a single 60 second deadline covers both attempts and a late reply cannot take over', async t => {
+  const app = await fixture(t);
+  const id = await app.turn();
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  app.state.mode = 'stall';
+  app.state.truncate = 1;
+  const prediction = app.host.nextPromptSuggestion(id, 'predict');
+  for (let i = 0; i < 100 && app.predictions.length < 2; i++) await delay(5);
+  assert.equal(app.predictions.length, 2);
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.deepEqual(timeout.mock.calls[0]?.arguments, [60_000]);
+  assert.equal(app.host.hasWorkBeforeRestart(), false);
+  deadline.abort(new DOMException('time up', 'TimeoutError'));
+  assert.equal(await prediction, null);
+  assert.equal(await app.host.nextPromptSuggestion(id, 'predict'), null);
+  const [record] = await app.history();
+  assert.equal(record?.outcome, 'timeout');
+  assert.equal(record?.attempts.length, 2);
+  assert.equal(record?.attempts[1]?.outputTokens, null);
+  assert.equal(app.predictions.length, 2);
+  assert.equal(app.host.bridge.getSnapshot().lastError, null);
+});
+
 test('empty and failed predictions do not retry or produce conversation errors', async t => {
   const app = await fixture(t);
-  for (const mode of ['empty', 'fail'] as const) {
+  for (const [mode, expected] of [['empty', 'empty'], ['fail', 'failed'], ['malformed', 'invalid'], ['timeout', 'timeout']] as const) {
     app.state.mode = mode;
     const id = await app.turn();
     assert.equal(await app.host.nextPromptSuggestion(id, 'predict'), null);
     assert.equal(await app.host.nextPromptSuggestion(id, 'predict'), null);
     assert.equal(app.host.bridge.getSnapshot().lastError, null);
+    const [record] = await app.history();
+    assert.equal(record?.outcome, expected);
+    assert.equal(record?.attempts.length, 1);
   }
-  assert.equal(app.predictions.length, 2);
+  assert.equal(app.predictions.length, 4);
+});
+
+test('prediction history is local, session-specific and excludes the text, prompts and provider details', async t => {
+  const app = await fixture(t);
+  const id = await app.turn();
+  const { selectedProjectId: project, selectedSessionId: session, projects } = app.host.bridge.getSnapshot();
+  app.state.suggestion = '继续下一步';
+  assert.equal(await app.host.nextPromptSuggestion(id, 'predict'), null);
+  const records = await app.history();
+  assert.equal(records[0]?.outcome, 'filtered');
+  assert.equal(records[0]?.stage, '需求交流');
+  assert.equal(app.predictions.length, 1);
+  assert.deepEqual(await app.host.nextPromptHistory(project, 'another-session'), []);
+  const directory = join(app.root, '.writing-agent', 'logs', 'next-prompt');
+  const path = join(directory, readdirSync(directory)[0]!);
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /继续下一步|夜班|通勤|synthetic-test-key|example\.test|指令|下一句话/);
+  appendFileSync(path, '{broken line\n');
+  app.reopen();
+  await app.host.bridge.selectProject(project);
+  assert.deepEqual(await app.history(), [], 'a project without a selected session cannot read the session log');
+  await app.host.bridge.selectSession(project, session);
+  assert.deepEqual(await app.history(), records);
+  const next = await app.turn();
+  assert.deepEqual(await app.host.nextPromptHistory(project, session), []);
+  assert.deepEqual(await app.history(), []);
+  app.state.mode = 'stall';
+  app.state.truncate = 1;
+  const active = app.host.nextPromptSuggestion(next, 'predict');
+  for (let i = 0; i < 100 && app.predictions.length < 3; i++) await delay(5);
+  await app.host.nextPromptSuggestion(next, 'dismiss');
+  assert.equal(await active, null);
+  const [cancelled] = await app.history();
+  assert.equal(cancelled?.outcome, 'cancelled');
+  assert.equal(cancelled?.attempts.length, 2);
+  await app.host.deleteProject(project, projects.find(p => p.id === project)!.name);
+  assert.equal(existsSync(path), false);
+  assert.deepEqual(await app.history(), [cancelled]);
 });
 
 test('context samples the saved manuscript, style and open issues without diagnostic text or raw sources', async t => {
@@ -208,6 +324,37 @@ test('only one concise author instruction may be offered, never an echo, list or
   for (const length of [73, 239, 240]) assert.equal(read('写'.repeat(length)), '写'.repeat(length));
   assert.equal(read('写'.repeat(239) + '🚌'), '写'.repeat(239) + '🚌');
   assert.equal(read('写'.repeat(240) + '🚌'), null);
+});
+
+test('a continue button does not silence an edit, and a director receipt cannot hide a completed check', async t => {
+  const app = await fixture(t);
+  await app.turn();
+  const s = app.host.bridge.getSnapshot();
+  const sessionId = s.selectedSessionId;
+  const checkpoint = nextPromptContext({ ...s, recoverableRuns: [{
+    runId: 'review', sessionId, status: 'waiting_user', stopReason: 'CO_CREATION_CHECKPOINT',
+    checkpointStage: 'review_editor', nextStage: 'review_reader',
+  }] })!;
+  assert.match(checkpoint.latestResult.availableAction!, /继续下一步/);
+  assert.equal(readNextPrompt(JSON.stringify({ suggestion: checkpoint.latestResult.availableAction }), []), null);
+  assert.equal(readNextPrompt(JSON.stringify({ suggestion: hint }), checkpoint.recentAuthorRequests), hint);
+
+  const messages = [
+    { id: 'm1', kind: 'message', role: 'user', createdAt: '', body: '请继续核查当前稿件。' },
+    { id: 'm2:fact-report', kind: 'message', role: 'assistant', stage: 'fact_check', createdAt: '',
+      body: '本次核查完成。\n详细记录和原始出处' },
+    { id: 'm3:director', kind: 'message', role: 'assistant', createdAt: '', body: '本轮写作已完成。' },
+  ] as const;
+  const completed = { ...s, timelineBySession: { [sessionId]: messages } };
+  const context = nextPromptContext(completed)!;
+  assert.equal(predictionStage(completed), '事实核查');
+  assert.equal(context.latestResult.stage, 'fact_check');
+  assert.equal(context.latestResult.reply, '本次核查完成。');
+  assert.equal(context.allowSourceFollowUp, false);
+  const following = nextPromptContext({ ...s, timelineBySession: { [sessionId]: [
+    ...messages, { ...messages[0], id: 'new', body: '只改最后一句。' }, { ...messages[2], id: 'm4:director' },
+  ] } })!;
+  assert.notEqual(following.latestResult.stage, 'fact_check');
 });
 
 test('全知之眼 uses the active workspace set at prediction time, even for a session opened before switching', async t => {

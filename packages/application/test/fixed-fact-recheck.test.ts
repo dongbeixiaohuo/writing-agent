@@ -1,0 +1,465 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '../../runtime/llm/src/index.js';
+import { openWorkspaceStorage } from '../../storage/src/index.js';
+import { WritingApplicationService } from '../src/index.js';
+import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
+import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
+import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
+import { correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { matchesLocalPassage } from '../src/local-fact-passages.js';
+
+const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
+  sourceCallId: 'call-' + id, sourceRunId: 'research', resultNumber: 1 });
+const ledgerFor = (entry: ReturnType<typeof source>) => JSON.stringify({ claims: [{
+  evidence_id: 'E042', source_url: entry.url, source_quote: entry.text, claim_text: entry.text, use_boundary: '仅适用本馆',
+  source_title: '市图书馆简讯', source_publisher: '市图书馆', accessed_at: '2026-03-20', reliability: 'high',
+  claim_type: 'number', verification_status: 'verified',
+}] });
+
+test('an approved original is rebound to the old gap, never borrowed by id or used alone to clear a partial blocker', () => {
+  const first = source('市图书馆一楼东门向首次到馆的读者发放借阅卡。', 'earlier');
+  const second = source('市图书馆于3月20日恢复夜间借阅，晚间到馆的市民可在东门领卡。少儿区暂不开放。', 'later');
+  const ledger = ledgerEntries(ledgerFor(first));
+  const missing = '3月20日市图书馆恢复夜间借阅';
+  const title = missing + '后，东门还发卡吗？';
+  const quote = { articleQuote: title, claimText: '市图书馆恢复夜间借阅且在东门发卡', location: 'title' as const };
+  const finding = '缺少恢复夜间借阅的日期。';
+  const previous: FactBlocker = { snapshotId: 's', prepared: undefined, knownProofs: [{ quote: first.text }],
+    claim: { ...quote, claimId: 'C002', status: 'UNSUPPORTED', supportScope: 'partial', risk: 'red', claimType: 'other',
+      matchedEvidenceId: 'E042', sourceReference: first.url, evidenceSummary: finding, recommendedAction: '请补充依据。',
+      externalGap: { articleQuote: missing, point: '缺少恢复夜间借阅日期的直接依据。', status: 'UNSUPPORTED',
+        verificationRecordIds: [], summary: finding } } };
+  const prepared = { ...quote, claimId: 'C006', previousBlockerFinding: finding, matchedEvidenceIds: ['E042'] };
+  const book = { sourceUrl: second.url, quote: second.text };
+  const sources = [first, second];
+  const gap = priorGapPassage(prepared, previous, ledger, sources, [book]);
+  assert.equal(gap?.passage.claimId, 'C006');
+  assert.equal(gap?.passage.text, second.text);
+  assert.ok(matchesLocalPassage(gap!.passage, sources));
+  assert.equal(priorGapPassage(prepared, previous, ledger, sources, []), undefined);
+  assert.equal(priorGapPassage(prepared, previous, ledger, sources, [{ ...book, quote: '另一篇的原文' }]), undefined);
+  assert.equal(priorGapPassage(prepared, { ...previous, knownProofs: [{ quote: second.text }] }, ledger, sources, [book]), undefined);
+  assert.equal(priorGapPassage({ ...prepared, ledgerMatches: [{ ledgerId: 'E042', caseKey: 'B', anchor: '另一案例' }] },
+    previous, ledger, sources, [book]), undefined);
+  // A second check may already supply the bookmark as an eligible ledger
+  // row. It must not also appear as this gap's independent new evidence.
+  const firstCheck = { ...prepared, bodyQuote: title, requireTitleSupport: true as const };
+  const otherCheck = { ...firstCheck, claimId: 'C007', matchedEvidenceIds: ['E077'] };
+  const sameDay = { ...first, text: '3月20日，' + first.text };
+  const withBook = [...ledgerEntries(ledgerFor(sameDay)), { ...ledgerEntries(ledgerFor(second))[0]!, ledgerId: 'E077' }];
+  const local = [sameDay, second];
+  assert.ok(priorGapPassage(firstCheck, previous, withBook, local, [book]));
+  const linked = linkedTitleLedger(firstCheck, [firstCheck, otherCheck], withBook, local);
+  assert.deepEqual(linked.matchedEvidenceIds, ['E042', 'E077']);
+  assert.equal(priorGapPassage(linked, previous, withBook, local, [book]), undefined);
+  const namedGap = missing.replace('市图书馆', '甲市图书馆');
+  const namedTitle = title.replace(missing, namedGap);
+  const named = { ...prepared, articleQuote: namedTitle, claimText: '甲' + prepared.claimText };
+  const namedBlocker = { ...previous, claim: { ...previous.claim, articleQuote: namedTitle, claimText: named.claimText,
+    externalGap: { ...previous.claim.externalGap!, articleQuote: namedGap } } };
+  const from = (actor: string) => {
+    const original = { ...second, text: actor + second.text };
+    return priorGapPassage(named, namedBlocker, ledger, [first, original], [{ sourceUrl: original.url, quote: original.text }]);
+  };
+  assert.ok(from('甲'));
+  assert.equal(from('乙'), undefined);
+  const extra = { ...gap!.passage, id: 'C006.1', callId: second.sourceCallId };
+  const group: Group = { ...quote, route: 'ledger', titleClaim: true, claimId: 'C006', previousBlockerFinding: finding,
+    recheck: { articleQuote: missing, evidenceId: extra.id }, searchLimitations: [],
+    evidence: [{ ...ledger[0]!, id: 'E042', claimId: 'C006' }, extra] };
+  const sibling: Group = { ...quote, claimId: 'C007', route: 'external', searchLimitations: [],
+    evidence: [{ ...extra, id: 'C007.1', claimId: 'C007' }] };
+  const wire = projectFactJudgment([group, sibling]);
+  assert.equal(Object.keys(wire.sources).length, 2);
+  const restored = restoreFactJudgment(wire, wire.trace)!;
+  const verdict = { claimId: 'C006', evidenceIds: ['E042', 'C006.1'], status: 'SUPPORTED', important: true,
+    titleEvidence: { evidenceId: 'E042', sourceQuote: first.text }, summary: '原文分别支持两项。', action: '无需修改。' };
+  assert.equal(pairVerdicts([restored[0]!], [verdict])[0]!.cited.length, 2);
+  const alias = { judgments: [{ ...verdict, evidenceIds: ['S1', 'S2'] }] };
+  assert.deepEqual(normalizeJudgmentCitations(alias, wire.claims).judgments, [verdict]);
+  assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['C006.1'] }]));
+  assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['E042', 'C007.1'] }]));
+});
+
+test('a short title can locate a unique body event on the same source without inheriting other details', () => {
+  const title = { location: 'title' as const, articleQuote: '图书馆恢复夜读，谁来值班？',
+    claimText: '图书馆恢复夜读', matchedEvidenceIds: ['E042'], suggestedQuery: '夜读' };
+  const row = { ...title, location: 'body' as const, articleQuote: '3月20日图书馆恢复夜读，当晚开放二楼。',
+    claimText: '图书馆恢复夜读，当晚开放二楼', separateBodyFact: true as const };
+  assert.equal(titleEventLocator(title, [row]), row.articleQuote);
+  assert.equal(titleEventLocator(title, [{ ...row, matchedEvidenceIds: ['E077'] }]), undefined);
+  assert.equal(titleEventLocator(title, [row, { ...row, articleQuote: '4月20日图书馆恢复夜读。' }]), undefined);
+  assert.equal(titleEventLocator(title, [{ ...row, claimText: '图书馆更换借书卡' }]), undefined);
+  assert.equal(titleEventLocator({ ...title, bodyQuote: '保留原定位' }, [row]), undefined);
+});
+
+test('a title quote may drop only CJK line breaks, never digits, words, punctuation or skipped text', () => {
+  const original = '市图书馆于3月20日恢复夜间借阅。\n少儿区暂不开放，读者可在东门领卡。';
+  const joined = original.replace('\n', '');
+  const rowFor = (text: string, id: string) => ({ ...ledgerEntries(ledgerFor(source(text, id)))[0]!, id, claimId: 'C100' });
+  const group: Group = { route: 'ledger', claimId: 'C100', articleQuote: '3月20日市图书馆恢复夜间借阅',
+    claimText: '市图书馆恢复夜间借阅', titleClaim: true, searchLimitations: [], evidence: [rowFor(original, 'E042')] };
+  const verdict = { claimId: 'C100', evidenceIds: ['E042'], status: 'SUPPORTED' as const, important: true,
+    summary: '标题所述事实有原文支持。', action: '这一条标题事实无需修改。',
+    titleEvidence: { evidenceId: 'E042', sourceQuote: joined } };
+  const judge = (g: Group, v: typeof verdict) => [pairVerdicts([g], [v])[0]!.verdict.status, judgmentNeedsReview(g, v)] as const;
+  const withQuote = (quote: string) => ({ ...verdict, titleEvidence: { evidenceId: 'E042', sourceQuote: quote } });
+  assert.deepEqual(judge(group, verdict), ['SUPPORTED', false]);
+  assert.equal(pairVerdicts([group], [verdict])[0]!.verdict.titleEvidence?.sourceQuote, original);
+  assert.deepEqual(judge(group, withQuote(original)), ['SUPPORTED', false]);
+  const crlf: Group = { ...group, evidence: [rowFor(original.replace('\n', '\r\n'), 'E042')] };
+  assert.deepEqual(judge(crlf, verdict), ['SUPPORTED', false]);
+  for (const bad of [joined.replace('3月20日', '3月21日'), joined.replace('。', ''),
+    joined.replace('少儿区暂不开放，', ''), '市图书馆于3月20日恢复夜间借阅。…读者可在东门领卡。']) {
+    assert.deepEqual(judge(group, withQuote(bad)), ['UNSUPPORTED', false]);
+  }
+  const flat: Group = { ...group, evidence: [rowFor(joined, 'E042')] };
+  assert.deepEqual(judge(flat, withQuote(original)), ['UNSUPPORTED', false]);
+  const digits: Group = { ...group, evidence: [rowFor('预约人数为12\n0人，活动照常举行。', 'E042')] };
+  assert.deepEqual(judge(digits, withQuote('预约人数为120人，活动照常举行。')), ['UNSUPPORTED', false]);
+  const word: Group = { ...group, evidence: [rowFor('据Open\nAI通报，活动照常举行。', 'E042')] };
+  assert.deepEqual(judge(word, withQuote('据OpenAI通报，活动照常举行。')), ['UNSUPPORTED', false]);
+  const two: Group = { ...group, evidence: [...group.evidence, { ...rowFor('另一分馆另行发布通知。', 'E077'), ledgerId: 'E077' }] };
+  const misbound = { ...verdict, evidenceIds: ['E077'], titleEvidence: { evidenceId: 'E077', sourceQuote: joined } };
+  assert.deepEqual(judge(two, misbound), ['UNSUPPORTED', true]);
+});
+
+test('a dated prior notice must quote the same statement, not just a similar event or a dated URL', () => {
+  const report = '市图书馆已向北部三家分馆配送全部预约图书。读者可凭证自取。';
+  const first = source(report, 'index'), dated = source('市文化局3月16日晚间通报，' + report, 'dated');
+  const ledger = ledgerEntries(ledgerFor(first));
+  const quote = '3月17日，市图书馆已向北部三家分馆配送全部预约图书';
+  const prepared = { claimId: 'C004', claimText: quote, articleQuote: quote + '。', location: 'body' as const, matchedEvidenceIds: ['E042'] };
+  const match = datedStatusPassage(prepared, quote, ledger, [first, dated]);
+  assert.equal(match?.passage.text, dated.text);
+  assert.ok(matchesLocalPassage(match!.passage, [dated]));
+  for (const wrong of [source(report, '2026-03-17'), source(dated.text.replace('北部', '南部'), 'other'),
+    source(dated.text.replace('3月16日', ''), 'undated')]) {
+    assert.equal(datedStatusPassage(prepared, quote, ledger, [first, wrong]), undefined);
+  }
+  assert.equal(datedStatusPassage(prepared, quote, ledger, [dated]), undefined);
+  assert.equal(datedStatusPassage(prepared, quote, ledger, [first, dated, source(dated.text, 'duplicate')]), undefined);
+});
+
+test('a prior notice and a later status are a reason to revisit the conflicting verdict, never an automatic pass', () => {
+  const quote = '3月17日，市图书馆已配送预约图书';
+  const passage = '市文化局3月16日晚间通报，市图书馆已配送预约图书。';
+  const statusDates = reportedStatusDates(quote, passage)!;
+  assert.deepEqual(statusDates, { asOf: '3月17日', notice: '3月16日' });
+  for (const actual of ['3月17日，市图书馆首次配送预约图书', '图书馆于3月17日已开始配送预约图书',
+    '3月17日，图书馆才配送预约图书', '3月17日到3月19日，图书馆已配送预约图书']) {
+    assert.equal(reportedStatusDates(actual, passage), undefined);
+  }
+  for (const different of [passage.replace('16日', '18日'), passage.replace('已', '拟'), passage.replace('通报', '调查')])
+    assert.equal(reportedStatusDates(quote, different), undefined);
+  assert.equal(reportedStatusDates('2025年' + quote, passage.replace('3月', '2026年3月')), undefined);
+  const group: Group = { route: 'ledger', articleQuote: quote, claimId: 'C002', claimText: quote,
+    recheck: { articleQuote: quote, evidenceId: 'C002.1', statusDates }, evidence: [
+      { ...source(passage, 'notice'), claimId: 'C002', id: 'C002.1', start: 0, callId: 'call-notice' },
+    ], searchLimitations: [] };
+  const mismatch = { claimId: 'C002', status: 'CONTRADICTED' as const, evidenceIds: ['C002.1'], important: true,
+    summary: '通报日期为3月16日。', action: '将3月17日改成3月16日。' };
+  assert.ok(judgmentNeedsReview(group, mismatch));
+  assert.equal(judgmentNeedsReview(group, { ...mismatch, summary: '分馆不符。', action: '核对分馆名称。' }), false);
+  assert.equal(pairVerdicts([group], [mismatch])[0]!.verdict.status, 'CONTRADICTED');
+});
+
+test('a title can recover its own requested source from an exact linked body finding, never a neighbouring case or verdict', () => {
+  const text = '图书馆读者第一次借阅时需要重新设置密码，忘带证件的读者可到前台登记。';
+  const original = source(text, 'library');
+  const ledger = ledgerEntries(ledgerFor(original));
+  const title = { articleQuote: '首次借阅，怎样重新设置密码', claimText: '读者第一次借阅需要重新设置密码', bodyQuote: text,
+    location: 'title' as const, requireTitleSupport: true as const, claimId: 'C001', matchedEvidenceIds: [], candidateEvidenceIds: ['E042'], ledgerMatches: [] };
+  const body = { articleQuote: text, claimText: text, location: 'body' as const, claimId: 'C002',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: text }] };
+  const link = (t: typeof title, b: typeof body, originals = [original]) => linkedTitleLedger(t, [t,b], ledger, originals);
+  assert.deepEqual(link(title,body).matchedEvidenceIds, ['E042']);
+  assert.deepEqual(link(title,{...body, articleQuote: '读者先登记。'}), title);
+  assert.deepEqual(link(title,{...body, ledgerMatches: [{...body.ledgerMatches[0]!, ...{ caseKey: 'A' }}]}), title);
+  assert.deepEqual(link({...title,candidateEvidenceIds:['E099']},body).matchedEvidenceIds, []);
+  assert.deepEqual(link({...title,claimText:'图书馆涨价了',articleQuote:'借阅要涨价？'},body).matchedEvidenceIds, []);
+  assert.deepEqual(link(title,body,[{...original,text:'相同网址，报道已更换。'}]),title);
+});
+
+test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {
+  const bodyQuote = '市图书馆共登记120人，其中45人在东区分馆。';
+  const first = ledgerEntries(ledgerFor(source(bodyQuote, 'earlier')))[0]!;
+  const second = { ...first, ledgerId: 'E077', source_quote: '东区分馆登记45人。', claim_text: '东区分馆登记45人。', url: 'https://example.org/other' };
+  const claim = { articleQuote: bodyQuote, bodyQuote, claimText: bodyQuote, claimId: 'C001', location: 'title' as const,
+    requireTitleSupport: true as const, matchedEvidenceIds: ['E077'], ledgerMatches: [{ ledgerId: 'E077', anchor: '东区' }] };
+  const sibling = { ...claim, claimId: 'C002', matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: bodyQuote }] };
+  const locate = (other: typeof sibling) => linkedTitleLedger(claim, [claim, other], [first, second], []).matchedEvidenceIds;
+  assert.deepEqual(locate(sibling), ['E077', 'E042']);
+  const empty = { ...claim, matchedEvidenceIds: [], ledgerMatches: [] };
+  assert.deepEqual(linkedTitleLedger(empty, [empty, sibling], [first, second], []).matchedEvidenceIds, ['E042']);
+  assert.deepEqual(linkedTitleLedger(empty, [empty, sibling], [{ ...first, claim_text: '篮球场照明', source_quote: '照明升级。' }], []).matchedEvidenceIds, []);
+  assert.deepEqual(locate({ ...sibling, bodyQuote: '另一分馆收到预约图书。' }), ['E077']);
+  assert.deepEqual(locate({ ...sibling, articleQuote: '另一条标题' }), ['E077']);
+  const group: Group = { claimId: 'C001', articleQuote: bodyQuote, bodyQuote, claimText: bodyQuote,
+    titleClaim: true, route: 'ledger', searchLimitations: [],
+    evidence: [first, second].map(row => ({ ...row, claimId: 'C001', id: row.ledgerId })) };
+  const mismatch = { claimId: 'C001', status: 'SUPPORTED' as const, evidenceIds: ['E077'], important: true,
+    titleEvidence: { evidenceId: 'E077', sourceQuote: bodyQuote }, summary: '分馆收到新书。', action: '无需修改。' };
+  assert.ok(judgmentNeedsReview(group, mismatch));
+  assert.equal(pairVerdicts([group], [mismatch])[0]!.verdict.status, 'UNSUPPORTED');
+  assert.equal(mismatch.titleEvidence.evidenceId, 'E077');
+  const corrected = { ...mismatch, evidenceIds: ['E042'], titleEvidence: { evidenceId: 'E042', sourceQuote: bodyQuote } };
+  assert.equal(judgmentNeedsReview(group, corrected), false);
+  assert.equal(pairVerdicts([group], [corrected])[0]!.verdict.status, 'SUPPORTED');
+});
+
+test('only one redundant brace between judgment rows can be removed, never quotes, ids, or missing syntax', () => {
+  const first = { claimId: 'C002', summary: '“}}, {” 引号"及转义符\\', evidenceIds: ['E042'],
+    titleEvidence: { sourceQuote: '原句}，{', evidenceId: 'E042' } };
+  const second = { claimId: 'C005', evidenceIds: [] };
+  const valid = JSON.stringify({ judgments: [first, second] });
+  const extra = valid.replace('},{"claimId"', '}},{"claimId"');
+  assert.deepEqual(recoverFactJudgmentJson(extra), { judgments: [first, second] });
+  for (const invalid of [valid, valid.slice(0, -1), extra + '解释', extra.slice(0, -1), extra.replace('}}},', '}}}},'),
+    '{"other":[{}},{}]}', '{"judgments":[{"nested":[{}},{}]}]}', '{"judgments":[{}},{}],"judgments":[]}']) {
+    assert.equal(recoverFactJudgmentJson(invalid), undefined);
+  }
+});
+
+test('unlisted units only locate the exact numeric sentence in the original, never a substring or summary', () => {
+  const article = '市图书馆春季增补盲文图书120册。';
+  const using = (text: string) => verifyLedgerCandidates(article, article, ['E042'],
+    ledgerEntries(ledgerFor(source(text, 'library'))).map(row => ({ ...row, claim_text: article })));
+  assert.equal(using(article)[0]?.ledgerId, 'E042');
+  for (const other of ['并非' + article, article.replace('120', '102'), article.replace('册', '箱'), article.replace('盲文', '医学')])
+    assert.deepEqual(using(other), []);
+});
+
+test('same-version recheck retains overlooked amounts, revalidates E042 and clears the carry on resolution', async t => {
+  const projectId = 'library-recheck';
+  const workspacePath = mkdtempSync(join(tmpdir(), 'wa-fact-recheck-'));
+  const storage = openWorkspaceStorage({ workspacePath });
+  t.after(() => { storage.close(); rmSync(workspacePath, { recursive: true, force: true }); });
+  const actor = { kind: 'user', id: 'offline' } as const;
+  const articleQuote = '市图书馆上月采购图书120册，其中45册送往东区分馆。';
+  const other = '馆方本月开放了3间新阅览室。';
+  const ledger = source(articleQuote + other, 'library');
+  storage.createProject({ operationId: 'new-project', projectId, name: projectId, actor, mode: 'quick' });
+  const commit = (kind: 'body' | 'evidence', content: string) => {
+    const result = storage.commitArtifactVersion({ projectId, operationId: 'seed-' + kind,
+      expectedProjectRevision: storage.inspectProject(projectId)!.revision, kind, logicalKey: 'main', content,
+      reason: 'test', actor, baseVersionId: null });
+    assert.ok(result.ok);
+    return storage.getArtifactVersion(result.result.versionId)!;
+  };
+  const body = commit('body', '# 读者来信\n\n' + articleQuote + '\n\n' + other);
+  const evidence = commit('evidence', ledgerFor(ledger));
+  storage.createSession({ projectId, sessionId: 'session', purpose: 'test' });
+  let round = 0;
+  const calls: string[] = [];
+  class Provider extends ModelProviderBase {
+    constructor() { super('local', 'test', { protocol: 'mock', streaming: 'supported', tools: 'supported', usage: 'unknown' }); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      calls.push(input.factPhase);
+      const quote = round === 1 ? articleQuote : other;
+      let delta: string;
+      if (input.factPhase === 'extract') {
+        delta = JSON.stringify({ claims: [{ claimText: quote, articleQuote: quote, location: 'body',
+          matchedEvidenceIds: ['E042'], suggestedQuery: '图书馆 采购 东区' }] });
+      } else {
+        assert.deepEqual(input.claims.map((g: Group) => g.articleQuote), round === 1 ? [articleQuote] : [articleQuote, other]);
+        const judgments = input.claims.map((g: Group) => {
+          assert.equal(g.previousBlockerFinding, undefined);
+          assert.ok(g.evidence.some(e => e.id === 'E042'));
+          return { claimId: g.claimId, status: round === 1 ? 'UNSUPPORTED' : 'SUPPORTED',
+            summary: '测试原文回执。', action: '核对数字。', important: false, evidenceIds: ['S1'] };
+        });
+        const raw = JSON.stringify({ judgments }).replace('},{"claimId"', '}},{"claimId"');
+        delta = round === 2 ? '```json\n' + raw + '\n```' : raw;
+      }
+      yield { type: 'text_delta', delta };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const service = new WritingApplicationService({ storage, provider: new Provider() });
+  const run = async () => {
+    const result = await service.runFactCheck({ projectId, sessionId: 'session', operationId: 'round-' + (++round),
+      model: 'offline', parameters: {},
+      expectedProjectRevision: storage.inspectProject(projectId)!.revision });
+    assert.ok(result.ok, JSON.stringify(storage.listRunEvents(result.runId).slice(-2)));
+    return storage.getFactCheckStatus(projectId).assessment!;
+  };
+  assert.equal((await run()).payload.claims[0]?.status, 'UNSUPPORTED');
+  const binding = { body, evidence, titleVersionId: storage.inspectProject(projectId)!.currentTitleVersionId };
+  const pending = (b = binding) => factFollowUps(storage, projectId, 'next-run', b).incomplete;
+  assert.deepEqual(pending().map(c => c.matchedEvidenceIds), [['E042']]);
+  assert.deepEqual(pending({ ...binding, body: { ...body, content: other } }), []);
+  assert.deepEqual(pending({ ...binding, evidence: { ...evidence, id: 'changed' } }), []);
+  const next = await run();
+  assert.equal(next.payload.claims[0]?.articleQuote, articleQuote);
+  assert.equal(next.payload.claims[0]?.matchedEvidenceId, 'E042');
+  assert.equal(next.payload.claims[0]?.status, 'SUPPORTED');
+  assert.deepEqual(pending(), []);
+  assert.deepEqual(calls, ['extract', 'verify', 'extract', 'verify']);
+  const saved = service.exportPublication({ operationId: 'formal-library-export', projectId,
+    expectedProjectRevision: storage.inspectProject(projectId)!.revision, bodyVersionId: body.id,
+    factSnapshotId: next.snapshotId, format: 'txt', actor });
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.equal(saved.result.mode, 'publication');
+  const text = readFileSync(join(workspacePath, saved.result.relativePath), 'utf8');
+  assert.ok(text.includes(articleQuote) && text.includes(other));
+});
+
+test('a valid title quote can request correction of either id on ledger and external checks', () => {
+  const text = '东区分馆当天收到45册图书。', other = '东区分馆本周继续开放。';
+  const base = { articleQuote: text, claimId: 'C001', claimText: text, titleClaim: true as const, searchLimitations: [] };
+  for (const route of ['ledger', 'external'] as const) {
+    const [yes, no] = route === 'ledger' ? ['E042', 'E077'] as const : ['C001.1', 'C001.2'] as const;
+    const group: Group = { ...base, route, evidence: [yes, no].map(id => {
+      const original = source(id === yes ? text : other, id);
+      const item = { id, claimId: base.claimId };
+      return route === 'ledger' ? { ...ledgerEntries(ledgerFor(original))[0]!, ...item, ledgerId: id } :
+        { ...item, ...original, start: 0, callId: original.sourceCallId };
+    }) };
+    for (const proof of [yes, no]) for (const listed of [yes, no]) {
+      const row = { claimId: 'C001', status: 'SUPPORTED' as const, evidenceIds: [listed], important: true,
+        titleEvidence: { evidenceId: proof, sourceQuote: text }, summary: '借阅数字。', action: '无。' };
+      const valid = proof === yes && listed === yes;
+      assert.equal(judgmentNeedsReview(group, row), !valid, [route, listed, proof].join('/'));
+      assert.equal(pairVerdicts([group], [row])[0]!.verdict.status, valid ? 'SUPPORTED' : 'UNSUPPORTED');
+      assert.equal(judgmentNeedsReview(group, { ...row, titleEvidence: { evidenceId: proof, sourceQuote: '别的事实' } }), false);
+    }
+  }
+});
+
+test('an unfamiliar counter can locate an exact sentence even if the label omits a period or a modifier', () => {
+  const article = '市图书馆春季增补盲文图书120册。';
+  const locate = (label: string, quote = article) => verifyLedgerCandidates(article, label, ['E042'],
+    ledgerEntries(ledgerFor(source(quote, 'library'))));
+  assert.equal(locate(article.slice(0, -1))[0]?.ledgerId, 'E042');
+  assert.equal(locate('市图书馆增补盲文图书120册')[0]?.ledgerId, 'E042');
+  for (const wrong of ['市图书馆增补盲文图书102册', '市图书馆增补盲文图书120箱', '市图书馆增补医学图书120册',
+    '市图书馆未增补盲文图书120册', '市图书馆增补盲文图书20册', '120册']) assert.deepEqual(locate(wrong), []);
+  const next = '“无障碍书箱”新增有声书85盒。';
+  const row = ledgerEntries(ledgerFor(source(article + next, 'more')));
+  assert.equal(verifyLedgerCandidates(next, next.slice(0, -1), ['E042'], row)[0]?.ledgerId, 'E042');
+});
+
+test('status dates use the event clause, not an adjacent date, a report day, a retraction or a range', () => {
+  const state = (day: string) => day + '，市图书馆已配送预约图书。';
+  const notice = (day: string) => '市文化局' + day + '晚间通报，市图书馆已配送预约图书。';
+  for (const [later, earlier] of [['12月1日', '11月30日'], ['2026年1月2日', '2025年12月31日'],
+    ['2024年3月1日', '2024年2月29日']] as const) {
+    assert.deepEqual(reportedStatusDates(state(later), notice(earlier)), { asOf: later, notice: earlier });
+  }
+  const earlier = notice('3月16日');
+  const later = state('3月17日');
+  assert.deepEqual(reportedStatusDates('针对3月12日的预约，' + later, '针对3月12日的预约，' + earlier),
+    { asOf: '3月17日', notice: '3月16日' });
+  for (const text of [earlier + '次日因暴雨取消并全部撤回。', earlier + '随后宣布终止配送。', notice('2月31日'),
+    notice('2025年2月29日'), notice('3月17日'), earlier.replace('已配送', '已计划配送'), earlier + notice('3月15日')]) {
+    assert.equal(reportedStatusDates(later, text), undefined, text);
+  }
+  for (const text of ['3月17日，市文化局通报已配送预约图书。', '市文化局于3月17日发布公告称已配送预约图书。',
+    '3月16日至3月17日，市图书馆已配送预约图书。', '3月17日，市图书馆已首次配送预约图书。']) {
+    assert.equal(reportedStatusDates(text, earlier), undefined, text);
+  }
+  assert.equal(reportedStatusDates(state('1月2日'), notice('12月31日')), undefined);
+});
+
+test('only a proposed date correction warrants a second judgment, not numbers with dated context', () => {
+  const g: Group = { route: 'ledger', claimId: 'C001', articleQuote: '2026年3月17日，图书馆已配送图书500册。',
+    claimText: '图书馆已配送500册。', evidence: [], searchLimitations: [],
+    recheck: { evidenceId: 'C001.1', articleQuote: '图书馆已配送', statusDates: { asOf: '2026年3月17日', notice: '2026年3月16日' } } };
+  const shouldRecheck = (action: string, summary = '通报指出已配送。') => judgmentNeedsReview(g, {
+    claimId: g.claimId, status: 'CONTRADICTED', important: true, evidenceIds: ['C001.1'], summary, action,
+  });
+  assert.equal(shouldRecheck('将“3月17日”改为“3月16日”。'), true);
+  assert.equal(shouldRecheck('把3月17号订正为2026年3月16号。'), true);
+  assert.equal(shouldRecheck('建议核实。', '原句写3月17日，通报是3月16日，日期不符。'), true);
+  assert.equal(shouldRecheck('将500册改为120册。', '2026年3月16日通报确认截至2026年3月17日已配送，但数量为120册而非500册。'), false);
+  assert.equal(shouldRecheck('将500册改成120册。', '3月16日通报，3月17日的数字有误。'), false);
+  assert.equal(shouldRecheck('将3月17日改为2025年3月16日。'), false);
+});
+
+test('a date can be restored from the same original, never another actor or a later cancellation', () => {
+  const statement = '已向北部三家分馆配送全部预约图书。';
+  const quote = '3月17日，甲市图书馆已向北部三家分馆配送全部预约图书';
+  const prepared = { claimId: 'C004', claimText: quote, articleQuote: quote + '。', location: 'body' as const, matchedEvidenceIds: ['E042'] };
+  const first = source(statement, 'original');
+  const ledger = ledgerEntries(ledgerFor(first));
+  const original = source('甲市图书馆3月16日晚间通报，' + statement, 'original');
+  assert.equal(datedStatusPassage(prepared, quote, ledger, [original])?.passage.text, original.text);
+  const other = source('乙市图书馆3月16日晚间通报，' + statement, 'different');
+  assert.equal(datedStatusPassage(prepared, quote, ledger, [first, other]), undefined);
+  const withdrawn = source(original.text + '次日因暴雨已取消并全部撤回。', 'withdrawn');
+  assert.equal(datedStatusPassage(prepared, quote, ledger, [first, withdrawn]), undefined);
+});
+
+test('legacy unresolved locators include the rest of the cited title only in the original unique sentence', () => {
+  const partial = '市报《车站去哪了？';
+  const full = partial+'记者走访东区》称，站点已经搬迁。';
+  assert.equal(completeCitationLocator('周二开会。'+full+'下一次听证另行安排。', partial), full);
+  assert.equal(completeCitationLocator(full+full, partial), partial);
+  assert.equal(completeCitationLocator(partial+'\n记者走访东区》称，站点已经搬迁。', partial), partial);
+  assert.equal(completeCitationLocator(partial+'尚未查明。', partial), partial);
+});
+
+test('a new byline resolves a wrongly targeted search only alongside the original interview', () => {
+  const line = '记者宋晓走访市图书馆时，徐女士说她每周都来借书。';
+  const quote = '徐女士说她每周都来借书。';
+  const point = '摘录无法确认记者姓名为宋晓。';
+  const credit = '本报讯（记者宋晓）';
+  const gap = '记者宋晓走访市图书馆时';
+  assert.equal(gapStatement(gap, point), gap);
+  assert.equal(gapStatement(gap, '缺少证据证明采访发生在当天。'), gap);
+  assert.equal(gapStatement(gap, '记者未到场。'), '记者未到场。');
+  const priorReview = { originalQuotes: [quote], gapTarget: point };
+  const b: FactBlocker = { prepared: undefined, snapshotId: 's', knownProofs: [{quote}], priorReview,
+    claim: { articleQuote: line, claimText: line, claimId: 'C007', location: 'body', claimType: 'other',
+      status: 'CONTRADICTED', risk: 'red', supportScope: 'partial', matchedEvidenceId: null, sourceReference: null,
+      evidenceSummary: point, recommendedAction: '核对作者',
+      externalGap: { articleQuote: gap, point, status: 'CONTRADICTED', verificationRecordIds: [], summary: point } } };
+  const group: Group = { articleQuote: line, claimText: line, claimId: 'C001', route: 'external',
+    evidence: [{ ...source(credit + quote, 'paper'), claimId: 'C001', start: 0, id: 'C001.1', callId: 'call-paper' }], searchLimitations: [] };
+  assert.ok(correctedReviewContext(b, group, credit, line));
+  assert.ok(!correctedReviewContext(b, group, '本报讯（记者张明）', line));
+  assert.ok(!correctedReviewContext(b, { ...group, evidence: [] }, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, gapTarget: gap } }, group, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, originalQuotes: [credit + quote] } }, group, credit, line));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, originalQuotes: ['其他采访。'] } }, group, credit, line));
+});
+
+test('only a newly supplied explicit suggestion can disambiguate a script in a headline', () => {
+  const title = '孩子换班后，先问“午休怎么过”';
+  const tip = '我建议先问“午休怎么过”。';
+  const fact = '班主任回忆，换班后很多学生不习惯新教室。';
+  const body = fact + '\n\n' + tip;
+  assert.equal(titleAdviceContext(title, body), tip);
+  assert.equal(titleAdviceContext(title + '提高了成绩', body), undefined);
+  assert.equal(titleAdviceContext('校长说“午休怎么过”', body), undefined);
+  assert.equal(titleAdviceContext(title, fact), undefined);
+  assert.equal(titleAdviceContext(title, tip + '\n' + tip), undefined);
+  const point = '缺少证据证明家长问过“午休怎么过”。';
+  const priorReview = { originalQuotes: [fact] };
+  const b: FactBlocker = { prepared: undefined, snapshotId: 's', knownProofs: [{quote: fact}], priorReview,
+    claim: { articleQuote: title, claimText: fact, bodyQuote: fact, claimId: 'C003', location: 'title', claimType: 'other',
+      status: 'UNSUPPORTED', risk: 'red', supportScope: 'partial', matchedEvidenceId: 'E042', sourceReference: null,
+      evidenceSummary: point, recommendedAction: '确认标题',
+      externalGap: { articleQuote: title, point, status: 'UNSUPPORTED', verificationRecordIds: [], summary: point } } };
+  const group: Group = { articleQuote: title, bodyQuote: fact, adviceContext: tip, claimText: fact, claimId: 'C001',
+    titleClaim: true, route: 'external', searchLimitations: [],
+    evidence: [{ ...source(fact, 'teacher'), claimId: 'C001', start: 0, id: 'C001.1', callId: 'call-teacher' }] };
+  assert.ok(!correctedReviewContext(b, { ...group, evidence: [] }, fact, body));
+  assert.ok(correctedReviewContext(b, group, fact, body));
+  const withNote = (note: string) => ({ ...b, claim: { ...b.claim, externalGap: { ...b.claim.externalGap!, point: note } } });
+  assert.ok(correctedReviewContext(withNote('缺少证据证明家长问过“怎么过”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长问过“怎么去”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长问过“过”。'), group, fact, body));
+  assert.ok(!correctedReviewContext(withNote('缺少证据证明家长实际执行过。'), group, fact, body));
+  assert.ok(!correctedReviewContext(b, group, '这个学校有食堂。', body));
+  assert.ok(!correctedReviewContext(b, group, fact, fact));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, adviceContext: tip } }, group, fact, body));
+  assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, status: 'CONTRADICTED' } }, group, fact, body));
+  assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, claimText: tip } }, { ...group, claimText: tip }, fact, body));
+});

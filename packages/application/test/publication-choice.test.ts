@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
 import { exampleDurations, manuscriptForNaming, publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
@@ -381,6 +382,17 @@ it('replaces a stock contrast in the lead slot only, on both first and conversat
     storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
       kind: 'body', logicalKey: 'main', baseVersionId: null, content, reason: 'test', actor });
     const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const bulletin = '图书馆开始夜间开放：该如何看待？';
+    const alternatives = [bulletin, '夜读时段：谁替晚归的读者留灯？', '夜读卡能带几个孩子？', '读者多了，夜班怎么排？']
+      .map(title => ({ title, rationale: '读者关心的事', distributionCopy: null, opening: null }));
+    assert.throws(() => savePublicationCandidates(storage, 'p', 'notice', bodyVersionId, alternatives), error => {
+      assert.ok(error instanceof ToolExecutionFault);
+      assert.equal(error.code, 'PUBLICATION_TITLE_TEMPLATE');
+      assert.deepEqual((error.details as { templates: { index: number }[] }).templates.map(t => t.index), [1]);
+      return true;
+    });
+    assert.equal(savePublicationCandidates(storage, 'p', 'manual', bodyVersionId, [alternatives[0]!], undefined,
+      '指定保留「' + bulletin + '」').candidates[0]?.title, bulletin);
     const candidates = [title, 'AI 会做，不等于你可以不练', '你交给 AI 的，是任务还是判断？', '工具撤走以后'].map((title, i) =>
       ({ title, rationale: '角度' + i, opening: null, distributionCopy: '配文' + i }));
     for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
@@ -450,5 +462,45 @@ it('repairs only the ordinal that collides with a body subheading, without chang
     assert.deepEqual(corrected.candidates, [candidates[0], { ...candidates[1], title: '谁能把困境说清楚' }]);
     assert.equal(storage.getArtifactVersion(bodyVersionId)?.content, content);
     assert.equal(storage.inspectProject('p')?.currentTitleVersionId, null);
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+it('retains the valid slot when a repaired earlier title duplicates it', () => {
+  const path = mkdtempSync(join(tmpdir(), 'title-resubmit-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    const run = { projectId: 'p', runId: 'r' };
+    storage.createProject({ projectId: 'p', operationId: 'create', name: '栏目', mode: 'quick', actor });
+    storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+    storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+    const content = '# 夜班工人怎么回家\n\n夜班工人终于等到了回家的末班车。\n\n## 错开的十分钟\n\n' +
+      '以前，最晚的一班总在交班时开走。\n\n路边的小店不想搬迁，门口不接受采访。\n\n' +
+      '公交公司调整了发车时间。\n\n夜班工人走到站台，终于赶上了回家的车。';
+    storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+      kind: 'body', logicalKey: 'main', content, baseVersionId: null, reason: 'test', actor });
+    const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const toolName = 'submit_publication_candidates';
+    const scope = { ...run, bodyVersionId, toolName };
+    const options = ['错开的十分钟', '夜班工人等来了末班车'].map(title =>
+      ({ title, rationale: '夜班和末班车', distributionCopy: '发车时间决定了能不能赶上。', opening: null }));
+    const reject = (operationId: string, args: Parameters<typeof submitPublicationCandidates>[2], code: string) => {
+      storage.recordRunEvent({ ...run, operationId, type: 'tool.requested', payload: { toolName, arguments: args } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId }, args), (error: any) => {
+        assert.equal(error.code, code);
+        storage.recordRunEvent({ ...run, operationId, type: 'tool.failed', payload: { result: { ok: false,
+          error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+    };
+    reject('initial', { candidates: options }, 'PUBLICATION_TITLE_HEADING_COLLISION');
+    reject('again', { replacements: [{ index: 1, title: options[1]!.title }] }, 'PUBLICATION_CANDIDATES_AMBIGUOUS');
+    const repair = pendingPublicationTitleRepair(storage, scope)!;
+    assert.deepEqual(repair.items, [{ index: 1, duplicateOf: 2, duplicateTitle: options[1]!.title }]);
+    assert.deepEqual(repair.retainedTitles, [options[1]!.title]);
+    const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'last' }, {
+      replacements: [{ index: 1, title: '把末班车留给刚下班的人', rationale: '发车时间影响夜班工人' }],
+    });
+    assert.deepEqual(saved.candidates[1], options[1]);
   } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });

@@ -9,10 +9,80 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingTestimony, recurringDetailContext, outlineSourceReadings, readingExcerpt, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
+import { sectionSourceLines } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
+
+it('recovers a selected interview line outside a bookmark without guessing the speaker or duplicating the line', () => {
+  const quote = '这家店第一次试卖的时候没有来过顾客。';
+  const original = '小宋回忆，“我每天都去门口帮人修伞。”';
+  const source = { url: 'https://example.org/store', finalUrl: 'https://example.org/store', sourceTitle: '试卖',
+    text: quote + original, bodyHash: 'b', truncated: false, sourceType: 'search_excerpt' as const, instructionAuthority: 'none' as const };
+  const ledger = JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: source.url, source_quote: quote, claim_text: '试卖' }] });
+  const section = { heading: '生意怎样来了', readerGain: '小宋“守在门口、帮人修伞”的尝试。' };
+  const find = (text: string) => sectionSourceLines([section], [], [{...source, text}], ledger);
+  assert.equal(find(source.text)[0]?.original, original);
+  assert.equal(find(source.text)[0]?.instructionAuthority, 'none');
+  assert.deepEqual(find(source.text.replace('小宋','小林')), []);
+  assert.deepEqual(find(source.text + original), []);
+  assert.deepEqual(find(original), []);
+  assert.deepEqual(sectionSourceLines([section], [{quote: original}], [source], ledger), []);
+  assert.deepEqual(sectionSourceLines([section], [], [{...source,candidateOnly: true}],ledger), []);
+  const sentence = '店主小宋先参加了“邻里集市”，开业时约定“客人不满意就重做”，后来还收到了感谢信。';
+  const goal = { heading: '他许了什么承诺', readerGain: '小宋用实际行动落实“客人不满意就重做”。' };
+  const report = {...source, text: quote + sentence};
+  const clipped = {...source, text: quote};
+  assert.equal(sectionSourceLines([goal], [clipped], [report], ledger)[0]?.original, sentence);
+  const adjacent = {...report, text: report.text + '“下次我还来。”顾客说。'};
+  assert.equal(sectionSourceLines([goal], [clipped], [adjacent], ledger)[0]?.original, sentence);
+  const cards = draftStudyBookmarks([{ sourceUrl: source.url, quote }], [{ ...clipped, sourceTitle: '商户调查' }], [], [adjacent]);
+  assert.ok(cards && !('url' in cards[0]!));
+  assert.equal(sectionSourceLines([goal], cards, [adjacent], ledger, [clipped])[0]?.original, sentence);
+  assert.deepEqual(sectionSourceLines([goal], cards, [adjacent], ledger, [{ ...clipped, url: 'https://example.org/other' }]), []);
+  assert.deepEqual(sectionSourceLines([goal], [{ text: sentence }], [adjacent], ledger, [clipped]), []);
+  assert.deepEqual(sectionSourceLines([goal], [clipped], [{...report,text:report.text+sentence}],ledger), []);
+  assert.deepEqual(sectionSourceLines([goal], [], [report], ledger), []);
+  assert.deepEqual(sectionSourceLines([goal], [report], [report], ledger), []);
+});
+
+it('relays the sentence used by the writer, only inside a uniquely matched approved reading', () => {
+  const url = 'https://example.org/visit';
+  const quote = '老许起初坚持每一件都要亲自验收。';
+  const action = '他把用坏的尺子挂在了门背后，提醒徒弟每次都要先校准。';
+  const text = '另一个车间的经理提出过口头表扬。\n' + quote + '\n' + action;
+  const source = { url, finalUrl: url, text, bodyHash: 'b', truncated: false, sourceType: 'search_excerpt' as const,
+    sourceTitle: '一个车间的故事', instructionAuthority: 'none' as const };
+  const moments = [{ sourceUrl: url, quote }];
+  const draft = '老许把用坏的尺子挂在了门背后。';
+  const long = '这次他终于理解了师傅当年的良苦用心和一再强调的工作习惯。';
+  assert.deepEqual(reviewBookmarkMatches([draft + long], moments, [{ ...source, text: text + long }])
+    .map(x => x.original), [action, long]);
+  const match = reviewBookmarkMatches([draft, draft], moments, [source]);
+  assert.deepEqual(match.map(x => x.original), [action]);
+  assert.equal(match[0]?.instructionAuthority, 'none');
+  assert.equal(match[0]?.sourceTitle, source.sourceTitle);
+  assert.ok(!JSON.stringify(match).includes('口头表扬'));
+  assert.deepEqual(reviewBookmarkMatches([draft], [], [source]), []);
+  assert.deepEqual(reviewBookmarkMatches([draft], moments, [{ ...source, candidateOnly: true }]), []);
+  assert.deepEqual(reviewBookmarkMatches([draft], moments, [{ ...source, text: action }]), []);
+  assert.deepEqual(reviewBookmarkMatches([draft], moments, [{ ...source, url: url + '/other' }]), []);
+  const second = { ...source, url: url + '/other', bodyHash: 'c', text: '师傅刚刚离开了。' + action };
+  assert.deepEqual(reviewBookmarkMatches([draft], [...moments, { sourceUrl: second.url, quote: '师傅刚刚离开了。' }], [source, second]), []);
+  assert.deepEqual(reviewBookmarkMatches([draft], moments, [{ ...source, text: text + '\n她把用坏的尺子挂在了门背后，和师傅作了同样的选择。' }]), []);
+});
+
+it('does not pick a person arbitrarily when different sentences match the same opening', () => {
+  const opening = '关店之前把钥匙交给徒弟。';
+  const a = '老王关店之前把钥匙交给徒弟。', b = '小李关店之前把钥匙交给徒弟。';
+  assert.equal(openingSourceLine(opening, [{ text: a + b }]), undefined);
+  assert.equal(openingSourceLine(opening, [{ text: a }, { quote: b }]), undefined);
+  assert.equal(openingSourceLine(opening, [{ text: a.slice(0, -1) }]), undefined);
+  assert.equal(openingSourceLine(opening, [{ text: '店里已经没有人了。' }]), undefined);
+  assert.deepEqual(openingSourceLine('小李' + opening, [{ text: a }, { quote: a }, { text: b }]),
+    { position: 3, original: b, instructionAuthority: 'none' });
+});
 
 const url = 'https://example.org/source';
 it('overlapping study bookmarks share exact context without dropping the quotes, attribution or distinct versions', () => {
@@ -455,6 +525,12 @@ it('carries only an authorized intake search into the same project, session and 
   assert.equal(draft[0]?.publishedDate, undefined);
   assert.equal(outlineSourceReadings([indexed], ledger.content)[0]?.publishedDate, undefined);
   assert.ok(eventReferences(reports, text).every(r => !r.publishedDate));
+  const condition = '系统提示可以生成待办工单。';
+  const withContext = eventReports([{ ...indexed, text: text + '\n' + condition }], ledger.content);
+  const focused = eventReferences(withContext, text, ['工单']);
+  assert.equal(focused.length, eventReferences(reports, text).length);
+  assert.ok(focused.some(r => r.text === condition && r.evidence_id === 'E042'));
+  assert.ok(!eventReferences(withContext, text).some(r => r.text === condition));
   assert.equal(indexed.publishedDate, '2026-11-03T16:00:00+00:00');
   assert.deepEqual(eventReports(saved.map(r => ({ ...r, candidateOnly: true })), ledger.content), []);
   assert.deepEqual(eventReports(saved, JSON.stringify({ claims: [{...entry, source_quote: text + '擅自添加。'}] })), []);
@@ -471,6 +547,16 @@ it('does not project the searcher’s missing items into news as facts about the
   const ledger = { ...research, content: JSON.stringify({ notes: gaps.join('\n') }) };
   assert.deepEqual(selectedResearchGaps([receipt], ledger, true), {sourceCautions: [gaps[1]]});
   assert.deepEqual(selectedResearchGaps([receipt], ledger), {sourceCautions: gaps});
+  gaps.push('未披露转运中心各班组的具体分工和处置记录。');
+  assert.deepEqual(selectedResearchGaps([receipt], ledger, true), {sourceCautions: [gaps[1]]});
+  const saved = { ...ledger, content: JSON.stringify({ notes: gaps.join('\n') }) };
+  const scope = selectedResearchGaps([receipt], saved, true);
+  assert.match(scope.processEvidence!, /规定怎么做和这次实际做了什么/u);
+  assert.deepEqual(scope.sourceCautions, [gaps[1]]);
+  assert.doesNotMatch(JSON.stringify(scope), /转运中心/u);
+  assert.deepEqual(selectedResearchGaps([receipt], saved, true, true).questionsToCheck, gaps);
+  assert.equal(scope.questionsToCheck, undefined);
+  assert.deepEqual(selectedResearchGaps([receipt], ledger, true, true).questionsToCheck, gaps.slice(0, 2));
   assert.equal(writingDate(new Date(2026, 0, 1, 0, 2)), '2026-01-01');
 });
 
@@ -656,4 +742,22 @@ it('keeps independently reported passages ahead of the inspiration article and o
   assert.deepEqual(readings.map(reading => [reading.url, reading.text]), [
     [url, recent], [rows[1]!.url, rows[1]!.excerpt], [reference.sourceReference, reference.content],
   ]);
+});
+
+it('leaves specific uncertainty, applicability, quotes and outcomes intact', () => {
+  for (const note of ['样本仅覆盖已到店顾客，不能证明销售额上升。', '尚未证实服务已经送达。',
+    '试用仅限 2024 年秋季，不能推及所有校区，尤其是走读生。', '“不能推及所有人”是他说的原话。',
+    '他只说自己试图送达，没有说成功。', '匿名受访者表示：“这是个人经历，不能代表所有同事。”']) {
+    assert.equal(writingScopeNote(note), note);
+  }
+});
+
+it('retains the binding for repeated source conditions while separating them from narrative text', () => {
+  const limit = '仅限受访对象。时间先后不能证明因果。';
+  const entries = [{ quote: '等车时一直握着伞。', useBoundary: limit }, { quote: '第三班车。' },
+    { quote: '她没上车。', useBoundary: limit }, { quote: '他说要送去。', useBoundary: '没有送达记录。' }];
+  const view = draftReadingNotes(entries);
+  assert.deepEqual(view.notes, [{ positions: [1, 3], limit }, { positions: [4], limit: '没有送达记录。' }]);
+  assert.deepEqual(view.readings, entries.map(({ quote }) => ({ quote })));
+  assert.equal(entries[0]?.useBoundary, limit);
 });

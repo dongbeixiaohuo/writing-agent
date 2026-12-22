@@ -580,6 +580,25 @@ test('an action observed across a group is not a personal action without an indi
   assert.equal(pairVerdicts([{ ...group, evidence: [{ ...group.evidence[0]!, source_quote: source_quote + articleQuote }] }], raw)[0]!.verdict.status, 'SUPPORTED');
 });
 
+test('a summary in the gap field retains the comparison but never becomes an article quotation or a search scope', () => {
+  const articleQuote = '据报载，全年仓库的夜班没有任何出库记录。';
+  const claimText = '仓库全年未登记夜班出库情况';
+  const row = { ledgerId: 'E042', id: 'E042', claimId: 'C007', url: 'https://example.org/shift',
+    source_quote: '八月，夜班不再登记设备出库。', claim_text: '设备登记有变动', use_boundary: '' };
+  const group = { claimId: 'C007', route: 'ledger' as const, articleQuote, claimText, searchLimitations: [], evidence: [row] };
+  const raw = { claimId: 'C007', status: 'UNSUPPORTED', important: true, evidenceIds: ['E042'], partial: true,
+    summary: '只提到八月的设备出库，不能推出全年所有货品。', action: '核对时间和货品范围。', gapQuote: claimText, uncoveredPoint: '全年情况' };
+  const result = pairVerdicts([group], [raw])[0]!;
+  assert.equal(result.verdict.status, 'UNSUPPORTED');
+  assert.equal(result.verdict.partial, undefined);
+  assert.equal(result.verdict.gapQuote, undefined);
+  assert.equal(result.verdict.uncoveredPoint, undefined);
+  assert.ok(result.verdict.summary.includes(raw.summary));
+  assert.equal(result.verdict.action, raw.action);
+  assert.deepEqual(result.cited.map(r => r.id), ['E042']);
+  assert.deepEqual(pairVerdicts([group], [{ ...raw, gapQuote: '另一项的断言' }])[0]?.cited, []);
+});
+
 test('an existing ledger number sent only to another claim is rejected at judgment', replayOptions, async t => {
   const { inputs, ledger, events, submissions, queries } = await run(t, { ids: ['C005', 'C012'], tamper: true });
   assertLedgerGroup(inputs[1]!.claims![0]!, ledger, 'E011');
@@ -669,6 +688,9 @@ test('a search gap judges the original claim, not whether the previous search pr
   const quote = '三项建议均已获通过';
   assert.equal(gapStatement(quote, 'S5未明确证明三项建议全部获通过。'), quote);
   assert.equal(gapStatement(quote, '原文只说明了两项，材料无法确认第三项。'), quote);
+  assert.equal(gapStatement(quote, '缺少证明大会已经表决的直接依据。'), quote);
+  assert.equal(gapStatement(quote, '缺少本次表决于3月6日举行的直接证据。'), quote);
+  assert.equal(gapStatement(quote, '缺少证明文件的申请被退回。'), '缺少证明文件的申请被退回。');
   assert.equal(gapStatement(quote, '第三项获通过'), '第三项获通过');
   assert.equal(gapStatement('申请未获批准', '申请未获批准'), '申请未获批准');
 });

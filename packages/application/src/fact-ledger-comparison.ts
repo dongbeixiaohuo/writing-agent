@@ -273,6 +273,74 @@ function findPhrase(source: string, pattern: RegExp): { text: string; context: s
     context: source.slice(Math.max(0, match.index - 45), match.index + match[0].length + 45) };
 }
 
+/** Matching a re-extracted label never changes the verbatim article quote or its proof. */
+export const factClaimText = (text: string) => text.normalize('NFKC').trim().replace(/[。.!?]+$/u, '').trim();
+
+const sentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+export function articleSentences(text: string) {
+  const segments = [...sentences.segment(text)].filter(item => item.segment.trim());
+  // ICU can attach the opening quote after a full stop to the previous
+  // sentence. Preserve offsets and the exact text used for partial checks.
+  for (let i = 1; i < segments.length; i++) {
+    const previous = segments[i - 1]!, current = segments[i]!;
+    const opener = /[。！？][ \t]*([“「『《]+)$/u.exec(previous.segment)?.[1];
+    if (!opener || previous.index + previous.segment.length !== current.index) continue;
+    previous.segment = previous.segment.slice(0, -opener.length);
+    current.index -= opener.length;
+    current.segment = opener + current.segment;
+  }
+  return segments;
+}
+
+// A shorter extraction can omit one modifier, but cannot replace a word,
+// a quantity, its unit or a qualifier. This only locates the full original.
+function sameNumericFocus(quote: string, label: string) {
+  const full = factClaimText(quote), short = factClaimText(label);
+  if (full === short) return true;
+  if (!/\d/u.test(short) || !sharesFactContext(full, short, 2)) return false;
+  return !!insertedContext(short, full);
+}
+
+function insertedContext(short: string, long: string) {
+  if (long.length <= short.length) return;
+  let i = 0;
+  while (i < short.length && short[i] === long[i]) i++;
+  const end = i + long.length - short.length;
+  if (short.slice(i) !== long.slice(end) || /\d/u.test(short[i - 1] ?? '')) return;
+  const added = long.slice(i, end);
+  if (!/^\p{Script=Han}+$/u.test(added) || /[不未否无拟仅已没将曾才约共至超]|取消|可能|预计|计划|试图|至少|至多/u.test(added)) return;
+  return added;
+}
+
+type FactLabel = { articleQuote: string; claimText: string; location: string };
+
+/** Keep the historical check and its identity when a fresh extraction
+ * splits it into smaller assertions. Require contiguous, whole clauses
+ * anchored in the same manuscript sentence, not just a shared verb. */
+export function coveredByPriorCheck(previous: FactLabel, fresh: FactLabel, body: string): boolean {
+  if (previous.location !== fresh.location || previous.articleQuote !== fresh.articleQuote) return false;
+  if (factClaimText(previous.claimText) === factClaimText(fresh.claimText)) return true;
+  if (fresh.location !== 'body') return false;
+  const clauses = (s: string) => factClaimText(s).split(/[,;。！？]/u).map(t => t.trim()).filter(Boolean);
+  const quote = clauses(previous.articleQuote), prior = clauses(previous.claimText), next = clauses(fresh.claimText);
+  if (!next.length || prior.length <= next.length) return false;
+  const same = (text: string, original: string) => text === original || text === original.replaceAll('已', '');
+  const from = quote.findIndex((_, i) => i + prior.length <= quote.length &&
+    prior.every((part, j) => same(part, quote[i + j]!)));
+  if (from < 0) return false;
+  const inside = quote.slice(from, from + prior.length);
+  return inside.some((_, i) => i + next.length <= inside.length && next.every((part, j) => {
+    const original = inside[i + j]!;
+    if (same(part, original)) return true;
+    // The extractor can expand a date or add a place already named in the
+    // surrounding article. Never conflate two different manuscript clauses.
+    if (/^\d{1,2}月\d{1,2}[日号]$/u.test(original) && /^\d{4}年/u.test(part))
+      return part.slice(5) === original && (!/\d{4}年/u.test(body) || body.includes(part.slice(0, 5)));
+    const extra = insertedContext(original, part);
+    return !!extra && !previous.articleQuote.includes(extra) && body.includes(extra) && sharesFactContext(original, part, 2);
+  }));
+}
+
 // An anchor establishes relevance for comparison, not what the passage proves.
 // Only a phrase from the draft can match. The proposed check narrows the draft
 // anchors and can distinguish a cited utterance from the surrounding event.
@@ -318,7 +386,39 @@ export function verifyLedgerCandidates(articleQuote: string, claimText: string, 
         if (anchor) break;
       }
     }
+    // A counter outside the unit vocabulary can still locate a whole,
+    // identical sentence. Only use source text, not the index's paraphrase.
+    // This routes the passage for judgment; it never decides the verdict.
+    if (!anchor && !exactWords && /\d/u.test(articleQuote) && row.source_quote.includes(articleQuote) &&
+        sameNumericFocus(articleQuote, claimText) && articleSentences(row.source_quote).some(s => s.segment.trim() === articleQuote)) {
+      anchor = articleQuote;
+    }
     if (anchor) matches.push({ ledgerId, anchor });
   }
   return matches;
+}
+
+export function citedSentenceRange(text: string, segment: ReturnType<typeof articleSentences>, first: number, last: number) {
+  // Keep the sentence IDs already sent to the model. ICU can put a
+  // boundary inside a cited work's name. Include both pieces only when
+  // the pair closes in this paragraph, without swallowing the next fact.
+  const titles = [...text.matchAll(/《[^《》\r\n]+》/gu)];
+  const inside = (offset: number) => titles.some(t => t.index < offset && offset < t.index + t[0].length);
+  while (first > 0 && inside(segment[first]!.index)) first--;
+  while (last + 1 < segment.length && inside(segment[last + 1]!.index)) last++;
+  return text.slice(segment[first]!.index, segment[last]!.index + segment[last]!.segment.length).trim();
+}
+
+// A saved unresolved check can predate the citation fix. Only repair a
+// unique, verbatim sentence locator in an unchanged paragraph.
+export function completeCitationLocator(body: string, quote: string) {
+  if (!/《[^《》\r\n]*[！？!?]$/u.test(quote)) return quote;
+  const pos = body.indexOf(quote);
+  if (pos < 0 || pos !== body.lastIndexOf(quote)) return quote;
+  const line = body.slice(body.lastIndexOf('\n', pos) + 1).split(/\r?\n/u, 1)[0]!.trim();
+  const spans = articleSentences(line);
+  const i = spans.findIndex(s => s.segment.trim() === quote);
+  if (i < 0) return quote;
+  const full = citedSentenceRange(line, spans, i, i);
+  return full.startsWith(quote) && full.length <= 1200 ? full : quote;
 }

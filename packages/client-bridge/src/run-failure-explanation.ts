@@ -1,6 +1,6 @@
 import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RunDiagnosticTraceStep } from './protocol.js'
 import { toolPresentation } from './tool-presentation.js'
-import { EMPTY_TOOL_FINISH } from '../../runtime/llm/src/model-service-failures.js'
+import { EMPTY_TOOL_FINISH, PROVIDER_STREAM_ERROR } from '../../runtime/llm/src/model-service-failures.js'
 
 const SAFE_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/u
 const SAFE_FIELD_PATH = /^\/?[A-Za-z0-9_./\[\]-]{1,80}$/u
@@ -78,6 +78,8 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
       ? payload.error as Record<string, unknown> : null
     if (errObj?.code === 'MODEL_RESPONSE_INVALID' && errObj.message === EMPTY_TOOL_FINISH) {
       responseIssue = 'empty_tool_finish'
+    } else if (errObj?.code === 'MODEL_RESPONSE_INVALID' && errObj.message === PROVIDER_STREAM_ERROR) {
+      responseIssue = 'provider_stream_error'
     }
   }
 
@@ -161,6 +163,11 @@ export function modelServiceFailure(code: string | null, phase?: RunFailureConte
   };
   if (code === 'MODEL_RESPONSE_INVALID' && evidence?.responseIssue) {
     const toolLabel = evidence.toolName ? toolPresentation(evidence.toolName).label : null
+    if (evidence.responseIssue === 'provider_stream_error') return {
+      title: '模型服务在回复时出错了',
+      detail: '服务没有说明具体原因。这次回复没有保存，之前的稿件和进度仍在。',
+      remediation: '点「重试这一步」。如果反复出现，到模型设置里验证连接或换用其他可用模型。',
+    }
     if (evidence.responseIssue === 'empty_tool_finish') return {
       title: '模型思考后没有发出下一步操作',
       detail: '模型结束了本次思考，但没有提交这一步需要的结果，已保存的进度和稿件仍在。',

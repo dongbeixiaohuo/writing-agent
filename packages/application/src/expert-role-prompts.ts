@@ -17,7 +17,7 @@ for (const role of EXPERT_ROLES) {
 
 export const EXPERT_ROLE_PROMPTS = [...expertPrompts.values()];
 
-export function expertInstructions(source: RolePromptOverrides, role: string, projectId: string): string {
+export function expertInstructions(source: RolePromptOverrides, role: string, projectId: string, repairingTitle = false): string {
   if (role === 'language_review' || role === 'title') {
     const id = `expert.${role}`;
     const ids = role === 'title' ? [id, 'workflow.title'] : [id, 'workflow.final_lint', 'workflow.language'];
@@ -25,6 +25,9 @@ export function expertInstructions(source: RolePromptOverrides, role: string, pr
     for (const candidate of ids) {
       const saved = source.getRolePromptOverride?.(candidate, projectId);
       if (saved !== undefined) { text = selectedPromptText(candidate, saved); break; }
+    }
+    if (role === 'title' && repairingTitle && text === undefined) {
+      return buildExpertInstructions(role, '只修退回的编号。用全文反复展开并在结尾回答的主问题选切口，再挑陌生读者看得懂的具体发现。照顾作者要求，不扩写单段细节，保留其余候选，不改稿、不代选。');
     }
     text ??= selectedPromptText(id, getExpertRolePrompt(role));
     return role === 'title' ? buildExpertInstructions(role, text) : text;

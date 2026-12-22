@@ -31,6 +31,28 @@ export interface NextPromptSettings {
   readonly selection: GroupModelSelection | null;
 }
 export const DEFAULT_NEXT_PROMPT_SETTINGS: NextPromptSettings = { enabled: true, selection: null };
+/** Output includes any reasoning counted by the provider. Both attempts share one deadline. */
+export const NEXT_PROMPT_BUDGET = { maxOutputTokens: 4096, timeoutMs: 60_000 } as const;
+
+// Prediction results are optional, separate from saved writing runs. Never pass
+// prompts, suggestions, provider messages or credentials into the activity log.
+export const NEXT_PROMPT_OUTCOMES = [
+  'suggested', 'empty', 'filtered', 'invalid', 'truncated', 'timeout', 'cancelled', 'failed', 'unavailable', 'skipped',
+] as const;
+export type NextPromptOutcome = typeof NEXT_PROMPT_OUTCOMES[number];
+export interface NextPromptUsage {
+  outputTokens: number | null;
+  totalTokens: number | null;
+}
+export interface NextPromptRecord {
+  readonly startedAt: string;
+  readonly elapsedMs: number;
+  readonly stage: string;
+  readonly model: string | null;
+  readonly outcome: NextPromptOutcome;
+  /** A second request is made only after the first was explicitly truncated. */
+  readonly attempts: readonly NextPromptUsage[];
+}
 export type ModelGroupSelections = Readonly<Record<ModelGroup, GroupModelSelection | null>>;
 export const DEFAULT_MODEL_GROUPS: ModelGroupSelections = { planning: null, writing: null, review: null };
 

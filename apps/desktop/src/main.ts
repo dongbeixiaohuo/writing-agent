@@ -203,6 +203,10 @@ async function handleRpc(
     const result = await currentHost.nextPromptSuggestion(parsed.args[0], parsed.args[1]).catch(() => null);
     return { ok: true, result };
   }
+  if (parsed.method === 'nextPromptHistory') {
+    const result = await currentHost.nextPromptHistory(parsed.args[0], parsed.args[1]).catch(() => []);
+    return { ok: true, result };
+  }
   activeDesktopRequests++;
   try {
     if (parsed.method === 'styleLibrary') {

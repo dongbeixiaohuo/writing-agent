@@ -153,6 +153,17 @@ it('does not turn an event date, a direct quote, another person or an ambiguous 
   assert.deepEqual(reportCorrections(reordered, ledger, [ambiguous], '2026-11-01'), []);
 });
 
+it('pairs a dated byline with its adjacent outlet without treating a meeting time as the publication date', () => {
+  const stamp = '时间： 2024-04-29 10:20 作者：林晓';
+  const credit = '新闻来源：远山日报';
+  const news = (head: string) => reportHeader(['码头换班', head, credit, '今年二月起，夜班提前。'].join('\n'));
+  assert.equal(news(stamp)?.outlet, '远山日报');
+  assert.equal(news(stamp)?.date, '2024-04-29');
+  for (const head of ['时间：2024-04-29 10:20', '会议时间：2024-04-29 10:20 作者：林晓', stamp + '\n来自网友', '活动于2024年举行。'])
+    assert.equal(news(head)?.date, undefined);
+  assert.equal(news('原文发布时间：2023-12-30 来源：北港日报\n' + stamp)?.outlet, '北港日报');
+});
+
 it('uses the issue of the original newspaper ahead of the mirror and reads common mastheads', () => {
   for (const head of [
     '转载平台\n发稿时间：2025-01-03 来源：转发网站\n本报记者 张 某 《北港日报》（2023年12月30日 第 07 版）',

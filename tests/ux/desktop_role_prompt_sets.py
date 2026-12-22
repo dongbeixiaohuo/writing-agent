@@ -26,7 +26,11 @@ class ModelProbe(BaseHTTPRequestHandler):
         reply = "你想从哪一段通勤经历写起？"
         if PREDICTOR in self.server.prompts[-1]:
             assert not payload.get("tools")
-            delta, finish = {"content": json.dumps({"suggestion": SUGGESTION})}, "stop"
+            assert payload["max_tokens"] == 4096
+            if self.server.prompts.count(PREDICTOR) == 1:
+                delta, finish = {"content": '{"suggestion":"incomplete'}, "length"
+            else:
+                delta, finish = {"content": json.dumps({"suggestion": SUGGESTION})}, "stop"
         elif payload.get("tool_choice") == "required":
             arguments = {"reply": reply, "summary": "通勤观察", "questions": []}
             delta = {"tool_calls": [{"index": 0, "id": "call_save", "type": "function",
@@ -134,6 +138,7 @@ def exercise(page, prompts):
     prediction = dialog.get_by_label("下一步指令预测", exact=True)
     expect(prediction).to_be_editable()
     assert "240 个字符" in prediction.input_value()
+    assert "只有建议和点击按钮做的是同一件事" in prediction.input_value()
     dialog.get_by_role("button", name="新建一套").click()
     dialog.get_by_label("组名", exact=True).fill("侧重故事")
     dialog.get_by_role("button", name="创建", exact=True).click()
@@ -189,12 +194,22 @@ def exercise(page, prompts):
     hint = page.locator("#next-prompt-hint span").first
     assert len(SUGGESTION) == 240
     expect(hint).to_have_text(SUGGESTION, timeout=10000)
-    assert len(prompts) == 3 and prompts[2] == PREDICTOR, f"Expected a reply, a save and a prediction, got {len(prompts)}"
+    assert prompts[2:] == [PREDICTOR, PREDICTOR], "Only the truncated prediction should retry, using the selected prompt"
     composer = page.get_by_role("textbox", name="写作指令")
     composer.press("Tab")
     expect(composer).to_have_text(SUGGESTION)
     expect(hint).not_to_be_visible()
     composer.fill("")
+    page.get_by_role("button", name=re.compile("^运行记录")).click()
+    predictions = page.locator(".run-predictions")
+    expect(predictions.locator("summary")).to_contain_text("已生成建议")
+    predictions.locator("summary").click()
+    expect(predictions.locator("article")).to_have_count(1)
+    expect(predictions).to_contain_text("首次截断，已精简上下文重试 1 次")
+    expect(predictions).not_to_contain_text(SUGGESTION)
+    page.get_by_role("button", name="对话", exact=True).click()
+    expect(hint).not_to_be_visible()
+    assert len(prompts) == 4, "Accepting a suggestion or inspecting the record must not send another message"
     for sent, required, excluded in [(prompts[0], interview, save_reply), (prompts[1], save_reply, interview)]:
         assert required in sent and excluded not in sent and "默认组：先问写作场景。" not in sent
     open_library.click()

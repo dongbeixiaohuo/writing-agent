@@ -9,6 +9,9 @@ import { it } from "node:test";
 import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from "../../runtime/llm/src/index.js";
 import { openWorkspaceStorage } from "../../storage/src/index.js";
 import { getRolePromptCatalog, WritingApplicationService } from "../src/index.js";
+import { createToolPermissionGrant } from '../../runtime/tools/src/index.js';
+import { createConversationIntent } from '../src/conversation-intent.js';
+import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import { collaborationState } from "./collaboration-fixture.js";
 import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
@@ -324,7 +327,7 @@ it('optional front research batches configured Tavily queries before selecting m
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /保留能对比差异的摘录。.*"selections"/su);
     assert.doesNotMatch(provider.researchRequests[0]!.messages[0]!.content, /按本题的材料缺口/u);
     assert.deepEqual(collaborationState(provider.researchRequests[1]!)?.passages?.find(row => row.id === 'Q2R1'), {
-      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, translateTitle: true, translateQuote: true,
+      id: 'Q2R1', kind: 'search_excerpt', title: englishTitle, text: englishQuote, sourceHost: 'example.com', translateTitle: true, translateQuote: true,
     });
     assert.match(provider.researchRequests[1]!.messages[0]!.content, /titleZh.*quoteZh/u);
     const ledger = f.storage.listArtifactVersions('p', 'evidence', 'main').at(-1)!;
@@ -419,11 +422,77 @@ it('waits for desktop approval of the selected search result before outlining fr
     assert.match(outlineInput, /原始访谈记录了团队交接时具体核对的两件事/u);
     assert.deepEqual(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).sourceCautions, ['缺少完整原文。不能据此断言交接已完成。']);
     assert.match(JSON.parse(outlineInput.split('COLLABORATION_STATE=')[1]!).outputGuidance.story, /同一件事写下去就省略 analysisSections.*小标题.*书签里的言行/u);
-    assert.match(outlineInput, /"canSupplementResearch":false/u);
+    assert.match(outlineInput, /"canSupplementResearch":true/u);
     assert.deepEqual(sent.slice().sort(), queries.slice(0, 2).sort());
     assert.equal(f.storage.listRunEvents(run.runId).findLast(event => event.type === 'run.waiting_user')?.payload.stage, 'outline');
   } finally { globalThis.fetch = original; desktop?.dispose(); local?.dispose(); f.close(); }
 });
+
+for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'denied'] as const) {
+  it('desktop verifies a critical outline gap once and still waits for approval / ' + result, async () => {
+    const initial = '夜间车间 声音 实地走访';
+    const query = '图书馆 设备 夜间停运 交接办法';
+    const quote = '值班员在最后一位读者离开后关闭机器。';
+    const url = 'https://example.org/procedure';
+    const sent: string[] = [];
+    const planned: boolean[] = [];
+    const original = globalThis.fetch;
+    class GapProvider extends LightResearchProvider {
+      protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+        if (collaborationState(request)?.actor !== 'outline') { yield* super.providerStream(request); return; }
+        const state = JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+        planned.push(state.canSupplementResearch);
+        const found = state.sourceReadings.find((source: { url: string }) => source.url === url);
+        const gap = { angle: 'rule', query: found ? '另一份交班记录' : result === 'private' ? '密码 123' : result === 'repeated' ? initial : query,
+          ...(result === 'optional' ? {} : { neededFor: '不查明谁有权关机，就无法判断夜间安静是怎样实现的。' }) };
+        yield* researchJson({ content: '交班时的安静', prewriting: { decision: 'ready', promise: '安静', readerPayoff: '看懂是谁让房间安静下来。',
+          researchGaps: [gap, { ...gap, query: found ? '其他规则' : gap.query }],
+          readingRoute: { question: '安静', moments: found ? [{ sourceUrl: url, quote, interest: '由值班员关机。' }] : [] },
+          narrativePlan: { questionToAnswer: '安静', openingSituation: '夜里响着的机器', ending: { focus: '图书馆里最后的声音。' } },
+          reason: '按确认方向展开。', queries: [], questions: [] } });
+      }
+    }
+    const provider = new GapProvider(state => state.researchPhase === 'plan' ? researchJson({ queries: [initial] })
+      : researchJson({ selections: [{ id: 'Q1R1', claim_type: 'case_report', point: '夜里有人听见机器声。', boundary: '只描述现场。' }], gaps: [] }));
+    const f = setup(provider, 'co_creation', 0, 'deep');
+    globalThis.fetch = async (_url, init) => {
+      const q = JSON.parse(String(init?.body)).query;
+      sent.push(q);
+      return Response.json({ results: q === initial ? [{ title: '夜班记录', url: 'https://example.org/story', content: '夜里仍能听见机器的声音。' }]
+        : result === 'empty' ? [] : [{ title: '闭馆交接办法', url, content: quote }] });
+    };
+    try {
+      let disabled = false;
+      const open = () => new WritingApplicationService({ storage: f.storage, provider, researchConfirmationRequired: true,
+        factSearchConfiguration: () => ({ ...tavilyResearch(), tavilyEnabled: !disabled }) });
+      const first = await open().runDraft(f.input);
+      const wait = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage;
+      const resume = (stage: string) => open().resumeDraft(withCheckpointIntent(f.storage, {
+        ...f.input, runId: first.runId, operationId: stage, decision: 'resume', userInstruction: '继续',
+        expectedProjectRevision: f.storage.inspectProject('p')!.revision }, 'approve_checkpoint')).result;
+      assert.equal(wait(), 'research');
+      const evidence = f.storage.inspectProject('p')!.currentEvidenceVersionId!;
+      assert.deepEqual(sent, [initial]);
+      disabled = result === 'denied';
+      await resume('approve-research');
+      assert.equal(wait(), 'outline', JSON.stringify(f.storage.listRunEvents(first.runId).slice(-4).map(e => [e.type,e.payload])).slice(-1900));
+      assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, null);
+      assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, evidence);
+      assert.deepEqual(sent, result === 'found' || result === 'empty' ? [initial, query] : [initial]);
+      assert.deepEqual(planned, result === 'found' ? [true, false] : [result !== 'denied']);
+      if (result !== 'found') return;
+      await resume('approve-outline');
+      assert.equal(wait(), 'draft');
+      const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
+      assert.ok(draft.messages[1]!.content.includes(quote));
+      const body = f.storage.inspectProject('p')!.latestBodyVersionId!;
+      const sources = boundLocalFactSources(f.storage, 'p', evidence, body);
+      assert.equal(sources.find(item => item.url === url)?.text, quote);
+      assert.ok(!boundLocalFactSources(f.storage, 'p', evidence).some(item => item.url === url));
+      assert.deepEqual(sent, [initial, query]);
+    } finally { globalThis.fetch = original; f.close(); }
+  });
+}
 
 it('keeps saved numbered excerpts when selection times out and resumes writing without searching again', async () => {
   const quote = 'The report calls this “a limited sample”.';
@@ -488,8 +557,95 @@ function setup(provider: CollaborationProvider, interactionMode: "autonomous" | 
   const saved = app.saveWritingBrief({ operationId: "brief", projectId: "p", expectedProjectRevision: storage.inspectProject("p")!.revision, baseVersionId: null, actor, brief: { schemaVersion: 1, topic: "安静", genre: "narrative_observation", audience: "读者", lengthTarget: { targetCharacters: 800 }, materialIds: Array.from({ length: materialCount }, (_, i) => `m-${i}`), constraints: [], interactionMode, authorAuthorization: { voice: "克制", styleReference: null, styleDecision: "user_confirmed", directionDecision: "user_confirmed", firsthandMaterialIds: [] }, platform: null, publicationGoal: "not_applicable", confirmationStatus: "confirmed" } });
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const project = storage.inspectProject("p")!;
-  return { storage, app, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
+  return { storage, app, workspacePath: path, input: { projectId: "p", expectedProjectRevision: project.revision, expectedBriefVersionId: project.currentBriefVersionId!, model: "mock", parameters: {}, budget: { maxModelRequests: 60, maxToolCalls: 80, maxRetriesPerRequest: 0, maxMajorRevisions: 1 } }, close() { storage.close(); rmSync(path, { recursive: true, force: true }); } };
 }
+
+it('resumes a rejected title binding and then fills a separate ledger gap once in a collaborative run', async t => {
+  const line = '市图书馆上月登记120人。';
+  const gap = '大学档案馆的年报';
+  const date = '图书馆于2025年开馆。';
+  const story = '# 市图书馆上月登记120人\n\n' + line + '\n\n' + gap + '记载，' + date;
+  const sources = [line, '西区分馆上月登记120人。', date].map((quote, i) => ({ ...contradictionEvidence,
+    evidence_id: 'E04' + (i + 2), claim_text: quote, source_quote: quote, source_title: '开馆简讯',
+    use_boundary: '仅据简讯', source_url: 'https://example.org/branch/' + i }));
+  const batches: string[][] = [];
+  class Provider extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.factPhase === 'extract') {
+        yield* researchJson({ claims: [
+          { paragraphId: 'T', bodyParagraphId: 'P2', claimText: line, matchedEvidenceIds: ['E042', 'E043'] },
+          { paragraphId: 'P3', claimText: gap + '记载，' + date, matchedEvidenceIds: ['E044'] },
+        ], noFactualClaimsReason: '' });
+        return;
+      }
+      if (state?.factPhase === 'verify') {
+        const claims: { claimId: string; articleQuote: string; evidence: { id: string; text?: string }[] }[] =
+          factInputForModel(request.messages[1]!.content).claims;
+        batches.push(claims.map(c => c.claimId));
+        yield* researchJson({ judgments: claims.map(c => {
+          const row = { claimId: c.claimId, status: 'SUPPORTED', important: true, summary: '已查到原文。', action: '无须修改。' };
+          if (c.claimId === 'C001') return { ...row, evidenceIds: [batches.length === 1 ? 'E043' : 'E042'],
+            titleEvidence: { evidenceId: 'E042', sourceQuote: line } };
+          if (c.articleQuote === gap) {
+            assert.match(c.evidence[0]!.text!, /年报/u);
+            return { ...row, evidenceIds: [c.evidence[0]!.id] };
+          }
+          return { ...row, status: 'UNSUPPORTED', summary: '简讯只提到开馆年份。', evidenceIds: ['E044'],
+            partial: true, gapQuote: gap, uncoveredPoint: '年报的出处', supplementQuery: '大学档案馆 年报 图书馆 开馆' };
+        }) });
+        return;
+      }
+      if (state && ['research', 'draft', 'central_revision', 'language_review'].includes(state.actor)) {
+        const content = state.actor === 'research' ? JSON.stringify({ claims: sources, notes: '开馆简讯' }) : story;
+        const args = { stage: state.stage, content };
+        const events = publicStageFixtureEvents(request, 'submit_writing_stage', args);
+        if (events) yield* events;
+        else {
+          yield { type: 'tool_call_delta', index: 0, name: 'submit_writing_stage', id: request.requestId, argumentsDelta: JSON.stringify(args) };
+          yield { type: 'completed', finishReason: 'tool_calls' };
+        }
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new Provider();
+  const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  let storage = f.storage;
+  t.after(() => { storage.close(); rmSync(f.workspacePath, { recursive: true, force: true }); });
+  let searches = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    searches++;
+    return Response.json({ results: [{ title: '大学档案馆年报', url: 'https://example.org/annual', content: gap + '记载，' + date }] });
+  });
+  const settle = storage.settleRuntimeOperation.bind(storage);
+  storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    const receipt = input.eventPayload.result as { toolName?: string; result?: { checkedBindings?: boolean } } | undefined;
+    if (receipt?.toolName === 'record_fact_judgment' && receipt.result?.checkedBindings) throw new Error('interrupted at binding receipt');
+    return result;
+  };
+  // The first process uses only the ledger. The new process can search for the outstanding gap.
+  const run = f.app.startDraft(f.input);
+  await assert.rejects(run.result, /interrupted at binding receipt/);
+  assert.deepEqual(batches, [['C001', 'C002']]);
+  assert.equal(searches, 0);
+  storage.close();
+  storage = openWorkspaceStorage({ workspacePath: f.workspacePath });
+  const service = new WritingApplicationService({ storage, provider: new Provider(), factSearchConfiguration: () => tavilyResearch() });
+  service.recoverWorkspace();
+  const result = await service.resumeDraft({ ...f.input, runId: run.runId, operationId: 'resume-bindings', decision: 'resume',
+    expectedProjectRevision: storage.inspectProject('p')!.revision }).result;
+  assert.ok(result.ok, JSON.stringify(storage.listRunEvents(run.runId).at(-1)?.payload));
+  assert.deepEqual(batches, [['C001', 'C002'], ['C001'], ['C002']]);
+  assert.equal(searches, 1);
+  const report = storage.getFactCheckStatus('p').assessment!;
+  assert.deepEqual(report.blockers, []);
+  assert.equal(report.payload.claims[1]!.externalGap?.status, 'SUPPORTED');
+  assert.equal(storage.listRunEvents(run.runId).filter(e => e.type === 'tool.completed' &&
+    (e.payload.result as { toolName?: string })?.toolName === 'submit_fact_check').length, 1);
+});
 
 for (const interrupted of [false, true]) it(`runs editorial review, final polish, publication and fact checking in the new application order (interrupted=${interrupted})`, async () => {
   class FinalPublicationProvider extends CollaborationProvider {
@@ -567,6 +723,53 @@ for (const interrupted of [false, true]) it(`runs editorial review, final polish
   } finally { f.close(); }
 });
 
+it('a hold before rewriting or a request for discussion never authorizes an outline change', async () => {
+  const f = setup(new CollaborationProvider(), 'co_creation', 0, 'deep');
+  try {
+    const run = await f.app.runDraft(f.input);
+    assert.equal(f.storage.listRunEvents(run.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'outline');
+    for (const [index, userMessage] of ['先别重新拟一版提纲，等我确认。', '重新拟一版提纲之前，等我确认。', '先讨论要不要重拟提纲，等我确认。',
+      '他提议“重新拟一版提纲”，等我确认。', '等我确认再重新拟一版提纲。'].entries()) {
+      const runId = 'hold-' + index;
+      f.storage.startRun({ projectId: 'p', sessionId: run.sessionId, runId, planVersion: 'test', displayInstruction: userMessage });
+      const intent = createConversationIntent({ storage: f.storage, projectId: 'p', sessionId: run.sessionId, userMessage,
+        context: {}, allowedIntents: ['discuss', 'revise_checkpoint'] });
+      await intent.definition.execute({ intent: 'revise_checkpoint', sourceQuote: userMessage, selectionIndex: null, reason: '模拟误判' },
+        { projectId: 'p', runId, operationId: runId + '-intent', abortSignal: new AbortController().signal,
+          expectedBodyVersionId: null, permissionGrant: createToolPermissionGrant({ projectId: 'p', runId, permissions: ['author:intent'] }) });
+      assert.equal(intent.result()?.intent, 'discuss', userMessage);
+      f.storage.finishRun({ projectId: 'p', runId, operationId: runId + '-done', status: 'completed', stopReason: null });
+    }
+  } finally { f.close(); }
+});
+
+it('keeps the approved outline when the author directs the writer and reserves changes for a real outline edit', async () => {
+  const f = setup(new CollaborationProvider(), 'co_creation', 0, 'deep');
+  try {
+    const run = await f.app.runDraft(f.input);
+    const examples = [
+      ['按这个提纲写正文，2000字左右，保持原来的口吻，重点把问题讲清楚。', 'approve_checkpoint'],
+      ['就照这版大纲写初稿，重点写租车人的处境。', 'approve_checkpoint'],
+      ['按这个提纲写正文之前，先把第二节换掉。', 'revise_checkpoint'],
+      ['按这个提纲写正文，先调整提纲，改完给我看。', 'revise_checkpoint'],
+      ['按这个提纲写正文，等我确认。', 'discuss'],
+      ['按这个提纲写正文，会不会重复？', 'discuss'],
+      ['如果按这个提纲写正文，效果如何？', 'discuss'],
+    ] as const;
+    for (const [i, [userMessage, expected]] of examples.entries()) {
+      const runId = 'next-draft-' + i;
+      f.storage.startRun({ projectId: 'p', sessionId: run.sessionId, runId, planVersion: 'test', displayInstruction: userMessage });
+      const intent = createConversationIntent({ storage: f.storage, projectId: 'p', sessionId: run.sessionId, userMessage,
+        context: {}, allowedIntents: ['discuss', 'revise_checkpoint', 'approve_checkpoint'] });
+      await intent.definition.execute({ intent: 'revise_checkpoint', sourceQuote: userMessage, selectionIndex: null, reason: '写作要求被误判成修改提纲' },
+        { projectId: 'p', runId, operationId: runId + '-intent', abortSignal: new AbortController().signal,
+          expectedBodyVersionId: null, permissionGrant: createToolPermissionGrant({ projectId: 'p', runId, permissions: ['author:intent'] }) });
+      assert.equal(intent.result()?.intent, expected, userMessage);
+      f.storage.finishRun({ projectId: 'p', runId, operationId: runId + '-done', status: 'completed', stopReason: null });
+    }
+  } finally { f.close(); }
+});
+
 it('passes only the replacement opening approved at the current outline checkpoint to the writer and publication reviewer', async () => {
   const oldOpening = '从第一次报价说起。';
   const approvedOpening = '以《中国汽车报》报道的4S店车间开篇。系统先提三个方向是下一段的条件式设想。';
@@ -628,7 +831,7 @@ it('passes only the replacement opening approved at the current outline checkpoi
         expectedProjectRevision: f.storage.inspectProject('p')!.revision }, decision)).result;
     const wait = () => f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage;
     assert.equal(wait(), 'outline', JSON.stringify({ first, tail: f.storage.listRunEvents(first.runId).slice(-3) }));
-    const updated = await resume('改按报道中的车间开篇', 'revise_checkpoint', 'change-opening');
+    const updated = await resume('改按报道中的车间开篇，请按原选题方向重新拟一版提纲，等我确认。', 'revise_checkpoint', 'change-opening');
     assert.equal(wait(), 'outline', JSON.stringify({ updated, tail: f.storage.listRunEvents(first.runId).slice(-4).map(e => [e.type, e.payload]) }));
     assert.equal(outlineCount, 2);
     assert.equal(provider.requests.some(request => collaborationState(request)?.actor === 'draft'), false);
@@ -680,19 +883,27 @@ it('sends the selected role text to each writing stage and preserves its actual 
   for (const id of ['workflow.column_sketch', 'workflow.column_outline']) {
     assert.equal(catalog.get(id)?.group, '提纲师段小纲');
   }
+  assert.match(catalog.get('workflow.column_sketch')!.text, /解释不了.*当事人怎么解释/u);
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /前一个故事哪里变得不同.*不同选择/u);
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /读者还在犹豫.*代价.*退路.*改变他的选择/u);
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection', 'workflow.column_outline']) {
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
+    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
     assert.match(prompt, /隔天还会记住什么/u, id);
     assert.match(prompt, /讲给谁听.*还愿意读这位作者.*别预测流量.*not_applicable/u, id);
     assert.match(prompt, /修改应回答作者原来问的事/u, id);
+    assert.match(prompt, /后半篇.*能照亮彼此的对照.*最早脱节/u, id);
+    assert.match(prompt, /已试过什么.*改变了哪个条件.*必改/u, id);
+    assert.match(prompt, /换了答题的人.*原句/u, id);
     assert.doesNotMatch(prompt, /读完记得住哪一句/u, id);
   }
   assert.deepEqual([...catalog.values()].filter(row => row.group === '标题策划何起名').map(row => row.id), ['expert.title']);
+  assert.match(catalog.get('expert.title')!.text, /读者不认识.*关系或动作/u);
   assert.deepEqual([...catalog.values()].filter(row => row.group === '终审林顺句').map(row => [row.id, row.name]),
     [['expert.language_review', '去 AI 味']]);
   f.storage.getRolePromptOverride = (id, projectId) => {
@@ -4571,5 +4782,42 @@ it('keeps a truncated research submission out of both the ledger and the stage-c
     assert.equal(f.storage.inspectProject('p')!.currentEvidenceVersionId, null);
     assert.deepEqual(f.storage.listArtifactVersions('p', 'report', `workflow:${result.runId}:research`), []);
     assert.ok(!provider.requests.some(r => collaborationState(r)?.actor === 'outline'));
+  } finally { f.close(); }
+});
+
+it('final-publication draft repairs only the flagged paragraph, without replaying the full draft', async () => {
+  const stop = new AbortController();
+  const draft = '# 夏天的末班车\n\n小陈每天夜里十点下班。\n\n他把一张时刻表贴在车棚。\n\n手头的材料不能说明乘客是谁。\n\n下一班车快进站了。\n\n红伞还靠在最后一排。';
+  const replacement = '司机只记得那把红伞。';
+  let first = 0;
+  let corrected = 0;
+  class LocalDraft extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (request.messages[0]?.content.includes('只修初稿中标明的段落')) {
+        const message = request.messages.map(m => m.content).join('');
+        assert.match(message, /手头的材料/u);
+        assert.doesNotMatch(message, /小陈每天夜里|红伞还靠/u);
+        corrected++;
+        yield { type: 'text_delta', delta: JSON.stringify({ p4: replacement }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      const state = collaborationState(request);
+      if (state?.stage === 'draft') {
+        first++;
+        yield* publicStageFixtureEvents(request, 'submit_writing_stage', { stage: 'draft', content: draft })!;
+        return;
+      }
+      if (state?.actor === 'review_editor') { stop.abort(); return; }
+      yield* super.providerStream(request);
+    }
+  }
+  const f = setup(new LocalDraft(), 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', true);
+  try {
+    const run = await f.app.runDraft({ ...f.input, signal: stop.signal });
+    assert.equal(f.storage.getRun(run.runId)?.status, 'cancelled');
+    assert.deepEqual([first, corrected], [1, 1]);
+    assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)?.content,
+      draft.replace('手头的材料不能说明乘客是谁。', replacement));
   } finally { f.close(); }
 });

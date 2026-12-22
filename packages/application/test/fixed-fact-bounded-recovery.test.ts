@@ -33,7 +33,7 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -50,6 +50,7 @@ class FactProvider extends ModelProviderBase {
         assert.match(system, /标题也一样.*作者的主张和可验证的事实.*某种效果，仍须核对/u);
         assert.match(system, /读整段.*虚拟人物.*真人经历.*真实事件、研究和统计照查/u);
         assert.match(system, /标题和正文有同一事实，只提交一条/u);
+        assert.match(system, /背景事件和细节分属不同原句，分列多条 T/u);
         output = { claims: [
           { paragraphId: 'T', bodyParagraphId: 'P2', claimText: headQuotes[0], ...(titleProof ? { matchedEvidenceIds: ['E042'] } : {}) },
           { paragraphId: 'P2', claimText: '第一个示例项目的发布年份是2025年' },
@@ -74,6 +75,15 @@ class FactProvider extends ModelProviderBase {
           { paragraphId: 'P19', claimText: '职业由多项任务组成', matchedEvidenceIds: [] },
           { paragraphId: 'P19.2', claimText: '任务自动化未必导致岗位自动化', matchedEvidenceIds: [] },
           { paragraphId: 'P23', claimText: '丹麦研究不能外推到十年之后', matchedEvidenceIds: [] },
+        ] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
+      if (this.scenario === 'work-title') {
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [
+          { paragraphId: 'P2.2', claimText: '图书馆增加两场讲座', matchedEvidenceIds: ['E042'] },
+          { paragraphId: 'P3.2', claimText: '展厅改在周二闭馆', matchedEvidenceIds: [] },
+          { paragraphId: 'P2.4', claimText: '两场讲座均为免费', matchedEvidenceIds: [] },
         ] }) };
         yield { type: 'completed', finishReason: 'stop' };
         return;
@@ -156,6 +166,18 @@ it('restores two independent claims in the same paragraph and retries an invalid
   ]);
   const prepared = receipts(f.storage, run.runId, 'prepare_fact_check')[0]?.payload.result as { result: { claims: { suggestedQuery: string }[] } };
   assert.deepEqual(prepared.result.claims.map(claim => claim.suggestedQuery), ['Xinghai Institute sample included 54 participants', '星海研究院数据采集在2025年结束']);
+});
+
+it('keeps both halves of a work title in the quoted sentence without renumbering the next fact', async t => {
+  const a = '周刊报道《今晚去哪儿？图书馆夜读指南》提到，图书馆增加两场讲座。';
+  const b = '通讯《别跑空！展厅开放时间》提到，展厅改在周二闭馆。';
+  const f = fixture('# 夜读\n\n现在有了新选择。' + a + '两场讲座均为免费。\n\n' + b + '最后一天不开放。');
+  t.after(() => f.close());
+  const provider = new FactProvider('work-title');
+  assert.ok((await f.start(provider).result).ok);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(claim => claim.articleQuote), [a, b, '两场讲座均为免费。']);
+  assert.match(provider.requests[0]!.system, /设定的读者处境.*普遍结论/u);
 });
 
 it('accepts bare multi-sentence paragraphs and preserves an explicit sentence anchor in the same paragraph', async t => {
@@ -460,6 +482,35 @@ it('reads an 81k+ character manuscript in every needed part and still verifies a
   assert.equal(f.storage.getRun(run.runId)?.budget.maxModelRequests, 8);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
   assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(claim => claim.articleQuote), selected);
+});
+
+it('keeps the title check when continuing a saved part from the earlier title prompt', async t => {
+  const f = fixture(longBody.replace('# 稿件', '# ' + headQuotes[0]));
+  t.after(() => f.close());
+  const save = f.storage.saveRequestSnapshot.bind(f.storage);
+  f.storage.saveRequestSnapshot = snapshot => {
+    const messages = [...snapshot.request.messages];
+    const system = messages[0]!;
+    messages[0] = { ...system, content: system.content.replace(/\n标题和正文有同一事实[^\n]*/u,
+      '\n标题和正文有同一事实，只提交一条，填 T 和正文 bodyParagraphId（如 P2.3）。T 的 claimText 只写标题的事实或问题前提。正文另有具体日期、数字或结果要单列正文句，填 separateBodyFact=true。标题独有的事实也填 T。') };
+    return save({ ...snapshot, request: { ...snapshot.request, messages } });
+  };
+  const settle = f.storage.settleRuntimeOperation.bind(f.storage);
+  f.storage.settleRuntimeOperation = input => {
+    const result = settle(input);
+    if ((input.eventPayload.result as { toolName?: string } | undefined)?.toolName === 'record_fact_extraction_part') throw new Error(interruption);
+    return result;
+  };
+  const run = f.start(new FactProvider('title'));
+  await assert.rejects(run.result, new RegExp(interruption));
+  const cold = new FactProvider();
+  await f.restart(run.runId, run.sessionId, cold);
+  const verify = cold.requests.find(r => r.input.factPhase === 'verify')?.input;
+  assert.ok(verify?.factPhase === 'verify');
+  assert.equal((verify.claims[0] as { titleClaim?: boolean }).titleClaim, true);
+  const report = f.storage.getFactCheckStatus(f.projectId).assessment!;
+  assert.equal(report.payload.claims[0]!.location, 'title');
+  assert.ok(report.blockers.includes(report.payload.claims[0]!.claimId));
 });
 
 it('resumes a previously saved long-manuscript part from the raw body format', async t => {
