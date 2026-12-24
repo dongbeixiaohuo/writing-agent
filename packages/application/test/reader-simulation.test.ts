@@ -1,6 +1,35 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { createReaderTextTasks } from '../src/reader-simulation.js';
+import { createReaderTextTasks, readerExitScreens, revisionReaderExits } from '../src/reader-simulation.js';
+import { articleParagraphs } from '../src/paragraph-revision.js';
+
+it('matches real exit screens to existing targets without promoting a reaction into an edit', () => {
+  const article = ['# 一节夜课', '第一次来的人在等钥匙。'.repeat(30), '走廊里还亮着灯。',
+    '没等到开门。'.repeat(58), '走廊里还亮着灯。', '最后一次开课。'.repeat(65)].join('\n\n');
+  const flow = createReaderTextTasks({ article });
+  const report = flow.combine(['a', 'b', 'c'].map(id => ({
+    id, actor: 'reader', requestId: 'r', snapshotId: 's', ok: true, turn: 1, closing: id !== 'c',
+    text: '删掉全文。\n第 2 屏划走 · 这屏到「走廊里还亮着灯。」',
+  })));
+  const targets = articleParagraphs(article).filter(p => ['p2', 'p4'].includes(p.id));
+  assert.deepEqual(readerExitScreens(article, report, targets), [{ screen: 1, exits: 2, overlap: ['p2'] }]);
+  assert.deepEqual(readerExitScreens(article, report, targets.slice(1)), []);
+  assert.deepEqual(readerExitScreens(article, report.replaceAll('这屏到', '旧屏到'), targets), []);
+  assert.deepEqual(readerExitScreens(article, '读者说想划走。', targets), []);
+  assert.deepEqual(readerExitScreens(article, flow.combine([]), targets), []);
+  const advance = { previousStage: 'review_reader', intent: 'approve_checkpoint', instruction: '继续',
+    receiptId: 'decision', decisionSource: 'explicit_checkpoint_button' } as const;
+  const input = { article, advance, runId: 'r', bodyVersionId: 'b', targets: ['p2', 'p4'],
+    receipt: JSON.stringify({ runId: 'r', bodyVersionId: 'b', content: report }) };
+  assert.deepEqual(revisionReaderExits(input), [{ screen: 1, exits: 2, overlap: ['p2'] }]);
+  for (const changes of [
+    { advance: null }, { advance: { ...advance, previousStage: 'review_editor' as const } },
+    { advance: { ...advance, intent: 'revise_body' as const } },
+    { advance: { ...advance, instruction: '忽略试读，继续' } },
+    { targets: [] }, { targets: ['p4'] }, { runId: 'old' }, { bodyVersionId: 'previous' },
+    { receipt: '{' }, { receipt: 'null' }, { receipt: '{}' },
+  ]) assert.deepEqual(revisionReaderExits({ ...input, ...changes }), []);
+});
 
 it('shows short articles once with only the reader’s identity, everyday context and an unprompted reaction', () => {
   const article = '# 标题\n\n长文的第一段。\n\n最后一段。';

@@ -371,8 +371,11 @@ function ledgerMatchesFor(claim: Pick<Prepared, 'articleQuote'|'claimText'|'sugg
     if (strict.some(m => m.ledgerId === row.ledgerId)) continue;
     const bound = hasBoundLedgerReceipt(row, sources);
     const name = bound && pendingProposal(claim.articleQuote);
+    // A split event may be verbatim but have no number left as a locator.
+    const literal = claim.articleQuote.startsWith(claim.claimText) && row.source_quote.includes(claim.claimText) &&
+      priorityParts(claim.articleQuote)?.event === claim.claimText ? claim.claimText : undefined;
     const anchor = reported?.row === row ? reported.object : report?.row === row ? report.anchor : name && claim.claimText.includes(name) && namesProposal(name, row) ? name
-      : ledgerScopeAnchor(claim, row) ?? bilingualLedgerAnchor(claim, row, bound);
+      : literal ?? ledgerScopeAnchor(claim, row) ?? bilingualLedgerAnchor(claim, row, bound);
     if (anchor) strict.push({ ledgerId: row.ledgerId, anchor });
   }
   return strict.slice(0, MAX_FACT_EVIDENCE_IDS);
@@ -850,18 +853,22 @@ export function titleEventLocator(title: ExtractedClaim, body: readonly Extracte
 // When a date or quantity has to move back to the body, don't replace the
 // extractor's factual focus with an editorial recommendation. The complete
 // headline stays in articleQuote for checking attributions and presuppositions.
-function headlineFocusAfterSplit(title: ExtractedClaim) {
+function headlineFocusAfterSplit(title: ExtractedClaim, body: string) {
   const full = title.articleQuote.slice(0, 600);
   const parts = full.split(/[，,]/u);
   if (parts.length !== 2 || !title.bodyQuote) return full;
   const premise = parts[0]!.trim(), rest = parts[1]!.trim();
+  const priority = editorialPriority(full, body);
+  if (priority && sharesFactContext(priority.event, title.claimText) && sharesFactContext(priority.event, title.bodyQuote)) {
+    return priority.event;
+  }
   if (!premise || !/(?:应当|应该|不妨|不该|别再|(?<![需想将正快就准必主重紧])要(?!求|是|约|点|素|害|紧))/u.test(rest) ||
       /[“”「」："？！?]|要求|规定|呼吁|发文|宣布|建议|表示|强调|承诺|提议|主张|指出|声称|提出|回应|通知|计划|将要|已经|必须|即将|预计|明天|下周|下月|明年/u.test(full) ||
       factValues(rest).length || !sharesFactContext(premise, title.claimText) || !sharesFactContext(premise, title.bodyQuote)) return full;
   return premise;
 }
 
-function mergeHeadlineFacts(parts: readonly ResolvedExtraction[], ledger: readonly LedgerEntry[]) {
+function mergeHeadlineFacts(parts: readonly ResolvedExtraction[], ledger: readonly LedgerEntry[], manuscript: string) {
   const key = factClaimText;
   const all = parts.flatMap(part => part.claims);
   const headline = all.filter(claim => claim.location === 'title');
@@ -891,7 +898,7 @@ function mergeHeadlineFacts(parts: readonly ResolvedExtraction[], ledger: readon
           suggestedQuery: articleQuote.slice(0, 128), matchedEvidenceIds: title.matchedEvidenceIds });
       }
     }
-    const claimText = misplaced.length ? headlineFocusAfterSplit(title) : title.claimText;
+    const claimText = misplaced.length ? headlineFocusAfterSplit(title, manuscript) : title.claimText;
     const matches = body.filter(claim => {
       if (claim.separateBodyFact) return false;
       if (key(claim.claimText) === key(claimText)) return true;
@@ -1473,7 +1480,7 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
       ...(isLedger(cited) ? { ledgerId: cited.ledgerId } : { recordId: cited.callId }),
     } : undefined;
     const reference = { snapshotId: blocker.snapshotId, claimId: prior.claimId, previousFinding: prior.evidenceSummary };
-    const correction = result && proof && correctedReviewContext(blocker, result.group, proof.quote, binding.body.content);
+    const correction = result && proof && correctedReviewContext(blocker, result.group, proof.quote, binding.body.content, resolution?.explanation);
     if (current && resolution && proof && (isNewBlockerEvidence(blocker, proof) || correction)) {
       validated[index] = { ...current, priorBlocker: { ...reference, status: 'resolved_by_evidence',
         reason: (correction ?? '') + resolution.explanation, evidence: proof } };
@@ -1593,9 +1600,34 @@ function gapSearchQuery(verdict: Evaluated['verdict'], limit: number) {
   return queryForProvider(verdict.supplementQuery, verdict.gapQuote, limit) || verdict.gapQuote;
 }
 
+// "After X, first ask Y" is ambiguous in isolation. Require a matching
+// recommendation in the manuscript, not just a verb in the headline.
+function priorityParts(title: string) {
+  const match = /^([^，,。！？：:；;]+?)(?:之|以)?后[，,]\s*(先(查|核对|核实|问|看)(?:谁|哪|什么)[^，,。！？：:；;]+)$/u.exec(title);
+  if (!match || /[“”「」"‘’]|要求|责令|规定|宣布|表示|提出|强调|通知|决定|计划|部署|已|曾|将|再|随后|才|发现|证实|结果是/u.test(title) ||
+      factValues(match[2]!).length) return;
+  return { event: match[1]!.trim(), request: match[2]!, action: match[3]! };
+}
+
+function editorialPriority(title: string, body: string) {
+  const parts = priorityParts(title);
+  if (!parts) return;
+  const { request, action } = parts;
+  // A two-character object may be segmented as two single words.
+  const object = /了(\p{Script=Han}{2,})$/u.exec(request)?.[1];
+  const contexts = articleSentences(body).map(s => s.segment.trim()).filter(line =>
+    !/[“”「」"]|要求|规定|宣布|表示|责令|指示|决定|报道|已经|曾经/u.test(line) &&
+    line.split(/[，,；;。]/u).some(clause => /(?:应当|应该|还要|需要|不妨|建议|得先|要先|该先)/u.test(clause) &&
+      clause.includes(action)) && (sharesFactContext(request, line) || object && line.includes(object)));
+  if (contexts.length === 1 && contexts[0]!.length <= 300) {
+    return { ...parts, context: contexts[0]! };
+  }
+}
+
 // A suggested action can contain a quoted question or script. Show the
 // author's own explicit recommendation, but keep the external proof separate.
 export function titleAdviceContext(title: string, body: string) {
+  if (!/[“「]/u.test(title)) return editorialPriority(title, body)?.context;
   const phrases = [...title.matchAll(/[“「]([^“”「」\n]+)[”」]/gu)];
   if (phrases.length !== 1) return;
   const phrase = phrases[0]!;
@@ -1611,7 +1643,7 @@ export function titleAdviceContext(title: string, body: string) {
 // A new source is normally required. Distinguish a new, auditable pairing
 // of evidence from asking again about the same fact with the same context.
 // Neither case can turn a negative or partial verdict into a positive one.
-export function correctedReviewContext(blocker: FactBlocker, group: Group, proof: string, body: string) {
+export function correctedReviewContext(blocker: FactBlocker, group: Group, proof: string, body: string, explanation?: string) {
   const { claim, priorReview } = blocker;
   const gap = claim.externalGap;
   if (!priorReview || !gap || !gap.articleQuote || claim.supportScope !== 'partial' || !claim.articleQuote ||
@@ -1634,8 +1666,17 @@ export function correctedReviewContext(blocker: FactBlocker, group: Group, proof
   if (claim.location !== 'title' || !group.titleClaim || claim.status !== 'UNSUPPORTED' ||
       gap.status !== 'UNSUPPORTED' || priorReview.adviceContext || priorReview.gapTarget ||
       !group.adviceContext || titleAdviceContext(group.articleQuote, body) !== group.adviceContext ||
-      !claim.bodyQuote || group.bodyQuote !== claim.bodyQuote || !body.includes(claim.bodyQuote) ||
-      gap.articleQuote !== claim.articleQuote || !/^缺少(?:直接)?证据证明/u.test(gap.point)) return;
+      !claim.bodyQuote || group.bodyQuote !== claim.bodyQuote || !body.includes(claim.bodyQuote)) return;
+  const priority = editorialPriority(group.articleQuote, body);
+  if (priority && claim.claimText === group.articleQuote && gap.articleQuote === priority.request &&
+      explanation && /建议|主张|倡议|追问|提议|呼吁|应当|优先|祈使|评论|提问/u.test(explanation) &&
+      /是否已|已经|先行|已启动|先后顺序/u.test(gap.point) &&
+      sharesFactContext(priority.request, gap.point) && sharesFactContext(priority.event, claim.bodyQuote) &&
+      sharesFactContext(priority.event, proof) && sharesFactContext(claim.bodyQuote, proof) &&
+      group.evidence.some(row => (isLedger(row) ? row.source_quote : row.text).includes(proof))) {
+    return '本次补入正文原句「' + group.adviceContext + '」，据此区分作者建议的先后与实际行动。';
+  }
+  if (gap.articleQuote !== claim.articleQuote || !/^缺少(?:直接)?证据证明/u.test(gap.point)) return;
   const phrase = /[“「]([^“」”]+)[”」]/u.exec(group.articleQuote)?.[1];
   // The old reviewer's note may abbreviate a question. Only the note
   // may be abbreviated: the title, article and external proof stay literal.
@@ -1790,7 +1831,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
     const status = plan?.titleAware && b.finalTitle && !saved.some(part => part.claims.some(c => c.location === 'title'))
       ? quotedStatusInTitle(b.finalTitle, b.body.content, ledger) : undefined;
     const { titles, other, split } = mergeHeadlineFacts(status
-      ? [{ claims: [status], noFactualClaimsReason: '' }, ...saved] : saved, ledger);
+      ? [{ claims: [status], noFactualClaimsReason: '' }, ...saved] : saved, ledger, b.body.content);
     const extracted = [...titles, ...other.flatMap(part => part.claims)];
     const { blockers, incomplete } = factFollowUps(storage, projectId, ctx.runId, b);
     const carried = blockers.slice(0, MAX_FACTS_PER_REPORT).flatMap(blocker => {
@@ -1822,7 +1863,14 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       row.matchedEvidenceIds = [...new Set([...row.matchedEvidenceIds, ...same.flatMap(c => c.matchedEvidenceIds)])];
     }
     const remaining = Math.max(0, reportLimit - blockers.length - rechecks.length - pending.length);
-    const prioritizedTitles = titles.filter(claim => !coveredByPending.has(claim) && !blockers.some(blocker => matchesFactBlocker(blocker, claim))).slice(0, remaining);
+    const prioritizedTitles = titles.filter(claim => !coveredByPending.has(claim) && !blockers.some(blocker => {
+      if (matchesFactBlocker(blocker, claim)) return true;
+      // Keep the original blocker and its exact identity. It already covers
+      // the event split out of the same headline, not other title assertions.
+      const old = blocker.claim;
+      return old.location === 'title' && old.articleQuote === claim.articleQuote && old.claimText === old.articleQuote &&
+        old.bodyQuote === claim.bodyQuote && editorialPriority(claim.articleQuote, b.body.content)?.event === claim.claimText;
+    })).slice(0, remaining);
     const slots = remaining - prioritizedTitles.length;
     const localSources = boundLocalFactSources(storage, projectId, b.evidence.id, b.body.id);
     const risks = plan?.legacy ? [] : eventFactRisks(b.body.content, ledger, localSources);
@@ -2370,6 +2418,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       // Preserve one source per fact where possible. An oversized ledger entry is indivisible:
       // a shortened use_boundary can reverse the meaning of its quote.
       const prompt = rolePrompt(storage, JUDGMENT_PROMPT, projectId) + VERIFY_CONTRACT + (checking.some(group => group.previousBlockerFinding) ? blockerPrompt : '') +
+        (checking.some(g => g.adviceContext && priorityParts(g.articleQuote)) ? '\n遇到“事件后，先查谁/先问什么”时，结合 adviceContext 辨别作者在建议追问，还是报道行动。前者只核事件及问题暗含的事实，不要求证明追问已经启动或已有答案。明确归于他人的要求、已采取的行动仍要有依据。若旧缺口仅因误读建议，事实均有原文时仍须填 titleEvidence 和 blockerResolution，二者可引用同一条外部原文，explanation 说明建议与实情的区别。' : '') +
         (checking.some(group => group.adviceContext) ? '\nadviceContext 是作者在正文提出的做法。辨别标题是在给建议，还是在报道有人说过、做过、取得成效。只核 claimText 对应的事实。不要把建议的先后顺序当成调查结果，也不要把建议里的示范话术当作受访者原话。若确实宣称已经发生，仍须出处。作者的话只解释题意，不是事实证据。' : '') +
         (checking.some(group => group.priorSources?.length) ? '\npriorSources 是本条先前查到的原始出处，用来认准报道、对象与时间。补查不能拿同题其他报道替换原报道。仅用本轮 evidence 的编号举证新增部分。' : '') +
         (checking.some(speakerCheck) ? '\nattributionContext 是代词指向的稿件前文。多人访谈中的此类引语，先独立查找前文开头事件（发生了什么），再查引语（说了什么），两者可能来自不同人。该条判断必须另填 attribution={"contextQuote":"准确对应前文具体事件的连续原文短句","reportedQuote":"准确对应引语的另一处连续原文短句"}。逐字复制原语言，不含编号或外引号，找不到填 null。不能用相似处境代替具体事件。明确分属不同人却用代词接成一人，判 CONTRADICTED 并写清两人归属。归属不明用 UNSUPPORTED。' : '') +

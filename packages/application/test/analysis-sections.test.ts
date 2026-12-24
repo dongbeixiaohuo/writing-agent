@@ -86,6 +86,24 @@ test('a legacy sketch cannot supply an interview or verified sources', () => {
   assert.deepEqual(readColumnSketch(note('会改变读者的理解')), {});
 });
 
+test('discovery recovers an intact observation from a unique shortened share link, never from another page or altered quote', () => {
+  const page = 'https://example.org/articles/42/';
+  const url = page + '?app=paper&upstream_biz=feed&gd_ext_json=metadata&source=m_redirect&wid=1#1';
+  const shortened = page + '?app=paper&upstream_biz=feed&gd_ext_json=truncated#1';
+  const quote = '夜班工人多花了两小时等车，宁可多走一站路。';
+  const source = { url, text: '班车延误。' + quote };
+  const note = { sourceUrl: shortened, quote, interest: '原先的班车比走路慢。' };
+  const read = (item = note, sources = [source]) => readColumnSketch(JSON.stringify({ moments: [item] }), sources);
+  assert.deepEqual(read(), { discoveries: [{ ...note, sourceUrl: url }] });
+  for (const sourceUrl of [shortened.replace('42', '43'), shortened.replace('paper', 'doc'),
+    shortened.replace('org', 'com'), shortened.replace('#1', '&version=42'), shortened.replace('#1', '&app=paper')]) {
+    assert.deepEqual(read({ ...note, sourceUrl }), {});
+  }
+  assert.deepEqual(read({ ...note, quote: quote.replace('两小时', '一小时') }), {});
+  assert.deepEqual(read(note, [source, { ...source, url: url.replace('wid=1', 'wid=2') }]), {});
+  assert.deepEqual(read(note, [{ ...source, url: url.replace('#1', '&page=2') }]), {});
+});
+
 test('discovery checks each original passage against the correct source and ignores fabricated or duplicate notes', () => {
   const other = { ...reading, url: 'https://example.org/another', text: '交付的是另一份文档。' };
   const result = readColumnSketch(JSON.stringify({ moments: [
@@ -102,6 +120,7 @@ test('the outline can revise the first interpretation after reading a detail and
   const replay = await replayReadingHandoff({ ...column, columnSketch(request) {
     const state = stateOf(request);
     assert.match(request.messages[0]!.content, /各自想办成什么.*下一步/u);
+    assert.match(request.messages[0]!.content, /概述与经过说的是同一件事，选经过/u);
     assert.ok(state.sketchSchema.properties.moments);
     assert.equal(state.sketchSchema.properties.narrativePlan, undefined);
     assert.deepEqual(state.sourceReadings, [{ url: reading.url, text: reading.text }]);
@@ -110,6 +129,7 @@ test('the outline can revise the first interpretation after reading a detail and
     const state = stateOf(request);
     assert.deepEqual(state.discoveries, [moment]);
     assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
+    assert.match(state.discoveryUse, /动作.*条件一起取进书签/u);
     assert.equal(state.evidenceQuestion, undefined);
     assert.ok(state.outlineOutputSchema.properties.prewriting.properties.narrativePlan);
     return { prewriting: { readingRoute: { moments: [moment] }, readerPayoff: revised,
@@ -386,6 +406,7 @@ test('saves a zero-heading draft by locating sections once and retains them thro
   assert.equal(layouts, 1);
   const draftPrompt = replay.draftRequest.messages[0]!.content;
   assert.match(draftPrompt, /用已有的具体动作、处境和结果立住判断/u);
+  assert.match(draftPrompt, /别把同一层道理轮流写成追问、解释和建议/u);
   assert.match(draftPrompt, /材料缺口、来源可靠性、核实难度和改稿过程留在记录里/u);
   assert.equal([...draftPrompt.matchAll(/Markdown 二级小标题/gu)].length, 1);
   assert.doesNotMatch(draftPrompt, /sceneContrast|framing=hypothetical/u);

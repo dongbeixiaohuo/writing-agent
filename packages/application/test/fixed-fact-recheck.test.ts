@@ -467,6 +467,41 @@ test('a new byline resolves a wrongly targeted search only alongside the origina
   assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, originalQuotes: ['其他采访。'] } }, group, credit, line));
 });
 
+test('a prior sequencing error needs a new manuscript context, a specific explanation and proof of the event', () => {
+  const event = '老桥封闭施工';
+  const request = '先问哪些公交线路需要绕行';
+  const title = event + '之后，' + request;
+  const fact = '5月3日，老桥封闭施工。';
+  const tip = '要先问清楚公交线路的变化。';
+  const body = fact + '\n\n' + tip;
+  const point = '是否已经先行询问公交线路如何绕行。';
+  const explanation = '施工有公告佐证，询问公交线路是作者对乘客的建议。';
+  const priorReview = { originalQuotes: [fact] };
+  const b: FactBlocker = { prepared: undefined, snapshotId: 's', knownProofs: [{quote: fact}], priorReview,
+    claim: { articleQuote: title, claimText: title, bodyQuote: fact, claimId: 'C001', location: 'title', claimType: 'other',
+      status: 'UNSUPPORTED', risk: 'red', supportScope: 'partial', matchedEvidenceId: 'E042', sourceReference: null,
+      evidenceSummary: point, recommendedAction: '确认进展',
+      externalGap: { articleQuote: request, point, status: 'UNSUPPORTED', verificationRecordIds: [], summary: point } } };
+  const group: Group = { articleQuote: title, bodyQuote: fact, adviceContext: tip, claimText: title, claimId: 'C001',
+    titleClaim: true, route: 'external', searchLimitations: [],
+    evidence: [{ ...source(fact, 'bridge'), claimId: 'C001', start: 0, id: 'C001.1', callId: 'call-bridge' }] };
+  assert.ok(correctedReviewContext(b, group, fact, body, explanation));
+  assert.ok(!correctedReviewContext(b, group, fact, body, '老桥封闭施工有据。'));
+  assert.ok(!correctedReviewContext(b, group, fact, fact, explanation));
+  assert.ok(!correctedReviewContext(b, group, fact, body + tip, explanation));
+  assert.ok(!correctedReviewContext(b, { ...group, evidence: [] }, fact, body, explanation));
+  assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, adviceContext: tip } }, group, fact, body, explanation));
+  const gap = b.claim.externalGap!;
+  for (const changed of [{ point: '是否已经封闭老桥' }, { articleQuote: event }, { status: 'CONTRADICTED' as const }]) {
+    assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, externalGap: { ...gap, ...changed } } },
+      group, fact, body, explanation));
+  }
+  for (const tail of ['先问了哪些公交线路需要绕行', '已先问哪些公交线路需要绕行',
+    '交管部门要求先问哪些公交线路需要绕行', '先问哪些公交线路需要绕行再修路', '先问哪3条公交线路需要绕行']) {
+    assert.equal(titleAdviceContext(event + '之后，' + tail, body), undefined);
+  }
+});
+
 test('only a newly supplied explicit suggestion can disambiguate a script in a headline', () => {
   const title = '孩子换班后，先问“午休怎么过”';
   const tip = '我建议先问“午休怎么过”。';

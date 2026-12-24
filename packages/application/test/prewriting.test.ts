@@ -357,6 +357,33 @@ it('restores the stored link and exact text before remapping every dependent boo
   assert.equal(parse([{ ...first, url }, first]).readingRoute!.moments[0]?.sourceUrl, url);
 });
 
+it('recovers a bare article permalink only for an unambiguous saved referral and an intact passage', () => {
+  const direction = '晚班车几点发车？';
+  const url = 'https://example.org/article/123/';
+  const text = '司机走到站台，发现墙上的时刻表还是上个月的。';
+  const quote = '发现墙上的时刻表还是上个月的。';
+  const route = (links: string[], sourceUrl = url, passage = quote) => bindConfirmedReadingPlan({
+    ...ready(), promise: direction, readingRoute: { question: direction, moments: [
+      { sourceUrl, quote: passage, interest: '信息差' },
+    ] },
+  }, { direction, sources: links.map(link => ({ url: link, text })) }).readingRoute!.moments;
+  const share = url + '?app=news&upstream_biz=feed&utm_medium=share&gd_ext_json=data&log_pb=x&enter_keyword=bus&source=m_redirect&wid=9#1';
+  const pager = url + '?cre=item&mod=pager&loc=1&r=0&rfunc=1&tj=feed&tr=1#2';
+  for (const link of [share, pager]) {
+    assert.deepEqual(route([link]), [{ sourceUrl: link, quote, interest: '信息差' }]);
+    assert.deepEqual(route([link], url, quote.replace('上个月', '下个月')), []);
+    assert.deepEqual(route([link], url + '?id=other'), []);
+    for (const name of ['id', 'lang', 'token', 'version', 'page']) {
+      assert.deepEqual(route([link.replace('#', '&' + name + '=2#')]), []);
+    }
+  }
+  assert.deepEqual(route([share, pager]), []);
+  assert.deepEqual(route([url + '?r=2']), []);
+  assert.deepEqual(route([share], url.replace('123', '124')), []);
+  assert.deepEqual(route([share], url.replace('example.org', 'another.org')), []);
+  assert.deepEqual(route([share, url])[0]?.sourceUrl, url);
+});
+
 it('shows the translation to the author and keeps the exact bookmark for checking the source', () => {
   const quote = '取り組みを開始した2020年時点で1人しかいなかった匠は15人まで増え、5年で匠を育てるという目標は達成したとしている。';
   const quoteZh = '据介绍，项目于2020年启动时只有1人达到匠人级，如今已有15人。项目方称，5年培养出匠人的目标已经实现。';

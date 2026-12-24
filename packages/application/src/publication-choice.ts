@@ -12,7 +12,7 @@ export interface PublicationCandidates { id: string; bodyVersionId: string; cand
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
 const practicalTitleInstruction = '问“该做什么”“怎样避免”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
-const leadTitleInstruction = '围绕全文主线比较。问句先核对它预设的结果和先后顺序。只有部分环节有依据，就从已知的具体矛盾发问。正文同样能兑现时，把这篇独有的具体动作、处境或反差写进首推题面。只有事件名称加原则或泛问，换个事件仍然成立，就重想第1条。';
+const leadTitleInstruction = '围绕全文主线比较。问句先核对它预设的结果和先后顺序。只有部分环节有依据，就从已知的具体矛盾发问。只给陌生人看题面，能说出出了什么事、哪里出乎意料吗？遮住地名、机构和最新表态，若连事情本身都消失了，改从正文贯穿始终的具体动作或处境起题。别让导语替首推交代主角和矛盾。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
@@ -61,6 +61,19 @@ type TitleRepair = { index: number; title: string } & ({ duplicateOf: number } |
 // identifying a particular action, decision or consequence the article explains.
 const bulletinQuestion = /[：:，,]\s*(?:[^，,：:？?]*(?:事件|事故|风波|问题|争议|案件))?(?:接下来|今后|下一步)?(?:应当|应该|该|要|需)?(?:如何看待|怎么看|(?:如何|怎么|怎样)(?:查清|厘清|追究|认定|界定|落实|追查|解决|处理|应对|问责|追责|整改|看待|办)(?:责任|问题|此事|真相)?|(?:查清|查明|查|追问|关注)什么)[呢吗]?[？?]?$/u;
 const stockContrast = /不是[^。！？]{1,52}(?:而是|[，,、]是)|不等于|不在(?:于)?[^。！？]{1,52}而在/u;
+
+// An institutional update followed by a question about process can hide
+// the event entirely. Limit this check to the lead and bare updates. A
+// named object, action or consequence in either half can carry the story.
+const publicUpdate = '(?:约谈|通报|回应|发声|表态|致歉|道歉|启动调查|发布(?:公告|声明|(?:情况)?通报)|成立调查组)';
+const publicActor = '[\\p{L}·]*(?:政府|部门|局|委|公司|集团|平台|校方|院方|警方|官方|委员会|负责人)';
+const bareUpdate = new RegExp(`^(?:${publicUpdate}${publicActor}|${publicActor}(?:被|已|再度|正式|联合)?${publicUpdate})(?:之后|以后|后)?$`, 'u');
+const processQuestion = /^(?:接下来|下一步)?(?:问责|追责|整改|调查|责任|后续|处理|问题)?(?:还|又)?(?:该|要|能|应)?(?:看|查|追|追到|查到|落到|落在|关注|核对|落实到)?(?:哪(?:份|个|些|一?环|一步|一关)|什么|谁)(?:记录|材料|文件|环节|岗位|问题|责任|负责|来负责|来管|落实|跟进)?[呢吗]?[？?]?$/u;
+function processOnlyLead(title: string) {
+  const [lead, question, extra] = title.split(/[，,：:]/u).map(part => part.trim());
+  if (!lead || !question || extra !== undefined || !processQuestion.test(question)) return false;
+  return !/[因就对将]|关于|涉及|后.+/u.test(lead) && bareUpdate.test(lead);
+}
 
 // Avoid seeding the first candidate with a working title that the headline
 // check would immediately send back. The manuscript and author request stay intact.
@@ -216,7 +229,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
     if (detail) offTopic.push({ index: i + 1, title, detail });
     if (!detail && !prescribed && !hasPracticalAnswer(candidate, answers)) {
       offTopic.push({ index: i + 1, title, unanswered: true });
-    } else if (!heading && !detail && !prescribed && !requestedBulletin && bulletinQuestion.test(title)) {
+    } else if (!heading && !detail && !prescribed && !requestedBulletin && (bulletinQuestion.test(title) || (i === 0 && processOnlyLead(title)))) {
       templates.push({ index: i + 1, title, template: true });
     } else if (!heading && !detail && !requestedStyle && stockContrast.test(title)) {
       if (!prescribed && (i === 0 || retainedContrast)) templates.push({ index: i + 1, title, template: true });
