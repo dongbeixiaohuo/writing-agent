@@ -111,7 +111,7 @@ def prepare_plugin_runtime(
     # Refresh the link target even when the existing dependency cache is valid.
     adapter = Path("scripts/vendor/domutils-compat")
     if (runtime_root / adapter).is_dir():
-        for file in ("package.json", "index.js"):
+        for file in ("package.json", "index.js", "index.d.ts"):
             _atomic_copy(runtime_root / adapter / file, plugin_data / adapter / file)
     expected_digest = _dependency_digest(runtime_root)
     stamp_path = plugin_data / ".writing-agent-dependencies.sha256"
