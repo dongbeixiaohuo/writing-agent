@@ -65,6 +65,7 @@
     "@antv/infographic": "0.2.19",
     "ajv": "8.20.0",
     "cheerio": "1.0.0",
+    "domutils": "file:scripts/vendor/domutils-compat",
     "dotenv": "^16.0.0",
     "fflate": "^0.8.3",
     "front-matter": "^4.0.2",
@@ -104,6 +105,10 @@
   "overrides": {
     "cheerio": {
       "parse5": "8.1.1"
+    },
+    "css-what": "8.1.0",
+    "mermaid": {
+      "katex": "0.18.4"
     }
   }
 }

@@ -107,6 +107,12 @@ def prepare_plugin_runtime(
     plugin_data.mkdir(parents=True, exist_ok=True)
 
     _sync_managed_tree(runtime_root / "scripts", plugin_data / "runtime" / "scripts")
+    # npm resolves the local Cheerio adapter relative to the plugin-data manifest.
+    # Refresh the link target even when the existing dependency cache is valid.
+    adapter = Path("scripts/vendor/domutils-compat")
+    if (runtime_root / adapter).is_dir():
+        for file in ("package.json", "index.js"):
+            _atomic_copy(runtime_root / adapter / file, plugin_data / adapter / file)
     expected_digest = _dependency_digest(runtime_root)
     stamp_path = plugin_data / ".writing-agent-dependencies.sha256"
     current_digest = stamp_path.read_text(encoding="utf-8").strip() if stamp_path.exists() else ""
