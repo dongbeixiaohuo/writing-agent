@@ -151,7 +151,6 @@ export class DesktopApplicationHost {
       const runtime = this.#createRuntime(loadDesktopProviderCatalog(this.#providerProfilePath, this.#settingsRecovery), "");
       this.#service = runtime.service;
       this.#bridge = runtime.bridge;
-      this.#service.recoverWorkspace();
       this.#attachBridgeEvents();
     } catch (error) {
       this.#storage.close();
@@ -800,6 +799,9 @@ export class DesktopApplicationHost {
       ...(provider === undefined ? {} : { provider }),
       resolveModel,
     });
+    // A saved title choice may immediately start fact checking in the bridge
+    // constructor. Recover first, and never recover on a provider change.
+    if (previous === undefined) service.recoverWorkspace();
     const bridge = createApplicationBridge({
       service,
       workspaceId: workspaceId(this.#workspacePath),

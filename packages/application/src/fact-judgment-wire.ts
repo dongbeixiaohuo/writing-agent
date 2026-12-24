@@ -23,7 +23,7 @@ export type Group = {
   searchLimitations: string[];
   omittedLedgerIds?: string[];
   previousBlockerFinding?: string;
-  recheck?: { articleQuote: string; evidenceId: string; statusDates?: { asOf: string; notice: string } };
+  recheck?: { articleQuote: string; evidenceId: string; wholeClaim?: true; statusDates?: { asOf: string; notice: string } };
   /** Previously read context only. Its ids cannot be cited as new gap proof. */
   priorSources?: { ledgerId?: string; sourceLabel?: string; citationHeader?: string; quote: string; useBoundary?: string }[];
   sameDocument?: { evidenceId: string; priorLedgerId: string; priorQuote: string };
@@ -34,7 +34,8 @@ export function isLedger(row: Evidence): row is LedgerEvidence {
 }
 
 type Ref = { id: string; ref: string };
-type LedgerText = Pick<LedgerEvidence, 'claim_text' | 'source_quote' | 'use_boundary' | 'citationHeader'> & { sourceLabel?: string };
+type LedgerText = Pick<LedgerEvidence, 'source_quote' | 'use_boundary' | 'citationHeader'> & { sourceLabel?: string } &
+  ({ claim_text: string } | { claimPrefixLength: number });
 type SourceText = Pick<SearchEvidence, 'text' | 'sourceLabel' | 'useBoundary' | 'localKind'>;
 type LedgerTrace = { ledgerId: string; url: string };
 type SearchTrace = Pick<SearchEvidence, 'url' | 'start' | 'resultNumber' | 'sourceCallId' | 'sourceRunId' | 'callId' | 'ledgerId'>;
@@ -51,7 +52,7 @@ function labelFor(url: string) {
   try { return new URL(url).hostname; } catch { return undefined; }
 }
 
-export function projectFactJudgment(groups: readonly Group[]) {
+export function projectFactJudgment(groups: readonly Group[], compactPrefixes = false) {
   const sources: Sources = {};
   const seen = new Map<string, string>();
   const trace: JudgmentTrace = {};
@@ -63,7 +64,11 @@ export function projectFactJudgment(groups: readonly Group[]) {
       if (isLedger(row)) {
         const { claim_text, source_quote, use_boundary, url, ledgerId, citationHeader } = row;
         const sourceLabel = labelFor(url);
-        source = { claim_text, source_quote, use_boundary, ...(citationHeader ? { citationHeader } : {}),
+        // Auto-indexed entries often repeat the beginning of the actual quote.
+        // The complete quote and its limits must still be on the wire.
+        const summary = compactPrefixes && claim_text && source_quote.startsWith(claim_text)
+          ? { claimPrefixLength: claim_text.length } : { claim_text };
+        source = { ...summary, source_quote, use_boundary, ...(citationHeader ? { citationHeader } : {}),
           ...reportTime([citationHeader, source_quote].filter(Boolean).join('\n')), ...(sourceLabel ? { sourceLabel } : {}) };
         location = { ledgerId, url };
       } else {
@@ -195,10 +200,19 @@ export function restoreFactJudgment(input: { claims: unknown[]; sources?: unknow
       if (!pointer || !entry || pointer.id !== entry.id || pointer.ref !== entry.ref || !Object.hasOwn(sources, pointer.ref)) return null;
       const source = sources[pointer.ref];
       if (!source || typeof source !== 'object' || fingerprint(source) !== entry.fingerprint || typeof entry.url !== 'string') return null;
-      if ('claim_text' in source) {
+      if ('source_quote' in source) {
         if ('sourceCallId' in entry || typeof entry.ledgerId !== 'string' || entry.ledgerId !== pointer.id ||
-            typeof source.claim_text !== 'string' || typeof source.source_quote !== 'string' || typeof source.use_boundary !== 'string') return null;
-        evidence.push({ claim_text: source.claim_text, source_quote: source.source_quote, use_boundary: source.use_boundary,
+            typeof source.source_quote !== 'string' || typeof source.use_boundary !== 'string') return null;
+        let summary: string;
+        if ('claimPrefixLength' in source) {
+          const length = source.claimPrefixLength;
+          if ('claim_text' in source || !Number.isSafeInteger(length) || length <= 0 || length > source.source_quote.length) return null;
+          summary = source.source_quote.slice(0, length);
+        } else {
+          if (typeof source.claim_text !== 'string') return null;
+          summary = source.claim_text;
+        }
+        evidence.push({ claim_text: summary, source_quote: source.source_quote, use_boundary: source.use_boundary,
           ...(source.citationHeader ? { citationHeader: source.citationHeader } : {}),
           id: pointer.id, claimId: group.claimId, ledgerId: entry.ledgerId, url: entry.url });
       } else {

@@ -20,6 +20,23 @@ const ledgerFor = (entry: ReturnType<typeof source>) => JSON.stringify({ claims:
   claim_type: 'number', verification_status: 'verified',
 }] });
 
+test('bounded judgment drops only an exact duplicate prefix and restores the complete citation for each owner', () => {
+  const quote = '东桥图书馆恢复夜间开放。闭馆时间调整至晚上九点。';
+  const row = { ledgerId: 'E042', id: 'E042', claimId: 'C001', url: 'https://example.org/library',
+    claim_text: '东桥图书馆恢复夜间开放。', source_quote: quote, use_boundary: '仅限东桥分馆。' };
+  const group: Group = { claimId: row.claimId, route: 'ledger', claimText: quote, articleQuote: quote, searchLimitations: [],
+    evidence: [row, { ...row, ledgerId: 'E051', id: 'E051', claim_text: '夜间延长开放时间' }] };
+  const packed = projectFactJudgment([group], true);
+  const plain = projectFactJudgment([group]);
+  assert.deepEqual(restoreFactJudgment(packed, packed.trace), [group]);
+  assert.deepEqual(restoreFactJudgment(plain, plain.trace), [group]);
+  assert.deepEqual(packed.sources.S2, plain.sources.S2);
+  assert.ok(!('claim_text' in packed.sources.S1!));
+  assert.equal(restoreFactJudgment(packed, plain.trace), null);
+  assert.equal(restoreFactJudgment({ ...packed, sources: { ...packed.sources, S1: {
+    ...packed.sources.S1, claimPrefixLength: 1 } } }, packed.trace), null);
+});
+
 test('an approved original is rebound to the old gap, never borrowed by id or used alone to clear a partial blocker', () => {
   const first = source('市图书馆一楼东门向首次到馆的读者发放借阅卡。', 'earlier');
   const second = source('市图书馆于3月20日恢复夜间借阅，晚间到馆的市民可在东门领卡。少儿区暂不开放。', 'later');
@@ -83,6 +100,21 @@ test('an approved original is rebound to the old gap, never borrowed by id or us
   assert.deepEqual(normalizeJudgmentCitations(alias, wire.claims).judgments, [verdict]);
   assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['C006.1'] }]));
   assert.throws(() => pairVerdicts([group], [{ ...verdict, evidenceIds: ['E042', 'C007.1'] }]));
+});
+
+test('only an entire body assertion with a resolution tied to its own passage can use that passage alone', () => {
+  const text = '文化馆公告，图书馆三月恢复夜间借阅。';
+  const row = { ...source(text, 'notice'), start: 0, claimId: 'C005', callId: 'notice', id: 'C005.1' };
+  const group: Group = { route: 'ledger', claimId: 'C005', articleQuote: text, claimText: text,
+    previousBlockerFinding: '没有找到恢复夜间借阅的公告', evidence: [row], searchLimitations: [],
+    recheck: { articleQuote: text, evidenceId: row.id, wholeClaim: true } };
+  const verdict = { claimId: 'C005', evidenceIds: [row.id], status: 'SUPPORTED', important: true,
+    summary: '公告支持三月恢复夜间借阅。', action: '无需修改。' };
+  const proof = { ...verdict, blockerResolution: { evidenceId: row.id, sourceQuote: text, explanation: verdict.summary } };
+  assert.equal(pairVerdicts([group], [proof])[0]!.cited[0]!.id, row.id);
+  assert.throws(() => pairVerdicts([group], [verdict]));
+  assert.throws(() => pairVerdicts([group], [{ ...proof, blockerResolution: { ...proof.blockerResolution, evidenceId: 'C006.1' } }]));
+  assert.throws(() => pairVerdicts([{ ...group, articleQuote: text + '当晚还开放了二楼。' }], [proof]));
 });
 
 test('a short title can locate a unique body event on the same source without inheriting other details', () => {
@@ -194,6 +226,11 @@ test('a shared headline sentence can locate two independently qualified sources 
   const sibling = { ...claim, claimId: 'C002', matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: bodyQuote }] };
   const locate = (other: typeof sibling) => linkedTitleLedger(claim, [claim, other], [first, second], []).matchedEvidenceIds;
   assert.deepEqual(locate(sibling), ['E077', 'E042']);
+  const { requireTitleSupport: _title, bodyQuote: _linked, ...detail } = sibling;
+  const body = { ...detail, location: 'body' as const };
+  const fromBody = (text: string) => linkedTitleLedger(claim, [claim, { ...body, articleQuote: text }], [first, second], []).matchedEvidenceIds;
+  assert.deepEqual(fromBody(bodyQuote), ['E077', 'E042']);
+  assert.deepEqual(fromBody('另一家图书馆也登记了120人。'), ['E077']);
   const empty = { ...claim, matchedEvidenceIds: [], ledgerMatches: [] };
   assert.deepEqual(linkedTitleLedger(empty, [empty, sibling], [first, second], []).matchedEvidenceIds, ['E042']);
   assert.deepEqual(linkedTitleLedger(empty, [empty, sibling], [{ ...first, claim_text: '篮球场照明', source_quote: '照明升级。' }], []).matchedEvidenceIds, []);

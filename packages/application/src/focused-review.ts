@@ -251,6 +251,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   });
   const { questionRuns, questionLinks } = practicalGuide ? { questionRuns: [], questionLinks: [] }
     : questionRunCues(paragraphs, visible);
+  // Link only questions that actually preview the repeated items. Don't infer
+  // the direction from an unrelated question elsewhere in the same paragraph.
+  const previews = new Map(questionRuns.map(run => [run.id, run.quotes]));
+  const questionPreviews = listEchoes.flatMap(({ earlier, later, items }) => {
+    const asks = (id: string) => previews.get(id)?.some(q => items.every(term => q.includes(term)));
+    return asks(earlier) && !asks(later) ? [{ earlier, later }] : [];
+  });
   const headingQuestions = practicalGuide ? [] : headingQuestionEchoes(paragraphs)
     .filter(hit => !visible || (visible.has(hit.heading) && visible.has(hit.paragraph)));
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
@@ -267,7 +274,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const systemPrompt = [
     humanizer,
     '提交前按所有改动拼起来的结果连读上段末句、小标题和下段开头。转场和标题在问同一个问题时，留标题，让前一段停在具体进展上。后段直接回答，别把题再问一次。',
-    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。分工或步骤讲清一遍就够。后文又按相同顺序逐项提问、重列要求或换说法时，压掉重列的部分，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。后文只是逐项重问就压掉重问，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(questionPreviews.length ? ['questionPreviews 指前面连问，后面才展开。对照 questionRuns 里的原句，若 earlier 只是预告，缩短前面的问法，直接接到最值得追的那一步。保住 later 的具体解释和前文独有的线索。问题各有实质意义就保留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
@@ -305,6 +313,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
     ...(questionRuns.length ? { questionRuns } : {}),
+    ...(questionPreviews.length ? { questionPreviews } : {}),
     ...(questionLinks.length ? { questionLinks } : {}),
     ...(headingQuestions.length ? { headingQuestions } : {}),
     ...(questionEchoes.length ? { questionEchoes } : {}),

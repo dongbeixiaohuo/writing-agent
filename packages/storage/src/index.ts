@@ -1618,7 +1618,10 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
             recorded?.payload.assessmentId === assessment.id && recorded.actor.kind === 'agent' && recorded.actor.runId === assessmentRunId &&
             (!blockedRun || blockedRun.id === assessmentRunId) &&
             (input.mode !== 'resume' || assessmentRunId === requestedRun?.id || matchedPointer)) {
-          if (input.mode === 'recheck' && !matchedPointer && !sourceRunId && assessmentRun.status === 'completed') {
+          const blockedAtReport = assessmentRun.status === 'waiting_user' && assessmentRun.stopReason === 'FACT_CHECK_BLOCKED' &&
+            events.some(event => event.runId === assessmentRunId && event.type === 'run.waiting_user' &&
+              event.projectSeq > assessment.createdEventSeq && event.payload.assessmentId === assessment.id);
+          if (input.mode === 'recheck' && !matchedPointer && !sourceRunId && (assessmentRun.status === 'completed' || blockedAtReport)) {
             const completedCheck = events.find(event => event.runId === assessmentRunId && event.type === 'run.started' &&
               (event.payload.purpose === 'writing-pack:fact-check' || event.payload.purpose === 'writing-pack:draft') &&
               !event.payload.factCheckHandoffKey);

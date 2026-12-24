@@ -5,19 +5,20 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { withoutPrivatePostscript, type StoragePort, type MutationResult } from '../../writing-core/src/index.js';
 import { storyReferences } from './research-readings.js';
 import { narrativeVoiceCues } from './article-prose-lint.js';
-import { listFactDurations } from './fact-ledger-comparison.js';
+import { factValues, listFactDurations } from './fact-ledger-comparison.js';
 
 export interface PublicationCandidate { title: string; opening: string | null; distributionCopy: string | null; rationale: string }
 export interface PublicationCandidates { id: string; bodyVersionId: string; candidates: PublicationCandidate[] }
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
 const practicalTitleInstruction = '问“该做什么”“怎样避免”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
+const leadTitleInstruction = '围绕全文主线比较。问句先核对它预设的结果和先后顺序。只有部分环节有依据，就从已知的具体矛盾发问。正文同样能兑现时，把这篇独有的具体动作、处境或反差写进首推题面。只有事件名称加原则或泛问，换个事件仍然成立，就重想第1条。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
-    candidates: { type: 'array', description: '首次提交 1–6 条，每条都围绕同一条主线，第一条为首推。局部替换时省略。', maxItems: 6, items: {
+    candidates: { type: 'array', description: '首次提交 1–6 条，首推放第一条。' + leadTitleInstruction + '局部替换时省略。', maxItems: 6, items: {
       type: 'object', properties: {
         rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '用一句话说明标题怎样带出全文的回答。' + practicalTitleInstruction },
         title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },
@@ -55,7 +56,7 @@ function headingText(node: HeadingText): string {
 }
 const headingKey = (text: string) => comparableTitle(text).replace(/[\s\p{P}]/gu, '');
 
-type TitleRepair = { index: number; title: string } & ({ duplicateOf: number } | { heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string });
+type TitleRepair = { index: number; title: string } & ({ duplicateOf: number } | { heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string } | { scaleMismatch: true });
 // A generic question appended to a bulletin repeats the news without
 // identifying a particular action, decision or consequence the article explains.
 const bulletinQuestion = /[：:，,]\s*(?:[^，,：:？?]*(?:事件|事故|风波|问题|争议|案件))?(?:接下来|今后|下一步)?(?:应当|应该|该|要|需)?(?:如何看待|怎么看|(?:如何|怎么|怎样)(?:查清|厘清|追究|认定|界定|落实|追查|解决|处理|应对|问责|追责|整改|看待|办)(?:责任|问题|此事|真相)?|(?:查清|查明|查|追问|关注)什么)[呢吗]?[？?]?$/u;
@@ -160,6 +161,20 @@ function unsupportedOutcome(title: string, paragraphs: readonly string[]) {
   return paragraphs.some(p => headingKey(p).includes(key)) ? undefined : assertion;
 }
 
+// Only flag a shifted decimal when the title and blurb disagree and the
+// manuscript contains just one of the two values. Never guess a replacement.
+function quantitiesForTitle(text: string) {
+  return factValues(text.replace(/(\d[万亿])(?:余|多)/gu, '$1')).filter(key => !key.startsWith('date:'));
+}
+
+function shiftedScale(candidate: PublicationCandidate, body: ReadonlySet<string>) {
+  if (!candidate.distributionCopy) return false;
+  const digits = (key: string) => key.replace('.', '').replace(/:0+/u, ':').replace(/0+$/u, '');
+  const copy = quantitiesForTitle(candidate.distributionCopy);
+  return quantitiesForTitle(candidate.title).some(t => !copy.includes(t) && copy.some(c =>
+    body.has(t) !== body.has(c) && digits(t) === digits(c)));
+}
+
 function titleProblems(content: string, candidates: readonly PublicationCandidate[], authorRequest = '', examples: readonly string[] = []) {
   const blocks = markdown.parse(withoutPrivatePostscript(content)).children;
   const subheadings = blocks.flatMap((node, index) =>
@@ -172,6 +187,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
   const offTopic = [];
   const templates: TitleRepair[] = [];
   const durations = new Set(examples.flatMap(text => listFactDurations(text).map(d => d.key)));
+  const bodyValues = new Set(quantitiesForTitle(answers.join('\n')));
   let retainedContrast = false;
   const requestedBulletin = /(?:请用|写成|采用|保留|指定)(?:新闻)?通稿(?:体|式|标题|风格)/u.test(authorRequest);
   const requestedStyle = /(?:^|[，。！？\s]|请|(?<!不)要|就|都|指定|首推)(?:用|写成|采用|保留)[「《“"『]?(?:不是.{0,16}而是|不等于|对称辨析)/u.test(authorRequest);
@@ -180,6 +196,10 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
     const heading = byKey.get(headingKey(title));
     if (heading) collisions.push({ index: i + 1, title, heading });
     const prescribed = authorRequest.includes(title) && /保留|就用|指定|照用/u.test(authorRequest);
+    if (!prescribed && shiftedScale(candidate, bodyValues)) {
+      offTopic.push({ index: i + 1, title, scaleMismatch: true });
+      continue;
+    }
     const illustrative = durations.size && [title, candidate.distributionCopy].flatMap(line =>
       !line || /^(?:如果|假如|假设|要是|倘若|不妨设想|设想)/u.test(line.trim()) ? [] : listFactDurations(line)
     ).find(d => durations.has(d.key));
@@ -439,6 +459,7 @@ function repairRequest(batch: RejectedBatch) {
   return {
     items: batch.problems.map(p => 'duplicateOf' in p ? { index: p.index, duplicateOf: p.duplicateOf, duplicateTitle: p.title } :
       'unanswered' in p ? { index: p.index, unanswered: true } :
+      'scaleMismatch' in p ? { index: p.index, scaleMismatch: true } :
       'illustrativeDuration' in p ? { index: p.index, illustrativeDuration: p.illustrativeDuration } :
       'unsupportedOutcome' in p ? { index: p.index, unsupportedOutcome: p.unsupportedOutcome } :
       'detail' in p ? { index: p.index, avoidDetail: p.detail } :
@@ -460,6 +481,10 @@ export function titleSubmissionFields(repair: TitleRepairRequest | null) {
 }
 
 export function titleReplacementInstruction(repair: TitleRepairRequest) {
+  // The accepted slots stay fixed. A replacement for #1 needs to earn the
+  // recommendation again, even when the original failure was only formatting.
+  const lead = repair.items.some(item => item.index === 1)
+    ? '第1条仍是首推。和 retainedTitles 及其他补拟项一起看，' + leadTitleInstruction + '只改退回项，不调换编号。' : '';
   const shape = { replacements: repair.items.map(item => ({ index: item.index, title: '替换为新的标题',
     ...(!item.heading ? { rationale: '这个切口如何回答全文的主问题', distributionCopy: '与新标题匹配的导语' } : {}) })) };
   const answer = repair.items.some(item => item.unanswered)
@@ -473,9 +498,11 @@ export function titleReplacementInstruction(repair: TitleRepairRequest) {
     ? 'illustrativeDuration 来自假设场景。标题和导语都去掉这个时长，换用人物的动作或困惑，避开已有候选的句式。' : '';
   const outcome = repair.items.some(item => item.unsupportedOutcome)
     ? 'unsupportedOutcome 把人工修正后的结果算给了最初的产出。只写正文里的行动和处境，不断言最初就做对了。不要复用其他候选的问题。' : '';
+  const scale = repair.items.some(item => item.scaleMismatch)
+    ? 'scaleMismatch 表示标题与导语里同一单位的数字量级不一致。对照正文核对小数点、单位和范围，无法确认就换用具体动作。' : '';
   const duplicate = repair.items.some(item => item.duplicateOf)
     ? 'duplicateOf 是要保留的编号，不得重用 duplicateTitle。' : '';
-  return duplicate + task + style + answer + illustrative + outcome + (answer ? practicalTitleInstruction : '') + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
+  return lead + duplicate + task + style + answer + illustrative + outcome + scale + (answer ? practicalTitleInstruction : '') + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
 }
 
 /** Repair only the titles identified in a prior rejected batch for this run and body. */

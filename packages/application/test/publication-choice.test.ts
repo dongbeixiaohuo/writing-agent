@@ -183,6 +183,40 @@ it('removes a template working H1 from naming input only, never the opening or s
 });
 
 for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+  it('replaces only a shifted decimal and preserves genuine comparisons and unit conversions: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-decimal-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '阅读支出', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, reason: 'test', actor,
+        content: '图书馆支出238万余元。借阅者从300人增加到3000人。' });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
+      const candidates = [['图书馆的钱花在哪儿', '借书的人多了'], ['借书的人到了3000人', '当初只有300人'],
+        ['23.8万元花到了哪里', '图书馆支出238万余元。'], ['2380000元的账单', '图书馆支出238万元。']]
+        .map(([title, distributionCopy]) => ({ title: title!, distributionCopy: distributionCopy!, rationale: '追问支出', opening: null }));
+      storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), error => {
+        assert.ok(error instanceof ToolExecutionFault);
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items, [{ index: 3, scaleMismatch: true }]);
+      assert.match(titleReplacementInstruction(repair), /小数点/u);
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
+        { index: 3, title: '谁签了这份采购单', rationale: '追问采购流程' },
+      ] });
+      for (const i of [0, 1, 3]) assert.deepEqual(saved.candidates[i], candidates[i]);
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+
   it('keeps hypothetical times out of factual headlines and blurbs, replacing only affected options: ' + toolName, () => {
     const path = mkdtempSync(join(tmpdir(), 'title-example-'));
     const storage = openWorkspaceStorage({ workspacePath: path });
@@ -252,6 +286,11 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       });
       const repair = pendingPublicationTitleRepair(storage, scope)!;
       assert.match(titleReplacementInstruction(repair), /正文.*做法/u);
+      assert.doesNotMatch(titleReplacementInstruction(repair), /首推/u);
+      const lead = titleReplacementInstruction({ ...repair, items: [{ index: 1, unanswered: true }] });
+      assert.match(lead, /首推.*retainedTitles.*主线.*具体/u);
+      assert.match(lead, /缺少能兑现承诺的正文原句/u);
+      assert.deepEqual(JSON.parse(lead.split('\n').at(-1)!).replacements.map((item: { index: number }) => item.index), [1]);
       const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
         { index: 3, title: '师傅带徒弟，先关掉预览', rationale: '师傅留下练习机会。' },
         { index: 4, title: '学徒应该先学什么', rationale: '先“关掉预览”，练耳朵。' },

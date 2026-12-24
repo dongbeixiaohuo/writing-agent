@@ -17,7 +17,7 @@ import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
 import { contentHash, FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
-import { DRAFT_READER_EXPERIENCE, DRAFT_RELATION_GUIDANCE, READER_RELATION_QUESTION, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
+import { FIRST_SECTION_PAYOFF, DRAFT_CONTINUITY, DRAFT_READER_EXPERIENCE, DRAFT_RELATION_GUIDANCE, READER_RELATION_QUESTION, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftBookends, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, COLUMN_OUTLINE_JSON_SCHEMA, COLUMN_OUTLINE_OUTPUT_CONTRACT,
   COLUMN_DISCOVERY_JSON_SCHEMA, readColumnSketch,
@@ -83,10 +83,10 @@ const CONFIRMED_READING_SELECTION_PROMPT = defineRolePrompt('workflow.confirmed_
   CONFIRMED_READING_SELECTION_INSTRUCTIONS.replace('\n' + CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
 const COLUMN_OUTLINE_PROMPT = defineRolePrompt('workflow.column_outline', '提纲 · 观点专栏', agentPersonas.outline, [
   '写清读者读完后能多明白什么。试着拿掉选题里一个会改变答案的条件、目的或区别，文章若还能照写，就回到作者真正想问的地方。带着疑问读 sourceReadings，discoveries 只供参考，interest 是猜想。若原文推翻初判，保留问题，重想答案。',
-  READER_RELATION_QUESTION,
+  READER_RELATION_QUESTION, FIRST_SECTION_PAYOFF,
   '找一个值得跟下去的人、一句话或一个变化。原先理所当然的解释，到了谁身上说不通？他有哪些选择、舍不得什么、谁承担了代价？让他自己的言行替读者分辨，别替他作答。只有研究时，先找研究里的人到底做过什么。',
   '每节接住上节留下的一件难事。再选一例，写清它让前一个故事哪里变得不同。先想想读者要做什么决定。删掉一例，如果会看漏代价、条件或退路，就留下改变选择的那一笔；换个领域重讲同一道理就舍掉。题中有比喻，讲透一处，也看它在哪一步失效。把后文的发现放回开头，别把当事人已经试过却没用的办法原样还给他。尊重作者指定的立场、开头、分节和结尾。',
-  '真实经历写清人物、动作和实际后果。分清转引与原话、不同受访者、尝试与结果。没有好故事可以从原话、现象或疑问展开。只有设例能帮助理解时才设例，自然交代假设。不要给真人编另一种经历，也别用行业数字揣测个人感受。',
+  '真实经历写清人物、动作和实际后果。分清转引与原话、不同受访者、尝试与结果。没有好故事可以从原话、现象或疑问展开。只有设例能帮助理解时才设例，自然交代假设。不要给真人编另一种经历，也别用行业数字揣测个人感受。仅从异常看不出具体哪一步没做，小标题也别预设。',
   '书签只留真打算写的，足以回答问题就收手。仅当缺了某项事实就无法写下去且允许补查时交 researchGap。',
 ].join('\n'));
 const READING_DRAFT_CONTRACT = '只交付完整 Markdown 文章，保留指定标题。写到文章结尾就停。资料与核查记录由程序单独保存，文末不附给作者的说明。';
@@ -94,7 +94,7 @@ const READING_DRAFT_PROMPT = defineRolePrompt('workflow.reading_draft', '初稿�
   [READING_DRAFT_INSTRUCTIONS, DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE, ARTICLE_NO_WORK_NOTES].join('\n'));
 const COLUMN_DRAFT_PROMPT = defineRolePrompt('workflow.column_draft', '初稿主笔 · 观点专栏', agentPersonas.writer, [
   '书签不必用遍，写出一件能让读者改变看法的事。写一篇你愿意署名的中文专栏。记住作者的问题和他想写给谁看。想象那个人此刻就坐在对面。他想听你讲一件他熟悉、却没想通的事。开头就给他看最要紧的那一笔，他自己看出有趣，才会听你往下讲。',
-  DRAFT_RELATION_GUIDANCE,
+  DRAFT_RELATION_GUIDANCE, DRAFT_CONTINUITY,
   '把最经得起回味的那一笔写足。人物做了出人意料的选择，给人看他当时还可以怎么做、谁因此省了事或吃了亏。读者从动作就能感觉到的情绪，不替他再说一遍。写到一句话起了作用，尽量给人看那句有出处的话。',
   '顺着最难解释的地方走。一件小事还有另一种解释，哪处细节让你改了看法？换人、换场景、讲研究，都要让人对前面的事多懂一层。人群和条件写在动作里。收尾时把后来才明白的事带回当时的难处。一个办法解决了一部分，剩下的麻烦落在谁身上？别照抄结论或另开建议单。',
   '故事、引语与数字回到书签。真人的心事只写他本人表达过或有人明确转述的，动作留给读者体会。不要虚构采访、对话、心理和结果。没有合适的故事就把问题讲透。设例从第一次出现就交代是假设。类比只讲透一次，引用另一群人是为了讲明眼前的人，结尾别改换对象。',

@@ -946,6 +946,23 @@ test('light editing leaves the author’s explanation tentative and still applie
   assert.match(edited.rejected[0]!.message, /确定的原因/u);
 });
 
+test('identifies an early question list that previews the later explanation, without targeting the answer', () => {
+  const question = '谁核对装箱封条，谁登记出库时间，谁确认到站情况？';
+  const answer = '仓管核对装箱封条，司机登记出库时间，收货人确认到站情况。';
+  const state = (first: string, last: string, guide = false, scope?: { id: string; text: string }[]) =>
+    JSON.parse(finalLintMessages(['# 交接', first, '## 到站', last].join('\n\n'), 'b', guide, [], undefined, undefined, scope)
+      .userMessage.split('COLLABORATION_STATE=')[1]!);
+  const testCase = state(question + '签收单上有两种笔迹。', answer);
+  assert.deepEqual(testCase.listEchoes, [{ earlier: 'p2', later: 'p4', items: ['核对装箱封条', '登记出库时间', '确认到站情况'] }]);
+  assert.deepEqual(testCase.questionPreviews, [{ earlier: 'p2', later: 'p4' }]);
+  assert.equal(state(answer, question).questionPreviews, undefined);
+  assert.equal(state(question, question).questionPreviews, undefined);
+  assert.equal(state('谁来，谁走，谁管？' + answer, answer).questionPreviews, undefined);
+  assert.equal(state('“' + question + '”', answer).questionPreviews, undefined);
+  assert.equal(state(question, answer, true).questionPreviews, undefined);
+  assert.equal(state(question, answer, false, [{ id: 'p4', text: answer }]).questionPreviews, undefined);
+});
+
 test('the lint pass points to re-listed questions but preserves the next step and purposeful callbacks', () => {
   const prior = '出发前核对装箱封条，登记出库时间，确认到站情况。';
   const repeated = '装箱封条谁核对，出库时间谁登记，到站情况谁确认？';
