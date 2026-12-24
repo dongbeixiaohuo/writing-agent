@@ -890,10 +890,15 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
+    assert.match(catalog.get(id)!.text, /首节接住开头.*别先开一节概述全篇/u, id);
     assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
+  }
+  for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
+    assert.match(catalog.get(id)!.text, /尽早给出具体进展.*前面别排成长串问题.*待查的事以原文为准/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
+    assert.match(prompt, /最早卡住.*具体进展.*正反说理/u, id);
     assert.match(prompt, /隔天还会记住什么/u, id);
     assert.match(prompt, /讲给谁听.*还愿意读这位作者.*别预测流量.*not_applicable/u, id);
     assert.match(prompt, /修改应回答作者原来问的事/u, id);
@@ -4112,6 +4117,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
         if (collision) {
           assert.deepEqual(JSON.parse(collision.content).error.details.collisions.map((item: { index: number }) => item.index), [1]);
           assert.match(request.messages[1]!.content, /只为这些撞到正文小标题的候选重拟标题[\s\S]*"replacements":\[\{"index":1,"title":/u);
+          assert.match(request.messages[1]!.content, /首推.*retainedTitles.*主线.*具体/u);
           yield { type: 'tool_call_delta', index: 0, id: 'title-repair', name: 'submit_publication_candidates',
             argumentsDelta: JSON.stringify({ candidates: [
               { title: '把安静留在窗边', opening: null, distributionCopy: null, rationale: '模型多带的候选' },
@@ -4172,6 +4178,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.equal(provider.requests.filter(request => collaborationState(request)?.actor === 'title').length, 2,
       'the empty list must not trigger a retry before the one genuine heading collision');
     assert.match(titleRequest.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
+    assert.match(titleRequest.messages[0]!.content, /问句拿掉疑问词.*范围和先后.*别预设全过程/u);
+    assert.match(titleRequest.messages[0]!.content, /整组写完再排首推.*具体动作、选择或反差/u);
     assert.match(titleRequest.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.equal(f.storage.listArtifactVersions('p', 'body', 'main').at(-1)!.content, body, 'title preparation must not rewrite the body');
@@ -4400,6 +4408,22 @@ it('pauses for the author after saving a sourced contradiction and resumes the e
     const reports = bridge.getSnapshot().timelineBySession[run.sessionId]?.filter(item => item.id.endsWith(':fact-report'));
     assert.equal(reports?.length, 1);
     assert.ok(reports?.[0]?.kind === 'message' && typeof reports[0].activeDurationMs === 'number');
+    bridge.dispose();
+    bridge = createApplicationBridge({ service: f.app, workspaceId: 'test', initialProjectId: 'p', initialSessionId: run.sessionId,
+      model: { model: 'mock', parameters: {}, providerLabel: 'test', credentialReference: 'test', budget: f.input.budget } });
+    const operation = { operationId: 'explicit-recheck-of-blocked-report' };
+    const fresh = await bridge.runFactCheck(operation);
+    assert.notEqual(fresh.runId, run.id);
+    const deadline = Date.now() + 5_000;
+    while (f.storage.getRun(fresh.runId)?.status === 'running') {
+      assert.ok(Date.now() < deadline, 'explicit recheck did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(f.storage.getRun(fresh.runId)?.status, 'completed');
+    assert.notEqual(f.storage.getFactCheckStatus('p').assessment?.id, facts.assessment?.id);
+    assert.equal(f.storage.getFactCheckStatus('p').snapshot?.bodyVersionId, facts.snapshot?.bodyVersionId);
+    assert.equal((await bridge.runFactCheck(operation)).runId, fresh.runId);
+    assert.equal(f.storage.getRun(run.id)?.stopReason, 'FACT_CHECK_BLOCKED');
   } finally { bridge?.dispose(); f.close(); }
 });
 

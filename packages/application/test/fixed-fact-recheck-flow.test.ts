@@ -85,6 +85,56 @@ function fixture(t: TestContext, text: string, sources: ReturnType<typeof ledger
   } };
 }
 
+test('splitting a date into a body check keeps the event as the title claim, without treating advice as a reported demand', async t => {
+  const text = '3月6日，市图书馆新增120个夜读座位。';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  const headline = '市图书馆新增120个夜读座位，服务要跟上晚班读者的作息';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: text, matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => supported(g)));
+  const claims = batches.flat();
+  assert.equal(claims.find(c => c.titleClaim)?.articleQuote, headline);
+  assert.equal(claims.find(c => c.titleClaim)?.claimText, '市图书馆新增120个夜读座位');
+  assert.equal(claims.find(c => c.titleClaim)?.evidence[0]?.id, 'E042');
+  assert.equal(claims.find(c => !c.titleClaim)?.articleQuote, text);
+  assert.deepEqual(report.blockers, []);
+});
+
+test('adding a year in the extracted title fact cannot make a linked day disappear from review', async t => {
+  const text = '3月5日，市图书馆开始预约；3月6日，市图书馆新增120个夜读座位。';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  f.select('市图书馆新增120个夜读座位，读者怎样预约');
+  const { batches } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: '2026年3月6日，市图书馆新增120个夜读座位。', matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => supported(g)));
+  assert.equal(batches.flat().find(c => !c.titleClaim)?.articleQuote, text);
+});
+
+test('a title premise without admissible evidence stays blocked even if the editorial advice is separated', async t => {
+  const text = '3月6日，市图书馆恢复夜间借阅。';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  const headline = '市图书馆恢复夜间借阅，服务应该跟上晚班读者的作息';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: text, matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => g.titleClaim ? unknown(g) : supported(g)));
+  assert.equal(batches.flat().find(c => c.titleClaim)?.claimText, '市图书馆恢复夜间借阅');
+  assert.ok(report.blockers.length);
+});
+
+test('a reported requirement in a title still needs proof after splitting the body date', async t => {
+  const text = '3月6日，市图书馆恢复夜间借阅。';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  const headline = '市图书馆恢复夜间借阅，馆长要求分馆也要延时开放';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: text, matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => g.titleClaim ? unknown(g) : supported(g)));
+  assert.equal(batches.flat().find(c => c.titleClaim)?.claimText, headline);
+  assert.ok(report.blockers.length);
+});
+
 test('two title checks only receive admissible ledger entries and can submit their last delivered reference', async t => {
   const ids = Array.from({ length: 10 }, (_, i) => 'E0' + (41 + i));
   const f = fixture(t, library, ids.map(id => ledgerRow(id, library)));
@@ -145,6 +195,32 @@ test('only the misquoted title is sent back, then either rechecked or blocked wi
 const firstTitle = '图书馆的借阅卡都发给了谁';
 const secondTitle = '东区读者在图书馆的一天';
 const bodyClaim = { paragraphId: 'P2', claimText: library, matchedEvidenceIds: ['E042'] };
+
+test('an unchanged selected title rechecks the same facts independently and never copies a passing verdict', async t => {
+  const text = '3月6日，市图书馆新增120个夜读座位。';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  f.select('市图书馆新增120个夜读座位，夜班读者怎样预约');
+  const first = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: text, matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => supported(g)));
+  assert.ok(first.publish().ok);
+  const next = await f.run([], batch => batch.map(g => g.titleClaim ? unknown(g) : supported(g)));
+  assert.equal(next.batches.flat().length, 2);
+  assert.deepEqual(next.batches, first.batches);
+  assert.notEqual(next.report.snapshotId, first.report.snapshotId);
+  assert.deepEqual(next.report.blockers, ['C001']);
+  assert.equal(next.publish().ok, false);
+});
+
+test('a different selection or copy requires fresh extraction even after an all-green check', async t => {
+  const f = fixture(t, library, [ledgerRow('E042', library)]);
+  f.select(title, '初版');
+  const initial = await f.run([{ ...bodyClaim, paragraphId: 'T', bodyParagraphId: 'P2' }], b => b.map(g => supported(g)));
+  assert.equal(initial.report.status, 'passed');
+  f.select(title, '新版');
+  const next = await f.run([bodyClaim], b => b.map(g => supported(g)));
+  assert.deepEqual(next.batches.flat().map(g => g.articleQuote), [library]);
+});
 
 for (const edit of ['title', 'copy', 'rollback'] as const) {
   test('body follow-up survives ' + edit + ' even when omitted by extraction, then stays resolved', async t => {

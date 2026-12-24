@@ -17,14 +17,14 @@ import { resumedArtifactReadProgress } from './artifact-read-progress.js';
 import type { JsonValue, StoragePort } from "../../writing-core/src/index.js";
 import { contentHash, FactClaimStatusSchema, FactClaimTypeSchema } from "../../writing-core/src/index.js";
 import { workflowStageSequence, type WritingWorkflowStage } from "../../writing-pack/src/index.js";
-import { DRAFT_READER_EXPERIENCE, DRAFT_RELATION_GUIDANCE, READER_RELATION_QUESTION, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
+import { FIRST_SECTION_PAYOFF, DRAFT_CONTINUITY, DRAFT_READER_EXPERIENCE, DRAFT_RELATION_GUIDANCE, READER_RELATION_QUESTION, EDITORIAL_FOCUS, EDITORIAL_QUALITY_INSTRUCTIONS, FINAL_PUBLICATION_INSTRUCTIONS, LANGUAGE_REVIEW_SEMANTIC_CONTRACT, OUTLINE_READER_PAYOFF } from '../../writing-pack/src/expert-instructions.js';
 import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SCHEMA, bindConfirmedReadingPlan, confirmedOpeningText, confirmedWritingFocus, createSavedOutlineReader, draftBookends, draftWritingPlan, normalizeOutlineSubmission, READING_SELECTION_INSTRUCTIONS,
   CONFIRMED_READING_SELECTION_INSTRUCTIONS, CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, COLUMN_OUTLINE_JSON_SCHEMA, COLUMN_OUTLINE_OUTPUT_CONTRACT,
   COLUMN_DISCOVERY_JSON_SCHEMA, readColumnSketch,
   completeColumnOutline, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide,
   NARRATIVE_DRAFT_GUIDANCE, NARRATIVE_OUTLINE_GUIDANCE, STORY_MATERIAL_GUIDANCE, STORY_OUTLINE_GUIDANCE } from './prewriting.js';
-import { discoveryPreviews, draftReadingNotes, draftStudyBookmarks, eventDraftReadings, eventReferences, eventReports, fitResearchReadings, hasReportedCase, narrativeContext, openingTestimony, outlineSourceReadings, recurringDetailContext, readingExcerpt, reviewBookmarkMatches, reportedPlanCues, researchReadings, sectionSourceLines, storyExcerpts, storyReferences, unattributedStudyRelay, writingSourceReading } from './research-readings.js';
+import { discoveryPreviews, draftReadingNotes, draftStudyBookmarks, eventDraftReadings, eventReferences, eventReports, fitResearchReadings, hasReportedCase, narrativeContext, openingTestimony, outlineSourceReadings, recurringDetailContext, readingExcerpt, reviewBookmarkMatches, reportedPlanCues, sourcePlanCues, researchReadings, sectionSourceLines, storyExcerpts, storyReferences, unattributedStudyRelay, writingSourceReading } from './research-readings.js';
 import { writingDate } from './intake-research.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, selectedResearchGaps, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
@@ -83,10 +83,10 @@ const CONFIRMED_READING_SELECTION_PROMPT = defineRolePrompt('workflow.confirmed_
   CONFIRMED_READING_SELECTION_INSTRUCTIONS.replace('\n' + CONFIRMED_READING_SELECTION_OUTPUT_CONTRACT, '') + '\n' + OUTLINE_FOCUS);
 const COLUMN_OUTLINE_PROMPT = defineRolePrompt('workflow.column_outline', '提纲 · 观点专栏', agentPersonas.outline, [
   '写清读者读完后能多明白什么。试着拿掉选题里一个会改变答案的条件、目的或区别，文章若还能照写，就回到作者真正想问的地方。带着疑问读 sourceReadings，discoveries 只供参考，interest 是猜想。若原文推翻初判，保留问题，重想答案。',
-  READER_RELATION_QUESTION,
+  READER_RELATION_QUESTION, FIRST_SECTION_PAYOFF,
   '找一个值得跟下去的人、一句话或一个变化。原先理所当然的解释，到了谁身上说不通？他有哪些选择、舍不得什么、谁承担了代价？让他自己的言行替读者分辨，别替他作答。只有研究时，先找研究里的人到底做过什么。',
   '每节接住上节留下的一件难事。再选一例，写清它让前一个故事哪里变得不同。先想想读者要做什么决定。删掉一例，如果会看漏代价、条件或退路，就留下改变选择的那一笔；换个领域重讲同一道理就舍掉。题中有比喻，讲透一处，也看它在哪一步失效。把后文的发现放回开头，别把当事人已经试过却没用的办法原样还给他。尊重作者指定的立场、开头、分节和结尾。',
-  '真实经历写清人物、动作和实际后果。分清转引与原话、不同受访者、尝试与结果。没有好故事可以从原话、现象或疑问展开。只有设例能帮助理解时才设例，自然交代假设。不要给真人编另一种经历，也别用行业数字揣测个人感受。',
+  '真实经历写清人物、动作和实际后果。分清转引与原话、不同受访者、尝试与结果。没有好故事可以从原话、现象或疑问展开。只有设例能帮助理解时才设例，自然交代假设。不要给真人编另一种经历，也别用行业数字揣测个人感受。仅从异常看不出具体哪一步没做，小标题也别预设。',
   '书签只留真打算写的，足以回答问题就收手。仅当缺了某项事实就无法写下去且允许补查时交 researchGap。',
 ].join('\n'));
 const READING_DRAFT_CONTRACT = '只交付完整 Markdown 文章，保留指定标题。写到文章结尾就停。资料与核查记录由程序单独保存，文末不附给作者的说明。';
@@ -94,7 +94,7 @@ const READING_DRAFT_PROMPT = defineRolePrompt('workflow.reading_draft', '初稿�
   [READING_DRAFT_INSTRUCTIONS, DRAFT_OPENING_GUIDANCE, RESEARCH_ATTRIBUTION_GUIDANCE, ARTICLE_NO_WORK_NOTES].join('\n'));
 const COLUMN_DRAFT_PROMPT = defineRolePrompt('workflow.column_draft', '初稿主笔 · 观点专栏', agentPersonas.writer, [
   '书签不必用遍，写出一件能让读者改变看法的事。写一篇你愿意署名的中文专栏。记住作者的问题和他想写给谁看。想象那个人此刻就坐在对面。他想听你讲一件他熟悉、却没想通的事。开头就给他看最要紧的那一笔，他自己看出有趣，才会听你往下讲。',
-  DRAFT_RELATION_GUIDANCE,
+  DRAFT_RELATION_GUIDANCE, DRAFT_CONTINUITY,
   '把最经得起回味的那一笔写足。人物做了出人意料的选择，给人看他当时还可以怎么做、谁因此省了事或吃了亏。读者从动作就能感觉到的情绪，不替他再说一遍。写到一句话起了作用，尽量给人看那句有出处的话。',
   '顺着最难解释的地方走。一件小事还有另一种解释，哪处细节让你改了看法？换人、换场景、讲研究，都要让人对前面的事多懂一层。人群和条件写在动作里。收尾时把后来才明白的事带回当时的难处。一个办法解决了一部分，剩下的麻烦落在谁身上？别照抄结论或另开建议单。',
   '故事、引语与数字回到书签。真人的心事只写他本人表达过或有人明确转述的，动作留给读者体会。不要虚构采访、对话、心理和结果。没有合适的故事就把问题讲透。设例从第一次出现就交代是假设。类比只讲透一次，引用另一群人是为了讲明眼前的人，结尾别改换对象。',
@@ -110,9 +110,9 @@ const PUBLICATION_REVIEW_PREFIX = 'ACTOR=review_publish。';
 const PUBLICATION_REVIEW_CONTRACT = '只提交审校意见，不重写全文、不暴露内部字段、不因风格完成而判定可发。这轮审校不替代独立事实核查。';
 const PUBLICATION_OPENING_CONTRACT = '\nconfirmedOpening 如有，是作者确认的提纲安排。核对它与作者最新要求在稿件中的落实情况。报道与亲历的来源边界以引文、原始材料或授权的一手经历为准。条件明确、推演只在设想内的思想实验可以直接保留。';
 const EVENT_MATERIAL_GUIDANCE = [
-  '写人，选一件只有他才有的小事。讲流程，跟一件事走到改变结果的决定，分清实际经过、通行做法和作者建议。结果一样，原因可能不同。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
+  '写人，选一件只有他才有的小事。讲流程，保留原文中能看出前后变化的具体动作、物件与去向。跟到改变结果的决定，让读者看清上一环节交出了什么，下一环节凭什么行动。实际经过、通行做法和作者建议要分清。结果一样，原因可能不同。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
   '报道中的愿望、表态和行动各用一个准确的动词写清，核查说明留在后台。对照 currentDate，优先写与主线有关的最新现场。只见预告就写谁当时打算做什么，别把计划数当实绩，也别据此断言至今没做。别补心理、日期或结果。',
-  '写清评论是谁的主张，别代读者树一个没人提出的极端说法。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
+  '把谁观察到什么、谁提出什么直接写进句子。已经用了归属或条件，就直接解释区别和后果，不用再列不能据此指控谁。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
 ].join('\n');
 const PUBLICATION_OPENING_FINDINGS = '\n已确认开头被擅自更换时用 kind=other；把设想写成有出处的事或混淆来源时用 attribution，将设想推出的结果写成现实概括时用 inference。实质偏差填 severity=required；逐字引用当前初稿中能唯一定位的原句，开头缺失时引用实际替代它的正文句。issue 写明哪里偏离了约定或误认了来源，repairTarget 说明应落实的入口或要恢复的条件。evidenceIds 只填已有证据编号，没有就填空数组。';
 const PUBLICATION_REVIEW_PROMPT = defineRolePrompt('workflow.publication_review', '发布审校', agentPersonas.publisher,
@@ -1124,6 +1124,7 @@ export function createWritingCollaboration(options: {
           : commentary && !recheck?.paragraphs ? eventProgressCues(body.content) : [];
         const ledger = recheck?.paragraphs ? null : stageArtifact(storage, projectId, runId, 'research');
         const plans = ledger ? reportedPlanCues(ledger, body.content) : [];
+        const sourcePlans = sourcePlanCues(ledger, body.content);
         const closingActions = recheck?.paragraphs ? [] : closingActionCues(body.content);
         const mechanism = commentary && !recheck?.paragraphs ? mechanismCues(body.content) : undefined;
         const receipts = commentary && !recheck?.paragraphs ? receiptQuestions(body.content) : [];
@@ -1151,6 +1152,8 @@ export function createWritingCollaboration(options: {
             ...(closingActions.length ? { closingActions } : {}),
             ...(receipts.length ? { receiptQuestions: receipts, receiptCheck: '逐个检查这些追问的前提。可供识别的迹象、应当发送的要求，都不能证明已经发出并送达。若保留询问接收者的写法，在回执中引出送达依据。缺依据且只涉及局部，在 lintEdits 中改成先问是否发生，或只保留有根据的动作，不另加免责声明。' } : {}),
             ...(mechanism ? { mechanism, mechanismCheck: '对照文中仍未知的步骤和归因。若是同一环节且没有新依据，不能凭缺少记录或最终结果认定它出了错。问句也要看前提。先问动作有没有发生，再问由谁经手、为何没奏效。不能预设动作已经发生或被跳过。影响中心判断就把断言原句交回主笔，在 issue 引出前文。不同环节、有新证据或明确的条件推演照留。' } : {}),
+            ...(sourcePlans.length ? { sourcePlans,
+              timingCheck: '对照 sourcePlans 中同一主体和动作的原文。没有后续实施依据时，把正文的时态恢复到原文，只改错处，不附说明。' } : {}),
             ...(plans.length ? { plans,
               planCheck: '对照 plans 里的报道原句和正文前后两处。原句只作证据。前面是打算，后面却说做了，没有同一人的后续事实就用 lintEdits 把后一句改回当事人的打算。不同人、有后续报道的照留。' } : {}),
             ...(orderCues.length ? { orderCues,

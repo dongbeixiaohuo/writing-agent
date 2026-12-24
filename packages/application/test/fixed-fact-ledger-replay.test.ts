@@ -690,6 +690,10 @@ test('a search gap judges the original claim, not whether the previous search pr
   assert.equal(gapStatement(quote, '原文只说明了两项，材料无法确认第三项。'), quote);
   assert.equal(gapStatement(quote, '缺少证明大会已经表决的直接依据。'), quote);
   assert.equal(gapStatement(quote, '缺少本次表决于3月6日举行的直接证据。'), quote);
+  assert.equal(gapStatement(quote, '本条依据未直接载明第三项表决结果。'), quote);
+  assert.equal(gapStatement(quote, '大会召开有依据，但表决结果未见于本条所引依据。'), quote);
+  assert.equal(gapStatement('晨报报道', '表决日期已确认，但“晨报”这一来源归属缺少直接证明。'), '晨报报道');
+  assert.equal(gapStatement('受访者提交了材料', '受访者缺少直接证据，申请被退回。'), '受访者缺少直接证据，申请被退回。');
   assert.equal(gapStatement(quote, '缺少证明文件的申请被退回。'), '缺少证明文件的申请被退回。');
   assert.equal(gapStatement(quote, '第三项获通过'), '第三项获通过');
   assert.equal(gapStatement('申请未获批准', '申请未获批准'), '申请未获批准');

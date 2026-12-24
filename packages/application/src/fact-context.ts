@@ -70,7 +70,7 @@ export type FactBinding = { body: FactArtifact; evidence: FactArtifact; titleVer
 type PreparedClaim = { claimId: string; claimText: string; articleQuote: string; bodyQuote?: string; requireTitleSupport?: true;
   requireCorrectionSupport?: true;
   /** Only written by the local preparation receipt, never supplied by extraction. */
-  recheck?: { articleQuote: string; passage: import('./fact-evidence-windows.js').FactWindow };
+  recheck?: { articleQuote: string; passage: import('./fact-evidence-windows.js').FactWindow; wholeClaim?: true };
   location: 'body' | 'title' | 'distributionCopy'; matchedEvidenceIds: string[];
   ledgerMatches?: { ledgerId: string; anchor: string; caseKey?: string }[]; candidateEvidenceIds?: string[]; previousBlockerFinding?: string;
   suggestedQuery?: string; checkReason?: 'key_fact' | 'suspected_error'; risk?: 'red' | 'yellow' | 'green' };

@@ -5,6 +5,7 @@ import { intakeSearchReceipts } from './intake-research.js';
 import { dateReportSummary, reportHeader, reportTime } from './report-time.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
+import { completedActionClauses } from './action-timing.js';
 
 const MAX_FULL_READINGS = 4;
 // Keep the planner and draft bookmark resolver in step with the research selector.
@@ -211,6 +212,22 @@ function matchingStoryLines(lines: ReturnType<typeof storyLines>, moments: reado
 
 export function storyExcerpts(ledger: ArtifactVersion | null, body: string, moments: readonly StoryMoment[]) {
   return matchingStoryLines(storyLines(ledger), moments, body).map(row => row.text);
+}
+
+// The draft may contain only the result, with no earlier sentence about
+// the plan. Compare with the selected source itself, including action_step
+// receipts. A later receipt documenting the action takes precedence.
+export function sourcePlanCues(ledger: ArtifactVersion | null, body: string) {
+  if (ledger?.kind !== 'evidence' || ledger.actor.kind !== 'agent' || ledger.actor.id !== 'writing-pack/researcher') return [];
+  const sources = readingSelections(ledger.content);
+  return completedActionClauses(body).flatMap(({ clause, plans }) => {
+    if (sources.some(s => s.quote.includes(clause))) return [];
+    for (const source of sources) {
+      const original = plans.find(plan => source.quote.includes(plan));
+      if (original) return [{ evidence_id: source.lead.evidenceId, original, clause }];
+    }
+    return [];
+  });
 }
 
 // The ending can quietly turn someone's intention into an outcome, even

@@ -6,6 +6,7 @@ import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
+import { upgradesPlannedAction } from './action-timing.js';
 import { articleProseFindings, articleSourceFormFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
@@ -37,7 +38,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。补设例时让读者直接看见两种说法或做法，会让谁下一步做出什么不同的事。一个日常细节就够。人物只能提醒、核对时，别让他擅自改变原意、替当事人拍板。别编造专业规则、权利或实验结果。exampleDetails 是提纲和原稿共有的设例细节。修解释时留下这些细节，让读者看出差别如何改变决定。细节本身有问题或作者不要才舍去。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
   '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述，别把几条修改逐一拼进末段。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
-  '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
+  '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。压缩一段时，先删重复的评说，保住能复原人物处境、还原经过的独有动作和物件。修正推断只收窄推断，别给事实另贴一段免责声明。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
   '有 originQuote，或只改一条完整原句就够时，用 sentence。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
@@ -250,6 +251,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   });
   const { questionRuns, questionLinks } = practicalGuide ? { questionRuns: [], questionLinks: [] }
     : questionRunCues(paragraphs, visible);
+  // Link only questions that actually preview the repeated items. Don't infer
+  // the direction from an unrelated question elsewhere in the same paragraph.
+  const previews = new Map(questionRuns.map(run => [run.id, run.quotes]));
+  const questionPreviews = listEchoes.flatMap(({ earlier, later, items }) => {
+    const asks = (id: string) => previews.get(id)?.some(q => items.every(term => q.includes(term)));
+    return asks(earlier) && !asks(later) ? [{ earlier, later }] : [];
+  });
   const headingQuestions = practicalGuide ? [] : headingQuestionEchoes(paragraphs)
     .filter(hit => !visible || (visible.has(hit.heading) && visible.has(hit.paragraph)));
   const repeatedQuotes = scope || practicalGuide ? [] : repeatedDialogue(paragraphs);
@@ -266,7 +274,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const systemPrompt = [
     humanizer,
     '提交前按所有改动拼起来的结果连读上段末句、小标题和下段开头。转场和标题在问同一个问题时，留标题，让前一段停在具体进展上。后段直接回答，别把题再问一次。',
-    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。分工或步骤讲清一遍就够。后文又按相同顺序逐项提问、重列要求或换说法时，压掉重列的部分，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。后文只是逐项重问就压掉重问，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(questionPreviews.length ? ['questionPreviews 指前面连问，后面才展开。对照 questionRuns 里的原句，若 earlier 只是预告，缩短前面的问法，直接接到最值得追的那一步。保住 later 的具体解释和前文独有的线索。问题各有实质意义就保留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
@@ -298,12 +307,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
       '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。跨节看后一处有无新发现，只改重复部分。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
     ] : []),
-    ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。别删改变事实、条件、归属或判断强弱的限定。'] : []),
+    ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。连续两句都在排除猜测时，连起来看，保留前面有出处的动作，直接接后面的解释。别删改变事实、条件、归属或判断强弱的限定。'] : []),
     ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),
   ].join('');
   return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
     ...(questionRuns.length ? { questionRuns } : {}),
+    ...(questionPreviews.length ? { questionPreviews } : {}),
     ...(questionLinks.length ? { questionLinks } : {}),
     ...(headingQuestions.length ? { headingQuestions } : {}),
     ...(questionEchoes.length ? { questionEchoes } : {}),
@@ -1876,6 +1886,9 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       // Historical receipts remain reproducible with the previous boundary rules.
       if (options.preserveBoundaries !== false) {
         if (!options.legacySentenceChecks && edit.kind !== 'section_heading' && edit.kind !== 'material') {
+          if (upgradesPlannedAction(revised, candidate)) {
+            fail('这处改动把计划写成了已经发生。核对原句，保留表示计划的动词，不要自行确认进展。');
+          }
           if (deniesOpenQuestion(content.slice(change.start, change.end), change.replacement)) {
             fail('这条润色把尚不能确定的事改成了否定断言。保留原句的判断强度。');
           }

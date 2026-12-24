@@ -163,6 +163,68 @@ it('treats a named outlet reporting a number as a byline only on its selected so
     assert.equal(localFactPassage(claim(title + detail), [selected], [selected.url]), undefined);
 });
 
+it('binds both actions when a headline hands a dated sequence back to the body', () => {
+  const early = '3月13日，滨江市公共图书馆开始对外征集延时开放意见';
+  const late = '3月20日，市区文化活动中心公布延长开放方案';
+  const text = early + '；' + late + '。';
+  const rows = [late, '3月13日，滨江市公共图书馆闭馆清点藏书。', early, early.replace('3月13日', '4月13日')].map((s, i) => ({
+    evidence_id: 'E04' + i, source_url: 'https://example.org/' + i, claim_text: s, source_quote: s, use_boundary: '按报道'
+  }));
+  const ledger = ledgerEntries(JSON.stringify({ claims: rows }));
+  const point = { articleQuote: text, claimText: text, location: 'body' as const, separateBodyFact: true as const,
+    suggestedQuery: text, matchedEvidenceIds: ['E040'] };
+  const receipts = rows.map(r => source(r.source_url, r.source_quote));
+  assert.deepEqual(prepareWithLocalSources(point, 0, ledger, receipts).matchedEvidenceIds, ['E040', 'E042']);
+  assert.deepEqual(prepareWithLocalSources(point, 0, ledger, receipts.slice(0, 2)).matchedEvidenceIds, ['E040']);
+});
+
+it('matches an unsigned excerpt to a uniquely credited approved copy without transplanting credits', () => {
+  const text = '交通服务中心发布的统计表显示，六月夜间公交线路累计运送乘客三万余人次。';
+  const other = '城北车站原定今天开放临时窗口。';
+  const anonymous = source('https://example.org/reprint', text);
+  const signed = source('https://example.org/report', '# 夜班公交\n江城日报江城7月9日电 ' + other + '\n' + text);
+  const point = claim('据江城日报报道，' + text);
+  const mark = { sourceUrl: anonymous.url, quote: text };
+  const marks = [mark, { sourceUrl: signed.url, quote: other }];
+  const lookup = (copy = signed, approved = marks, used: string[] = [], extra: Source[] = []) =>
+    bookmarkedGapPassage(point, [anonymous, copy, ...extra], [mark], used, approved);
+  const matched = lookup()!;
+  assert.equal(matched.url, signed.url);
+  assert.ok(matched.text.startsWith('江城日报'));
+  assert.ok(matchesLocalPassage(matched, [signed]));
+  assert.equal(lookup(signed, [mark])?.url, anonymous.url);
+  assert.equal(lookup(signed, marks, [signed.url])?.url, anonymous.url);
+  assert.equal(lookup({ ...signed, text: signed.text.replace('三万', '四万') })?.url, anonymous.url);
+  assert.equal(lookup({ ...signed, text: signed.text.replace('江城日报', '晨报') })?.url, anonymous.url);
+  const duplicate = { ...signed, url: signed.url + '/more' };
+  assert.equal(lookup(signed, [...marks, { sourceUrl: duplicate.url, quote: other }], [], [duplicate])?.url, anonymous.url);
+});
+
+it('keeps a reported status distinct from a disabled system and supplies the approved attributed passage', () => {
+  const related = '服务中心核对了申请人的预约记录，照常为申请人办理现场手续，并出具一张纸质回执。';
+  const quote = '预约核验显示未生效，服务中心照常为申请人办理现场手续，并出具一张纸质回执。';
+  const text = '据江城日报相关报道，' + quote.replace('核验显示', '核验系统显示');
+  const point = { articleQuote: text, claimText: text.replace('系统显示未生效', '系统并未生效'),
+    location: 'body' as const, suggestedQuery: '预约核验系统并未生效', matchedEvidenceIds: ['E042'] };
+  const url = 'https://example.org/desk';
+  const ledger = ledgerEntries(JSON.stringify({ claims: [{ evidence_id: 'E042', source_url: url,
+    claim_text: related, source_quote: related, use_boundary: '仅供核对现场手续' }] }));
+  const reports = [source(url, related), source(url + '/original', '江城日报记者报道。' + quote)];
+  const books = [{ sourceUrl: url + '/original', quote }];
+  const prepared = prepareWithLocalSources(point, 0, ledger, reports, books);
+  assert.equal(prepared.claimText, text);
+  assert.deepEqual(prepared.matchedEvidenceIds, ['E042']);
+  assert.ok(prepared.recheck);
+  assert.ok(prepared.recheck.passage.text.includes(quote));
+  assert.ok(prepared.recheck.passage.text.includes('江城日报记者'));
+  assert.equal(prepared.recheck.passage.url, books[0]!.sourceUrl);
+  assert.equal(prepareWithLocalSources(point, 0, ledger, reports, []).recheck, undefined);
+  assert.equal(prepareWithLocalSources(point, 0, ledger, reports.slice(0, 1), books).recheck, undefined);
+  const reply = '市民服务中心在答复市民提问时解释，' + quote;
+  assert.ok(prepareWithLocalSources({ ...point, articleQuote: reply, claimText: reply }, 0, ledger,
+    [reports[0]!, source(books[0]!.sourceUrl, reply)], books).recheck?.passage.text.includes(quote));
+});
+
 it('does not use the earlier announcement as evidence of a later dated action', () => {
   const oldUrl = 'https://example.org/earlier';
   const url = 'https://example.org/decision';

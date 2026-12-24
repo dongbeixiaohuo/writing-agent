@@ -24,6 +24,20 @@ import { loadDesktopProviderProfile, markDesktopProviderVerified } from '../src/
 import { WritingApplicationService } from '../../../packages/application/src/index.js';
 import { seedFailureAnalysisWorkspace } from '../../../tests/fixtures/failure-analysis-workspace.js';
 
+test('desktop startup recovers the workspace before the bridge can consume a saved decision', t => {
+  const root = mkdtempSync(join(tmpdir(), 'wa-startup-handoff-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const recovery = t.mock.method(WritingApplicationService.prototype, 'recoverWorkspace');
+  const proceed = WritingApplicationService.prototype.continuePendingHandoffs;
+  const handoffs = t.mock.method(WritingApplicationService.prototype, 'continuePendingHandoffs',
+    function (this: WritingApplicationService, model: Parameters<typeof proceed>[0]) {
+      assert.equal(recovery.mock.callCount(), 1);
+      return proceed.call(this, model);
+    });
+  const host = new DesktopApplicationHost({ workspacePath: root, providerProfilePath: join(root, 'provider.json') });
+  try { assert.equal(handoffs.mock.callCount(), 1); } finally { host.close(); }
+});
+
 test('desktop prompt defaults reach the model and existing manuscripts retain the selected text across restart', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wa-role-prompt-'));
   const seen: string[] = [];

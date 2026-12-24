@@ -807,6 +807,7 @@ it('routes a saved title intent directly to the specialist and presents the save
     assert.match(expert.messages[0]!.content, /别把改过后的结果算给最初那个人或工具/u);
     assert.ok(expert.messages[0]!.content.includes(buildExpertInstructions('title')), 'actual request must contain migrated title expertise');
     assert.match(expert.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
+    assert.match(expert.messages[0]!.content, /整组写完再排首推.*具体动作、选择或反差/u);
     assert.match(expert.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(expert.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);
     assert.match(expert.messages[1]!.content, /给三个不同标题/u);

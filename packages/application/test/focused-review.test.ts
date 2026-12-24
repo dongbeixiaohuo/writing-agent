@@ -7,6 +7,27 @@ import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFor
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
+test('local copyedits cannot upgrade a scheduled action even by deleting a single character', () => {
+  const change = (original: string, quote: string, replacement: string) =>
+    applyLintEdits(original, 'body', { baseBodyVersionId: 'body',
+      edits: [{ kind: 'wording', quote, replacement, reason: '调整语病。' }] }, []);
+  const mixed = '运输公司已将会同车站安排夜班车。';
+  assert.equal(change(mixed, '已将会同', '已会同').rejected.length, 1);
+  assert.equal(change(mixed, '已将会同', '将会同').content, '运输公司将会同车站安排夜班车。');
+  assert.equal(change('校方计划开设夜间课程。', '计划', '已经').rejected.length, 1);
+  assert.equal(change('校方已将安排发给家长。', '发给', '发给了').rejected.length, 0);
+});
+
+test('treats a redundant denial pair as a reading hint, never a mandatory deletion', () => {
+  const a = '但风险不等于本次已经查实的结论。';
+  const b = '不能据此认定有人失信，也不能把一次延迟直接换算成恶意。';
+  const body = a + b + '两张单子上签字的并非同一人。';
+  assert.deepEqual(articleProseFindings(body).find(f => f.rule === 'stance_check')?.examples, [a, b]);
+  assert.deepEqual(articleSourceFormFindings(body), []);
+  assert.deepEqual(articleProseFindings('他说：“' + body + '”'), []);
+  assert.deepEqual(articleProseFindings('资料没有写哪天送达，不能据此确定签收日期。'), []);
+});
+
 test('model edits bind to the requested draft, preserving real version conflicts and exact anchor checks', () => {
   const draft = '580448e7-cbc5-433a-9621-31aa7fee7ad9';
   const typo = draft.replace('433a', '433e');
@@ -923,6 +944,23 @@ test('light editing leaves the author’s explanation tentative and still applie
   ] }, []);
   assert.equal(edited.content, content.replace('有有', '有'));
   assert.match(edited.rejected[0]!.message, /确定的原因/u);
+});
+
+test('identifies an early question list that previews the later explanation, without targeting the answer', () => {
+  const question = '谁核对装箱封条，谁登记出库时间，谁确认到站情况？';
+  const answer = '仓管核对装箱封条，司机登记出库时间，收货人确认到站情况。';
+  const state = (first: string, last: string, guide = false, scope?: { id: string; text: string }[]) =>
+    JSON.parse(finalLintMessages(['# 交接', first, '## 到站', last].join('\n\n'), 'b', guide, [], undefined, undefined, scope)
+      .userMessage.split('COLLABORATION_STATE=')[1]!);
+  const testCase = state(question + '签收单上有两种笔迹。', answer);
+  assert.deepEqual(testCase.listEchoes, [{ earlier: 'p2', later: 'p4', items: ['核对装箱封条', '登记出库时间', '确认到站情况'] }]);
+  assert.deepEqual(testCase.questionPreviews, [{ earlier: 'p2', later: 'p4' }]);
+  assert.equal(state(answer, question).questionPreviews, undefined);
+  assert.equal(state(question, question).questionPreviews, undefined);
+  assert.equal(state('谁来，谁走，谁管？' + answer, answer).questionPreviews, undefined);
+  assert.equal(state('“' + question + '”', answer).questionPreviews, undefined);
+  assert.equal(state(question, answer, true).questionPreviews, undefined);
+  assert.equal(state(question, answer, false, [{ id: 'p4', text: answer }]).questionPreviews, undefined);
 });
 
 test('the lint pass points to re-listed questions but preserves the next step and purposeful callbacks', () => {

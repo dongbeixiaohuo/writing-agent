@@ -455,11 +455,37 @@ export function localFactPassage(claim: Claim, sources: readonly Source[], prefe
 export type ReadingBookmarks = ReadonlyArray<Pick<NonNullable<PrewritingAssessment['readingRoute']>['moments'][number],
   'quote' | 'sourceUrl' | 'quoteZh' | 'supportedClaim'>>;
 
+// An unsigned reprint and a credited dispatch may both be selected. Switch
+// receipts only for an exact duplicate in a single other approved original.
+// Bind the whole new window, never a credit pasted onto someone else's words.
+function creditedCopy(claim: Claim, window: FactWindow, sources: readonly Source[], approved: ReadingBookmarks,
+  previousUrls: readonly string[]): FactWindow | undefined {
+  const outlet = /据《?([\p{Script=Han}·]+?)》?(?:相关)?报道/u.exec(claim.articleQuote)?.[1];
+  const text = window.text.trim();
+  if (!outlet || !text || window.text.includes(outlet)) return;
+  const matches: FactWindow[] = [];
+  for (const s of sources) {
+    if (s.localKind !== 'research' || s.url === window.url || previousUrls.includes(s.url) ||
+        !approved.some(b => b.sourceUrl === s.url && b.quote.trim() && s.text.includes(b.quote.trim()))) continue;
+    const offset = s.text.indexOf(text);
+    if (offset < 0 || offset !== s.text.lastIndexOf(text)) continue;
+    const before = s.text.slice(0, offset);
+    const start = before.indexOf('\n' + outlet) + 1;
+    const header = before.slice(start);
+    const finish = offset + (s.text.startsWith(window.text, offset) ? window.text.length : text.length);
+    if (!header.startsWith(outlet) || !/^[^\n]*\d+月\d+日电/u.test(header) ||
+        /\n#{1,6}\s/u.test(header) || finish - start > 1200) continue;
+    const passage = { ...s, claimId: claim.claimId, start, text: s.text.slice(start, finish) };
+    if (chooseFactGapWindows(claim, [passage], previousUrls).length) matches.push(passage);
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 // The first comparison can match an older ledger entry on topic alone.
 // For its missing point, also consider the originals selected from other
 // sources in the approved outline. A planning note is never proof.
 export function bookmarkedGapPassage(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
-  previousUrls: readonly string[]): FactWindow | undefined {
+  previousUrls: readonly string[], approved: ReadingBookmarks = bookmarks): FactWindow | undefined {
   const candidates = sources.filter(s => s.localKind === 'research' && !previousUrls.includes(s.url) &&
     bookmarks.some(b => b.sourceUrl === s.url && b.quote.trim() && s.text.includes(b.quote.trim())));
   if (!candidates.length) return;
@@ -477,7 +503,16 @@ export function bookmarkedGapPassage(claim: Claim, sources: readonly Source[], b
     if (index < 0 || index !== source.text.lastIndexOf(literal) || index >= end || index + literal.length <= located.start) continue;
     const start = Math.min(index, located.start);
     const finish = Math.max(index + literal.length, end);
-    if (finish - start <= 1200) return { ...located, start, text: source.text.slice(start, finish) };
+    // Keep the original dateline/credit in view when the article attributes
+    // the action to a publication and both fit in the same source window.
+    if (start && finish <= 1200 && /报道|记者|转述|援引|刊发/u.test(claim.articleQuote) &&
+        /记者|来源|通讯员|(?:\d+日|当地时间)电/u.test(source.text.slice(0, start))) {
+      return { ...located, start: 0, text: source.text.slice(0, finish) };
+    }
+    if (finish - start <= 1200) {
+      const window = { ...located, start, text: source.text.slice(start, finish) };
+      return creditedCopy(claim, window, sources, approved, previousUrls) ?? window;
+    }
   }
 }
 

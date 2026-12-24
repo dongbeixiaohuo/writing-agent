@@ -100,6 +100,23 @@ class PluginIsolatedInstallTests(unittest.TestCase):
                 (plugin_data / "runtime" / "scripts" / "export_markdown_to_html.ts").exists()
             )
 
+            # A bare domutils 4 override installs cleanly but breaks Cheerio's
+            # selector adapter at runtime. Exercise both ESM and the CJS path used by juice.
+            subprocess.run(
+                [node, "--input-type=module", "-e", """
+                    import assert from 'node:assert/strict';
+                    import { load } from 'cheerio';
+                    import juice from 'juice';
+                    const html = '<article><p>A</p><p class="lead">B</p></article>';
+                    const $ = load(html);
+                    assert.equal($('article > p.lead:nth-child(2)').text(), 'B');
+                    assert.match(juice('<style>article p.lead { color: red }</style>' + html), /color: red/);
+                """],
+                cwd=plugin_data,
+                check=True,
+                timeout=30,
+            )
+
             markdown = workspace / "articles" / "isolated.md"
             markdown.write_text("# 隔离插件测试\n\n这是一段正文。\n", encoding="utf-8")
             export = subprocess.run(
