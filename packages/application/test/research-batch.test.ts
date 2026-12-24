@@ -9,9 +9,20 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { createFactSearchTools, RESEARCH_BATCH_SEARCH_ORIGIN, resolveSavedNumberedSearchResult } from '../src/fact-search.js';
 import { executeResearchBatch } from '../src/research-batch.js';
-import { lightResearchPolicy, lightResearchTools } from '../src/light-research.js';
+import { lightResearchPolicy, lightResearchTools, preferFieldReports } from '../src/light-research.js';
 import { mergeResearchSupplement } from '../src/research-evidence.js';
 import { researchReadings } from '../src/research-readings.js';
+
+it('surfaces a field report beyond the preview without moving another query or changing receipt IDs', () => {
+  const hits = ['发布最新进展。', '建议记者走访。', '复述昨天的通报。', '记者在站台看到调度员把交接单交给司机。']
+    .map((text, i) => ({ id: 'Q1R' + (i + 1), group: 'one', text }));
+  const rule = { id: 'Q2R1', group: 'two', text: '交班流程规定。' };
+  const original = [hits[0]!, rule, ...hits.slice(1)];
+  const ranked = preferFieldReports(original);
+  assert.deepEqual(ranked, [hits[3], rule, hits[0], hits[1], hits[2]]);
+  assert.equal(ranked[0], original[4]);
+  assert.equal(original[0]!.id, 'Q1R1');
+});
 
 const run = { projectId: 'p', runId: 'r' };
 const permissionGrant = createToolPermissionGrant({ ...run, permissions: ['network:https:read'] });

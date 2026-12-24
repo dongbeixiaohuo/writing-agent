@@ -24,7 +24,7 @@ import { PREWRITING_INSTRUCTIONS, PREWRITING_OUTPUT_CONTRACT, PREWRITING_JSON_SC
   completeColumnOutline, READING_SELECTION_OUTPUT_CONTRACT, READING_SELECTION_JSON_SCHEMA, READING_DRAFT_INSTRUCTIONS, READING_MATERIAL_GUIDANCE,
   DRAFT_SCENE_CONTRAST_GUIDANCE, GUIDE_MATERIAL_GUIDANCE, GUIDE_OUTLINE_INSTRUCTIONS, GUIDE_RESEARCH_INSTRUCTIONS, isPracticalGuide,
   NARRATIVE_DRAFT_GUIDANCE, NARRATIVE_OUTLINE_GUIDANCE, STORY_MATERIAL_GUIDANCE, STORY_OUTLINE_GUIDANCE } from './prewriting.js';
-import { discoveryPreviews, draftReadingNotes, draftStudyBookmarks, eventDraftReadings, eventReferences, eventReports, fitResearchReadings, hasReportedCase, narrativeContext, openingTestimony, outlineSourceReadings, recurringDetailContext, readingExcerpt, reviewBookmarkMatches, reportedPlanCues, researchReadings, sectionSourceLines, storyExcerpts, storyReferences, unattributedStudyRelay, writingSourceReading } from './research-readings.js';
+import { discoveryPreviews, draftReadingNotes, draftStudyBookmarks, eventDraftReadings, eventReferences, eventReports, fitResearchReadings, hasReportedCase, narrativeContext, openingTestimony, outlineSourceReadings, recurringDetailContext, readingExcerpt, reviewBookmarkMatches, reportedPlanCues, sourcePlanCues, researchReadings, sectionSourceLines, storyExcerpts, storyReferences, unattributedStudyRelay, writingSourceReading } from './research-readings.js';
 import { writingDate } from './intake-research.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, selectedResearchGaps, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
@@ -110,9 +110,9 @@ const PUBLICATION_REVIEW_PREFIX = 'ACTOR=review_publish。';
 const PUBLICATION_REVIEW_CONTRACT = '只提交审校意见，不重写全文、不暴露内部字段、不因风格完成而判定可发。这轮审校不替代独立事实核查。';
 const PUBLICATION_OPENING_CONTRACT = '\nconfirmedOpening 如有，是作者确认的提纲安排。核对它与作者最新要求在稿件中的落实情况。报道与亲历的来源边界以引文、原始材料或授权的一手经历为准。条件明确、推演只在设想内的思想实验可以直接保留。';
 const EVENT_MATERIAL_GUIDANCE = [
-  '写人，选一件只有他才有的小事。讲流程，跟一件事走到改变结果的决定，分清实际经过、通行做法和作者建议。结果一样，原因可能不同。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
+  '写人，选一件只有他才有的小事。讲流程，保留原文中能看出前后变化的具体动作、物件与去向。跟到改变结果的决定，让读者看清上一环节交出了什么，下一环节凭什么行动。实际经过、通行做法和作者建议要分清。结果一样，原因可能不同。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
   '报道中的愿望、表态和行动各用一个准确的动词写清，核查说明留在后台。对照 currentDate，优先写与主线有关的最新现场。只见预告就写谁当时打算做什么，别把计划数当实绩，也别据此断言至今没做。别补心理、日期或结果。',
-  '写清评论是谁的主张，别代读者树一个没人提出的极端说法。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
+  '把谁观察到什么、谁提出什么直接写进句子。已经用了归属或条件，就直接解释区别和后果，不用再列不能据此指控谁。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
 ].join('\n');
 const PUBLICATION_OPENING_FINDINGS = '\n已确认开头被擅自更换时用 kind=other；把设想写成有出处的事或混淆来源时用 attribution，将设想推出的结果写成现实概括时用 inference。实质偏差填 severity=required；逐字引用当前初稿中能唯一定位的原句，开头缺失时引用实际替代它的正文句。issue 写明哪里偏离了约定或误认了来源，repairTarget 说明应落实的入口或要恢复的条件。evidenceIds 只填已有证据编号，没有就填空数组。';
 const PUBLICATION_REVIEW_PROMPT = defineRolePrompt('workflow.publication_review', '发布审校', agentPersonas.publisher,
@@ -1124,6 +1124,7 @@ export function createWritingCollaboration(options: {
           : commentary && !recheck?.paragraphs ? eventProgressCues(body.content) : [];
         const ledger = recheck?.paragraphs ? null : stageArtifact(storage, projectId, runId, 'research');
         const plans = ledger ? reportedPlanCues(ledger, body.content) : [];
+        const sourcePlans = sourcePlanCues(ledger, body.content);
         const closingActions = recheck?.paragraphs ? [] : closingActionCues(body.content);
         const mechanism = commentary && !recheck?.paragraphs ? mechanismCues(body.content) : undefined;
         const receipts = commentary && !recheck?.paragraphs ? receiptQuestions(body.content) : [];
@@ -1151,6 +1152,8 @@ export function createWritingCollaboration(options: {
             ...(closingActions.length ? { closingActions } : {}),
             ...(receipts.length ? { receiptQuestions: receipts, receiptCheck: '逐个检查这些追问的前提。可供识别的迹象、应当发送的要求，都不能证明已经发出并送达。若保留询问接收者的写法，在回执中引出送达依据。缺依据且只涉及局部，在 lintEdits 中改成先问是否发生，或只保留有根据的动作，不另加免责声明。' } : {}),
             ...(mechanism ? { mechanism, mechanismCheck: '对照文中仍未知的步骤和归因。若是同一环节且没有新依据，不能凭缺少记录或最终结果认定它出了错。问句也要看前提。先问动作有没有发生，再问由谁经手、为何没奏效。不能预设动作已经发生或被跳过。影响中心判断就把断言原句交回主笔，在 issue 引出前文。不同环节、有新证据或明确的条件推演照留。' } : {}),
+            ...(sourcePlans.length ? { sourcePlans,
+              timingCheck: '对照 sourcePlans 中同一主体和动作的原文。没有后续实施依据时，把正文的时态恢复到原文，只改错处，不附说明。' } : {}),
             ...(plans.length ? { plans,
               planCheck: '对照 plans 里的报道原句和正文前后两处。原句只作证据。前面是打算，后面却说做了，没有同一人的后续事实就用 lintEdits 把后一句改回当事人的打算。不同人、有后续报道的照留。' } : {}),
             ...(orderCues.length ? { orderCues,

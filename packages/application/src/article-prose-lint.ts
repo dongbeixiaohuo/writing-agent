@@ -601,6 +601,11 @@ function hasClosingCauseList(sentence: string, previous: string): boolean {
 // These constructions can be useful distinctions. Only ask the language
 // editor to test the sentence in context. Never count them against the budget.
 function possibleRedundantStance(sentence: string, previous: string, voice: string, end: number) {
+  // Flag both halves of a disclaimer, including a second sentence that
+  // speculates about wrongdoing merely to deny it. Never strip it here.
+  if (/^(?:但|不过|然而)?(?:这(?:种|些)?|上述)?(?:风险|隐患|可能性|推测|线索|迹象)(?:并)?(?:不等于|并非|不是|不能当成)(?:本案|本次|这次|已经|已|调查|最终|查实|事实)/u.test(sentence) ||
+      (!editorialQualification(sentence) &&
+        /^(?:但|也)?不能(?:据此|由此|就此)(?:说|断言|认定|断定|推断)[^。！？\n]*[，,；;]也不能/u.test(sentence))) return true;
   const alternatives = /(?:可能|或许|也许|或者).*(?:可能|或许|也许|或者)/u;
   if (/^(?:仅凭|单凭|只看|光看|只凭|据此)/u.test(sentence) && /不能|无法|没法|难以/u.test(sentence) &&
       alternatives.test(previous) && /^[^。！？!?\n]*(?:要|得|须|先|看|查|分辨|区分)/u.test(voice.slice(end))) return true;

@@ -7,6 +7,27 @@ import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFor
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
+test('local copyedits cannot upgrade a scheduled action even by deleting a single character', () => {
+  const change = (original: string, quote: string, replacement: string) =>
+    applyLintEdits(original, 'body', { baseBodyVersionId: 'body',
+      edits: [{ kind: 'wording', quote, replacement, reason: '调整语病。' }] }, []);
+  const mixed = '运输公司已将会同车站安排夜班车。';
+  assert.equal(change(mixed, '已将会同', '已会同').rejected.length, 1);
+  assert.equal(change(mixed, '已将会同', '将会同').content, '运输公司将会同车站安排夜班车。');
+  assert.equal(change('校方计划开设夜间课程。', '计划', '已经').rejected.length, 1);
+  assert.equal(change('校方已将安排发给家长。', '发给', '发给了').rejected.length, 0);
+});
+
+test('treats a redundant denial pair as a reading hint, never a mandatory deletion', () => {
+  const a = '但风险不等于本次已经查实的结论。';
+  const b = '不能据此认定有人失信，也不能把一次延迟直接换算成恶意。';
+  const body = a + b + '两张单子上签字的并非同一人。';
+  assert.deepEqual(articleProseFindings(body).find(f => f.rule === 'stance_check')?.examples, [a, b]);
+  assert.deepEqual(articleSourceFormFindings(body), []);
+  assert.deepEqual(articleProseFindings('他说：“' + body + '”'), []);
+  assert.deepEqual(articleProseFindings('资料没有写哪天送达，不能据此确定签收日期。'), []);
+});
+
 test('model edits bind to the requested draft, preserving real version conflicts and exact anchor checks', () => {
   const draft = '580448e7-cbc5-433a-9621-31aa7fee7ad9';
   const typo = draft.replace('433a', '433e');

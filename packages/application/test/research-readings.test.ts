@@ -11,7 +11,7 @@ import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intak
 import { selectedResearchGaps } from '../src/light-research.js';
 import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
-import { sectionSourceLines } from '../src/research-readings.js';
+import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
 
@@ -365,6 +365,19 @@ it('passes a speaker’s words to the title only when this draft and the selecte
   assert.deepEqual(storyReferences(ledger, onPage, [], new Set(['E042'])), [{ evidence_id: 'E042', text }]);
   assert.deepEqual(storyReferences(ledger, onPage, [], new Set(['E041'])), []);
   assert.deepEqual(storyReferences(ledger, '只是感叹了一句。', [], new Set(['E042'])), []);
+});
+
+it('finds a single mistaken status in an action receipt even without a previous mention of the plan', () => {
+  const original = '图书馆将会同学校开放夜间阅览室';
+  const claim = { evidence_id: 'E042', claim_type: 'action_step', source_url: url,
+    verification_status: 'search_excerpt', source_quote: original + '。', claim_text: '夜间开放安排。' };
+  const ledger = (more = '') => ({ ...research, content: JSON.stringify({ claims: [claim,
+    { ...claim, evidence_id: 'E043', source_quote: more }] }) });
+  for (const clause of ['图书馆已会同学校开放夜间阅览室', '图书馆已将会同学校开放夜间阅览室']) {
+    assert.deepEqual(sourcePlanCues(ledger(), clause + '。'), [{ clause, evidence_id: 'E042', original }]);
+    assert.deepEqual(sourcePlanCues(ledger(clause + '。'), clause + '。'), []);
+  }
+  assert.deepEqual(sourcePlanCues(ledger(), original + '。学校已开放夜间阅览室。'), []);
 });
 
 it('compares a completed action across sections with the same person’s original plan', () => {
