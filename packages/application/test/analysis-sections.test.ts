@@ -102,6 +102,7 @@ test('the outline can revise the first interpretation after reading a detail and
   const replay = await replayReadingHandoff({ ...column, columnSketch(request) {
     const state = stateOf(request);
     assert.match(request.messages[0]!.content, /各自想办成什么.*下一步/u);
+    assert.match(request.messages[0]!.content, /概述与经过说的是同一件事，选经过/u);
     assert.ok(state.sketchSchema.properties.moments);
     assert.equal(state.sketchSchema.properties.narrativePlan, undefined);
     assert.deepEqual(state.sourceReadings, [{ url: reading.url, text: reading.text }]);
@@ -110,6 +111,7 @@ test('the outline can revise the first interpretation after reading a detail and
     const state = stateOf(request);
     assert.deepEqual(state.discoveries, [moment]);
     assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
+    assert.match(state.discoveryUse, /动作.*条件一起取进书签/u);
     assert.equal(state.evidenceQuestion, undefined);
     assert.ok(state.outlineOutputSchema.properties.prewriting.properties.narrativePlan);
     return { prewriting: { readingRoute: { moments: [moment] }, readerPayoff: revised,

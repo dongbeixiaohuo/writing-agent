@@ -409,6 +409,40 @@ it('can fix a collision and a side detail together and keep the first correction
   } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
+it('asks only the lead to identify the event when an update and a procedural question omit it', () => {
+  const path = mkdtempSync(join(tmpdir(), 'publication-update-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    storage.createProject({ projectId: 'p', operationId: 'p', name: '文章', mode: 'quick', actor });
+    const content = '# 校车提前发车\n\n校车提前开走，门口还有个孩子。\n\n司机核对名单，随车老师清点人数。';
+    storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+      kind: 'body', logicalKey: 'main', baseVersionId: null, content, reason: 'test', actor });
+    const bodyVersionId = storage.inspectProject('p')!.latestBodyVersionId!;
+    const procedural = ['校方发布声明后，整改要看哪些环节', '校车提前开走，谁接最后一个孩子']
+      .map(title => ({ title, rationale: '文中写了「司机核对名单」和「随车老师清点人数」', distributionCopy: null, opening: null }));
+    for (const update of ['校方发布声明后，整改要看哪些环节', '通报运营公司之后，调查要查到哪个岗位',
+      '教育局通报后，整改要看哪些环节', '教育局发布情况通报后，谁负责', '卫健委回应后，谁负责']) {
+      assert.throws(() => savePublicationCandidates(storage, 'p', update, bodyVersionId,
+        [{ ...procedural[0]!, title: update }, procedural[1]!]), error => {
+        assert.ok(error instanceof ToolExecutionFault);
+        assert.equal(error.code, 'PUBLICATION_TITLE_TEMPLATE');
+        assert.deepEqual((error.details as { templates: { index: number }[] }).templates.map(item => item.index), [1]);
+        return true;
+      });
+    }
+    for (const headline of ['校方回应校车提前发车，谁负责', '校方回应后，谁接错过校车的孩子',
+      '校车漏接学生后校方回应，谁负责', '校车提前开走，谁负责']) {
+      assert.equal(savePublicationCandidates(storage, 'p', headline, bodyVersionId,
+        [{ ...procedural[0]!, title: headline }]).candidates[0]?.title, headline);
+    }
+    assert.equal(savePublicationCandidates(storage, 'p', 'explicit-process', bodyVersionId, procedural, 'r',
+      '指定保留「' + procedural[0]!.title + '」').candidates[0]?.title, procedural[0]!.title);
+    assert.deepEqual(savePublicationCandidates(storage, 'p', 'second', bodyVersionId, [...procedural].reverse())
+      .candidates.map(c => c.title), [...procedural].reverse().map(c => c.title));
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
 it('replaces a stock contrast in the lead slot only, on both first and conversational title requests', () => {
   const path = mkdtempSync(join(tmpdir(), 'publication-rhythm-'));
   const storage = openWorkspaceStorage({ workspacePath: path });

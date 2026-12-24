@@ -1,5 +1,7 @@
 import type { AgentRequestPolicy } from '../../runtime/agent/src/index.js';
 import { DEFAULT_READER_GROUP, READER_INVITATION, type ReaderGroup } from '../../writing-core/src/reader-group.js';
+import { articleParagraphs } from './paragraph-revision.js';
+import type { ConfirmedCheckpointAdvance } from './workflow-tools.js';
 
 const NEXT_SCREEN = '下一屏';
 const LEAVE = '划走';
@@ -75,6 +77,44 @@ export function parseReaderReactions(rawReport: string): readonly ParsedReaderRe
     if (block) out.push({ id: letter, ordinal, name, block });
   }
   return out;
+}
+
+// Never let an unreadable optional trial stop an otherwise valid revision.
+export function revisionReaderExits(input: {
+  advance: ConfirmedCheckpointAdvance | null | undefined;
+  receipt: string;
+  runId: string;
+  bodyVersionId: string;
+  article: string;
+  targets: readonly string[];
+}) {
+  const { advance, targets, article } = input;
+  if (!targets.length || advance?.previousStage !== 'review_reader' || advance.intent !== 'approve_checkpoint' ||
+    /不要|不用|别|不改|不采纳|不参考|忽略|跳过|照旧|原样/u.test(advance.instruction)) return [];
+  let review: { bodyVersionId?: unknown; runId?: unknown; content?: unknown } | null;
+  try { review = JSON.parse(input.receipt); } catch { return []; }
+  if (review?.bodyVersionId !== input.bodyVersionId || review.runId !== input.runId || typeof review.content !== 'string') return [];
+  return readerExitScreens(article, review.content, articleParagraphs(article).filter(p => targets.includes(p.id)));
+}
+
+// Only use positions emitted by readingPosition for this exact rendering.
+// Neither the reader's words nor the last visible sentence identify a cause.
+export function readerExitScreens(article: string, report: string,
+  targets: readonly { id: string; start: number; end: number }[]) {
+  const screens = readingScreens(article);
+  const blocks = parseReaderReactions(report);
+  let offset = 0;
+  return screens.slice(0, -1).flatMap((page, i) => {
+    const start = offset;
+    offset += page.length;
+    const marker = readingPosition(screens, i + 1, true);
+    const exits = blocks.filter(({ block, id }) =>
+      blocks.filter(other => other.id === id).length === 1 &&
+      block.slice(block.indexOf('\n')).trimStart().startsWith(marker + '> ')).length;
+    if (!exits) return [];
+    const overlap = targets.filter(p => p.start < offset && p.end > start).map(p => p.id);
+    return overlap.length ? [{ screen: i + 1, exits, overlap }] : [];
+  });
 }
 
 function stripQuoted(text: string): string {

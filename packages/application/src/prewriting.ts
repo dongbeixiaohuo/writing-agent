@@ -374,10 +374,33 @@ function expandedBookmark(text: string, quote: string) {
   return passage;
 }
 
-function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], allowTrackingAlias = false) {
+// An editor may copy the permalink without the feed's redirect metadata.
+// Accept only known referral bundles on the saved side. Short keys like
+// "r" or "source" alone can change which document is being requested.
+function savedReferralMatches(value: string, permalink: string) {
+  const key = bookmarkKey(value);
+  if (!key) return false;
+  const url = new URL(key);
+  const q = url.searchParams;
+  const redirect = q.get('source') === 'm_redirect' && q.has('upstream_biz') &&
+    [...q.keys()].every(k => /^(?:app|upstream_biz|gd_ext_json|log_pb|enter_keyword|source|wid)$/u.test(k));
+  const feed = q.has('cre') && q.has('mod') && q.has('tj') &&
+    [...q.keys()].every(k => /^(?:cre|mod|loc|r|rfunc|tj|tr)$/u.test(k));
+  url.search = '';
+  return (redirect || feed) && url.pathname !== '/' && url.href === permalink;
+}
+
+function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], allowTrackingAlias = false): ReadingMoment | undefined {
   const exact = sources.filter(source => source.url === moment.sourceUrl);
   const key = allowTrackingAlias && !exact.length ? bookmarkKey(moment.sourceUrl) : undefined;
   const candidates = key ? sources.filter(source => bookmarkKey(source.url) === key) : exact;
+  if (key && !candidates.length) {
+    const referrals = sources.filter(source => savedReferralMatches(source.url, key));
+    if (referrals.length !== 1) return;
+    // Use only a direct passage. Never combine this recovery with ellipsis
+    // expansion or try to repair a word the model changed.
+    return bindBookmark({ ...moment, sourceUrl: referrals[0]!.url }, referrals);
+  }
   const matches = candidates.flatMap(source => {
     if (source.url.length > 2000) return [];
     const quote = savedPassage(source.text, moment.quote);
@@ -791,7 +814,7 @@ const SCENE_CONTRAST_OUTLINE_INSTRUCTIONS = [
   '两边的动作和卡点都有材料或作者提供的实际经过才填 framing=documented。有一边靠设想就填 framing=hypothetical，不把推演当事实。只有文章要用这个对照时才填 sceneContrast。',
 ].join('\n');
 
-const EVIDENCE_SELECTION = '选材先问这一节具体要说哪句话。拿研究作论据，书签的 supportedClaim 只写这段原文能说明的结果，核对对象、任务、指标和 useBoundary。同页有多项研究，提纲用哪项的数字就选哪项原句。转述者的解释和受访者的感受各归其主。跨场景的类比只能帮助解释。去掉一项研究，读者对眼前这件事的理解毫无变化，就从书签和本节安排一并删去，允许不选任何搜索摘录。';
+const EVIDENCE_SELECTION = '选材先比较读者知道前后的差别。同一来源既有结论又有能解释它的现场，先选现场。时间、频次、物件、回答能改变读者的判断时，把它和动作一起收入原文书签，不能只写在选用理由里。没有现场就按题目选，不拼接、不补造。拿研究作论据，书签的 supportedClaim 只写这段原文能说明的结果，核对对象、任务、指标和 useBoundary。同页有多项研究，提纲用哪项的数字就选哪项原句。转述者的解释和受访者的感受各归其主。跨场景的类比只能帮助解释。去掉一项研究，读者对眼前这件事的理解毫无变化，就从书签和本节安排一并删去，允许不选任何搜索摘录。';
 
 export const READING_SELECTION_INSTRUCTIONS = [
   '为作者挑出值得写的材料。沿作者的问题，从sourceReadings选出至多六处具体片段：人物的选择、动作、反差、细节或变化。interest说它为何让人想继续了解、产生感受或重新看待这件事；不把片段分配给预定结论。question留下值得追下去的问题。',

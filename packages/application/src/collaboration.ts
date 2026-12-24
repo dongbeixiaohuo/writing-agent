@@ -5,7 +5,7 @@ import { expertInstructions } from './expert-role-prompts.js';
 import { MODEL_SERVICE_PAUSE_CODES, isModelServicePause } from '../../runtime/llm/src/model-service-failures.js';
 import { OUTLINE_LANGUAGE } from './outline-language.js';
 import type { AgentRequestPolicy } from "../../runtime/agent/src/index.js";
-import { createReaderTextTasks, extractReaderRetestContext, selectAuthorizedReaderFeedback } from './reader-simulation.js';
+import { createReaderTextTasks, extractReaderRetestContext, revisionReaderExits, selectAuthorizedReaderFeedback } from './reader-simulation.js';
 import { hasStrictBodyRevisionScope } from './scoped-body-revision.js';
 import { projectStyleSelection } from './style-selection.js';
 import { STYLE_APPLICATION_POLICY, styleContext } from '../../writing-core/src/style-package.js';
@@ -832,7 +832,7 @@ export function createWritingCollaboration(options: {
           outlineOutputSchema: columnDirection ? COLUMN_OUTLINE_JSON_SCHEMA : { type: 'object', properties: { content: { type: 'string' }, prewriting: readerValueRequired ? READING_SELECTION_JSON_SCHEMA : PREWRITING_JSON_SCHEMA },
             required: ['content', 'prewriting'], additionalProperties: false },
           directionToAssess: confirmedDirection ?? (authorInputs.length ? authorInputs.map(m => m.content).join('\n') : brief?.topic),
-          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。哪一笔能解释好意为什么碰壁，或当事人怎样给自己留了别的办法？若改变了对主问题的回答，就取进书签，写清它怎样推进这一节。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
+          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。把最重要的概述换回现场，哪处具体经过能让读者自己发现问题？把动作和使它反常的条件一起取进书签，在相应一节用它推进判断。若只有表态或规定，别当成已经发生的事。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
           writingRequirements: { ...writingRequirements, topic: confirmedDirection ? undefined : writingRequirements?.topic,
             authorAuthorization: brief?.authorAuthorization },
           confirmedFocus: confirmedFocus && { ...confirmedFocus, question: undefined },
@@ -1309,17 +1309,32 @@ export function createWritingCollaboration(options: {
           }, authorizeTool: call => call.name === 'submit_writing_stage' && call.arguments.stage === 'central_revision' };
       }
       const selectedStyle = projectStyleSelection(storage, projectId);
+      // Reading behaviour can help decide between repairs that the editor
+      // already requested. It cannot create a finding or expand edit access.
+      const exitScreens = (targets: readonly string[]) => {
+        if (!resumed || !finalPublication || !focusedReview || revisionWork.returnReportId || reworkedBody ||
+          !targets.length || selectedPublicationContext(storage, projectId)) return [];
+        const reader = stageArtifact(storage, projectId, runId, 'review_reader');
+        if (!reader) return [];
+        return revisionReaderExits({
+          advance: confirmedCheckpointAdvance(storage, projectId, runId, 'central_revision', resumed),
+          receipt: reader.content, runId, bodyVersionId: repairBody.id, article: bodyArticleBaseline(repairBody.content), targets,
+        });
+      };
+      const exitGuidance = 'exitScreens 只表示模拟读者在这一屏划走，overlap 是同屏已有修改目标。屏尾未必是原因。回看这处读者正想知道什么：若原句打断了经过或重复了结论，优先让已有动作、后果或发现接上。保留必要依据。只处理原意见，不增改其他位置，不提试读。';
       const excerpt = focusedReview ? workflow.reviewExcerpt(repairBody, findings) : null;
       if (excerpt) {
+        const exits = exitScreens([excerpt.paragraphId]);
         const { id, quote, issue, severity, kind, repairTarget, reviewVersionId } = excerpt.finding;
         const editorialReviewId = finalPublication ? stageArtifact(storage, projectId, runId, 'review_editor')?.id : undefined;
         return {
           scopeId: `excerpt-revision:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
           systemPrompt: [workPrompt(EXCERPT_REVISION_PROMPT) + EXCERPT_REVISION_PROMPT_CONTRACT,
-            revisionReviewInstruction].filter(Boolean).join('\n'),
+            exits.length ? exitGuidance : '', revisionReviewInstruction].filter(Boolean).join('\n'),
           userMessage: `${styleContext(selectedStyle, 'central_revision')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: repairBody.id,
             target: { paragraphId: excerpt.paragraphId, quote: excerpt.quote },
+            ...(exits.length ? { exitScreens: exits } : {}),
             finding: { id, quote, issue, severity,
               ...(isEditorialQualityKind(kind) && reviewVersionId === editorialReviewId ? { repairTarget: localEditorialTarget(repairTarget) } : {}) }, ...openingContext,
             revisionReviews,
@@ -1334,6 +1349,7 @@ export function createWritingCollaboration(options: {
         };
       }
       const scope = paragraphRepairScope(repairBody.content, findings, repairBody.id);
+      const exits = exitScreens(scope.editableParagraphIds);
       const originQuotes = new Map(focusedReview ? findings.flatMap(finding => {
         const quote = reviewOriginQuote(repairBody.content, finding.quote, finding.originQuote);
         return quote ? [[finding.id, quote] as const] : [];
@@ -1399,7 +1415,7 @@ export function createWritingCollaboration(options: {
       return {
         scopeId: `paragraph-revision:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
         systemPrompt: [focusedReview ? `${workPrompt(FOCUSED_REVISION_PROMPT)}\n${FOCUSED_REVISION_CONTRACT}` : readingFirst ? workPrompt(READING_REVISION_PROMPT) + READING_REVISION_PROMPT_CONTRACT : workPrompt(PARAGRAPH_REVISION_PROMPT) + PARAGRAPH_REVISION_PROMPT_CONTRACT,
-          attributionMatches.size ? BOOKMARK_REVIEW_GUIDANCE : '',
+          exits.length ? exitGuidance : '', attributionMatches.size ? BOOKMARK_REVIEW_GUIDANCE : '',
           merging ? SECTION_MERGE_CONTRACT : '', revisionReviewInstruction,
           focusedReview && findings.some(f => f.kind === 'inference') && revisionNeighbors.length
             ? '收回推断时连读前后两段。相邻段落已经交代了事实，问题段又只剩这层推断，就用 paragraph 交空串删去。删后检查引出它的设问和下文回答，必要时用 relatedEdits 一并改通，别再抄一遍前文。' : '',
@@ -1414,6 +1430,7 @@ export function createWritingCollaboration(options: {
           ...(focusedReview ? { firsthandMaterialIds: writingBrief?.authorAuthorization.firsthandMaterialIds
             .filter(id => authorized.some(material => material.id === id && material.role === 'user_firsthand')) ?? [] } : {}),
           baseBodyVersionId: repairBody.id, paragraphScope,
+          ...(exits.length ? { exitScreens: exits } : {}),
           ...(exampleDetails.length ? { exampleDetails } : {}),
           ...(focusedReview && findings.length ? sceneContext(repairBody.content) : {}),
           ...(precedingBody.length ? { precedingBody } : {}),

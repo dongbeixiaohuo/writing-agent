@@ -11,7 +11,7 @@ import { deliveredFactArtifacts } from '../src/workflow-tools.js';
 import { choosePublicationCandidate, savePublicationCandidates } from '../src/publication-choice.js';
 import { factInputForModel } from './helpers/fact-judgment-wire.js';
 
-type Question = { claimId: string; articleQuote: string; claimText: string; titleClaim?: boolean;
+type Question = { claimId: string; articleQuote: string; claimText: string; titleClaim?: boolean; adviceContext?: string;
   evidence: { id: string; source_quote?: string }[] };
 const library = '市图书馆上月共登记120人，其中东区分馆45人。';
 const title = '市图书馆共登记120人，东区分馆登记45人';
@@ -99,6 +99,43 @@ test('splitting a date into a body check keeps the event as the title claim, wit
   assert.equal(claims.find(c => c.titleClaim)?.evidence[0]?.id, 'E042');
   assert.equal(claims.find(c => !c.titleClaim)?.articleQuote, text);
   assert.deepEqual(report.blockers, []);
+});
+
+test('after a date split, an editorial priority does not become an official action', async t => {
+  const event = '市图书馆恢复夜间借阅';
+  const fact = '3月6日，' + event + '。';
+  const advice = '读者的借阅记录出了错，还要回到值班表上查。';
+  const f = fixture(t, fact + advice, [ledgerRow('E042', fact)]);
+  const headline = event + '之后，先查谁漏登了借阅记录';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2.1', claimText: fact, matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => g.evidence.length ? supported(g) : unknown(g)));
+  const row = batches.flat().find(g => g.titleClaim)!;
+  assert.equal(row.claimText, event);
+  assert.equal(row.articleQuote, headline);
+  assert.equal(row.adviceContext, advice);
+  assert.equal(row.evidence[0]?.id, 'E042');
+  assert.ok(batches.flat().some(g => !g.titleClaim && g.articleQuote === fact));
+  assert.deepEqual(report.blockers, []);
+});
+
+test('an official priority, completed step or unsupported title still requires its own evidence', async t => {
+  const event = '市图书馆恢复夜间借阅';
+  const fact = '3月6日，' + event + '。';
+  for (const tail of ['馆长要求先查谁在加班', '先查了谁在加班', '工作人员已先查谁在加班',
+    '先查谁在加班再发补贴', '先查谁漏登了借阅记录']) {
+    const f = fixture(t, fact, [ledgerRow('E042', fact)]);
+    const headline = event + '之后，' + tail;
+    f.select(headline);
+    const { batches, report } = await f.run([
+      { paragraphId: 'T', bodyParagraphId: 'P2', claimText: fact, matchedEvidenceIds: ['E042'] },
+    ], batch => batch.map(g => g.titleClaim ? unknown(g) : supported(g)));
+    const row = batches.flat().find(g => g.titleClaim)!;
+    assert.equal(row.claimText, headline);
+    assert.equal(row.adviceContext, undefined);
+    assert.ok(report.blockers.length);
+  }
 });
 
 test('adding a year in the extracted title fact cannot make a linked day disappear from review', async t => {
