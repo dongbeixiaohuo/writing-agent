@@ -54,7 +54,7 @@ const NarrativePlanSchema = z.strictObject({
   sceneContrast: SceneContrastSchema.optional().catch(undefined),
   analysisSections: z.array(z.strictObject({
     heading: text(80),
-    readerGain: text(240).describe('接住前面还没想通的事，用哪一笔让人改变看法？只写本节的新发现，证据限制另存。'),
+    readerGain: text(240).describe('读到这里才明白了什么？用一笔具体经过说出本节的发现。只写问题或待办清单不算回答，证据限制另存。'),
   })).min(1).max(6).optional().catch(undefined).describe('分析稿的可选分节。每节用一个短标题，说清本节单独给读者增加什么。'),
   ending: z.strictObject({
     mode: z.enum(['structural_critique', 'actionable_heuristic']).optional(),
@@ -180,7 +180,7 @@ export function readColumnSketch(sketch: string | undefined, sources: readonly S
       for (const candidate of raw.moments) {
         const parsed = discoveryMoment.safeParse(candidate);
         if (!parsed.success || inventedWitness.test(parsed.data.interest)) continue;
-        const hit = bindBookmark(parsed.data, sources);
+        const hit = bindBookmark(parsed.data, sources, 'discovery');
         if (hit && !discoveries.some(x => x.sourceUrl === hit.sourceUrl && x.quote === hit.quote)) discoveries.push(hit);
         if (discoveries.length === 3) break;
       }
@@ -374,6 +374,8 @@ function expandedBookmark(text: string, quote: string) {
   return passage;
 }
 
+const redirectKeys = /^(?:app|upstream_biz|gd_ext_json|log_pb|enter_keyword|source|wid)$/u;
+
 // An editor may copy the permalink without the feed's redirect metadata.
 // Accept only known referral bundles on the saved side. Short keys like
 // "r" or "source" alone can change which document is being requested.
@@ -383,16 +385,25 @@ function savedReferralMatches(value: string, permalink: string) {
   const url = new URL(key);
   const q = url.searchParams;
   const redirect = q.get('source') === 'm_redirect' && q.has('upstream_biz') &&
-    [...q.keys()].every(k => /^(?:app|upstream_biz|gd_ext_json|log_pb|enter_keyword|source|wid)$/u.test(k));
+    [...q.keys()].every(k => redirectKeys.test(k) && q.getAll(k).length === 1);
   const feed = q.has('cre') && q.has('mod') && q.has('tj') &&
     [...q.keys()].every(k => /^(?:cre|mod|loc|r|rfunc|tj|tr)$/u.test(k));
-  url.search = '';
-  return (redirect || feed) && url.pathname !== '/' && url.href === permalink;
+  if ((!redirect && !feed) || url.pathname === '/') return false;
+  const submitted = new URL(permalink);
+  if (submitted.origin !== url.origin || submitted.pathname !== url.pathname) return false;
+  if (!submitted.search) return true;
+  // The model can lose the tail of a share URL or corrupt its opaque
+  // payload. Only accept known referral fields and never follow the link.
+  const query = submitted.searchParams;
+  return redirect && query.has('gd_ext_json') && q.has('gd_ext_json') &&
+    !!query.get('app') && !!query.get('upstream_biz') &&
+    [...query.keys()].every(k => redirectKeys.test(k) && query.getAll(k).length === 1 &&
+      (k === 'gd_ext_json' || query.get(k) === q.get(k)));
 }
 
-function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], allowTrackingAlias = false): ReadingMoment | undefined {
+function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], mode: 'exact' | 'discovery' | 'outline' = 'exact'): ReadingMoment | undefined {
   const exact = sources.filter(source => source.url === moment.sourceUrl);
-  const key = allowTrackingAlias && !exact.length ? bookmarkKey(moment.sourceUrl) : undefined;
+  const key = mode !== 'exact' && !exact.length ? bookmarkKey(moment.sourceUrl) : undefined;
   const candidates = key ? sources.filter(source => bookmarkKey(source.url) === key) : exact;
   if (key && !candidates.length) {
     const referrals = sources.filter(source => savedReferralMatches(source.url, key));
@@ -405,7 +416,7 @@ function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], 
     if (source.url.length > 2000) return [];
     const quote = savedPassage(source.text, moment.quote);
     if (quote) return quote.length <= 1200 ? [{ ...moment, sourceUrl: source.url, quote }] : [];
-    if (!allowTrackingAlias) return [];
+    if (mode !== 'outline') return [];
     const unclosed = moment.quote.match(/^(.{12,}[。！？])[”」』"]$/su)?.[1];
     const original = (unclosed && savedPassage(source.text, unclosed)) || expandedBookmark(source.text, moment.quote);
     if (!original || original.length > 1200 || needsOutlineTranslation(original)) return [];
@@ -681,7 +692,7 @@ export function bindConfirmedReadingPlan(result: PrewritingAssessment, { directi
   const legacyQuestion = approvedIntakePlan === true && result.promise !== direction && result.promise === authorWords?.join('\n') &&
     result.readingRoute?.question === result.promise;
   const acceptsAuthorQuestion = result.readingRoute?.question === direction || legacyQuestion;
-  const bound = originalMoments.map(moment => bindBookmark(moment, sources, true));
+  const bound = originalMoments.map(moment => bindBookmark(moment, sources, 'outline'));
   const comparison = focus?.comparison;
   const hasExchange = comparison && bound.some(item => item && comparisonMoment(item.quote, comparison));
   const moments = bound.filter((moment): moment is ReadingMoment => {
@@ -835,7 +846,7 @@ export const CONFIRMED_READING_SELECTION_INSTRUCTIONS = [
   'openingSituation 只安排起笔那一刻，交给主笔写成段落。选一个让读者认出自己处境的动作、原话或问题。有现场时，优先选人物身份和当下举动最出乎意料的那一刻，别让履历和概念走在它前面。人物做了什么，难在哪一步？从原文连同当时的条件一起选，拿掉就看不出差别的时间、物件和措辞留在书签和安排里。只写实际有的，没交代的后续留白，勿附核查说明。论文留到能解开疑问时，专讲该研究时依题意安排。题目给出几个可选现场时，选有具体材料的一处，跟同一件事走下去。作者要求比较时再展开两边。思想实验或作者指定的假设照题意展开，明确其设定。只写安排，不编造亲历、采访或报道。群体比较仍写样本和条件，不能给某个人安上整组数字、补造经历和时长。',
   SCENE_CONTRAST_OUTLINE_INSTRUCTIONS,
   EVIDENCE_SELECTION,
-  'readerPayoff 写全篇读完能多明白什么。readerGain 只写这一节新解开的疑问。写清谁做了什么，读者因此会改变哪个判断。凡是靠人物的选择推进，就把当时的原话或动作连同条件取进书签。证据能证明什么、不能外推到哪里只留在资料使用范围，不把资料使用提醒排进章节。讲过程时，沿上节留下的物件、决定或一句话，找下一位接手的人看得见什么、据此做了什么、哪里会出现另一种结果。把能解释这一步的原文对应到本节。只有规则时用它区分可能性，别编现场。重复原则、换个说法再问的部分并回上节。研究按问题放在一起。',
+  'readerPayoff 写全篇读完能多明白什么。readerGain 写本节独有的答案。遮住小标题和追问，读者比上节多懂了什么？从反常的选择、落差或后果中找能解释它的条件。若几节都只剩同一个道理，换个例子或对象也要合并。没证实的原因留白。凡是靠人物的选择推进，就把当时的原话或动作连同条件取进书签。证据能证明什么、不能外推到哪里只留在资料使用范围，不把资料使用提醒排进章节。讲过程时，沿上节留下的物件或决定，找下一位接手的人据此做了什么。把能解释这一步的原文对应到本节。只有规则时用它区分可能性，别编现场。研究按问题放在一起。',
   'ending.focus 写清怎样接回作者的主问题。把后半篇的发现放回开头那个人最为难的那一刻，哪一步现在看得不一样了？提做法前先看他已经试过什么、阻力还在不在。别把他试过却没用的办法原样还给他。写清前文哪一笔让人改变了理解，别预写总结句或附核查说明。确实要讲结构性困境时才选 structural_critique。作者希望读者作决定时才用 actionable_heuristic，给有依据的判断标准。也可省略 mode。',
   '当已有材料足以写好原题，researchGaps留空。只有主问题缺少关键经过、分工依据或实际效果时，才在 researchGaps 提出能补上它的公开检索词（event 事件、rule 规则、counterexample 反例）。优先找能解释已有事实的依据。未知的后续若不影响主问题就略去。找不到依据就收窄判断，不靠追加问句撑满一节。不要为增加信源数量、找另一种角度或替换已确认方向而补查。preferredBatchSize只供安排，实际按缺口决定。',
   '文章要写制度与现实的落差时，挑一项能看清当事人卡在哪一步、哪种代价由谁承担的调查或真实例子。practicalFriction.moment 填该书签编号（从1起），connection 写它如何回答作者的问题，并区分材料报道的事实和文章的解释。一个够用的片段就可以停。只有规则或评论时，为缺少的实际动作、回应或后果提出定向补查。仍找不到就省略此项，沿原题使用已有材料，不把个例推成普遍现象。',
@@ -871,7 +882,7 @@ export const GUIDE_MATERIAL_GUIDANCE =
   '按 guideSteps 的顺序安排各步，moments 是该步主讲材料。一个定义或规则在对应步骤讲透一次，后续用短回指或用它说明新情况。按已有出处写入口及所需信息，材料没给出的按钮和处理结果不补造。结尾按提纲收住。';
 
 export const READING_DRAFT_INSTRUCTIONS = [
-  '按作者确认的问题写完整中文文章，每节真正回答自己的问题。跟住书签中的物件或经手人，写出前后发生了什么，缺了哪一步会看错什么。只有制度依据就讲清不同条件下做法有何不同，别把待查事项当答案。用已有的具体动作、处境和结果立住判断。找出让人看懂他为什么这样做的那一笔。和概括重复时，留细节。让读者跟着这个人走到下一次选择。写到新办法、新规则，回头看它能帮这个人解决哪一步、哪一步仍然为难。结尾的发现留到读者见过这一步之后再说。写人怎样在限制下办成事，放慢最难的一步，写清他换了什么做法、事情推到哪里。分清实际进展和推演。日常推演让人看出是假设，别反复套用同一个开场。保留作者自己的观察、取舍和节奏。',
+  '按作者确认的问题写完整中文文章，每节真正回答自己的问题。承接上节只取还没讲透的一步。用已有的具体动作、处境和结果立住判断。写清什么条件或代价让选择出乎意料。只有制度依据就讲清条件不同会怎样，别把待查事项当答案。连着想问几件事，挑正文能往下讲的那件展开。其余确实未解的留到需要处，别把同一层道理轮流写成追问、解释和建议。和概括重复时，留细节。让读者跟着这个人走到下一次选择。写到新办法、新规则，回头看它能帮这个人解决哪一步、哪一步仍然为难。结尾的发现留到读者见过这一步之后再说。写人怎样在限制下办成事，放慢最难的一步，写清他换了什么做法、事情推到哪里。分清实际进展和推演。日常推演让人看出是假设，别反复套用同一个开场。保留作者自己的观察、取舍和节奏。',
   'readingRoute 是材料书签，按正文需要取舍和连接。选题和提纲不作事实出处。sourceCautions 只供取舍，有疑问的细节直接略过。纪实稿里，当事人心里想什么、记得什么，只有他自己说过或知情人明确转述才写。消息有新进展，分清当时与后来、计划与结果。未经证实的前提用假设。readerPayoff 和 readerGain 只给写作方向。写给普通人，试着把发现讲给有同样难处的朋友。能帮他开口的一句话、能让他换个做法的情形，往往比顺次讲完所有材料更有用。提建议直接说，不自称“作者”，不虚构对话。用当事人的身份、动作或困境称呼他，别沿用研究里的案例编号。行动写到哪一步，动词就落在哪一步。同一个人办几件事，结果要分清。当事人担心的后果，写到后文仍是担心，除非已有结果。后续未知，写清这一步把什么交给了谁、谁还能做什么，省去对手中材料的解释。',
 ].join('\n');
 

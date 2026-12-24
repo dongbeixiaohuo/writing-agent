@@ -32,7 +32,7 @@ import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } f
 import { borrowedVoiceCues, closingActionCues, mechanismCues, receiptQuestions, untracedSpeechCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, narrativePurposeCues, simultaneousActionCues, storyOrderCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
 import { finalLintMessages, questionRefinement, bindModelEdits, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_REPLY_SCHEMA,
-  REVIEW_EXCERPT_REPLY, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay, parallelListEchoes } from './focused-review.js';
+  REVIEW_EXCERPT_REPLY, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay, parallelListEchoes, editorialQuestionAnchors } from './focused-review.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE, PARAGRAPH_REVISION_SUBMISSION, READING_EDITOR_INSTRUCTIONS,
   READING_REVISION_INSTRUCTIONS, readingAuditPrompt } from './review-closure-prompts.js';
 import { assertBusinessInputQuestions, bodyArticleBaseline, titleContext, titleFocusForBody, confirmedCheckpointAdvance, confirmedOutline, evidenceIdsFromLedger, explicitlyApprovedNextStage, isReadOnlyRevisionAudit, isReadingFirstRun, usesFocusedReview, usesFinalPublicationReview, revisionEvidenceScope, runWritingStages, researchRework, stageArtifact, stageMarker, type ConfirmedCheckpointAdvance, type WritingWorkflowTools } from "./workflow-tools.js";
@@ -110,7 +110,7 @@ const PUBLICATION_REVIEW_PREFIX = 'ACTOR=review_publish。';
 const PUBLICATION_REVIEW_CONTRACT = '只提交审校意见，不重写全文、不暴露内部字段、不因风格完成而判定可发。这轮审校不替代独立事实核查。';
 const PUBLICATION_OPENING_CONTRACT = '\nconfirmedOpening 如有，是作者确认的提纲安排。核对它与作者最新要求在稿件中的落实情况。报道与亲历的来源边界以引文、原始材料或授权的一手经历为准。条件明确、推演只在设想内的思想实验可以直接保留。';
 const EVENT_MATERIAL_GUIDANCE = [
-  '写人，选一件只有他才有的小事。讲流程，保留原文中能看出前后变化的具体动作、物件与去向。跟到改变结果的决定，让读者看清上一环节交出了什么，下一环节凭什么行动。实际经过、通行做法和作者建议要分清。结果一样，原因可能不同。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
+  '写人，选一件只有他才有的小事。讲流程，保留原文中能看出前后变化的具体动作、物件与去向。跟到改变结果的决定，让读者看清上一环节交出了什么，下一环节凭什么行动。实际经过、通行做法和作者建议要分清。时间、顺序或频率反常，不能单凭它推断意图或规模。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
   '报道中的愿望、表态和行动各用一个准确的动词写清，核查说明留在后台。对照 currentDate，优先写与主线有关的最新现场。只见预告就写谁当时打算做什么，别把计划数当实绩，也别据此断言至今没做。别补心理、日期或结果。',
   '把谁观察到什么、谁提出什么直接写进句子。已经用了归属或条件，就直接解释区别和后果，不用再列不能据此指控谁。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
 ].join('\n');
@@ -832,7 +832,7 @@ export function createWritingCollaboration(options: {
           outlineOutputSchema: columnDirection ? COLUMN_OUTLINE_JSON_SCHEMA : { type: 'object', properties: { content: { type: 'string' }, prewriting: readerValueRequired ? READING_SELECTION_JSON_SCHEMA : PREWRITING_JSON_SCHEMA },
             required: ['content', 'prewriting'], additionalProperties: false },
           directionToAssess: confirmedDirection ?? (authorInputs.length ? authorInputs.map(m => m.content).join('\n') : brief?.topic),
-          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。把最重要的概述换回现场，哪处具体经过能让读者自己发现问题？把动作和使它反常的条件一起取进书签，在相应一节用它推进判断。若只有表态或规定，别当成已经发生的事。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
+          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。把最重要的概述换回现场，哪处具体经过能让读者自己发现问题？把动作和使它反常的条件一起取进书签。两处都能说清经过，优先留下能解释反常结果的那一处。别用另一段概述挤掉它。若只有表态或规定，别当成已经发生的事。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
           writingRequirements: { ...writingRequirements, topic: confirmedDirection ? undefined : writingRequirements?.topic,
             authorAuthorization: brief?.authorAuthorization },
           confirmedFocus: confirmedFocus && { ...confirmedFocus, question: undefined },
@@ -841,7 +841,7 @@ export function createWritingCollaboration(options: {
           ...voiceContext(readings.filter(r => !r.candidateOnly)),
           ...(reportedStory || eventCommentary ? recurringDetailContext(readings, research.content) : {}),
           outputGuidance: { articleTargetCharacters: target, outlineTargetCharacters: Math.min(1600, Math.max(200, Math.round(target * 0.4))),
-            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任时，找出能改变结果的决定，按实际依据讲清谁在什么条件下能做什么、下一步交给谁。只知道结果时，写哪条记录能区分几种解释，小标题也别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。沿一件事讲明前一方交出什么、后一方凭什么行动，末节不再把前文清单改排成问题和建议。其余题材沿人物的经历收住。' } : {}),
+            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任，寻找预期与实际有落差的地方。把能解释差别的条件或当事人的取舍留进书签。只知道结果时，写什么能区分几种解释，小标题别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。顺着一件事往下讲，每节都落在“还要继续追查”就合并，末节不再把前文清单改排成问题和建议。其余题材沿人物的经历收住。' } : {}),
             ...(reportedStory ? { story: hasReportedCase(sourceReadings, research.content) ? STORY_OUTLINE_GUIDANCE : NARRATIVE_OUTLINE_GUIDANCE } : {}) },
           ...(!confirmedDirection ? { authorDiscussion: options.authorReviewDiscussion } : {}),
           authorWords,
@@ -1034,6 +1034,8 @@ export function createWritingCollaboration(options: {
         ).filter(match => /(?<!其)[他她我](?!们|人|国)|受访者|当事人/u.test(match.original));
         const openingRepeat = openingReplay(draftParagraphs);
         const listEchoes = practicalGuide ? [] : parallelListEchoes(draftParagraphs);
+        // Avoid treating guide steps as redundant. Quoted dialogue and list items are filtered separately.
+        const questionAnchors = practicalGuide ? [] : editorialQuestionAnchors(draftParagraphs);
         const qualifications = articleProseFindings(body.content).find(f => f.rule === 'padded_qualification');
         const reviewScope = narrative
           ? '按叙事审。拿掉作者谈写法、教读者感受或设想未发生场景的段落，真会损失故事吗？除非作者要谈写法，若这些话占了关键位置、替真人补心声或把过去一句话写成每天的事，用 kind=other、severity=required 引用要改的正文。对照 sceneExcerpts。若开头只用了前半句，后半句里谁的难处不见了？若正文在原地感叹却放过了更有分量的人或动作，用 kind=other、severity=required 引用最值得替换的一句，说明那一笔为何改变理解。别为添细节凑修改。不要追问尚未发生的后续。只有结尾明确建议读者去做前文交代他做不到的事，才用 kind=audience_mismatch、severity=required。'
@@ -1050,6 +1052,7 @@ export function createWritingCollaboration(options: {
             // Don't give the independent editor the planner's proposed answer.
             // The approved question, author's words and actual body come first.
             ...(reviewColumn ? {} : sourceFocus), reviewFindingsRequired: true, artifacts: [{ id: body.id, kind: 'body', content: body.content }],
+            ...(questionAnchors.length ? { questionAnchors, questionCheck: '从 ask 找到连问，先连读下段 next，比较各节的收获。若后面已有回答，前面再逐项追问只会让读者原地打转。先看中途卡住的地方，再看结尾。若一串问法代替了解释，找出稿里没讲透的反差或选择，用 other 引用最影响理解的段落，指出可以展开的那一笔。仅重复用 minor_repetition。保留各有答案的追问、独有的事实和仍待解的关键问题。' } : {}),
             ...(listEchoes.length ? { listEchoes, listCheck: '把这几段放在一起，换成追问或对策后读者多懂了哪一步？只有原地列举才建议删重，保留有依据的分工和新结果。同一个清单反复充当整节结论，指出最该动的一段和它缺的解释，别逐项改写。' } : {}),
             ...(openingRepeat ? { openingRepeat, openingCheck: '对比 openingRepeat 的前后两处。重复用词不等于重讲。若首节把同一幕又讲一遍，用 kind=other、severity=required 圈出重讲处，说明从哪个新动作或新发现接着写。只保留一处完整经过，别删新进展或有用的照应。' } : {}),
             ...(reviewColumn ? { demonstration,

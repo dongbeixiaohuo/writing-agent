@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
@@ -1011,6 +1011,38 @@ test('a new verbatim question across a heading is local, while its answer and re
   }
 });
 
+test('locate mixed questions for the editor without labelling quotations, answers or individual questions as cuts', () => {
+  const first = '退下来的书放在哪里、谁能领、要交给哪家书店？';
+  const next = '有人说“谁要谁拿”，实际要看谁签收、登记哪些资料、何时归还。';
+  const answer = '书店只有周末开门，最后是夜班司机来取的。';
+  const body = ['# 旧书的新去处', '## 书送去了哪里', first + answer, next, '她问：“谁接收，谁登记，谁负责？”',
+    '哪怕刮风，哪怕下雨，哪怕是深夜。', '> 谁开门，谁保管，谁签收？', '- 哪里取，哪里还，谁负责？',
+    '谁能借书？' + answer + '何时归还？'].join('\n\n');
+  assert.deepEqual(editorialQuestionAnchors(articleParagraphs(body)), [
+    { id: 'p3', ask: '退下来的书放在哪里', next: '有人说“谁要谁拿”' },
+    { id: 'p4', ask: '实际要看谁签收', next: '她问' },
+  ]);
+  const hints = JSON.parse(finalLintMessages(body, 'body', false).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(hints.questionRuns, [{ id: 'p3', quotes: [first] }, { id: 'p4', quotes: [next] }]);
+  assert.equal(applyLintEdits(body, 'body', patch([]), [], [], { trimEditorialAsides: true }).content, body);
+});
+
+test('pair each question run with its actual neighbor, not with reported speech or another section', () => {
+  const body = ['# 借还', '规则写清谁能签收：夜班司机；哪里存放：二楼；何时归还：周日。',
+    '他哪知道编号会变，哪想到窗口搬了，哪料到周末不办公。',
+    '他补充说：“先登记。”但哪家接收、哪里存放、怎样归还？',
+    '夜班司机负责签收，钥匙在门房。', '但哪家接收、谁来签字、何时归档？', '## 后来', '最后是馆长签字。'].join('\n\n');
+  const paragraphs = articleParagraphs(body);
+  const answers = [{ id: 'p4', ask: '但哪家接收', next: '夜班司机负责签收' }, { id: 'p6', ask: '但哪家接收' }];
+  assert.deepEqual(editorialQuestionAnchors(paragraphs), answers);
+  const state = (scope?: typeof paragraphs) => JSON.parse(finalLintMessages(
+    body, 'b', false, [], undefined, undefined, scope).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(state().questionPairs, answers.slice(0, 1));
+  assert.deepEqual(state().questionRuns[0].quotes, ['但哪家接收、哪里存放、怎样归还？']);
+  assert.equal(state(paragraphs.slice(0, 4)).questionPairs, undefined);
+  assert.equal(state(paragraphs.slice(0, 3)).questionRuns, undefined);
+});
+
 test('question runs need no matching earlier list and keep original IDs and visible neighbors only', () => {
   const body = ['# 口述史', '先问谁记录、谁校订、谁决定公开，再问家人是否同意。她已拒绝授权。',
     '## 交接', '谁接手？谁核实？谁回复？', '馆员说：“谁保存、谁公开、谁销毁？”', '> 谁主持，谁记录，谁表决？'].join('\n\n');
@@ -1054,6 +1086,9 @@ test('refine only a merged roll call using its local paragraph and keep the orig
       patch => applyLintEdits(content, 'b', patch, [], protectedLines), protectedLines);
   };
   assert.equal(build(one), undefined);
+  // Mixed phrasing broadens reading cues only, never a paid follow-up.
+  assert.equal(build('哪家借，哪里还，谁签收？哪天寄，何时到，哪家收？',
+    '哪家借，哪里还，谁签收，何时到，哪家收？'), undefined);
   assert.equal(build(quote, '两张单据都在。还书和借书记录对得上吗？'), undefined);
   assert.equal(build(quote, '两张单据都在。谁做饭，谁打扫，谁买菜？'), undefined);
   assert.equal(build(quote, replacement, [quote]), undefined);
