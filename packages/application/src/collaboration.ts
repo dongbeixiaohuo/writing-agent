@@ -841,7 +841,7 @@ export function createWritingCollaboration(options: {
           ...voiceContext(readings.filter(r => !r.candidateOnly)),
           ...(reportedStory || eventCommentary ? recurringDetailContext(readings, research.content) : {}),
           outputGuidance: { articleTargetCharacters: target, outlineTargetCharacters: Math.min(1600, Math.max(200, Math.round(target * 0.4))),
-            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任，寻找预期与实际有落差的地方。把能解释差别的条件或当事人的取舍留进书签。只知道结果时，写什么能区分几种解释，小标题别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。顺着一件事往下讲，每节都落在“还要继续追查”就合并，末节不再把前文清单改排成问题和建议。其余题材沿人物的经历收住。' } : {}),
+            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任，寻找预期与实际有落差的地方。把能解释差别的条件或当事人的取舍留进书签。只知道结果时，写什么能区分几种解释，小标题也别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。顺着一件事往下讲，每节都落在“还要继续追查”就合并，末节不再把前文清单改排成问题和建议。其余题材沿人物的经历收住。' } : {}),
             ...(reportedStory ? { story: hasReportedCase(sourceReadings, research.content) ? STORY_OUTLINE_GUIDANCE : NARRATIVE_OUTLINE_GUIDANCE } : {}) },
           ...(!confirmedDirection ? { authorDiscussion: options.authorReviewDiscussion } : {}),
           authorWords,
