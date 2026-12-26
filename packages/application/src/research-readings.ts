@@ -156,7 +156,10 @@ export function eventReferences(reports: ReturnType<typeof eventReports>, body: 
       return score || receipt ? [{ text, score, receipt, index: m.index }] : [];
     });
     const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
-    return selected.map(({ text }) => ({ evidence_id: evidenceId, text, publishedDate: searchDayHint(source.publishedDate) }));
+    // Extract the dateline before reducing the report to a few sentences,
+    // just as the writer does. A search timestamp is not a dateline.
+    const publishedDate = searchDayHint(writingSourceReading(source).publishedDate);
+    return selected.map(({ text }) => ({ evidence_id: evidenceId, text, publishedDate }));
   });
 }
 

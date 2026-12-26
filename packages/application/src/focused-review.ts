@@ -37,7 +37,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   ARTICLE_NO_WORK_NOTES,
   '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。补设例时让读者直接看见两种说法或做法，会让谁下一步做出什么不同的事。一个日常细节就够。人物只能提醒、核对时，别让他擅自改变原意、替当事人拍板。别编造专业规则、权利或实验结果。exampleDetails 是提纲和原稿共有的设例细节。修解释时留下这些细节，让读者看出差别如何改变决定。细节本身有问题或作者不要才舍去。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
-  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述。审校建议里列出的前文细节供定位，别把几条修改逐一拼进末段。原文已问过的事，后文只接一个新发现或后果，别再铺一轮核对项。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
+  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述。每改一段，连读新增和原有的判断。几个假设能同时指同一种处境，就合并重叠部分，留下改变选择或后果的关键区别。末段用一处细节照见新的判断，别把各节和审校意见拼成清单。前文讲过的分工，后文沿一个动作写出下一步的后果。把追问改成陈述后如果还在逐项点名，留下能改变判断的区别。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
   '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。压缩一段时，先删重复的评说，保住能复原人物处境、还原经过的独有动作和物件。修正推断只收窄推断，别给事实另贴一段免责声明。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
   '有 originQuote，或只改一条完整原句就够时，用 sentence。引文是分号后带引领词的最后一项，也可用 sentence 保留项名和逗号、只替换这一项，别重抄前面的并列项。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
@@ -204,6 +204,49 @@ function questionRunCues(paragraphs: ReturnType<typeof articleParagraphs>, visib
   return { questionRuns, questionLinks };
 }
 
+// A closing checklist may draw one item from each section, so no single
+// earlier paragraph matches the list. Locate the best antecedent per item.
+// These cues never trigger a repair or remove text.
+function revisionListCues(paragraphs: ReturnType<typeof articleParagraphs>, visible?: Map<string, string>) {
+  const conditionRuns: { id: string; conditions: string[] }[] = [];
+  const sectionRecaps: { id: string; earlier: string[] }[] = [];
+  const prior: { id: string; section: string; phrases: Set<string> }[] = [];
+  let section = '';
+  for (const [index, p] of paragraphs.entries()) {
+    if (p.title && /^ {0,3}##\s/u.test(p.text)) section = p.id;
+    if ((visible && visible.get(p.id) !== p.text) || !isArticleBodyBlock(p, index) || p.listItem || p.text.includes('`')) continue;
+    const prose = outsideQuotes(p.text, true);
+    for (const sentence of prose.split(/[。！？!?\n]/u)) {
+      const clauses = sentence.split(/[；;，,、]/u);
+      if (clauses.length < parallelListSize) continue;
+      const conditions = clauses.map(clause => clause.trim())
+        .filter(part => /^(?:如果|假如|若(?!干)|倘若|一旦)/u.test(part));
+      if (conditions.length >= parallelListSize) conditionRuns.push({ id: p.id, conditions });
+      if (!section) continue;
+      const hits = new Map<string, string>();
+      for (const clause of clauses) {
+        const item = clause.split(/[：:]/u).at(-1)!;
+        if (!reviewQuestionWord.test(item)) continue;
+        const phrases = phrasesOf(normalizedSentence(item));
+        let best = 0, match;
+        for (const row of prior) {
+          const score = sharedPhrases(phrases, row.phrases);
+          // Different sections often use the same noun. On a tie, prefer
+          // a section not yet represented over repeating the same pointer.
+          if (score > best || (score === best && match && hits.has(match.section) && !hits.has(row.section))) {
+            best = score;
+            match = row;
+          }
+        }
+        if (match) hits.set(match.section, match.id);
+      }
+      if (hits.size >= parallelListSize) sectionRecaps.push({ id: p.id, earlier: [...hits.values()] });
+    }
+    if (section) prior.push({ id: p.id, section, phrases: phrasesOf(normalizedSentence(prose)) });
+  }
+  return { conditionRuns, sectionRecaps };
+}
+
 // The editor has the full draft but no paragraph labels. Locate a run by
 // its first question, without duplicating the full passage or guessing a verdict.
 export function editorialQuestionAnchors(paragraphs: ReturnType<typeof articleParagraphs>) {
@@ -274,6 +317,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   // A partial pass only sees the scoped text. Use the original paragraph
   // IDs, and never recommend editing or even comparing an invisible passage.
   const visible = scope && new Map(scope.map(p => [p.id, p.text]));
+  const { conditionRuns, sectionRecaps } = practicalGuide ? { conditionRuns: [], sectionRecaps: [] } : revisionListCues(paragraphs, visible);
   const listEchoes = practicalGuide ? [] : parallelListEchoes(visible
     ? paragraphs.filter(p => visible.get(p.id) === p.text) : paragraphs);
   // A list may return to introduce a new consequence. Point to the
@@ -349,6 +393,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
   const priority = [
+    ...(conditionRuns.length ? ['对照 conditionRuns 里相邻的假设。换了措辞仍指向同一情形的，合写一次。会改变判断或下一步做法的差别一定留下。'] : []),
+    ...(sectionRecaps.length ? ['把 sectionRecaps 逐项和 earlier 的原段对照。若只把各节问过的事再排一遍，删掉这串追问，保留带来新后果的那一笔。别把问句改成要求再列一遍。'] : []),
     ...(questionPairs.length ? ['连读 questionPairs 的 ask 所在段和 next 起头的下段。下段已经回答才压缩前面的设问。两段都有连问，先比较各自问了什么，在复述处改，保留第一次讲清的事实、后文的新回答和后果。各有新意或只是相邻，就不合并。'] : []),
     ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
       '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。同一件事换了主语、语序或在结尾又列一遍，保留说得最清楚的那一次。后文没有新发现就删去复述。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
@@ -358,6 +404,8 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   ].join('');
   return { systemPrompt, userMessage: `${task}${priority}\nCOLLABORATION_STATE=${JSON.stringify({
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
+    ...(conditionRuns.length ? { conditionRuns } : {}),
+    ...(sectionRecaps.length ? { sectionRecaps } : {}),
     ...(questionRuns.length ? { questionRuns } : {}),
     ...(questionPairs.length ? { questionPairs } : {}),
     ...(questionPreviews.length ? { questionPreviews } : {}),

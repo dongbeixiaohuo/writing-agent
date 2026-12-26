@@ -290,6 +290,7 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       const lead = titleReplacementInstruction({ ...repair, items: [{ index: 1, unanswered: true }] });
       assert.match(lead, /首推.*retainedTitles.*主线.*具体/u);
       for (const prompt of [publicationCandidateSubmissionSchema.properties.candidates.description, lead]) {
+        assert.match(prompt, /遮住导语读首屏.*贯穿首尾/u);
         assert.match(prompt, /只看标题.*转述.*反常/u);
         assert.match(prompt, /每条都.*先后顺序.*建议.*已经做成.*具体结果/u);
       }
@@ -445,6 +446,18 @@ it('asks only the lead to identify the event when an update and a procedural que
       '指定保留「' + procedural[0]!.title + '」').candidates[0]?.title, procedural[0]!.title);
     assert.deepEqual(savePublicationCandidates(storage, 'p', 'second', bodyVersionId, [...procedural].reverse())
       .candidates.map(c => c.title), [...procedural].reverse().map(c => c.title));
+    const process = { ...procedural[0]!, title: '校方回应后，乘车记录该怎样查', rationale: '从事件讲到查记录的重要性' };
+    assert.throws(() => savePublicationCandidates(storage, 'p', 'unsupported-method', bodyVersionId,
+      [process, procedural[1]!]), error => {
+      assert.ok(error instanceof ToolExecutionFault);
+      assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+      assert.deepEqual((error.details as { offTopic: unknown[] }).offTopic, [{ index: 1, title: process.title, unanswered: true }]);
+      return true;
+    });
+    assert.equal(savePublicationCandidates(storage, 'p', 'method', bodyVersionId,
+      [{ ...process, rationale: '第一步是「司机核对名单」' }]).candidates[0]?.title, process.title);
+    assert.equal(savePublicationCandidates(storage, 'p', 'author-title', bodyVersionId,
+      [process], 'r', '就用「' + process.title + '」').candidates[0]?.title, process.title);
   } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
