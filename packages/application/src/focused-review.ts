@@ -362,7 +362,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const systemPrompt = [
     humanizer,
     '提交前按所有改动拼起来的结果连读上段末句、小标题和下段开头。转场和标题在问同一个问题时，留标题，让前一段停在具体进展上。后段直接回答，别把题再问一次。',
-    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。后文只是逐项重问就压掉重问，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。改成陈述、换个出处或逐项重问，若意思没变，用 wording 删去重述，留下新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
     ...(questionEchoes.length ? ['questionEchoes 先看 later 的原句。把这串问题换成后文独有的发现、动作或后果。若只是在重问，删去重复部分，不能只删 earlier 却把最长的清单留到后面。两处都是追问时，挑能接上答案的那一问，别把其余问题换成并列要求。保留首次出现的条件、事实和确有区别的职责。'] : []),
     ...(questionPreviews.length ? ['questionPreviews 指前面连问，后面才展开。对照 questionRuns 里的原句，若 earlier 只是预告，缩短前面的问法，直接接到最值得追的那一步。保住 later 的具体解释和前文独有的线索。问题各有实质意义就保留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
@@ -397,7 +397,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(sectionRecaps.length ? ['把 sectionRecaps 逐项和 earlier 的原段对照。若只把各节问过的事再排一遍，删掉这串追问，保留带来新后果的那一笔。别把问句改成要求再列一遍。'] : []),
     ...(questionPairs.length ? ['连读 questionPairs 的 ask 所在段和 next 起头的下段。下段已经回答才压缩前面的设问。两段都有连问，先比较各自问了什么，在复述处改，保留第一次讲清的事实、后文的新回答和后果。各有新意或只是相邻，就不合并。'] : []),
     ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
-      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。同一件事换了主语、语序或在结尾又列一遍，保留说得最清楚的那一次。后文没有新发现就删去复述。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
+      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。先看谁做了什么。不同人各有职责，合写时也要让每个动作找得到自己的主语。同一件事换了语序或在结尾又列一遍，保留说得最清楚的那一次。后文没有新发现就删去复述。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
     ] : []),
     ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。连续两句都在排除猜测时，连起来看，保留前面有出处的动作，直接接后面的解释。别删改变事实、条件、归属或判断强弱的限定。'] : []),
     ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),

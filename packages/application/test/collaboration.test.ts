@@ -4821,6 +4821,9 @@ it('final-publication draft repairs only the flagged paragraph, without replayin
         const message = request.messages.map(m => m.content).join('');
         assert.match(message, /手头的材料/u);
         assert.doesNotMatch(message, /小陈每天夜里|红伞还靠/u);
+        assert.match(request.messages[0]!.content, /correction.*references.*写错的据原文纠正/u);
+        assert.match(request.messages[0]!.content, /保住原有主语.*同一批.*舍去推断/u);
+        assert.equal(JSON.parse(request.messages[1]!.content).references, undefined);
         corrected++;
         yield { type: 'text_delta', delta: JSON.stringify({ p4: replacement }) };
         yield { type: 'completed', finishReason: 'stop' };

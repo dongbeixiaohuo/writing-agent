@@ -121,6 +121,7 @@ test('the outline can revise the first interpretation after reading a detail and
     const state = stateOf(request);
     assert.match(request.messages[0]!.content, /各自想办成什么.*下一步/u);
     assert.match(request.messages[0]!.content, /概述与经过说的是同一件事，选经过/u);
+    assert.match(request.messages[0]!.content, /已经做过.*仍然/u);
     assert.ok(state.sketchSchema.properties.moments);
     assert.equal(state.sketchSchema.properties.narrativePlan, undefined);
     assert.deepEqual(state.sourceReadings, [{ url: reading.url, text: reading.text }]);
@@ -138,6 +139,8 @@ test('the outline can revise the first interpretation after reading a detail and
   } }, 'not_authorized');
   assert.equal(replay.outlineRequests, 1);
   const draft = stateOf(replay.draftRequest!);
+  assert.match(replay.draftRequest!.messages[0]!.content, /作者另有安排.*首屏.*动作.*解释留给后文.*没有现场/u);
+  assert.doesNotMatch(replay.draftRequest!.messages[0]!.content, /动作或原话留给首节/u);
   assert.equal(draft.writingPlan.readerPayoff, revised);
   assert.match(replay.draftRequest!.messages[0]!.content, /谁先换个做法.*对方/u);
   assert.equal(draft.writingPlan.narrativePlan.ending.focus, revised);

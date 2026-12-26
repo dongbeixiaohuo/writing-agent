@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -354,6 +354,40 @@ it('retains selected passages with the same address when the receipts contain di
   assert.deepEqual(read()[1], { ...read()[1], caseLeads: [{ evidenceId: 'E042', note: claims[1]!.claim_text }] });
   claims[1]!.source_quote = '没人说过的另一句话，即使有网址也不能塞到提纲里。';
   assert.deepEqual(read().map(r => r.text), [shift]);
+});
+
+it('points back to a missed contrast only in a visible, selected case and never infers an outcome', () => {
+  const quote = '车间虽然装了自动门，夜班师傅却还得绕到后门打卡。';
+  const report = '厂里更换了设备。' + quote;
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: report,
+    verification_status: 'search_excerpt', claim_text: '门禁更新。' };
+  const book = (row = claim) => ({ ...research, content: JSON.stringify({ claims: [row] }) });
+  const seen = [{ url, text: report }];
+  const full = { sourceUrl: url, quote };
+  for (const partial of ['厂里更换了设备。', '车间虽然装了自动门', '夜班师傅却还得绕到后门打卡']) {
+    assert.deepEqual(missedStoryContrasts(book(), seen, [{ sourceUrl: url, quote: partial }]), [full]);
+  }
+  assert.deepEqual(missedStoryContrasts(book(), seen, [full]), []);
+  // The approved excerpt ends in mid-sentence. The outline sees its continuation.
+  const tail = '当天全厂来了三十人，只有一人刷卡成功。';
+  const longer = { url, text: report + tail };
+  const partial = book({ ...claim, source_quote: report + tail.slice(0, 5) });
+  assert.deepEqual(missedStoryContrasts(partial, [longer], [full]), [{ sourceUrl: url, quote: tail }]);
+  assert.deepEqual(missedStoryContrasts(partial, [{ url, text: tail }], [full]), []);
+  assert.deepEqual(missedStoryContrasts(partial, [{ ...longer, inspirationOnly: true }], [full]), []);
+  assert.deepEqual(missedStoryContrasts(partial, [{ ...longer, candidateOnly: true }], [full]), []);
+  const other = { ...claim, source_url: url + '/another', evidence_id: 'E043' };
+  const both = { ...research, content: JSON.stringify({ claims: [claim, other] }) };
+  const previews = [...seen, { url: other.source_url, text: report }];
+  const second = { sourceUrl: other.source_url, quote };
+  assert.deepEqual(missedStoryContrasts(both, previews, []), [full, second]);
+  assert.deepEqual(missedStoryContrasts(both, previews, [full]), [second]);
+  assert.deepEqual(missedStoryContrasts(book(), [{ url, text: '厂里更换了设备。' }], []), []);
+  assert.deepEqual(missedStoryContrasts(book(), [{ ...seen[0]!, inspirationOnly: true }], []), []);
+  assert.deepEqual(missedStoryContrasts(book({ ...claim, claim_type: 'action_step' }), seen, []), []);
+  assert.deepEqual(missedStoryContrasts(book({ ...claim, source_url: url + '/another' }), seen, []), []);
+  assert.deepEqual(missedStoryContrasts(book({ ...claim, source_quote: '如果门虽然开着，师傅却还得绕路怎么办？' }),
+    [{ url, text: '如果门虽然开着，师傅却还得绕路怎么办？' }], []), []);
 });
 
 it('passes a speaker’s words to the title only when this draft and the selected source both use them', () => {

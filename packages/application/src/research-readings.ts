@@ -182,13 +182,43 @@ export function openingTestimony(body: string, moments: readonly (StoryMoment & 
   return {};
 }
 
-function storyLines(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet<string>) {
+function selectedStories(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet<string>) {
   if (ledger?.kind !== 'evidence' || ledger.actor.kind !== 'agent' || ledger.actor.id !== 'writing-pack/researcher') return [];
-  return readingSelections(ledger.content).flatMap(row => row.type === 'case_report' &&
+  return readingSelections(ledger.content).filter(row => row.type === 'case_report' &&
     row.status === 'search_excerpt' && row.quote.length <= SELECTED_RESEARCH_EXCERPT_LIMIT &&
-    (!titleSourceIds || titleSourceIds.has(row.lead.evidenceId))
-    ? (row.quote.match(/[^。！？\r\n]+[。！？][”’」』]?/gu) ?? []).filter(text => text.length <= 160)
-      .map(text => ({ evidence_id: row.lead.evidenceId, text: text.trim(), source: row })) : []);
+    (!titleSourceIds || titleSourceIds.has(row.lead.evidenceId)));
+}
+
+function storySentences(passage: string) {
+  return (passage.match(/[^。！？\r\n]+[。！？][”’」』]?/gu) ?? []).filter(text => text.length <= 160).map(text => text.trim());
+}
+
+function storyLines(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet<string>) {
+  return selectedStories(ledger, titleSourceIds).flatMap(source => storySentences(source.quote)
+    .map(text => ({ evidence_id: source.lead.evidenceId, text, source })));
+}
+
+// The sketch may have picked the summary and missed a reported exception.
+// Point back into the same visible text, never add a bookmark or a causal claim.
+export function missedStoryContrasts(ledger: ArtifactVersion, readings: readonly {
+  url: string; text: string; inspirationOnly?: boolean; candidateOnly?: boolean;
+}[], discoveries: readonly StoryMoment[]) {
+  const contrasts: StoryMoment[] = [];
+  const selected = selectedStories(ledger);
+  const reversal = /(?:虽然|尽管|明明|已经|本以为|原以为|按理).+[，；,].*(?:仍然|依旧|照样|还是|却|反而|但|结果)/u;
+  const exception = /[0-9一二两三四五六七八九十百千万].*[，；,].*(?:只有|仅有|只剩|仅剩|唯独|仅)[了约近]?[0-9一二两三四五六七八九十百千万]/u;
+  for (const reading of readings) {
+    if (reading.inspirationOnly || reading.candidateOnly ||
+        !selected.some(source => source.url === reading.url && reading.text.includes(source.quote))) continue;
+    // A ledger quote can end mid-sentence. Only the planner's actual view
+    // supplies context beyond it. Never extend the ledger or a fact citation.
+    for (const quote of storySentences(reading.text)) {
+      if (/[？?]|如果|假如|倘若|假设/u.test(quote) || !(reversal.test(quote) || exception.test(quote))) continue;
+      const covers = (m: StoryMoment) => m.sourceUrl === reading.url && m.quote.includes(quote);
+      if (!discoveries.some(covers) && !contrasts.some(covers)) contrasts.push({ sourceUrl: reading.url, quote });
+    }
+  }
+  return contrasts;
 }
 
 // Read the whole sentence behind each end of the story. A quotation can
