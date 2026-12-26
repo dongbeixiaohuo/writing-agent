@@ -79,6 +79,10 @@ export function parseReaderReactions(rawReport: string): readonly ParsedReaderRe
   return out;
 }
 
+export function allowsReaderCues(instruction: string) {
+  return !/不要|不用|别|不改|不采纳|不参考|忽略|跳过|照旧|原样/u.test(instruction);
+}
+
 // Never let an unreadable optional trial stop an otherwise valid revision.
 export function revisionReaderExits(input: {
   advance: ConfirmedCheckpointAdvance | null | undefined;
@@ -90,11 +94,33 @@ export function revisionReaderExits(input: {
 }) {
   const { advance, targets, article } = input;
   if (!targets.length || advance?.previousStage !== 'review_reader' || advance.intent !== 'approve_checkpoint' ||
-    /不要|不用|别|不改|不采纳|不参考|忽略|跳过|照旧|原样/u.test(advance.instruction)) return [];
+    !allowsReaderCues(advance.instruction)) return [];
   let review: { bodyVersionId?: unknown; runId?: unknown; content?: unknown } | null;
   try { review = JSON.parse(input.receipt); } catch { return []; }
   if (review?.bodyVersionId !== input.bodyVersionId || review.runId !== input.runId || typeof review.content !== 'string') return [];
   return readerExitScreens(article, review.content, articleParagraphs(article).filter(p => targets.includes(p.id)));
+}
+
+// A revision may have shifted paragraph numbers. Carry only unambiguous,
+// unchanged prose into an already authorised full pass, never a reader's words.
+export function retainedReaderExits(trial: Omit<Parameters<typeof revisionReaderExits>[0], 'targets'>, revised: string) {
+  const before = articleParagraphs(trial.article);
+  const after = articleParagraphs(revised);
+  const unique = (paragraphs: typeof before) => {
+    const ids = new Map<string, string>();
+    for (const p of paragraphs) {
+      ids.set(p.text, ids.has(p.text) || p.title || p.protected || p.listItem ? '' : p.id);
+    }
+    return ids;
+  };
+  const oldIds = unique(before), newIds = unique(after);
+  const retained = new Map<string, string>();
+  for (const [text, oldId] of oldIds) {
+    const newId = newIds.get(text);
+    if (oldId && newId) retained.set(oldId, newId);
+  }
+  return revisionReaderExits({ ...trial, targets: [...retained.keys()] })
+    .map(row => ({ ...row, overlap: row.overlap.map(id => retained.get(id)!) }));
 }
 
 // Only use positions emitted by readingPosition for this exact rendering.

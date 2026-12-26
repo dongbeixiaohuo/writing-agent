@@ -31,6 +31,13 @@ async function waitUntil(condition: () => boolean, timeoutMs = 4000): Promise<vo
 
 describe('异常诊断与一键重试体验（不笼统归类、不丢原话、防重复提交与重启恢复）', () => {
   it('区分不同类型的模型失败，不再笼统归为“模型回复格式不正确”', () => {
+    const conflict = extractModelFailureEvidence({
+      error: { code: 'MODEL_RESPONSE_INVALID', message: '模型流包含冲突的响应 id', providerDetail: 'private-payload' },
+    });
+    assert.deepEqual(conflict, { responseIssue: 'conflicting_response' });
+    const copy = modelServiceFailure('MODEL_RESPONSE_INVALID', undefined, conflict)!;
+    assert.match(copy.title, /回复编号/u);
+    assert.match(copy.detail, /已丢弃.*进度仍在/u);
     const streamError = extractModelFailureEvidence({
       error: { code: 'MODEL_RESPONSE_INVALID', message: '模型服务在流中报告错误', providerDetail: 'private-payload' },
     });

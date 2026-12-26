@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, PROVIDER_STREAM_ERROR, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
+import { CONFLICTING_RESPONSE_ID, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, PROVIDER_STREAM_ERROR, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -747,7 +747,7 @@ export class OpenAICompatibleProvider extends ModelProviderBase {
             throw invalidResponse("模型响应 id 无效", providerRequestId);
           }
           if (responseId !== undefined && responseId !== chunk.id) {
-            throw invalidResponse("模型流包含冲突的响应 id", providerRequestId);
+            throw invalidResponse(CONFLICTING_RESPONSE_ID, providerRequestId);
           }
           responseId = chunk.id;
         }

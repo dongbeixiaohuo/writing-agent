@@ -160,6 +160,21 @@ test('a title quote may drop only CJK line breaks, never digits, words, punctuat
   assert.deepEqual(judge(two, misbound), ['UNSUPPORTED', true]);
 });
 
+test('an inaccurate intervening line can return for local review only when one receipt contains both ends in order', () => {
+  const first = '市图书馆开始延长开放时间。', last = '夜间入馆仍然需要预约。';
+  const text = [first, '借阅室的座位数量不变。', last].join('\n');
+  const evidence = (value: string, id: string) => ({ ...ledgerEntries(ledgerFor(source(value, id)))[0]!, id, ledgerId: id, claimId: 'C101' });
+  const group: Group = { route: 'ledger', claimId: 'C101', articleQuote: '图书馆延长开放，晚上仍须预约',
+    claimText: '夜间入馆须预约', titleClaim: true, searchLimitations: [], evidence: [evidence(text, 'E042')] };
+  const verdict = { claimId: group.claimId, status: 'SUPPORTED' as const, important: true, evidenceIds: ['E042'],
+    titleEvidence: { evidenceId: 'E042', sourceQuote: text.replace('的座位', '座位') }, summary: '核对', action: '无需修改。' };
+  assert.equal(pairVerdicts([group], [verdict])[0]!.verdict.status, 'UNSUPPORTED');
+  assert.equal(judgmentNeedsReview(group, verdict), true);
+  assert.equal(judgmentNeedsReview(group, verdict, false), false);
+  assert.equal(judgmentNeedsReview({ ...group, evidence: [evidence(last + first, 'E042')] }, verdict), false);
+  assert.equal(judgmentNeedsReview({ ...group, evidence: [evidence(first, 'E042'), evidence(last, 'E077')] }, verdict), false);
+});
+
 test('an omitted middle clause in one title citation needs local review, never automatic support', () => {
   const text = '甲已经到场，但工作人员让他稍等，乙随后离开。';
   const group: Group = { route: 'ledger', claimId: 'C001', articleQuote: '甲到场，乙离场',
@@ -342,6 +357,35 @@ test('a split source quotation can locate the original for a headline without in
   assert.equal(lookup({ ...body, articleQuote: '不同原句' }), title);
   assert.equal(lookup({ ...body, ledgerMatches: [{ ledgerId: 'E042', anchor: '别的选项' }] }), title);
   assert.equal(lookup(body, [original], [...ledger, { ...ledger[0]!, ledgerId: 'E077' }]), title);
+});
+
+test('a split title can retrieve a unique original for its own linked sentence, including on recheck', () => {
+  const action = '东桥图书馆取消临时预约后，仍有读者在门前排队等候入馆。';
+  const original = source('东桥图书馆恢复夜间开放。' + action, 'investigation');
+  const context = source('东桥图书馆恢复夜间开放。西区图书馆接受团体预约。', 'notice');
+  const rows = [...ledgerEntries(ledgerFor(original)), { ...ledgerEntries(ledgerFor(context))[0]!, ledgerId: 'E077' }];
+  const title = { articleQuote: '东桥图书馆恢复夜间开放，取消预约仍要排队', bodyQuote: '报道还说，' + action,
+    claimText: '东桥图书馆恢复夜间开放后取消预约但读者仍在排队', claimId: 'C002', location: 'title' as const,
+    requireTitleSupport: true as const, matchedEvidenceIds: ['E077'], ledgerMatches: [{ ledgerId: 'E077', anchor: '东桥图书馆' }] };
+  const sibling = { ...title, claimId: 'C001', bodyQuote: '东桥图书馆恢复夜间开放。', claimText: '东桥图书馆恢复夜间开放',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: '东桥图书馆' }] };
+  const originals = [original, context];
+  const link = (c: typeof title & { previousBlockerFinding?: string }, evidence = rows, receipts = originals) =>
+    linkedTitleLedger(c, [sibling, c], evidence, receipts).matchedEvidenceIds;
+  assert.deepEqual(link(title), ['E077', 'E042']);
+  assert.deepEqual(link({ ...title, previousBlockerFinding: '未能确认排队' }), ['E077', 'E042']);
+  // During recheck the carried claim and the new paraphrase are prepared
+  // together. A newly linked receipt on the first must not depend on order.
+  const sameSentence = { ...title, claimId: 'C003', claimText: '东桥图书馆恢复夜间开放后取消预约仍要排队',
+    matchedEvidenceIds: [], ledgerMatches: [] };
+  for (const batch of [[title, sameSentence], [sameSentence, title]]) {
+    assert.deepEqual(linkedTitleLedger(sameSentence, batch, rows, originals).matchedEvidenceIds, ['E042', 'E077']);
+  }
+  assert.deepEqual(link(title, rows, [context]), ['E077']);
+  assert.deepEqual(link({ ...title, bodyQuote: '另一家图书馆也恢复了夜间开放。' }), ['E077']);
+  assert.deepEqual(link({ ...title, claimText: '共同发布了新书目录' }), ['E077']);
+  const copy = source(original.text, 'copy');
+  assert.deepEqual(link(title, [...rows, { ...rows[0]!, url: copy.url, ledgerId: 'E083' }], [...originals, copy]), ['E077']);
 });
 
 test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {

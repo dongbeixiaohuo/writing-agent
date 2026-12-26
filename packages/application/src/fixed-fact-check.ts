@@ -134,7 +134,7 @@ const VERIFY_CONTRACT = [
   'titleClaim=true 时，只为标题实际断言的事实找依据，别要求研究替作者的建议背书。以标题字面核对行动主体、主动或被动、场合和限定条件。被记者问及后作条件式回答，不能核成当事人主动发问或直接主张。同一标题拆成多条时，按本条 claimText 找到标题中这一方的动作和限定，只核这一项，不混用其他分句的出处。正文对应句 bodyQuote 只作语境。SUPPORTED 必须附 titleEvidence={"evidenceId":"同条已引用的依据编号","sourceQuote":"能直接支持这个标题断言的连续原文"}。一处能证明就停。同一编号的依据分散在不同段时，sourceQuote 用字符串数组，按原文顺序逐条复制完整原句，保留主语和条件，不能把隔开的句子连成一段。只支持正文较弱说法时记录为 UNSUPPORTED。',
   '输出完整 JSON {"judgments":[{"claimId":"编号","status":"结论","important":false,"summary":"依据","action":"改法或无需修改","evidenceIds":[]}]}。important 表示错误实质影响读者。部分覆盖用 UNSUPPORTED 和 partial=true，并填写题内原句 gapQuote、未覆盖的具体断言 uncoveredPoint。仅需补搜时加简短 supplementQuery。',
 ].join('\n');
-const blockerPrompt = '\npreviousBlockerFinding 是此前阻断本句的具体理由。复核同一待核断言。旧意见只供定位，别把此前没查到、作者的建议当作文章断言。新查到的署名须连同报道中的实际行为核对。同一事件的不同事实可由本条多份依据分别证明，须核对主体和事件对应，evidenceIds 列全。recheck.wholeClaim=true 时按补入原文核对整句，覆盖全部事实可单引该文。只补缺口时还须引用其余事实的原依据。原句各部分均获支持且新增原文直接解决旧问题时，SUPPORTED 必须附 blockerResolution={"evidenceId":"已引用的依据编号","sourceQuote":"依据中逐字连续的决定性原文，数字或术语连同限定其含义的句子","explanation":"点明原断言的对象、数值或范围，说明引文怎样化解此前问题"}。标题复核还要填 titleEvidence，分别用 titleEvidence 引主体事实、blockerResolution 引直接解决旧问题的原句。原句若仍有问题，不填 blockerResolution。若旧意见把缺署名的摘录当成稿件，这次原报道同时给出署名和实际行动，引用含记者全名的原句。若本次正文语境明确引号内是作者建议，核实该建议依赖的事实，在两处引证中给出支持事实的外部原句，解释旧意见错在哪里。';
+const blockerPrompt = '\npreviousBlockerFinding 是此前阻断本句的具体理由。复核同一待核断言。旧意见只供定位，别把此前没查到、作者的建议当作文章断言。新查到的署名须连同报道中的实际行为核对。同一事件的不同事实可由本条多份依据分别证明，须核对主体和事件对应，evidenceIds 列全。recheck.wholeClaim=true 时按补入原文核对整句，覆盖全部事实可单引该文。只补缺口时还须引用其余事实的原依据。原句各部分均获支持且新增原文直接解决旧问题时，SUPPORTED 必须附 blockerResolution={"evidenceId":"已引用的依据编号","sourceQuote":"依据中逐字连续的决定性原文，数字或术语连同限定其含义的句子","explanation":"点明原断言的对象、数值或范围，说明引文怎样化解此前问题"}。标题复核还要填 titleEvidence，titleEvidence 可按原文顺序分别引用多句。blockerResolution.sourceQuote 只填一个字符串，逐字引用直接解决旧问题的那句，不能填数组。原句若仍有问题，不填 blockerResolution。若旧意见把缺署名的摘录当成稿件，这次原报道同时给出署名和实际行动，引用含记者全名的原句。若本次正文语境明确引号内是作者建议，核实该建议依赖的事实，在两处引证中给出支持事实的外部原句，解释旧意见错在哪里。';
 const MAX_FACT_INPUT = 19_900;
 const MAX_FACT_RETRY_INPUT = 20_000;
 const MAX_FACT_FEEDBACK = 700;
@@ -548,6 +548,18 @@ export function linkedTitleLedger(c: Prepared, batch: readonly Prepared[], ledge
     return other.location === 'body' && other.articleQuote === c.bodyQuote && other.claimText === other.articleQuote &&
       !c.previousBlockerFinding && !other.previousBlockerFinding;
   }).flatMap(other => other.matchedEvidenceIds));
+  // Different parts of a headline can point to different body sentences.
+  // Locate the missing sentence in a unique original, independently of the
+  // sibling's verdict or search hint. The title must still qualify below.
+  const bodySentence = c.bodyQuote;
+  if ((c.matchedEvidenceIds.length || ids.size) && sharesFactContext(c.claimText, bodySentence)) {
+    const detail = compactFact(bodySentence);
+    const matches = ledger.filter(row => hasBoundLedgerReceipt(row, sources) &&
+      !selectLedgerCase(bodySentence, row) && !interviewTurns(row.source_quote).length &&
+      row.source_quote.split(/[。！？；\n]/u).some(line =>
+        sharesFactContext(c.claimText, line) && sharedAction(detail, compactFact(line))));
+    if (matches.length === 1) ids.add(matches[0]!.ledgerId);
+  }
   for (const old of c.matchedEvidenceIds) ids.delete(old);
   if (!ids.size) return c;
   // A search hint can repeat the body verbatim. It cannot by itself qualify
@@ -1453,7 +1465,17 @@ export function judgmentNeedsReview(group: Group, verdict: Verdict, checkTitleSp
   if (!checkTitleSpans || !referenced || !verdict.evidenceIds.includes(proof.evidenceId)) return false;
   const quote = proof.sourceQuote;
   if (Array.isArray(quote)) return true;
-  if (/…|\.{3}|[\r\n]/u.test(quote)) return false;
+  if (/…|\.{3}/u.test(quote)) return false;
+  if (/[\r\n]/u.test(quote)) {
+    // If a multi-line copy has a bad middle, request new proof. Never
+    // accept the endpoints themselves in place of the submitted quote.
+    const lines = quote.split(/[\r\n]+/u).map(s => s.trim()).filter(Boolean);
+    if (lines.length < 3) return false;
+    return group.evidence.some(row => {
+      const source = isLedger(row) ? row.source_quote : row.text;
+      return locateTitleProof(source, [lines[0]!, lines.at(-1)!]) !== undefined;
+    });
+  }
   // A silent splice can look like a continuous quotation. Only send it
   // for reinspection. Never turn it into a list on the model's behalf.
   const original = isLedger(referenced) ? referenced.source_quote : referenced.text;
@@ -2600,8 +2622,8 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         (checking.some(g => g.recheck?.statusDates) ? '\nstatusDates 中 asOf 是稿件核对状态的时点，notice 是较早原文的通报日。逐项核对同一主体当天是否已做这件事，区分“到那天已经做了”和“那天才开始做”。仅通报日不同不能认定矛盾。若判有误，指出来源中哪句否定了该时点的状态。' : '') +
         (checking.some(g => g.groupObservation) ? '\ngroupObservation 是对现场多人或部分人的描述。只有原文另有个人依据时才能把动作归到具体的人，否则判 UNSUPPORTED，说明缺哪一步。' : '') +
         (checking.some(g => g.sequenceObject) ? '\nsequenceObject 是原文提过又作罢的项目。逐项核对，先取得再放弃须有同一人对同一项目的两步原文。另一项成功、这一项只想过又取消，不能合成先成功又放弃。原文未说明是否取得就判 UNSUPPORTED，说明各自对象，保留出处，不反推失败。' : '') +
-        (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。标题引文逐字比对本条来源，编号必须指向确实含有这句话的原文。若前后两句中间隔有别的内容，分开填在同一个 sourceQuote 数组里。涉及 statusDates 时仅凭较早的通报日不能把较晚的状态日改掉。' : '') +
-        (checking.some(g => g.titleClaim) ? '标题劝读者“别只看、别光数”时，核实事件及劝告暗含的事实，不把劝告当成有人只这样做的报道。若是转述他人要求、声称已经发生，仍须直接依据。问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题引文逐字复制，分散的原句用 sourceQuote 数组分开，不加省略号，不拼接。' : '') +
+        (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。标题引文逐字比对本条来源，编号必须指向确实含有这句话的原文。若前后两句中间隔有别的内容，按原文顺序分别放在 titleEvidence.sourceQuote 数组里。涉及 statusDates 时仅凭较早的通报日不能把较晚的状态日改掉。' : '') +
+        (checking.some(g => g.titleClaim) ? '标题劝读者“别只看、别光数”时，核实事件及劝告暗含的事实，不把劝告当成有人只这样做的报道。若是转述他人要求、声称已经发生，仍须直接依据。问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题引文逐字复制，分散的原句用 titleEvidence.sourceQuote 数组按原顺序分开，不加省略号，不拼接，不必抄中间的无关段落。' : '') +
         validationFeedback(storage, events, key, 'record_fact_judgment', input);
       const compact = (compactPrefixes = true) => {
         const { trace, ...projection } = projectFactJudgment(checking, compactPrefixes);

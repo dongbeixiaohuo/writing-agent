@@ -4665,6 +4665,45 @@ it("refuses to overwrite a concurrent user body edit after specialist dispatch",
   } finally { f.close(); }
 });
 
+it('discards a stream with two response identifiers and resumes the same outline only on request', async () => {
+  class InterruptedOutline extends CollaborationProvider {
+    interrupted = 0;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (collaborationState(request)?.actor === 'outline' && !this.interrupted) {
+        this.interrupted++;
+        yield { type: 'text_delta', delta: '来自冲突回复的半段提纲' };
+        yield { type: 'error', error: { code: 'MODEL_RESPONSE_INVALID', message: '模型流包含冲突的响应 id', retryable: false } };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new InterruptedOutline();
+  const f = setup(provider);
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'retry-discarded',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+  try {
+    const result = await f.app.runDraft(f.input);
+    const before = f.storage.listRunEvents(result.runId);
+    assert.equal(provider.interrupted, 1);
+    assert.equal(f.storage.getRun(result.runId)?.stopReason, 'MODEL_RESPONSE_INVALID');
+    assert.equal(f.storage.getRun(result.runId)?.status, 'waiting_user');
+    assert.equal(before.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor === 'outline').length, 1);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, null);
+    await bridge.selectSession('p', result.sessionId);
+    assert.equal(bridge.getSnapshot().recoverableRuns.find(r => r.runId === result.runId)?.nextStage, 'outline');
+    await bridge.resumeRun(result.runId, 'resume', { operationId: 'retry-discarded' });
+    for (let i = 0; i < 500 && f.storage.getRun(result.runId)?.status === 'running'; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    const resumes = f.storage.listRunEvents(result.runId).slice(before.length)
+      .filter(e => e.type === 'request.dispatch_attempted').map(e => e.payload.actor);
+    assert.equal(resumes.find(actor => actor !== 'director'), 'outline', JSON.stringify(resumes));
+    assert.equal(resumes.includes('research'), false);
+    assert.ok(provider.requests.every(r => !JSON.stringify(r.messages).includes('来自冲突回复的半段提纲')));
+    assert.equal(f.storage.getFactCheckStatus('p').status, 'passed');
+  } finally { bridge.dispose(); f.close(); }
+});
+
 it('keeps the assigned fact check recoverable when a model reports an unknown stop before any answer', async () => {
   class InterruptedCheck extends CollaborationProvider {
     unavailable = true;

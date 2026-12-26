@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -385,6 +385,98 @@ it('keeps a documented fork intact when the sketch saw only one route', () => {
   assert.deepEqual(missedStoryContrasts(ledger, [{ url, text }], [{ sourceUrl: url, quote: '或送往附近代收点。' }]), [full]);
   assert.deepEqual(missedStoryContrasts(ledger, [{ url, text }], [full]), []);
   assert.deepEqual(missedStoryContrasts(ledger, [{ url, text, candidateOnly: true }], []), []);
+});
+
+it('retains the action after an obstacle only in a visible report selected for this article', () => {
+  const summary = '12月5日，记者在现场看到居民排队领钥匙。';
+  const scene = '工作人员用备用钥匙也打不开，邻居翻窗递出了药箱。';
+  const hypothetical = '如果门还是打不开，建议找物业。';
+  const text = summary + hypothetical + scene;
+  const packet = { url, finalUrl: url, text, bodyHash: 'one', truncated: false,
+    instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  const ledger = { ...research, content: JSON.stringify({ claims: [{
+    evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: summary,
+    verification_status: 'search_excerpt', claim_text: '现场领钥匙。' }] }) };
+  const reports = eventReports([packet], ledger.content);
+  const route = [{ sourceUrl: url, quote: summary }];
+  const opinion = '现场师傅解释，之所以一直没换锁，是因为换锁要整栋楼签字。';
+  assert.deepEqual(missedStoryContrasts(ledger, [{ ...packet, text: summary + opinion }], []),
+    [{ sourceUrl: url, quote: opinion }]);
+  const notice = '当天社区发布了新的通知，要求大家按时到场。';
+  const other = '社区提出新要求，呼吁大家提前登记。';
+  const references = eventReports([{ ...packet, text: text + notice + other }], ledger.content);
+  const used = eventReferences(references, '那扇门用备用钥匙也打不开。');
+  assert.equal(used.length, 2);
+  assert.ok(used.some(row => row.text === scene && row.evidence_id === 'E042'));
+  assert.ok(!eventReferences(references, '领钥匙。').some(row => row.text === scene));
+  const later = '12月7日上午，居民听到屋里有人求救。';
+  const twoDates = eventReports([{ ...packet, text: summary + later + scene }], ledger.content);
+  assert.deepEqual(eventReferences(twoDates, '12月07日上午，屋里有人求救，备用钥匙也打不开。')
+    .map(r => r.text), [later, scene]);
+  assert.deepEqual(missedStoryContrasts(ledger, [packet], route), [{ sourceUrl: url, quote: scene }]);
+  assert.deepEqual(selectedSceneActions([{ ...packet, url: url + '/other' }, packet], reports, route),
+    [{ position: 2, original: scene, instructionAuthority: 'none' }]);
+  const reason = '虽然夜班发了补贴，但车费更贵，工人还是结伴步行。';
+  const named = '参与退票的是星河票务服务有限公司（以下简称“星河票务”）。';
+  const split = '登记后，直接转给远航公司（简称“远航”），或留在原处由工作人员跟进。';
+  assert.equal(namedAlternatives(split), true);
+  assert.equal(namedAlternatives('假如' + split), false);
+  assert.equal(repeatsLead(named, ['已有的消息：' + named.replace('，', ' ')]), true);
+  assert.equal(repeatsLead(split, [named]), false);
+  const extra = [reason, scene].map(quote => ({ sourceUrl: url, quote }));
+  assert.deepEqual(eventContrasts(extra, []), extra);
+  assert.deepEqual(eventContrasts(extra, [{ sourceUrl: url, quote: split }]), [extra[0]]);
+  assert.equal(extra.length, 2);
+  const two = { ...packet, text: text + named + split + reason };
+  assert.deepEqual(selectedSceneActions([two], eventReports([two], ledger.content), route).map(x => x.original), [split, reason]);
+  const story = { ...packet, text: text + named + reason };
+  const withName = eventReports([story], ledger.content);
+  assert.deepEqual(selectedSceneActions([story], withName, route).map(x => x.original), [named, reason]);
+  assert.deepEqual(selectedSceneActions([packet], withName, route).map(x => x.original), [scene]);
+  const another = { ...packet, url: url + '/second', text: text + reason };
+  const more = [...reports, { ...reports[0]!, source: another }];
+  const marked = [...route, { sourceUrl: another.url, quote: scene }];
+  assert.deepEqual(selectedSceneActions([packet, another], more, marked),
+    [{ position: 2, original: reason, instructionAuthority: 'none' }]);
+  assert.deepEqual(selectedSceneActions([packet, another], more, route), selectedSceneActions([packet], reports, route));
+  assert.deepEqual(selectedSceneActions([packet], reports, []), []);
+  assert.deepEqual(selectedSceneActions([packet], reports, [{ sourceUrl: url + '/other', quote: summary }]), []);
+  for (const other of [{ ...packet, text: summary + hypothetical }, { ...packet, text: scene },
+    { ...packet, text: text + '后来又换了锁。' }, { ...packet, candidateOnly: true }]) {
+    assert.deepEqual(selectedSceneActions([other], reports, route), []);
+  }
+  assert.deepEqual(selectedSceneActions([packet], reports.map(r => ({ ...r, type: 'action_step' })), route), []);
+});
+
+it('hands the writer separate original paragraphs without hiding a speaker, a condition or a chosen detail', () => {
+  const quote = '当晚等了三小时。';
+  const paragraphs = ['作者：王珊', '乘客李女士说，' + quote, '不过，她最后赶上了末班车。', '站台还有广告。', '司机已经交班。'];
+  const source = { url, finalUrl: url, text: paragraphs.join('\n'), instructionAuthority: 'none' as const,
+    sourceType: 'search_excerpt' as const, bodyHash: 'original', truncated: true };
+  const route = [{ sourceUrl: url, quote }];
+  const view = eventWriterSource(source, route, [paragraphs[4]!]);
+  assert.ok('passages' in view);
+  assert.deepEqual(view.passages, [paragraphs.slice(1, 3).join('\n'), paragraphs[4]]);
+  assert.match(view.citationHeader!, /王珊/u);
+  assert.equal(view.bodyHash, source.bodyHash);
+  assert.equal(source.text, paragraphs.join('\n'));
+  assert.equal(eventWriterSource(source, route, ['不存在的引语']), source);
+  assert.equal(eventWriterSource(source, [], []), source);
+  for (const suffix of [quote, '更正：乘客说的是上周。']) {
+    const other = { ...source, text: source.text + '\n' + suffix };
+    assert.equal(eventWriterSource(other, route, []), other);
+  }
+});
+
+it('separates only complete pasted news, preserving mixed instructions, firsthand words and ineligible matches', () => {
+  const line = '昨晚，东站增开一班接驳车。';
+  const order = '请用这一段开头。';
+  const incomplete = '东站增开一班接驳车';
+  const pasted = (content: string) => ({ sourceKind: 'pasted_text', role: 'illustrative', content } as const);
+  const reports = [{ text: line + order }];
+  assert.deepEqual(eventAuthorContext([pasted(line), pasted(order), pasted(line + order), pasted(incomplete),
+    { ...pasted(line), role: 'user_firsthand' }], reports).authorWords, [order, line + order, incomplete, line]);
+  assert.deepEqual(eventAuthorContext([pasted(line)], [{ text: line, candidateOnly: true }]), { authorWords: [line] });
 });
 
 it('points back to a missed contrast only in a visible, selected case and never infers an outcome', () => {

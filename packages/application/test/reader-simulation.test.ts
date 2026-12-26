@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { createReaderTextTasks, readerExitScreens, revisionReaderExits } from '../src/reader-simulation.js';
+import { createReaderTextTasks, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 
 it('matches real exit screens to existing targets without promoting a reaction into an edit', () => {
@@ -22,6 +22,14 @@ it('matches real exit screens to existing targets without promoting a reaction i
   const input = { article, advance, runId: 'r', bodyVersionId: 'b', targets: ['p2', 'p4'],
     receipt: JSON.stringify({ runId: 'r', bodyVersionId: 'b', content: report }) };
   assert.deepEqual(revisionReaderExits(input), [{ screen: 1, exits: 2, overlap: ['p2'] }]);
+  // Editing another paragraph may shift IDs. Neither a duplicate nor a
+  // rewritten paragraph can safely carry the location of a reader exit.
+  assert.deepEqual(retainedReaderExits(input, article.replace('# 一节夜课', '# 一节夜课\n\n到得还早。')),
+    [{ screen: 1, exits: 2, overlap: ['p3'] }]);
+  assert.deepEqual(retainedReaderExits(input, article.replace('等钥匙', '等人')), []);
+  assert.deepEqual(retainedReaderExits(input, article + '\n\n' + article.split('\n\n')[1]), []);
+  assert.deepEqual(retainedReaderExits({ ...input, runId: 'other' }, article), []);
+  assert.deepEqual(retainedReaderExits({ ...input, advance: { ...advance, instruction: '忽略试读' } }, article), []);
   for (const changes of [
     { advance: null }, { advance: { ...advance, previousStage: 'review_editor' as const } },
     { advance: { ...advance, intent: 'revise_body' as const } },

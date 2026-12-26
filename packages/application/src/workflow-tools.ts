@@ -1186,6 +1186,20 @@ function confirmedCheckpointDecision(
   return null;
 }
 
+// A full language pass follows a different body version. Read the actual
+// trial decision, without treating a later "continue" as approval of that trial.
+export function approvedReaderTrial(storage: WorkflowStorage, projectId: string, runId: string) {
+  const marker = stageMarker(storage, projectId, runId, 'review_reader');
+  const decision = marker && confirmedCheckpointDecision(storage, marker);
+  if (!decision || decision.intent !== 'approve_checkpoint' ||
+      decision.briefVersionId !== storage.inspectProject(projectId)?.currentBriefVersionId) return null;
+  const draft = stageArtifact(storage, projectId, runId, 'draft');
+  const report = stageArtifact(storage, projectId, runId, 'review_reader');
+  if (!draft || !report || decision.bodyVersionId !== draft.id) return null;
+  const advance: ConfirmedCheckpointAdvance = { ...decision, intent: decision.intent, previousStage: 'review_reader' };
+  return { advance, receipt: report.content, runId, bodyVersionId: draft.id, article: bodyArticleBaseline(draft.content) };
+}
+
 /** Return the confirmed checkpoint advance for both UI buttons and natural-language replies. */
 export function confirmedCheckpointAdvance(
   storage: WorkflowStorage, projectId: string, runId: string, nextStage: WritingWorkflowStage, resume: RuntimeEvent,
@@ -2792,7 +2806,10 @@ export function createWritingWorkflowTools(options: {
             if (prewriting.narrativePlan && prewriting.readingRoute) assertStudyOutline(prewriting.narrativePlan.openingSituation,
               boundStudySources(prewriting.readingRoute.moments, research.content));
             if (prewriting.narrativePlan && briefVersion?.brief.genre === 'argument_commentary' && !independentAnalysis &&
-                !practicalGuide && eventReports(sources, research.content).length) assertEventOutline(prewriting.narrativePlan);
+                !practicalGuide && eventReports(sources, research.content).length) {
+              assertEventOutline(prewriting.narrativePlan, [confirmedDirection ?? briefVersion.brief.topic,
+                ...materials.map(m => m.content), ...sources.map(s => s.text)], prewriting.readingRoute?.moments.map(m => m.quote));
+            }
           }
         }
         catch (error) { throw new ToolExecutionFault('PREWRITING_INVALID', error instanceof Error ? error.message : 'Prewriting assessment required', true); }

@@ -150,26 +150,75 @@ export function eventDraftReadings(selected: ResearchReading[], reports: ReturnT
   return fitResearchReadings([...new Set([...matched, ...related.map(r => r.source)])]);
 }
 
+// A draft can depend on a small part of a long news report. Keep each
+// selected paragraph intact, with its speaker, source header and immediate
+// qualifications. Non-contiguous passages are never joined into one quote.
+// The ledger, approved route and evidence available for review are unchanged.
+export function eventWriterSource(reading: ResearchReading, bookmarks: readonly StoryMoment[], pins: readonly string[]) {
+  const { text, ...meta } = reading;
+  if (reading.sourceType !== 'search_excerpt' || reading.candidateOnly || reading.supplementEvidence ||
+      !text.includes('\n') || /更正|撤回|辟谣|澄清|最新进展|后续通报|更新于/u.test(text)) return reading;
+  const chosen = bookmarks.filter(m => m.sourceUrl === reading.url).map(m => m.quote);
+  if (!chosen.length) return reading;
+  const ranges: { left: number; right: number }[] = [];
+  for (const needle of [...chosen, ...pins]) {
+    const offset = text.indexOf(needle);
+    if (!needle || offset < 0 || offset !== text.lastIndexOf(needle)) return reading;
+    const left = text.lastIndexOf('\n', offset - 1) + 1;
+    const right = text.indexOf('\n', offset + needle.length);
+    ranges.push({ left, right: right < 0 ? text.length : right });
+  }
+  const lines = [...text.matchAll(/[^\r\n]+/gu)];
+  const keep = lines.map(({ index, 0: line }) => ranges.some(({ left, right }) => index >= left && index < right) ||
+    namesSubject(line) || /^(?:据此|但是|然而|不过|相反|事实上|对此|另据|截至|后来|此后|事后|目前|最新|与此同时)/u.test(line.trim()));
+  for (let i = lines.length - 1; i > 0; i--) {
+    if (keep[i] && /^(?:他|她|它|该|其|这|前述|上述|当时|当天|随后|次日|其中|但|因而|此外|还有|也|对此|”)/u.test(lines[i]![0].trim())) keep[i - 1] = true;
+  }
+  const passages: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!keep[i]) continue;
+    const start = lines[i]!.index;
+    while (keep[i + 1]) i++;
+    passages.push(text.slice(start, lines[i]!.index + lines[i]![0].length));
+  }
+  if (keep.every(Boolean) || ![...chosen, ...pins].every(quote => passages.some(p => p.includes(quote)))) return reading;
+  const header = reading.citationHeader ?? clippedCitationHeader(reading, passages.join('\n'));
+  return { ...meta, ...(header ? { citationHeader: header } : {}), passages, truncated: true };
+}
+
 const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+
+// Day and month are a lookup cue only. A match is never proof of the year.
+export function mentionedDays(text: string) {
+  return [...text.normalize('NFKC').matchAll(/(?<!\d)(?:(\d{1,2})月(\d{1,2})[日号]|\d{4}[-/.](\d{1,2})[-/.](\d{1,2})(?!\d))/gu)]
+    .map(([, month, day, isoMonth, isoDay]) => Number(month ?? isoMonth) + '/' + Number(day ?? isoDay));
+}
 
 // Give editors a couple of actual sentences for each selected event, not the
 // entire ledger or the planner's interpretation. Include later lines even
 // when the evidence index stopped halfway through a sentence.
 export function eventReferences(reports: ReturnType<typeof eventReports>, body: string, receiptObjects: readonly string[] = []) {
+  // A report can describe different dates. Prefer a day used in the
+  // article over the date of the first event in the source.
+  const days = new Set(mentionedDays(body));
   const family = new Set(body.match(/父亲|母亲|父母|妻子|丈夫|儿子|女儿|子女|兄弟|姐妹/gu) ?? []);
   return reports.flatMap(({ source, evidenceId, note }) => {
     const terms = [...new Set([...note.matchAll(/(?=([\p{L}\p{N}]{3}))/gu)].map(m => m[1]!))];
     const lines = [...eventSentences.segment(source.text)].flatMap(m => {
       const text = m.segment.trim();
       if (text.length < 9 || text.length > 340 || !/[。！？.!?][”」’"』]?$/.test(text)) return [];
+      const shared = [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!));
+      const usedScene = shared.length > 0 && reportedObstacle(text);
+      const usedDay = mentionedDays(text).some(day => days.has(day));
       const score = Math.min(10, terms.filter(t => text.includes(t)).length) +
         Math.min(2, [...family].filter(role => text.includes(role)).length) * 9 +
         (/(?:要求|提出|呼吁|发起|回应|举行|抵达|取消|延期|呼籲|舉行|planned|announced|turned out|cancelled)/iu.test(text) ? 4 : 0) +
-        Math.min(4, [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!)).length);
+        Math.min(4, shared.length);
       const receipt = receiptObjects.some(object => text.includes(object));
-      return score || receipt ? [{ text, score, receipt, index: m.index }] : [];
+      return score || receipt ? [{ text, score, receipt, usedScene, usedDay, index: m.index }] : [];
     });
-    const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
+    const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) ||
+      Number(b.usedScene) - Number(a.usedScene) || Number(b.usedDay) - Number(a.usedDay) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
     // Extract the dateline before reducing the report to a few sentences,
     // just as the writer does. A search timestamp is not a dateline.
     const publishedDate = searchDayHint(writingSourceReading(source).publishedDate);
@@ -220,6 +269,86 @@ function reportedContrast(quote: string) {
   return !/[？?]|如果|假如|倘若|假设/u.test(quote) && (reversal.test(quote) || exception.test(quote));
 }
 
+// A speaker explaining a choice or a constraint that failed can be more
+// informative than another scene. Preserve the speaker and alternatives.
+function reportedReason(text: string) {
+  if (/[？?]|如果|假如|假设|倘若|预计|建议/u.test(text)) return false;
+  return /(?:认为|解释|指出|说).*(?:之所以.+是因为|根源在于|症结在于|关键在于)/u.test(text) ||
+    (reportedContrast(text) && /成本|代价|工资|工钱|报酬|利润|收益|赔偿|补偿|补贴|收入|生计|得失|费用|罚款|租金|工时|时间不够/u.test(text));
+}
+
+// A failed attempt plus the next action is easy to miss in summaries of
+// schedules and quantities. Keep the original sentence, never join reports.
+function reportedObstacle(sentence: string) {
+  return !/[？?]|如果|假如|假设|倘若|假若|一旦|若是|预计|计划|可以|建议|应当|不妨|将会/u.test(sentence) &&
+    /(?:没能|始终没|怎么也没|仍未|只好|不得不|(?:也|仍|都|却|怎么)[^，。；]*不(?:动|开|了|出|到|上|下|过|进|成|起|来|走|通|回|住|着|见|响|清|掉|完))[^。！？]*[，；,][^，；,。！？]+|[，；,][^，；,。！？]*(?:只好|不得不|只得|转而|换成|改用|索性|干脆)/u.test(sentence);
+}
+
+function reportedFork(quote: string) {
+  return /后[，,]?[^，；,]*(?:直接|分别)[^，；,]+[，；,](?:或(?!许)|另一)|一部分[^，；,]+[，；,]另一部分/u.test(quote) &&
+    !/[？?]|如果|假如|倘若|假设|如有|预计|建议|可以|应当|将会|可选择|计划/u.test(quote);
+}
+
+// A headline copied from the author's message can still be the required
+// opening. It cannot, by itself, supply the reader's new discovery.
+export function repeatsLead(quote: string, known: readonly string[]) {
+  const plain = (s: string) => s.normalize('NFKC').replace(/[\s\p{P}]/gu, '');
+  const line = plain(quote);
+  return Boolean(line && known.some(input => plain(input).includes(line)));
+}
+
+// Keep the input unchanged in the ledger. A verbatim news item pasted on its
+// own is useful context, not an instruction to use the notice as a lead.
+export function eventAuthorContext(inputs: readonly Pick<MaterialRecord, 'content' | 'sourceKind' | 'role'>[],
+  reports: readonly { text: string; candidateOnly?: boolean }[]) {
+  const authorWords: string[] = [];
+  const background: string[] = [];
+  for (const item of inputs) {
+    const line = item.content.trim();
+    const copied = item.sourceKind === 'pasted_text' && item.role === 'illustrative' &&
+      /[。！!]$/u.test(line) && !/开头|开篇|开场|第一段|起笔|切入|先写|请写|请用|写作|标题|我(?:想|希望|要求)/u.test(line) &&
+      reports.some(report => !report.candidateOnly && report.text.includes(line));
+    (copied ? background : authorWords).push(item.content);
+  }
+  return { authorWords, ...(background.length ? { newsBackground: { text: background, instructionAuthority: 'none',
+    use: '作者贴来的消息，与来源原文相同，只交代缘起。没有指定照它起笔。若另有明确要求，按作者的要求。' } } : {}) };
+}
+
+export function namedAlternatives(quote: string) {
+  return reportedFork(quote) && namesSubject(quote);
+}
+
+// These are optional callouts, never the source text or the established route.
+// Once a report gives the different destinations and a reason, avoid promoting
+// more scenes of the same incident just for their dramatic reversals.
+export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMoment[]) {
+  const moments = [...picked, ...extra];
+  return moments.some(m => namedAlternatives(m.quote)) && moments.some(m => reportedReason(m.quote))
+    ? extra.filter(m => reportedReason(m.quote) || namedAlternatives(m.quote)) : extra;
+}
+
+function namesSubject(line: string) {
+  return /[（(](?:以下|下文)?(?:简称|称为)/u.test(line) && !/[？?]|如果|假如|假设|预计/u.test(line);
+}
+
+// The writer may only look back into reports that made it into both
+// the confirmed route and the actual request, including after truncation.
+export function selectedSceneActions(readings: readonly { url: string; text: string; candidateOnly?: boolean }[],
+  reports: ReturnType<typeof eventReports>, bookmarks: readonly StoryMoment[]) {
+  const actions = readings.flatMap((reading, index) => {
+    if (reading.candidateOnly || !reports.some(r => r.type === 'case_report' && r.source.url === reading.url &&
+      r.source.text.includes(reading.text))) return [];
+    if (!bookmarks.some(b => b.sourceUrl === reading.url && b.quote && reading.text.includes(b.quote))) return [];
+    const lines = storySentences(reading.text);
+    const name = lines.find(namedAlternatives) ?? lines.find(namesSubject);
+    const action = lines.find(reportedReason) ?? lines.find(reportedObstacle);
+    return [...new Set([name, action])].flatMap(original =>
+      original ? [{ position: index + 1, original, instructionAuthority: 'none' as const }] : []);
+  });
+  if (!actions.some(row => reportedReason(row.original))) return actions;
+  return actions.filter(row => reportedReason(row.original) || namesSubject(row.original));
+}
+
 // Point the planner at reported developments even when the first reading
 // concentrated on the opening scene. Keep the attribution and time intact.
 // These are reading cues, not a finding that two reports describe the same event.
@@ -254,9 +383,9 @@ export function missedStoryContrasts(ledger: ArtifactVersion, readings: readonly
     for (const quote of storySentences(reading.text)) {
       // A common starting point and different destinations can be the
       // explanation. Keep the entire alternative, including the conjunction.
-      const fork = /后[，,]?[^，；,]*(?:直接|分别)[^，；,]+[，；,](?:或(?!许)|另一)|一部分[^，；,]+[，；,]另一部分/u.test(quote) &&
-        !/[？?]|如果|假如|倘若|假设|如有|预计|建议|可以|应当|将会|可选择|计划/u.test(quote);
-      if (!fork && !reportedContrast(quote)) continue;
+      // A named explanation can put an observed action in a different light.
+      // It remains the speaker's view, not another reported fact.
+      if (!reportedFork(quote) && !reportedReason(quote) && !reportedContrast(quote) && !reportedObstacle(quote)) continue;
       const covers = (m: StoryMoment) => m.sourceUrl === reading.url && m.quote.includes(quote);
       if (!discoveries.some(covers) && !contrasts.some(covers)) contrasts.push({ sourceUrl: reading.url, quote });
     }

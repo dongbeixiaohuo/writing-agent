@@ -124,6 +124,34 @@ test('discovery checks each original passage against the correct source and igno
   assert.deepEqual(readColumnSketch(JSON.stringify({ moments: [] }), [reading]), {});
 });
 
+test('restores a missing closing quote only from a unique contiguous passage on the original page', () => {
+  const source = '乘客在“中央公园（原名“公园东门”）”，等了两小时才坐上“社区巴士”。';
+  const quote = source.replace('）”，', '），');
+  const question = '下车后在哪里等人？';
+  const read = (value: string, text = source) => readColumnSketch(JSON.stringify({
+    everydayQuestion: question, moments: [{ ...moment, quote: value }],
+  }), [{ ...reading, text }]);
+  assert.deepEqual(read(quote), { discoveries: [{ ...moment, quote: source }], everydayQuestion: question });
+  assert.deepEqual(read(quote, source + source), {});
+  assert.deepEqual(read(quote.replace('两小时', '一小时')), {});
+  assert.deepEqual(read(quote.replace('等了', '没等')), {});
+  assert.deepEqual(read(quote.replace('，', '。')), {});
+  assert.deepEqual(read(quote.replace('公园东门', '公园…')), {});
+});
+
+test('a possible reader question travels with a located observation, never as testimony or as a source on its own', () => {
+  const question = '交了清单，明天还用等人来接吗？';
+  const read = (everydayQuestion: unknown, quote = moment.quote) =>
+    readColumnSketch(JSON.stringify({ everydayQuestion, moments: [{ ...moment, quote }] }), [reading]);
+  assert.deepEqual(read(question), { everydayQuestion: question, discoveries: [moment] });
+  assert.deepEqual(read(question, '不存在的原话'), {});
+  const missingAnswer = { ...moment, quote: '不存在的原话' };
+  assert.deepEqual(readColumnSketch(JSON.stringify({
+    moments: [missingAnswer, moment], everydayQuestion: question,
+  }), [reading]), { discoveries: [moment] });
+  for (const invalid of [null, 4, '工程师亲口告诉我。', '']) assert.deepEqual(read(invalid), { discoveries: [moment] });
+});
+
 test('the outline can revise the first interpretation after reading a detail and the writer gets the approved choice', async () => {
   const revised = '交接清单只记了交出什么，却没写谁能接手。';
   const replay = await replayReadingHandoff({ ...column, columnSketch(request) {
