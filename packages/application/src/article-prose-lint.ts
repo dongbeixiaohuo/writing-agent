@@ -6,7 +6,7 @@ import { isStudyRoundup, namesPublisherOnly } from './research-readings.js';
 
 const markdown = unified().use(remarkParse);
 const sourceInventory = /(?<![\p{Script=Han}])(?:手头|现有|目前)?材料(?:里|中)?(?:(?:只能|能|可以)确认的是|只让我们看到|(?:还|仍)?没(?:有)?(?:结果|后续|(?:他|她|当事人|家属|受访者)们?(?:后来|之后|此后|随后)的(?:话|说法|反应|回应|原话|消息|下文|去向)|显示.{0,16}(?:已经|通过|采纳|落实)|(?:他们|它们|这些|这项|该项)[^。！？\n]{0,18}的记录))/gu;
-const sourceForm = /报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|(?:报道|报告|论文|研究|调查|访谈)的?摘录(?:称|说|指出|显示|提到|写道)|(?:这份|检索|搜索)摘录(?:中|里)?\s*(?:没有|没|未)(?:展开|说明|给出|交代)(?:这项|该项)?(?:研究设计|研究方法|样本|统计口径)|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
+const sourceForm = /(?:暗访|采访|调查|报道|访谈|报告|论文|研究)的?摘录(?:称|说|指出|显示|提到|写道|(?:中|里)?\s*(?:没有|没|未)(?:提到|说明|交代|给出|披露|展开))|报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|(?:这份|检索|搜索)摘录(?:中|里)?\s*(?:没有|没|未)(?:展开|说明|给出|交代)(?:这项|该项)?(?:研究设计|研究方法|样本|统计口径)|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
 const relayedStudy = /(?:这份|这篇|上述|该|这则)(?:参考)?材料(?:中|里)?(?:还|也|曾)?(?:转述|转引|援引|引述|引用)(?=[^。！？\n]{0,30}(?:研究|论文|调查|报告|实验|数据|问卷|统计))|一[份篇]转[述引][^，。！？\n]{0,35}(?:研究|调查|实验)的材料(?:称|写道|提到|指出)/gu;
 const researchNote = /^(?:这份|所给|现有)?材料(?:汇总|汇集|转述|包含)了?(?:多|两|几)项(?:研究|调查|实验)[，,][^。！？\n]{0,12}(?:不能|不可|不宜)[^。！？\n]{0,12}(?:混用|合并|同一项|同一批)/gu;
 const researchWording = /(?:研究|论文)的摘要(?:显示|称|指出|写道)|(?:采用|使用|通过|基于|这是|[这该]项研究).{0,16}(?:横截面问卷|路径分析)/u;
@@ -473,9 +473,28 @@ function headlinePlanConflict(heading: string, text: string) {
   }
 }
 
+// A question can presuppose two completed actions in its opening clause.
+// Only flag a pair when the supporting text actually sets those actions
+// on opposite sides of an alternative. Do not infer either outcome here.
+export function completedOptions(heading: string, text: string) {
+  const premise = heading.split(/[，,：:。！？!?]/u)[0]!.trim();
+  if (/没|未|不|否|或|若|如果|假设|假如|能否|可能|打算|准备|即将|[“”「」]/u.test(premise)) return;
+  const pair = premise.match(/^(\p{Script=Han}+)过[^过、]*、(\p{Script=Han}+)过[^过、]*$/u);
+  if (!pair || pair[1] === pair[2]) return;
+  const clauses = text.split(/[，,。；;！？!?\n]/u);
+  if (clauses.some(s => s.includes(premise))) return;
+  for (const clause of clauses) {
+    const options = clause.split(/或(?:者)?(?!许)/u);
+    if (options.length !== 2) continue;
+    if (options[0]!.includes(pair[1]!) && options[1]!.startsWith(pair[2]!)) return { premise, clause };
+  }
+}
+
 export function assertEventOutline(plan: { analysisSections?: readonly { heading: string; readerGain: string }[] | undefined; ending: { focus: string } }) {
   const issues = (plan.analysisSections ?? []).flatMap(({ heading, readerGain }, i) => {
     const field = 'narrativePlan.analysisSections[' + i + ']';
+    const choice = completedOptions(heading, readerGain);
+    if (choice) return [field + '.heading「' + heading + '」把“' + choice.clause + '”的备选项并列成已经发生的事。保留选择关系，或只写共同事实。同步核对 readerPayoff 与书签解读，不改原引文。'];
     const conflict = headlinePlanConflict(heading, readerGain);
     if (conflict) return [field + '.heading「' + heading + '」把“' + conflict + '”里的计划数当作实绩。改用已发生的动作或明确写计划。'];
     return readerGain.match(sourceInventory) ? [field + '.readerGain 要写读者多知道了什么，省去取材和核查说明。'] : [];

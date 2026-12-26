@@ -12,7 +12,7 @@ export interface PublicationCandidates { id: string; bodyVersionId: string; cand
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
 const practicalTitleInstruction = '问“该做什么”“怎样避免”“记录怎么查”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法。问“为什么能”“为何还能”等成因时，照样引出让这个结果成为可能的具体条件或过程。每条引文至少四字。问哪几项，就分开引出至少两项。重述结果、提出疑问或建议以后做什么都不能解释成因。没有回答就换题。';
-const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。把几处细节写成同一个人或事物的遭遇，须有原文把它们连起来。只写过一类对象或假设的情况，不用指代词写成亲眼所见的特定个体。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，遮住导语读首屏。写具体公共事件，首推保留让人认出此事的地点、人物或独有情节，再点破反常。换成另一件事也能照用的追问和口号都排后。优先选开头能看见、后文才解释的反常动作，或读到中段才明白的落差。对照正文核实范围和频率，不能把一次写成惯例。若到末节才第一次提到题眼，换成贯穿首尾的具体动作或反差。用正文里的发现直接回答标题，问的和答的要是同一件事。正文只揭示反差，就把反差写到题面。首推的理由要在题面上找得到。';
+const leadTitleInstruction = '围绕全文主线比较。每条都先把题面当成陈述，逐个对照原话里的动作、地点、对象、结果和先后顺序。正文推想的地点和原因不能做题目前提。原文的备选项不能并列成已发生的结果；写过哪件事，要能指出这件事实际发生的原句。删掉没有出处的修饰，仍有反差才留。把几处细节写成同一个人或事物的遭遇，须有原文把它们连起来。只写过一类对象或假设的情况，不用指代词写成亲眼所见的特定个体。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁碰到了什么反常的事吗？同样扣题时，遮住导语读首屏。写具体公共事件，用正文里熟悉的场所、事物和动作让人认出此事。先比读者原以为靠得住的东西在哪一刻出了意外。把这对照写在题面，排在机构名加表态、处置消息加追问之前。除非文章要解开的正是表态本身，否则消息放导语，别让读者先读完公文才看见跟自己的关系。换成另一件事也能照用的口号和泛问排后。保留范围和频率，不把一次写成惯例。核对贯穿首尾的矛盾，用正文里的发现回答标题。首推理由指出读者熟悉的事物和题面上出乎意料的一笔，别靠说明补卖点。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
@@ -73,6 +73,34 @@ function processOnlyLead(title: string) {
   const [lead, question, extra] = title.split(/[，,：:]/u).map(part => part.trim());
   if (!lead || !question || extra !== undefined || !processQuestion.test(question)) return false;
   return !/[因就对将]|关于|涉及|后.+/u.test(lead) && bareUpdate.test(lead);
+}
+
+// Only break a tie before the first presentation. A process question may be
+// apt, but a contrast the article actually opens with is easier to recognise.
+// Keep each candidate, rationale and distribution copy together.
+function concreteLead(candidates: PublicationCandidate[], paragraphs: readonly string[], request: string) {
+  const first = candidates[0]?.title;
+  if (!first || candidates.length < 2 || !paragraphs.length ||
+      /指定|保留|照用|就用|通稿|首推|顺序|排序|排在|排第|第一条|第一题/u.test(request)) return;
+  const question = first.split(/[，,：:]/u).at(-1)!.trim();
+  if (first === question || !(processQuestion.test(question) ||
+      /^(?:管理|监管|治理|整改|责任|调查|追责|问责|处理)?(?:该|应当|应该|要)?(?:在|从|落到|落在)哪(?:一?环|一?步|一?关)(?:开始|入手|落实|接住|跟进|介入|做起|发力)?[呢吗]?[？?]?$/u.test(question))) return;
+  const opening = paragraphs[0]!;
+  // ICU sometimes splits a two-character Chinese word into single characters.
+  const anchored = (part: string) => Array.from(part.matchAll(/(?=(\p{Script=Han}{2}))/gu))
+    .some(([, phrase]) => phrase && !/^(?:什么|怎么|为何|怎样|这个|那个|一个|可以|还是|就是|不再|已经)$/u.test(phrase) &&
+      opening.includes(phrase));
+  const index = candidates.findIndex(({ title }, i) => {
+    if (!i || stockContrast.test(title) || processOnlyLead(title)) return false;
+    const lead = title.split(/[：:]/u)[0]!;
+    const [left, right, extra] = lead.split(/[，,、]/u);
+    if (!left || !right || extra !== undefined || !anchored(left) || !anchored(right)) return false;
+    // Don't join mentions from separate sentences or borrow a hypothetical.
+    const key = headingKey(lead);
+    return paragraphs.some(p => p.split(/[。！？!?；;\n]/u).some(s =>
+      !/如果|假设|假如|并非|不能说|传言|否认/u.test(s) && headingKey(s).includes(key)));
+  });
+  if (index > 0) return [candidates[index]!, ...candidates.slice(0, index), ...candidates.slice(index + 1)];
 }
 
 // Avoid seeding the first candidate with a working title that the headline
@@ -240,7 +268,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
       else if (!prescribed) retainedContrast = true;
     }
   }
-  return { collisions, offTopic, templates };
+  return { collisions, offTopic, templates, paragraphs };
 }
 
 /** A publication title is explicit single-line metadata, never an inferred body paragraph. */
@@ -405,7 +433,7 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
   }
   candidates = candidates.map(candidate => ({ ...candidate,
     distributionCopy: candidate.distributionCopy?.replace(/[\t ]*[\r\n]+[\t \r\n]*/gu, ' ').trim() || null }));
-  const { collisions, offTopic, templates } = titleProblems(body.content, candidates, authorRequest, examples);
+  const { collisions, offTopic, templates, paragraphs } = titleProblems(body.content, candidates, authorRequest, examples);
   // Retrying #1 must not displace an accepted #2, even if both now read alike.
   const fixed = new Map<string, number>();
   const duplicates: TitleRepair[] = [];
@@ -425,6 +453,7 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
     { bodyVersionId, collisions, offTopic, correction: '只交 replacements。偏题的条目重写 title、rationale 和 distributionCopy。撞小标题的条目只换 title。' });
   if (collisions.length) throw new ToolExecutionFault('PUBLICATION_TITLE_HEADING_COLLISION', '发布标题与正文小标题重复。只重出列出的候选标题。', true,
     { bodyVersionId, collisions, correction: '只提交 replacements，每项填原候选 index 和新 title。其余候选、开头、配文和正文由程序保留。' });
+  if (runId && !replacing) candidates = concreteLead(candidates, paragraphs, authorRequest ?? '') ?? candidates;
   const saved = value(storage.commitArtifactVersion({ projectId, operationId, expectedProjectRevision: project.revision,
     kind: 'report', logicalKey: KEY, baseVersionId: getPublicationCandidates(storage, projectId)?.id ?? null,
     content: JSON.stringify({ bodyVersionId, candidates }), reason: 'publication-candidates-not-selected', actor: runId ? { kind: 'agent', id: 'title', runId } : { kind: 'runtime', id: 'publication-candidates' } }));

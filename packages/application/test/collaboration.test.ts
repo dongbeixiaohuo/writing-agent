@@ -898,7 +898,8 @@ it('sends the selected role text to each writing stage and preserves its actual 
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
-    assert.match(prompt, /最早卡住.*具体进展.*正反说理/u, id);
+    assert.match(prompt, /开始跳读.*接上后面的动作或结果.*最早断开的原句.*保住哪处事实/u, id);
+    assert.match(prompt, /规定、追问和建议.*反复交代同一层道理.*正反说理/u, id);
     assert.match(prompt, /隔天还会记住什么/u, id);
     assert.match(prompt, /讲给谁听.*还愿意读这位作者.*别预测流量.*not_applicable/u, id);
     assert.match(prompt, /修改应回答作者原来问的事/u, id);
@@ -2732,6 +2733,9 @@ it('checks original author words without inheriting research scaffolding or inta
     assert.ok((collaborationState(request) as any).materials.some((m: any) => m.content === '作者原话：比较两个人物的区别。'), 'complete short author material is already supplied');
     const schema = (collaborationState(request) as any).outlineOutputSchema;
     assert.deepEqual(schema.required, ['content', 'prewriting']);
+    const plan = schema.properties.prewriting.properties.narrativePlan.properties;
+    assert.match(plan.analysisSections.description, /末两节.*同一件事.*合成一节/u);
+    assert.match(plan.ending.properties.focus.description, /末节.*不再安排总结/u);
     assert.ok(!schema.properties.prewriting.required.includes('premises'), 'new writing trials do not need a duplicate premise audit');
   } finally { f.close(); }
 });

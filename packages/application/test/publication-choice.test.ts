@@ -175,6 +175,34 @@ it('accepts unused empty title lists at the transport boundary without accepting
 });
 
 
+it('ranks a reported contrast before a process question only on the first unnumbered submission', () => {
+  const path = mkdtempSync(join(tmpdir(), 'title-contrast-'));
+  const storage = openWorkspaceStorage({ workspacePath: path });
+  const actor = { kind: 'user', id: 'test' } as const;
+  try {
+    storage.createProject({ projectId: 'p', operationId: 'p', name: '接驳车', mode: 'quick', actor });
+    const first = '班车接送出了问题，管理该从哪一步入手';
+    const second = '去程满座，返程空车：这趟班车怎么了';
+    const options = [first, second, '一趟车跑了两个园区'].map(title => ({ title, rationale: title + '，文中说「先对照园区的下班时间」。', distributionCopy: title, opening: null }));
+    const order = (id: string, content: string, instruction = '', repairing?: Set<number>) => {
+      const p = storage.inspectProject('p')!;
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body-' + id, expectedProjectRevision: p.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: p.latestBodyVersionId, reason: 'test', actor, content: content + '\n\n先对照园区的下班时间。' });
+      const version = storage.inspectProject('p')!.latestBodyVersionId!;
+      const batch = savePublicationCandidates(storage, 'p', id, version, options, 'r', instruction, [], repairing);
+      assert.deepEqual(getPublicationCandidates(storage, 'p')?.candidates, batch.candidates);
+      return batch.candidates;
+    };
+    const intro = '去程的班车挤满了人，返程却常常空着。';
+    const detail = '\n\n去程满座、返程空车。两处园区下班时间不同。';
+    assert.deepEqual(order('auto', intro + detail), [options[1], options[0], options[2]]);
+    assert.deepEqual(order('repair', intro + detail, '', new Set([0])), options);
+    assert.deepEqual(order('explicit', intro + detail, '首推保留' + first), options);
+    assert.deepEqual(order('unknown', intro + '\n\n车队还没有统计去程与返程的乘客人数。'), options);
+    assert.deepEqual(order('example', '一个园区有两条线。' + detail), options);
+  } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
 it('removes a template working H1 from naming input only, never the opening or subheadings', () => {
   const body = '不是下雨，是屋里漏水了。\r\n\r\n## 签字不等于交付\r\n\r\n他拿出钥匙。';
   assert.equal(manuscriptForNaming('# 到期不等于交付\r\n\r\n' + body), body);
@@ -293,7 +321,9 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
         assert.match(prompt, /遮住导语读首屏.*贯穿首尾/u);
         assert.match(prompt, /具体公共事件.*认出此事.*换成另一件事.*口号.*范围.*频率/u);
         assert.match(prompt, /只看标题.*转述.*反常/u);
+        assert.match(prompt, /场所、事物和动作.*题面.*机构名.*消息放导语/u);
         assert.match(prompt, /每条都.*先后顺序.*建议.*已经做成.*具体结果/u);
+        assert.match(prompt, /原话里的动作、地点.*不.*题目前提/u);
         assert.match(prompt, /同一个人或事物.*原文.*特定个体/u);
       }
       assert.match(publicationCandidateSubmissionSchema.properties.candidates.description, /opening 只填在每个候选里/u);

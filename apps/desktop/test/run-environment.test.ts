@@ -1,8 +1,28 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { resolveDesktopRunEnvironment } from "../src/run-environment.js";
+import { resolveDesktopRunEnvironment, resolveWritingWorkspace } from "../src/run-environment.js";
+
+test("reinstall opens the selected Documents workspace without accepting paths or malformed names", (t) => {
+  const documents = mkdtempSync(join(tmpdir(), "writing-documents-"));
+  t.after(() => rmSync(documents, { recursive: true, force: true }));
+  const root = join(documents, "Writing Agent");
+  const selector = join(root, "active-workspace.txt");
+  assert.equal(resolveWritingWorkspace(documents), join(root, "Workspace"));
+  mkdirSync(root);
+  for (const name of ["Workspace-1", "Workspace-12", "Workspace"]) {
+    writeFileSync(selector, name);
+    assert.equal(resolveWritingWorkspace(documents), join(root, name));
+  }
+  for (const name of ["", "../Workspace", "D:\\other", "Workspace-0", "Workspace-01", "Workspace-1\\..",
+    "Workspace-2147483648", "Workspace\nOther", "workspace-2"]) {
+    writeFileSync(selector, name);
+    assert.throws(() => resolveWritingWorkspace(documents), /DESKTOP_WORKSPACE_SELECTION_INVALID/u);
+  }
+});
 
 test("desktop run environment keeps production, smoke, and visible UX data isolated", () => {
   const tempPath = "C:\\Temp";

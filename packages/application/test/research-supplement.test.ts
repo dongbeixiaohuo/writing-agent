@@ -154,7 +154,10 @@ test('event commentary follows the reported process through the handoffs and sen
   const state = read(replay.draftRequest);
   assert.match(state.materialGuidance, /实际经过、通行做法和作者建议/u);
   assert.match(state.materialGuidance, /回到同一来源.*反应/u);
-  assert.match(state.materialGuidance, /读者.*中间哪一步.*别编中间步骤.*转述给朋友/u);
+  assert.match(state.materialGuidance, /中间[^。？\n]*哪一步/u);
+  assert.match(state.materialGuidance, /反差[^。？\n]*讲给读者/u);
+  assert.match(state.materialGuidance, /别编中间步骤/u);
+  assert.match(state.materialGuidance, /读者[^。？\n]*转述给朋友[^。？\n]*新发现/u);
   assert.equal(state.exampleFocus, undefined);
   const review = replay.reviewRequests.map(read).find(state => state.stage === 'review_publish');
   assert.deepEqual(review?.mechanism, { openSteps: [unknown], conclusions: [assertive] });

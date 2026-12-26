@@ -1,4 +1,24 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
+/** The installer selects an existing workspace in place, or creates a new sibling.
+ * Older installations have no selector. Never interpret its contents as a path. */
+export function resolveWritingWorkspace(documents: string): string {
+  const root = join(documents, "Writing Agent");
+  let name: string;
+  try {
+    name = readFileSync(join(root, "active-workspace.txt"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return join(root, "Workspace");
+    throw error;
+  }
+  // Keep in sync with waValidateName in build/history.nsh (NSIS signed integers).
+  if (name !== "Workspace" &&
+      (!/^Workspace-[1-9]\d*$/u.test(name) || Number(name.slice("Workspace-".length)) > 0x7fffffff)) {
+    throw new Error("DESKTOP_WORKSPACE_SELECTION_INVALID");
+  }
+  return join(root, name);
+}
 
 export type DesktopRunMode = "production" | "smoke" | "test";
 

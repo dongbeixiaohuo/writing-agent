@@ -52,7 +52,7 @@ import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+import { applyLintEdits, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, publicationWordingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
@@ -2532,7 +2532,7 @@ export function createWritingWorkflowTools(options: {
       const ledger = stageArtifact(storage, projectId, context.runId, 'research');
       return storyOrderCues(base.content, storyReferences(ledger, base.content, [], undefined, moments));
     };
-    let lint = applyLintEdits(base.content, base.id, { ...patch, edits: edits.map(item => item.edit) }, [], [],
+    let lint = applyLintEdits(base.content, base.id, { ...patch, edits: edits.map(item => publicationWordingEdit(base.content, item.edit)) }, [], [],
       allowedParagraphIds ? { allowedParagraphIds } : { orderCues });
     lint = { ...lint, content: normalizeArticleBlockSpacing(lint.content),
       appliedIndexes: lint.appliedIndexes.map(index => edits[index - 1]!.index),
@@ -2542,7 +2542,7 @@ export function createWritingWorkflowTools(options: {
       const legacy = applyLintEdits(base.content, base.id, args.lintEdits, []);
       if (!legacy.rejected.length && legacy.content === (previous?.content ?? base.content)) lint = legacy;
     }
-    if (lint.rejected.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '请重新提交可定位且保留文章原意的局部改动。', true,
+    if (lint.rejected.length) throw new ToolExecutionFault('FINAL_LINT_INVALID', '按退回的序号修改对应项（1 是第一项）。正文逐字引用同段原句，小标题引用完整一行，新标题只写文字。', true,
       { lintRejectedEdits: lint.rejected });
     if (!recovering && lint.content !== base.content) {
       assertStudyHandoff('review_publish', lint.content, studySources(context.runId, lint.content), base.content);

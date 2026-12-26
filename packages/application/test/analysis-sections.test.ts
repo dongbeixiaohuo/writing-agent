@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { editorialPlanFixture } from './collaboration-fixture.js';
-import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, withoutArticleSubheadings } from '../src/analysis-sections.js';
+import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, sectionLayoutPrompt, withoutArticleSubheadings } from '../src/analysis-sections.js';
 import { readColumnSketch, type PrewritingAssessment } from '../src/prewriting.js';
 import { columnSketchForAssignment, sketchInstructions } from '../src/column-sketch.js';
 import { DEFAULT_RUN_BUDGET, EMPTY_RUN_USAGE, type RunRecord, type RuntimeEvent } from '../../runtime/session/src/index.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
+
+test('draft flags a loss of alternatives in the working heading without changing an approved layout', () => {
+  const sections = [{ heading: '退款或换货', readerGain: '顾客可以申请退款或换货。' },
+    { heading: '退了钱也换了货', readerGain: '顾客可以申请退款或换货。' }];
+  const prompt = sectionLayoutPrompt({ omitSubheadings: false, sections });
+  assert.match(prompt, /第2节.*备选做法.*作者指定/u);
+  assert.doesNotMatch(sectionLayoutPrompt({ omitSubheadings: false, sections: sections.slice(0, 1) }), /备选做法/u);
+  assert.equal(sections[1]?.heading, '退了钱也换了货');
+});
 
 const topic = '换供应商之前，哪些工作要重新做';
 const sections = [
@@ -129,6 +138,7 @@ test('the outline can revise the first interpretation after reading a detail and
   }, outlineAnswer(plan, request) {
     const state = stateOf(request);
     assert.deepEqual(state.discoveries, [moment]);
+    assert.match(request.messages[0]!.content, /前一节还解释不了什么.*同一节/u);
     assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
     assert.match(state.discoveryUse, /动作.*条件一起取进书签/u);
     assert.match(state.discoveryUse, /现场.*解释.*各自/u);
@@ -409,6 +419,7 @@ test('saves a zero-heading draft by locating sections once and retains them thro
   });
   assert.equal(layouts, 1);
   const draftPrompt = replay.draftRequest.messages[0]!.content;
+  assert.match(draftPrompt, /适用条件.*随即回到这件事/u);
   assert.match(draftPrompt, /用已有的具体动作、处境和结果立住判断/u);
   assert.match(draftPrompt, /别把同一层道理轮流写成追问、解释和建议/u);
   assert.match(draftPrompt, /材料缺口、来源可靠性、核实难度和改稿过程留在记录里/u);
@@ -469,6 +480,8 @@ test('an editor can collapse an entire redundant section without the layout repa
       const state = stateOf(request);
       if (stage === 'review_editor') {
         assert.match(request.messages[0]!.content, /section_repetition/u);
+        assert.match(request.messages[0]!.content, /跳读.*动作或结果.*findings/u);
+        assert.match(request.messages[0]!.content, /末两节.*独立事实.*section_repetition.*只定位多余的原句/u);
         return { content: '第三节只重复了权限问题，留交班的转场。', findings: [
           { kind: 'section_repetition', severity: 'suggestion', quote: heading,
             issue: '整节除了转场都与上一节重复。', repairTarget: '留下转场，合并这一节。' },

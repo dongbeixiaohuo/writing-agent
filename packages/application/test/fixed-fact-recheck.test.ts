@@ -9,7 +9,7 @@ import { WritingApplicationService } from '../src/index.js';
 import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
 import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
-import { correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
 import { matchesLocalPassage } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
@@ -160,6 +160,57 @@ test('a title quote may drop only CJK line breaks, never digits, words, punctuat
   assert.deepEqual(judge(two, misbound), ['UNSUPPORTED', true]);
 });
 
+test('an omitted middle clause in one title citation needs local review, never automatic support', () => {
+  const text = '甲已经到场，但工作人员让他稍等，乙随后离开。';
+  const group: Group = { route: 'ledger', claimId: 'C001', articleQuote: '甲到场，乙离场',
+    claimText: '甲到场，乙离场', titleClaim: true, searchLimitations: [],
+    evidence: [{ ...ledgerEntries(ledgerFor(source(text, 'row')))[0]!, id: 'E042', ledgerId: 'E042', claimId: 'C001' }] };
+  for (const sourceQuote of ['甲已经到场，乙随后离开。', '甲已经到场，但乙随后离开。']) {
+    const bad = { claimId: 'C001', status: 'SUPPORTED' as const, important: true, evidenceIds: ['E042'],
+      titleEvidence: { evidenceId: 'E042', sourceQuote }, summary: '引文', action: '无需修改。' };
+    assert.equal(pairVerdicts([group], [bad])[0]!.verdict.status, 'UNSUPPORTED');
+    assert.equal(judgmentNeedsReview(group, bad), true);
+    assert.equal(judgmentNeedsReview(group, bad, false), false);
+    assert.equal(judgmentNeedsReview(group, { ...bad, evidenceIds: ['E077'] }), false);
+  }
+});
+
+test('a subheading that claims two completed alternatives gets its own bound fact even inside a question', () => {
+  const ledger = ledgerEntries(ledgerFor(source('按情况退款或者换货，申请当天受理。', 'row')));
+  const text = '## 退过款、换过货，为什么顾客还在等？\n\n门店承诺退款或换货。';
+  const risks = eventFactRisks(text, ledger);
+  assert.equal(risks.length, 1);
+  assert.deepEqual(risks[0]?.matchedEvidenceIds, ['E042']);
+  assert.equal(risks[0]?.articleQuote, '退过款、换过货');
+  assert.equal(risks[0]?.claimText, '退过款、换过货');
+  assert.deepEqual(eventFactRisks(text.replace('退过款、换过货', '退款或换货'), ledger), []);
+  assert.deepEqual(eventFactRisks(text, ledgerEntries(ledgerFor(source('已退款并换货。', 'other')))), []);
+});
+
+test('separate title passages must be complete, in source order and on the same evidence row', () => {
+  const first = '河西分馆恢复借阅。', last = '截至周日，已有两百人到馆。';
+  const text = first + '另有新书上架。' + last;
+  const row = (id: string, original: string) => ({ ...ledgerEntries(ledgerFor(source(original, id)))[0]!, id, claimId: 'C100', ledgerId: id });
+  const group: Group = { route: 'ledger', claimId: 'C100', articleQuote: '河西分馆恢复借阅，两百人到馆',
+    claimText: '恢复借阅，两百人到馆', titleClaim: true, searchLimitations: [],
+    evidence: [row('E042', text), row('E077', '上周书展共来了五百人。')] };
+  const proof = (sourceQuote: string | string[]) => ({ claimId: 'C100', status: 'SUPPORTED' as const,
+    evidenceIds: ['E042'], important: true, titleEvidence: { evidenceId: 'E042', sourceQuote },
+    summary: '报道分别提供恢复借阅和到馆人数。', action: '无需修改。' });
+  const check = (quote: string | string[]) => pairVerdicts([group], [proof(quote)])[0]!.verdict;
+  assert.deepEqual(check([first, last]), proof([first, last]));
+  assert.equal(judgmentNeedsReview(group, proof([first, last])), false);
+  assert.equal(check(first + last).status, 'UNSUPPORTED');
+  assert.equal(judgmentNeedsReview(group, proof(first + last)), true);
+  assert.equal(judgmentNeedsReview(group, proof(first + last), false), false);
+  for (const parts of [[last, first], [first, first], [first, '已有两百人到馆。'],
+    [first, '上周书展共来了五百人。'], [first, last.replace('两百', '三百')]]) {
+    assert.equal(check(parts).status, 'UNSUPPORTED');
+  }
+  assert.throws(() => check([]));
+  assert.throws(() => check(['甲'.repeat(600), '乙'.repeat(601)]));
+});
+
 test('a dated prior notice must quote the same statement, not just a similar event or a dated URL', () => {
   const report = '市图书馆已向北部三家分馆配送全部预约图书。读者可凭证自取。';
   const first = source(report, 'index'), dated = source('市文化局3月16日晚间通报，' + report, 'dated');
@@ -267,6 +318,30 @@ test('a split amount still locates the bound original when the headline paraphra
   assert.deepEqual(probe().matchedEvidenceIds, ['E042']);
   assert.deepEqual(probe({ ...title, suggestedQuery: '其他社区开设松风班，每学期核定材料费210元' }).matchedEvidenceIds, []);
   assert.deepEqual(probe(title, { ...body, ledgerMatches: [{...body.ledgerMatches[0]!, ...{caseKey: 'A'}}] }).matchedEvidenceIds, []);
+});
+
+test('a split source quotation can locate the original for a headline without inheriting a weaker body verdict', () => {
+  const anchor = '逾期可交付20元或暂停借阅';
+  const original = source('图书馆公告规定，' + anchor + '。', 'rules');
+  const ledger = ledgerEntries(ledgerFor(original));
+  const bodyQuote = '公告写明“' + anchor + '”。';
+  const articleQuote = '交了钱也被停借，读者该怎么办';
+  const title = { location: 'title' as const, claimId: 'C001', articleQuote, claimText: articleQuote, bodyQuote,
+    requireTitleSupport: true as const, matchedEvidenceIds: [], ledgerMatches: [] };
+  const body = { location: 'body' as const, articleQuote: bodyQuote, claimText: anchor, claimId: 'C002',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor }] };
+  const raw = { ...title, claimText: '公告写明“' + anchor + '”。', suggestedQuery: '逾期办法' };
+  const lookup = (linked = body, originals = [original], entries = ledger, extraction = [raw]) =>
+    linkedTitleLedger(title, [title, linked], entries, originals, [], extraction);
+  const found = lookup();
+  assert.deepEqual(found.matchedEvidenceIds, ['E042']);
+  assert.equal(found.claimText, articleQuote);
+  assert.equal(found.requireTitleSupport, true);
+  assert.equal(lookup(body, []), title);
+  assert.equal(lookup(body, [original], ledger, []), title);
+  assert.equal(lookup({ ...body, articleQuote: '不同原句' }), title);
+  assert.equal(lookup({ ...body, ledgerMatches: [{ ledgerId: 'E042', anchor: '别的选项' }] }), title);
+  assert.equal(lookup(body, [original], [...ledger, { ...ledger[0]!, ledgerId: 'E077' }]), title);
 });
 
 test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {
@@ -419,6 +494,23 @@ test('a valid title quote can request correction of either id on ledger and exte
       assert.equal(judgmentNeedsReview(group, { ...row, titleEvidence: { evidenceId: proof, sourceQuote: '别的事实' } }), false);
     }
   }
+});
+
+test('a verbatim first sentence cannot authorize a corrupted title continuation', () => {
+  const first = '东区分馆当天收到45册图书。';
+  const text = first + '其中有两册外文书。';
+  const row = source(text, 'E042');
+  const group: Group = { articleQuote: '东区图书到馆，含外文书', claimId: 'C001', claimText: text, titleClaim: true,
+    searchLimitations: [], route: 'ledger', evidence: [{ ...ledgerEntries(ledgerFor(row))[0]!, id: 'E042', claimId: 'C001', ledgerId: 'E042' }] };
+  const bad = { claimId: group.claimId, status: 'SUPPORTED' as const, evidenceIds: ['E042'], important: true,
+    titleEvidence: { evidenceId: 'E042', sourceQuote: first + '其中有两册外文刊。' }, summary: '来自清单。', action: '无。' };
+  assert.equal(judgmentNeedsReview(group, bad), true);
+  assert.equal(judgmentNeedsReview(group, bad, false), false, 'replay old receipts using the previous binding rule');
+  assert.equal(pairVerdicts([group], [bad])[0]!.verdict.status, 'UNSUPPORTED');
+  assert.equal(judgmentNeedsReview(group, { ...bad, status: 'CONTRADICTED' }), false);
+  const corrected = { ...bad, titleEvidence: { evidenceId: 'E042', sourceQuote: text } };
+  assert.equal(judgmentNeedsReview(group, corrected), false);
+  assert.equal(pairVerdicts([group], [corrected])[0]!.verdict.status, 'SUPPORTED');
 });
 
 test('an unfamiliar counter can locate an exact sentence even if the label omits a period or a modifier', () => {
