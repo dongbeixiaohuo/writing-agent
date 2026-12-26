@@ -38,7 +38,7 @@ import { describeDesktopStartupFailure, recordDesktopStartupFailure, registerDes
 import { NetworkAccessPolicy, SecureWebFetcher } from "../../../packages/runtime/tools/src/index.js";
 import { parseDesktopProviderProfileInput, parseModelGroups } from "./provider-profile.js";
 import { dispatchDesktopRpc, safeDesktopFailure } from "./rpc-host.js";
-import { resolveDesktopRunEnvironment } from "./run-environment.js";
+import { resolveDesktopRunEnvironment, resolveWritingWorkspace } from "./run-environment.js";
 import {
   DESKTOP_APP_ORIGIN,
   DESKTOP_BRIDGE_CHANNEL,
@@ -95,9 +95,7 @@ const userDataPath = runEnvironment.root === null
   ? join(app.getPath("appData"), "Writing Agent")
   : join(runEnvironment.root, "user-data");
 app.setPath("userData", userDataPath);
-const workspacePath = runEnvironment.root === null
-  ? join(app.getPath("documents"), "Writing Agent", "Workspace")
-  : join(runEnvironment.root, "workspace");
+let workspacePath: string;
 const providerProfilePath = join(app.getPath("userData"), "provider.json");
 
 let mainWindow: BrowserWindow | null = null;
@@ -687,6 +685,9 @@ async function start(): Promise<void> {
     }
   });
 
+  workspacePath = runEnvironment.root === null
+    ? resolveWritingWorkspace(app.getPath("documents"))
+    : join(runEnvironment.root, "workspace");
   mkdirSync(workspacePath, { recursive: true });
   if (!await resolveInterruptedWorkspaceRestore()) { app.quit(); return; }
   host = await startDesktopApplicationHost({

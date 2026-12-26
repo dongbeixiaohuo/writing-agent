@@ -47,6 +47,7 @@ const STARTUP_ERRORS: Readonly<Record<string, string>> = {
   ENOSPC: "磁盘空间不足，请腾出足够空间后重试；不要删除项目数据库。",
   EEXIST: "工作区所需目录被同名文件占用，请检查工作区及 .writing-agent/backups 路径。",
   ENOTDIR: "工作区所需路径不是目录，请检查工作区及 .writing-agent/backups 路径。",
+  DESKTOP_WORKSPACE_SELECTION_INVALID: "无法识别上次选择的工作区。请保留文档文件夹中的 Writing Agent 目录，重新运行安装程序，选择要导入的历史资料。",
   DESKTOP_RENDERER_NOT_READY: "客户端界面未能完成加载，请重试并反馈启动日志。",
   DESKTOP_RENDERER_FAILED: "客户端界面进程意外停止，程序将退出。请重新打开 Writing Agent；若再次出现，请反馈本地进程日志。已保存的项目仍保留，不要删除工作区或配置文件。",
   DESKTOP_START_FAILED: "客户端启动未完成。请保留项目和配置文件，重试或反馈启动日志；不要删除工作区。",

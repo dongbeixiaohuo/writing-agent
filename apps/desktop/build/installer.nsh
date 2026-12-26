@@ -1,3 +1,5 @@
+!include "${__FILEDIR__}\history.nsh"
+
 !ifndef BUILD_UNINSTALLER
 
 !include "getProcessInfo.nsh"
@@ -5,7 +7,6 @@
 Var /GLOBAL pid
 Var /GLOBAL waUpgradeNoticeShown
 Var /GLOBAL waOrphanInstallPath
-Var /GLOBAL waPreviousInstallDetected
 
 !macro customFinishPage
   ; Finish the assisted wizard as soon as the install section succeeds.
@@ -68,29 +69,35 @@ Var /GLOBAL waPreviousInstallDetected
     MessageBox MB_OK|MB_ICONINFORMATION "检测到这个电脑上已有 Writing Agent，但旧安装记录不完整。$\r$\n$\r$\n安装程序将从原位置升级到 ${VERSION}，并保留项目、设置和模型凭据。无需手工卸载旧版本。"
 
   wa_upgrade_prompt_done:
+  Call waPrepareDirectory
 !macroend
 
 !macro customPageAfterChangeDir
   Page custom waCheckSelectedExistingInstall
+
+  Function waCheckSelectedExistingInstall
+    IfSilent wa_selected_install_done
+    ${IfNot} ${isUpdated}
+      StrCpy $INSTDIR "$waDirectory"
+    ${EndIf}
+    !insertmacro waProtectWorkspace
+    StrCmp $waUpgradeNoticeShown "1" wa_selected_install_done
+    ReadRegStr $R8 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}" "UninstallString"
+    StrCmp $R8 "" 0 wa_selected_install_done
+    ReadRegStr $R8 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}" "UninstallString"
+    StrCmp $R8 "" 0 wa_selected_install_done
+    IfFileExists "$INSTDIR\${PRODUCT_FILENAME}.exe" 0 wa_selected_install_done
+    IfFileExists "$INSTDIR\Uninstall Writing Agent.exe" 0 wa_selected_install_done
+    StrCpy $waOrphanInstallPath "$INSTDIR"
+    StrCpy $waUpgradeNoticeShown "1"
+    StrCpy $waPreviousInstallDetected "1"
+    MessageBox MB_OK|MB_ICONINFORMATION "检测到所选位置已有 Writing Agent，但旧安装记录不完整。$\r$\n$\r$\n安装程序将安全移除旧程序文件、升级到 ${VERSION}，并保留项目、设置和模型凭据。"
+
+    wa_selected_install_done:
+    Abort
+  FunctionEnd
+
 !macroend
-
-Function waCheckSelectedExistingInstall
-  IfSilent wa_selected_install_done
-  StrCmp $waUpgradeNoticeShown "1" wa_selected_install_done
-  ReadRegStr $R8 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}" "UninstallString"
-  StrCmp $R8 "" 0 wa_selected_install_done
-  ReadRegStr $R8 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}" "UninstallString"
-  StrCmp $R8 "" 0 wa_selected_install_done
-  IfFileExists "$INSTDIR\${PRODUCT_FILENAME}.exe" 0 wa_selected_install_done
-  IfFileExists "$INSTDIR\Uninstall Writing Agent.exe" 0 wa_selected_install_done
-  StrCpy $waOrphanInstallPath "$INSTDIR"
-  StrCpy $waUpgradeNoticeShown "1"
-  StrCpy $waPreviousInstallDetected "1"
-  MessageBox MB_OK|MB_ICONINFORMATION "检测到所选位置已有 Writing Agent，但旧安装记录不完整。$\r$\n$\r$\n安装程序将安全移除旧程序文件、升级到 ${VERSION}，并保留项目、设置和模型凭据。"
-
-  wa_selected_install_done:
-  Abort
-FunctionEnd
 
 Function waShowUpgradeRemovalPhase
   IfSilent wa_upgrade_removal_phase_done
@@ -157,6 +164,7 @@ FunctionEnd
 !macroend
 
 !macro customCheckAppRunning
+  !insertmacro waProtectWorkspace
   !insertmacro IS_POWERSHELL_AVAILABLE
   !insertmacro _CHECK_APP_RUNNING
   Call waShowUpgradeRemovalPhase

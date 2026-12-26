@@ -28,6 +28,22 @@ test("candidate validation includes search safety and conversation rendering reg
   assert.match(scripts["test:ui"]!, /packages\/ui\/test\/conversation-readability\.test\.ts/u);
 });
 
+test("the assisted installer separates program location, workspace choice and explicit deletion", () => {
+  const installer = readFileSync(resolve(root, "build/installer.nsh"), "utf8");
+  const history = readFileSync(resolve(root, "build/history.nsh"), "utf8");
+  assert.match(installer, /!include .*history\.nsh/u);
+  assert.match(history, /GetDParameter[\s\S]*waPreviousInstallDetected[\s\S]*D:\\Program Files \(x86\)\\\$\{APP_FILENAME\}/u);
+  assert.match(history, /Page custom waShowImport waConfirmImport/u);
+  assert.match(history, /FindFirst .*Workspace\*[\s\S]*workspace\.sqlite3/u);
+  assert.match(history, /!macro customInstall\b[\s\S]*MoveFileExW/u);
+  assert.match(history, /MUI_UNPAGE_WELCOME\s+UninstPage custom un\.waShowHistory un\.waConfirmHistory/u);
+  assert.match(history, /NSD_Check\} \$waKeepRadio/u);
+  assert.match(history, /MB_DEFBUTTON2[\s\S]*IDYES wa_confirm_delete/u);
+  const removal = history.slice(history.indexOf("!macro customUnInstall"));
+  assert.match(removal, /IfSilent wa_keep_data[\s\S]*isUpdated[\s\S]*"delete"[\s\S]*waShownWorkspace[\s\S]*KEEP_APP_DATA[\s\S]*Call un\.waDeleteDatabase/u);
+  assert.doesNotMatch(history, /RMDir\s+\/r|Delete\s+"[^"]*\*/iu);
+});
+
 test("desktop package preserves its NSIS identity and emits update metadata without publishing", async () => {
   const packageJson = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as {
     name: string;
@@ -38,7 +54,7 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.deepEqual(packageJson, {
     ...packageJson,
     name: "writing-agent-desktop",
-    version: "1.0.0-rc.179",
+    version: "1.0.0-rc.180",
     productName: "Writing Agent",
     main: "dist/main.cjs",
   });
