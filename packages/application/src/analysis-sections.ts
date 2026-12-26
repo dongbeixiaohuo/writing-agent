@@ -40,7 +40,12 @@ export function afterSectionMerges(layout: AnalysisSectionLayout, indexes?: read
 export function sectionLayoutPrompt(layout: AnalysisSectionLayout): string {
   if (layout.omitSubheadings) return '\n遵守作者的排版要求，全文连贯展开，不加分节小标题。';
   if (!layout.sections.length) return '';
-  return `\n正文按确认提纲的 analysisSections 顺序逐节展开，共 ${layout.sections.length} 个 Markdown 二级小标题（##）。开头引子不另加小标题。每节第一句就往前走，别把小标题再念一遍。作者没指定原句时，小标题可缩短，把提纲中的抽象术语换成读者听得懂的动作或追问。`;
+  const alternatives = /或者|或(?!许)|任选|二选一|视情况/u;
+  const check = layout.sections.flatMap(({ heading, readerGain }, index) =>
+    alternatives.test(readerGain) && !alternatives.test(heading) ? [index + 1] : []);
+  const scope = check.length
+    ? `第${check.join('、')}节的说明列有不同可能。小标题只是工作名，按书签逐项核实，不能把备选做法并列成做过的事。可以写共同的结果或当事人的处境，作者指定的原句保留。` : '';
+  return `\n正文按确认提纲的 analysisSections 顺序逐节展开，共 ${layout.sections.length} 个 Markdown 二级小标题（##）。开头引子不另加小标题。每节第一句就往前走，别把小标题再念一遍。规则只在能看出当事人哪一步出了意外时讲，和这一步放在一起。讲过的分工、疑问和未知，后文直接用，不再列一轮。${scope}末节讲清最后一个发现就收住，回到开头时只留能读出新意思的细节，别再复述论证。作者没指定原句时，小标题可缩短，把提纲中的抽象术语换成读者听得懂的动作或追问。`;
 }
 
 function sectionText(text: string): string {

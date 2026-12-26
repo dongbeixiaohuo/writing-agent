@@ -247,6 +247,27 @@ function revisionListCues(paragraphs: ReturnType<typeof articleParagraphs>, visi
   return { conditionRuns, sectionRecaps };
 }
 
+// Point to the first shift from a scene to a list of duties. This is a reading
+// cue only: the editor still decides whether the rule explains the scene.
+export function editorialBackgroundTurn(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const mentionsRule = /通知|告知书|规定|条例|办法|规范|指南|指引|细则|文件|规程/u;
+  const duties = /(?:应当|必须|要求|严禁|不得|负责|需要)[^。！？]*[，、；。][^。！？]*(?:应当|不得|必须|严禁|负责|落实|明确|建立|加强|强化|规范|督促|移交|报送)/u;
+  let previousRule = false;
+  for (const [i, p] of paragraphs.entries()) {
+    if (!isArticleBodyBlock(p, i) || p.listItem || p.text.includes('`')) {
+      previousRule = false;
+      continue;
+    }
+    const prose = outsideQuotes(p.text);
+    const sameParagraph = mentionsRule.test(prose);
+    const ruleContext = sameParagraph || previousRule;
+    previousRule = sameParagraph;
+    if (!ruleContext || !duties.test(prose)) continue;
+    const opening = p.text.split(/[，,。！？!?；;：:]/u, 1)[0]?.trim();
+    if (opening) return { id: p.id, opening };
+  }
+}
+
 // The editor has the full draft but no paragraph labels. Locate a run by
 // its first question, without duplicating the full passage or guessing a verdict.
 export function editorialQuestionAnchors(paragraphs: ReturnType<typeof articleParagraphs>) {
@@ -372,7 +393,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(repeatedContrasts ? ['先连读 repeatedContrasts 里小标题和正文的对照句。保留确有作用的区别和条件。开头立住的判断，后文又用两半句讲一遍时，直接删去复述，让具体动作接上。节奏撞车的几句一起改进 edits，只换连接词没有用。处理前次修订的重复时也别漏了这里。'] : []),
     ...(repeatedExamples.length ? ['repeatedExamples 标出隔着小标题可能重复举例的段落。若前面已经讲过这组类比，后面直接接着讲新的发现。换了条件、有新进展或有意呼应时保留。'] : []),
     ...(proseFindings.length ? ['proseFindings 标出正文里的工作用语、重复限定或收尾处并列猜测的原因。结合原段删去多余的解释，保留各项有依据的事实和必要条件。从 body 逐字定位，在同一批 lintEdits 里处理。'] : []),
-    ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。'] : []),
+    ...(proseFindings.some(f => f.rule === 'source_form') ? ['交代转引时直接让已知作品名或作者作主语，保留谁引述了谁，不泛称材料，也别猜刊名或载体。改掉取材用语时，别删掉会改变结论的研究局限。'] : []),
     ...(proseFindings.some(f => f.rule === 'padded_qualification') ? ['padded_qualification 连着读前后两句。若只是为讲这个例子辩解，整句拿掉，别换个否定词再说一遍。若是当事人建议，直接写谁建议、在什么条件下。保留原有对象、条件和“有些”“可能”，直接讲发现和条件。前句只说解释有局限，后句才讲条件时，从后句写起。“它”指谁要接回来。主语已写清对谁、何时成立，就省去重复表态。删掉会扩大结论时，把范围落在主语上。样本、个案后紧接转折时，保留转折后的发现。计划和成效分开，保留真实进度，别把尚未证实改成已经见效。'] : []),
     ...(proseFindings.some(f => f.rule === 'caveat_budget' || f.rule === 'research_wording') ? ['把谁在什么条件下观察到什么写进原句。上一句已交代出处或用了条件句，就省去重复解释证据等级的尾句，别把长声明缩成一句短声明。保留线索和结论的区别。若删去一句后，前后文仍准确、读者也没少知道什么，就删掉它。别为反驳没人提出的指控引入新的过错。问卷写成受访者怎么回答，相关性不能改成因果。范围已经清楚就直接写发现和条件，省去先否定一种极端理解再折回正题的套话。只解释与本文有关的结果，方法本身是主题时照留。'] : []),
     ...(proseFindings.some(f => f.rule === 'sourcing_aside') ? ['sourcing_aside 标出了取材备注。若问题后面只说手头材料够不够，直接用下文已有的区别来回答。具体报道没有公开什么本身就是新闻时保留。把“没写后续”化进原有动词，或停在已知动作。结尾单列“要等后续事实”的工作提醒可以整句删去，别把未知改成无人行动。若某份具体文书漏了什么正是文章要谈的事实，照留。'] : []),
@@ -1716,6 +1737,20 @@ export function isParagraphSpacingEdit(edit: { quote?: unknown; replacement?: un
   const replacement = decoded(edit.replacement);
   return quote !== replacement && quote.includes('\n\n\n') &&
     quote.replace(/\n{3,}/gu, '\n\n') === replacement;
+}
+
+// Publication proofreading has a wording-only wire contract. Resolve a complete,
+// unambiguous subheading through the same guarded path as language review.
+export function publicationWordingEdit(content: string, item: unknown) {
+  const parsed = lintEdit.safeParse(item);
+  if (!parsed.success || parsed.data.kind !== 'wording') return item;
+  const { quote, replacement } = parsed.data;
+  const target = reviewHeadingTarget(content, quote, articleParagraphs(content));
+  const label = target && sectionHeadingLine.exec(target.line)?.[2];
+  if (!target || !label || (target.line !== quote && label !== quote) ||
+      figureValues(label).join('|') !== figureValues(replacement).join('|')) return item;
+  const heading = lintEdit.safeParse({ ...parsed.data, kind: 'section_heading', quote: target.line });
+  return heading.success ? heading.data : item;
 }
 
 function replaceHeadingText(line: string, text: string, preserveNumber: boolean, fail: (message: string) => never) {

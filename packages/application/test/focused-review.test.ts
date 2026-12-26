@@ -1,11 +1,54 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
+
+test('prompts the editor about an explanatory detour without flagging a quote or judging relevance for them', () => {
+  const paragraph = '服务规范要求，窗口应当公布受理范围，明确办结时限，落实回访制度。';
+  const protectedText = ['# 迟到的回复', '她赶到时，窗口已经关了。', '> ' + paragraph, '“' + paragraph + '”她念了一遍。', '前台给她换了一张票。'];
+  assert.equal(editorialBackgroundTurn(articleParagraphs(protectedText.join('\n\n'))), undefined);
+  const turn = editorialBackgroundTurn(articleParagraphs([...protectedText, paragraph, '她又等了一天。'].join('\n\n')));
+  assert.equal(turn?.opening, '服务规范要求');
+  const duties = '窗口应当明确办结时限。窗口应当落实回访制度。';
+  for (const gap of ['', '\n\n']) {
+    const text = '她又等了一天。\n\n服务规范要求窗口公布受理范围。' + gap + duties;
+    assert.equal(editorialBackgroundTurn(articleParagraphs(text))?.opening, gap ? '窗口应当明确办结时限' : '服务规范要求窗口公布受理范围');
+  }
+  assert.equal(editorialBackgroundTurn(articleParagraphs('她读了一遍规定。\n\n## 新工作\n\n' + duties)), undefined);
+  assert.equal(editorialBackgroundTurn(articleParagraphs('她读了一遍规定。\n\n她需要重新申请。次日，窗口已经受理。')), undefined);
+});
+
+test('flags editorial source disclaimers without banning actual excerpts or quotation', () => {
+  for (const note of ['暗访摘录没有说明门是几点开的。', '采访的摘录里未交代车费由谁承担。', '报道摘录没有给出具体理由。',
+    '论文摘录未披露样本量。', '研究摘录没说明回访时间。']) {
+    assert.equal(articleSourceFormFindings('# 旅程\n\n' + note)[0]?.rule, 'source_form');
+  }
+  assert.deepEqual(articleSourceFormFindings('# 旅程\n\n他说：“采访摘录没有说明这件事。”\n\n她在整理一份采访摘录。'), []);
+  assert.deepEqual(articleSourceFormFindings('研究没有披露样本量，读者无法据此判断结果是否适用于其他地区。'), []);
+});
+
+test('publication wording can bind one whole subheading without bypassing scope, version or number checks', () => {
+  const label = '关门前的15分钟';
+  const body = ['# 回家的路', '售票员准备打烊。', '## ' + label, '末班车已发出。'].join('\n\n');
+  const raw = { kind: 'wording', quote: label, replacement: '关门前还剩15分钟', reason: '说清还剩多久。' };
+  const input = (edit: unknown) => ({ baseBodyVersionId: 'base', edits: [edit] });
+  const mapped = publicationWordingEdit(body, raw);
+  assert.equal(applyLintEdits(body, 'base', input(raw), []).rejected[0]?.index, 1);
+  assert.equal(applyLintEdits(body, 'base', input(mapped), []).content, body.replace(label, raw.replacement));
+  assert.deepEqual(publicationWordingEdit(body, { ...raw, quote: '## ' + label }), mapped);
+  assert.equal(applyLintEdits(body, 'base', input(mapped), [], [], { allowedParagraphIds: new Set(['p2']) }).rejected.length, 1);
+  assert.throws(() => applyLintEdits(body, 'stale', input(mapped), []));
+  for (const item of [{ ...raw, quote: '关门前' }, { ...raw, quote: '回家的路' },
+    { ...raw, replacement: '关门前的10分钟' }, { ...raw, replacement: '' }, { ...raw, replacement: '多行\n标题' }]) {
+    assert.equal(publicationWordingEdit(body, item), item);
+  }
+  assert.equal(publicationWordingEdit(body + '\n\n' + label, raw), raw);
+  assert.equal(publicationWordingEdit('> ## ' + label, raw), raw);
+});
 
 test('final read compares repeated hypotheses and a closing list assembled from different sections, without imposing cuts', () => {
   const body = ['# 迟到的邮件', '## 寄出', '柜台登记和扫描时间对不上。若地址错误，得先退回；若地址写错了，要联系寄件人；若门牌改了，就查新门牌。',
@@ -2535,6 +2578,14 @@ test('a news outline cannot promote an announced total or end on an internal sea
   assertEventOutline({ analysisSections: [{ heading, readerGain: readerGain + '到月底实际开通30多站。' }], ending });
   assertEventOutline({ analysisSections: [{ heading, readerGain: '招募30人的计划里写明了车站的具体分布。' }], ending });
   assertEventOutline({ ending });
+  const choices = (heading: string, readerGain = '申请人可以延期或撤销申请。') =>
+    assertEventOutline({ analysisSections: [{ heading, readerGain }], ending });
+  assert.throws(() => choices('延期过、撤销过，申请为何还在处理'), /analysisSections\[0\]\.heading.*或.*并列/u);
+  choices('延期或撤销，申请人如何选');
+  choices('申请人沟通过、解释过，为什么仍然要等');
+  choices('延期过、撤销过，申请为何还在处理', '他先申请了延期，后来又撤销了申请。');
+  choices('如果延期过、撤销过，还能再申请吗');
+  choices('没延期过、撤销过的人如何办理');
 });
 
 test('checks applied lint patches for newly repeated adjacent study statements', () => {

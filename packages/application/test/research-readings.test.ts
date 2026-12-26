@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventDraftReadings, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -356,6 +356,37 @@ it('retains selected passages with the same address when the receipts contain di
   assert.deepEqual(read().map(r => r.text), [shift]);
 });
 
+it('surfaces attributed follow-ups without turning a plan, unrelated source or inspiration into a result', () => {
+  const outcome = '据当地媒体报道，截至周五，工人已经收到了补发的工资。';
+  const receipt = '厂里公布了补发方案。' + outcome;
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: receipt,
+    verification_status: 'search_excerpt', claim_text: '企业回应。' };
+  const ledger = (row: typeof claim & { use_boundary?: string } = claim) => ({ ...research, content: JSON.stringify({ claims: [row] }) });
+  const visible = { url, text: receipt };
+  assert.deepEqual(reportedUpdates(ledger(), [visible]), [{ sourceUrl: url, quote: outcome }]);
+  for (const x of [{ ...visible, text: outcome }, { ...visible, url: url + '/other' },
+    { ...visible, inspirationOnly: true }, { ...visible, candidateOnly: true }]) {
+    assert.deepEqual(reportedUpdates(ledger(), [x]), []);
+  }
+  for (const text of ['截至周五，企业预计下月完成补发。', '如果后来收到了补发的工资，谁负责确认？']) {
+    assert.deepEqual(reportedUpdates(ledger({ ...claim, source_quote: text }), [{ url, text }]), []);
+  }
+  assert.deepEqual(reportedUpdates(ledger({ ...claim, claim_type: 'action_step' }), [visible]), []);
+  assert.deepEqual(reportedUpdates(ledger({ ...claim, use_boundary: UNSELECTED_RESEARCH_BOUNDARY }), [visible]), []);
+});
+
+it('keeps a documented fork intact when the sketch saw only one route', () => {
+  const fork = '分拣后，包裹直接运到中转站，或送往附近代收点。';
+  const text = fork + '如有需要，取件后，可以寄回，或到店调换。';
+  const ledger = { ...research, content: JSON.stringify({ claims: [{
+    evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: text, verification_status: 'search_excerpt',
+    claim_text: '站点调查。' }] }) };
+  const full = { sourceUrl: url, quote: fork };
+  assert.deepEqual(missedStoryContrasts(ledger, [{ url, text }], [{ sourceUrl: url, quote: '或送往附近代收点。' }]), [full]);
+  assert.deepEqual(missedStoryContrasts(ledger, [{ url, text }], [full]), []);
+  assert.deepEqual(missedStoryContrasts(ledger, [{ url, text, candidateOnly: true }], []), []);
+});
+
 it('points back to a missed contrast only in a visible, selected case and never infers an outcome', () => {
   const quote = '车间虽然装了自动门，夜班师傅却还得绕到后门打卡。';
   const report = '厂里更换了设备。' + quote;
@@ -431,6 +462,24 @@ it('compares a completed action across sections with the same person’s origina
     assert.deepEqual(reportedPlanCues(ledger(other), body), []);
   }
   assert.deepEqual(reportedPlanCues(null, body), []);
+});
+
+it('gives naming the original contrast used mid-article, without moving it to a more specific place', () => {
+  const detail = '虽然本地已经开通市区通勤班车，但夜班工人仍然要等到第二天清晨才能回家。';
+  const unused = '虽然加开了临时班次，但周末依旧没有空位。';
+  const hypothetical = '假如只在南门等，虽然有班车，但夜班工人仍然要等到第二天清晨才能回家。';
+  const article = '出行。\n\n车间门口，夜班工人仍然要等到第二天清晨才能回家。\n\n回程。';
+  const claim = { evidence_id: 'E042', claim_type: 'case_report', claim_text: '班车已开通。', source_url: url,
+    verification_status: 'search_excerpt', source_quote: detail + unused + hypothetical };
+  const ledger = { ...research, content: JSON.stringify({ claims: [claim] }) };
+  assert.deepEqual(storyReferences(ledger, article, [], new Set(['E042'])), [{ evidence_id: 'E042', text: detail }]);
+  assert.deepEqual(storyReferences(ledger, article, [], new Set(['E099'])), []);
+  assert.deepEqual(storyReferences(ledger, article, []), []);
+  const other = detail.replace('本地', '邻市');
+  const pair = { ...research, content: JSON.stringify({ claims: [{ ...claim, source_quote: detail + other }] }) };
+  const scope = new Set(['E042']);
+  assert.deepEqual(storyReferences(pair, article, [], scope), []);
+  assert.deepEqual(storyReferences(pair, other, [], scope), [{ evidence_id: 'E042', text: other }]);
 });
 
 it('keeps the order of events when both ends of a story borrow one short account', () => {
@@ -794,6 +843,27 @@ it('keeps independently reported passages ahead of the inspiration article and o
   assert.deepEqual(readings.map(reading => [reading.url, reading.text]), [
     [url, recent], [rows[1]!.url, rows[1]!.excerpt], [reference.sourceReference, reference.content],
   ]);
+});
+
+it('keeps event context without putting unchosen reference documents back into a confirmed story', () => {
+  const article = { url: 'https://example.com/read', finalUrl: 'https://example.com/read', text: '周三，夜班车停运。乘客改乘轮渡。',
+    bodyHash: 'read', truncated: false, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  const manual = { ...article, url: 'https://example.com/rules', finalUrl: 'https://example.com/redirect', sourceTitle: '邻市客运管理办法', text: '经营单位应当按月报送车辆调度表。' };
+  const change = { ...article, url: 'https://example.com/later', finalUrl: 'https://example.com/later', sourceTitle: '末班车提前的通知', text: '码头负责接驳，当晚起已增开临时班次。' };
+  const follow = { ...article, url: 'https://example.com/next', finalUrl: 'https://example.com/next', text: '第二天早晨，第一辆车恢复通行。' };
+  const reports = [article, manual, change, follow].map((source, i) => ({
+    source, type: i === 1 || i === 2 ? 'action_step' : 'case_report', evidenceId: 'E04' + i, note: source.text,
+  }));
+  const pick = { ...article, text: '乘客改乘轮渡。' };
+  assert.deepEqual(eventDraftReadings([pick], reports, { authorSources: [] }), [article, change, follow]);
+  assert.deepEqual(eventDraftReadings([pick, manual], reports, { authorSources: [] }), [article, manual, change, follow]);
+  assert.deepEqual(eventDraftReadings([pick], reports, { authorSources: [manual.url] }), [article, manual, change, follow]);
+  assert.deepEqual(eventDraftReadings([pick], reports, { authorSources: [manual.finalUrl] }), [article, manual, change, follow]);
+  const mixed = { ...manual, text: manual.text + '司机补交申请后，窗口次日已经受理。' };
+  const mixedReports = reports.map(row => row.source === manual ? { ...row, source: mixed } : row);
+  assert.deepEqual(eventDraftReadings([pick], mixedReports, { authorSources: [] }), [article, mixed, change, follow]);
+  assert.deepEqual(eventDraftReadings([], reports), [article, manual, change, follow]);
+  assert.equal(reports[1]?.source, manual);
 });
 
 it('leaves specific uncertainty, applicability, quotes and outcomes intact', () => {

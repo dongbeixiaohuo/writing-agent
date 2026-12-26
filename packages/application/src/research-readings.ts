@@ -130,10 +130,24 @@ export function eventReports(readings: readonly ResearchReading[], ledgerContent
 // Two bookmarks can refer to different slices of the same short receipt.
 // Keep the context that distinguishes the date of a report from the event,
 // and who spoke from who signed. Never enlarge an unrelated user source.
-export function eventDraftReadings(selected: ResearchReading[], reports: ReturnType<typeof eventReports>) {
+export function eventDraftReadings(selected: ResearchReading[], reports: ReturnType<typeof eventReports>,
+  route?: { authorSources: readonly string[] }) {
   const matched = selected.map(reading => reports.find(({ source }) =>
     source.url === reading.url && source.text.includes(reading.text))?.source ?? reading);
-  return fitResearchReadings([...new Set([...matched, ...reports.map(r => r.source)])]);
+  // Event commentary can need the rest of a report (including later developments).
+  // Don't undo the planner's choice by appending unselected procedural documents.
+  // Selected passages above, explicit sources and the original ledger stay intact.
+  const related = reports.filter(({ source, type, note }) => {
+    if (!route || !selected.length || type !== 'action_step' ||
+        route.authorSources.includes(source.url) || route.authorSources.includes(source.finalUrl)) return true;
+    const duty = /应当|不得|严禁|必须|负责|要求|须按/u;
+    if (!/条例|办法|通知|细则|指引|告知书|手册|规程|指南|规范|守则/u.test(source.sourceTitle ?? '') ||
+        !duty.test(note) || !duty.test(source.text)) return true;
+    // The selected note can describe the rule while the rest reports a result.
+    const update = /已|曾经|此前|后来|事后|随后|当晚|次日|截至|目前|最终|记者|当事人|获准|仍未|尚未/u;
+    return update.test(note) || update.test(source.text);
+  });
+  return fitResearchReadings([...new Set([...matched, ...related.map(r => r.source)])]);
 }
 
 const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
@@ -198,6 +212,33 @@ function storyLines(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet
     .map(text => ({ evidence_id: source.lead.evidenceId, text, source })));
 }
 
+// A reported exception can anchor both the plan and a headline. Never
+// promote the writer's conditional illustration into a reported scene.
+function reportedContrast(quote: string) {
+  const reversal = /(?:虽然|尽管|明明|已经|本以为|原以为|按理).+[，；,].*(?:仍然|依旧|照样|还是|却|反而|但|结果)/u;
+  const exception = /[0-9一二两三四五六七八九十百千万].*[，；,].*(?:只有|仅有|只剩|仅剩|唯独|仅)[了约近]?[0-9一二两三四五六七八九十百千万]/u;
+  return !/[？?]|如果|假如|倘若|假设/u.test(quote) && (reversal.test(quote) || exception.test(quote));
+}
+
+// Point the planner at reported developments even when the first reading
+// concentrated on the opening scene. Keep the attribution and time intact.
+// These are reading cues, not a finding that two reports describe the same event.
+export function reportedUpdates(ledger: ArtifactVersion, readings: readonly {
+  url: string; text: string; inspirationOnly?: boolean; candidateOnly?: boolean;
+}[]): StoryMoment[] {
+  const updates = new Map<string, StoryMoment>();
+  for (const source of selectedStories(ledger)) {
+    const visible = readings.some(r => !r.inspirationOnly && !r.candidateOnly &&
+      r.url === source.url && r.text.includes(source.quote));
+    if (!visible) continue;
+    const quote = storySentences(source.quote).find(sentence =>
+      /(?:截至|目前|迄今|后来|事后|最终|此后|如今|随后|最新进展|最新消息).*(?:已|完成|拿到|收到|获准|恢复|改为|取消|退还|仍未|尚未)/u.test(sentence) &&
+      !/[？?]|如果|假如|假设|假若|预计|有望|计划|拟于|将于|应当|建议/u.test(sentence));
+    if (quote && !updates.has(quote)) updates.set(quote, { sourceUrl: source.url, quote });
+  }
+  return [...updates.values()];
+}
+
 // The sketch may have picked the summary and missed a reported exception.
 // Point back into the same visible text, never add a bookmark or a causal claim.
 export function missedStoryContrasts(ledger: ArtifactVersion, readings: readonly {
@@ -205,15 +246,17 @@ export function missedStoryContrasts(ledger: ArtifactVersion, readings: readonly
 }[], discoveries: readonly StoryMoment[]) {
   const contrasts: StoryMoment[] = [];
   const selected = selectedStories(ledger);
-  const reversal = /(?:虽然|尽管|明明|已经|本以为|原以为|按理).+[，；,].*(?:仍然|依旧|照样|还是|却|反而|但|结果)/u;
-  const exception = /[0-9一二两三四五六七八九十百千万].*[，；,].*(?:只有|仅有|只剩|仅剩|唯独|仅)[了约近]?[0-9一二两三四五六七八九十百千万]/u;
   for (const reading of readings) {
     if (reading.inspirationOnly || reading.candidateOnly ||
         !selected.some(source => source.url === reading.url && reading.text.includes(source.quote))) continue;
     // A ledger quote can end mid-sentence. Only the planner's actual view
     // supplies context beyond it. Never extend the ledger or a fact citation.
     for (const quote of storySentences(reading.text)) {
-      if (/[？?]|如果|假如|倘若|假设/u.test(quote) || !(reversal.test(quote) || exception.test(quote))) continue;
+      // A common starting point and different destinations can be the
+      // explanation. Keep the entire alternative, including the conjunction.
+      const fork = /后[，,]?[^，；,]*(?:直接|分别)[^，；,]+[，；,](?:或(?!许)|另一)|一部分[^，；,]+[，；,]另一部分/u.test(quote) &&
+        !/[？?]|如果|假如|倘若|假设|如有|预计|建议|可以|应当|将会|可选择|计划/u.test(quote);
+      if (!fork && !reportedContrast(quote)) continue;
       const covers = (m: StoryMoment) => m.sourceUrl === reading.url && m.quote.includes(quote);
       if (!discoveries.some(covers) && !contrasts.some(covers)) contrasts.push({ sourceUrl: reading.url, quote });
     }
@@ -327,6 +370,9 @@ export function storyReferences(ledger: ArtifactVersion | null, body: string,
       }
     }
   }
+  const sharedPhrases = (text: string) => [...text.matchAll(/(?=([\p{L}\p{N}]{7}))/gu)]
+    .map(match => match[1]!).filter(phrase => body.includes(phrase));
+  const usedInArticle = (text: string) => sharedPhrases(text).length > 0;
   const exchange = /(?:给|替|帮|委托|交还|转交|受托|送去|收到|送来)/u;
   const dated: typeof lines = [];
   for (const line of lines) {
@@ -334,7 +380,7 @@ export function storyReferences(ledger: ArtifactVersion | null, body: string,
     const confusingDate = dates.size > 1 && [...dates].some(date => body.includes(date));
     const interaction = titleSourceIds && exchange.test(line.text);
     if ((!confusingDate && !interaction) || references.has(line.text) ||
-        ![...line.text.matchAll(/(?=([\p{L}\p{N}]{7}))/gu)].some(m => body.includes(m[1]!))) continue;
+        !usedInArticle(line.text)) continue;
     if (interaction && references.size < 3) references.set(line.text, line);
     else if (confusingDate) dated.push(line);
   }
@@ -347,6 +393,21 @@ export function storyReferences(ledger: ArtifactVersion | null, body: string,
   for (const line of dated) {
     if (references.size >= 4) break;
     if (!references.has(line.text)) references.set(line.text, line);
+  }
+  // Fill unused slots with the original wording of a contrast used in
+  // the middle of the article. Keep speaker and date matches above first.
+  if (titleSourceIds && references.size < 4) {
+    // A shared ending alone cannot tell us which person or place the article used.
+    const contrasts = new Map(lines.filter(line => reportedContrast(line.text)).map(line => [line.text, line]));
+    const owners = new Map<string, string | null>();
+    for (const text of contrasts.keys()) {
+      for (const phrase of new Set(sharedPhrases(text))) owners.set(phrase, owners.has(phrase) ? null : text);
+    }
+    const identifiable = new Set(owners.values());
+    for (const [text, line] of contrasts) {
+      if (references.size >= 4) break;
+      if (!references.has(text) && identifiable.has(text)) references.set(text, line);
+    }
   }
   const refs = [...references.values()].slice(0, 4);
   // A pair of isolated quotes can reverse the sequence of an incident and

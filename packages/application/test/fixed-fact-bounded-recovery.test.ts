@@ -33,7 +33,9 @@ function extractionBody(input: Extract<RequestInput, { factPhase: 'extract' }>) 
 class FactProvider extends ModelProviderBase {
   readonly requests: { input: RequestInput; system: string; size: number }[] = [];
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' = 'plain') {
+  locator?: { paragraphId: string; claimText: string };
+
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' | 'title-splice' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -44,8 +46,15 @@ class FactProvider extends ModelProviderBase {
     const system = request.messages[0]!.content;
     this.requests.push({ input, system, size: request.messages.reduce((size, item) => size + item.content.length, 0) });
     let output: unknown;
-    const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof' || this.scenario === 'title-ellipsis';
+    const titleProof = this.scenario === 'title-proof' || this.scenario === 'title-bad-proof' || this.scenario === 'title-ellipsis' || this.scenario === 'title-splice';
     if (input.factPhase === 'extract') {
+      if (this.locator) {
+        const location = system.includes('FACT_SENTENCE_RANGE_INVALID')
+          ? { paragraphId: 'P3', claimText: input.paragraphs!.P3!.trim() } : this.locator;
+        yield { type: 'text_delta', delta: JSON.stringify({ claims: [{ ...location, matchedEvidenceIds: ['E042'] }] }) };
+        yield { type: 'completed', finishReason: 'stop' };
+        return;
+      }
       if (this.scenario === 'title' || titleProof) {
         assert.match(system, /标题也一样.*作者的主张和可验证的事实.*某种效果，仍须核对/u);
         assert.match(system, /读整段.*虚拟人物.*真人经历.*真实事件、研究和统计照查/u);
@@ -125,7 +134,9 @@ class FactProvider extends ModelProviderBase {
         claimId: claim.claimId, status, important: this.scenario !== 'title', summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
         ...(this.scenario === 'title' && index === 0 ? { titleEvidence: null, blockerResolution: null } : {}),
         ...(titleProof && index === 0 ? { status: 'SUPPORTED', evidenceIds: ['E042'],
-          titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-ellipsis' && attempt === 1
+          titleEvidence: { evidenceId: 'E042', sourceQuote: this.scenario === 'title-splice'
+            ? (attempt === 1 ? headQuotes[0] + '登记已完成。' : [headQuotes[0], '登记已完成。'])
+            : this.scenario === 'title-ellipsis' && attempt === 1
             ? '示例项目……在2025年发布。' : this.scenario === 'title-bad-proof' ? headQuotes[1] : headQuotes[0] } } : {}),
         ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
         ...(this.scenario === 'bad-row' && index === 1 ? { evidenceIds: ['C002.5'] } : {}),
@@ -149,6 +160,38 @@ it('supplies feedback to the first model request when the author resumes the sam
   assert.match(cold.requests[0]!.system, /FACT_CLAIM_NOT_IN_ARTICLE.*claims\[0\]\.articleQuote/u);
   assert.doesNotMatch(cold.requests[1]!.system, /FACT_CLAIM_NOT_IN_ARTICLE/u);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+it('recovers adjacent paragraph coordinates and a semicolon counted as two sentences without another model request', async t => {
+  const start = '维修班从旧仓库领走了一套备用传动装置。';
+  const end = '维修班把备用传动装置运到车间；当天傍晚安装在二号机组上。';
+  const body = '# 周记\r\n\r\n天气晴朗。' + start + '\r\n\r\n' + end;
+  for (const paragraphId of ['P2.2-3.2', 'P2.2-P3.1', 'P2.2-2.2', 'P3.1-2']) {
+    const f = fixture(body);
+    t.after(() => f.close());
+    const provider = new FactProvider();
+    const quote = paragraphId === 'P3.1-2' ? end : paragraphId === 'P2.2-2.2' ? start : start + '\r\n\r\n' + end;
+    provider.locator = { paragraphId, claimText: quote.replace(/\s/g, '') };
+    const run = f.start(provider);
+    assert.ok((await run.result).ok);
+    assert.deepEqual(provider.requests.map(r => r.input.factPhase), ['extract', 'verify']);
+    const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+    assert.deepEqual(claims?.map(c => c.articleQuote), [quote]);
+    assert.equal(claims![0]!.status, 'UNSUPPORTED');
+  }
+});
+
+it('keeps ambiguous ranges, headings and invented sentences on the correction path', async t => {
+  const line = '北站开始发放车票；南站仍在检修闸机。';
+  for (const paragraphId of ['P3.1-2', 'P3.1-3', 'P2.1-P3.1', 'P1.1-3.1', 'P3.1-2.1']) {
+    const f = fixture('# 车站\n\n## 北站开始发放车票\n\n' + line);
+    t.after(() => f.close());
+    const provider = new FactProvider();
+    provider.locator = { paragraphId, claimText: '北站开始发放车票。' };
+    assert.ok((await f.start(provider).result).ok);
+    assert.deepEqual(provider.requests.map(r => r.input.factPhase), ['extract', 'extract', 'verify']);
+    assert.match(provider.requests[1]!.system, /FACT_SENTENCE_RANGE_INVALID/u);
+  }
 });
 
 it('restores two independent claims in the same paragraph and retries an invalid paragraph ID', async t => {
@@ -338,11 +381,12 @@ for (const explicit of [false, true]) it(`keeps a body-only date separate from a
   assert.equal(provider.requests.length, 2);
 });
 
-for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis'] as const) it(`checks quoted title evidence against the actual source (${scenario})`, async t => {
+for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis', 'title-splice'] as const) it(`checks quoted title evidence against the actual source (${scenario})`, async t => {
   const supported = scenario !== 'title-bad-proof';
   const first = headQuotes[0]!;
   const f = fixture(['# ' + first, first, headQuotes[1]].join('\n\n'),
-    JSON.stringify({ claims: [{ evidence_id: 'E042', claim_type: 'date', claim_text: first, source_quote: first,
+    JSON.stringify({ claims: [{ evidence_id: 'E042', claim_type: 'date', claim_text: first,
+      source_quote: scenario === 'title-splice' ? first + '详情见公示。登记已完成。' : first,
       source_title: '项目登记', source_publisher: '项目档案馆', source_url: 'https://example.test/register',
       accessed_at: '2026-01-01', reliability: 'high', use_boundary: '仅说明该项目的发布年份。', verification_status: 'source_verified' }] }));
   t.after(() => f.close());
@@ -353,7 +397,7 @@ for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis'] as c
   assert.equal(state.status, supported ? 'passed' : 'blocked', JSON.stringify({ result, events: f.storage.listRunEvents(run.runId).slice(-4)
     .map(e => [e.type, e.payload.stopReason, (e.payload.result as any)?.error ?? e.payload.error]) }));
   assert.equal(state.assessment!.payload.claims[0]!.status, supported ? 'SUPPORTED' : 'UNSUPPORTED');
-  if (scenario === 'title-ellipsis') {
+  if (scenario === 'title-ellipsis' || scenario === 'title-splice') {
     const verified = provider.requests.flatMap(r => r.input.factPhase === 'verify' ? [r.input.claims.map(c => c.claimId)] : []);
     assert.ok(verified[0]!.length > 1);
     assert.deepEqual(verified.slice(1), [['C001']]);
