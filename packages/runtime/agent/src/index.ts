@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { loopBudgetUsage, recoverableEmptyReply } from '../../session/src/index.js';
+import { loopBudgetUsage, recoverableRejectedReply } from '../../session/src/index.js';
 import { EMPTY_TOOL_FINISH, MODEL_CONTENT_FILTER_MESSAGE } from '../../llm/src/model-service-failures.js';
 import { formatToolSchemaCorrectionHint } from '../../llm/src/tool-argument-normalization.js';
 
@@ -814,7 +814,7 @@ export class AgentRuntime {
     message: string,
     retryable: boolean,
     outputPolicy?: AgentRequestPolicy,
-    pauseEmptyReply = false,
+    pauseRejectedReply = false,
   ): AgentRunResult {
     const current = this.#sessions.getRun(active.runId);
     if (current?.status === "cancelled") return this.#cancelledResult(active);
@@ -822,7 +822,7 @@ export class AgentRuntime {
     if (current?.status === "waiting_user") {
       return this.#unknownOutcomeResult(active);
     }
-    if (outputPolicy && (pauseEmptyReply || outputPolicy.pauseOnModelFailure?.includes(code))) {
+    if (outputPolicy && (pauseRejectedReply || outputPolicy.pauseOnModelFailure?.includes(code))) {
       this.#sessions.pauseRun({ projectId: active.projectId, runId: active.runId, operationId: this.#idFactory(),
         reason: code, payload: { code, actor: outputPolicy.actor, nextStage: outputPolicy.fixedFactBinding ? 'fact_check' : outputPolicy.actor } });
       return { ok: false, ...this.#facts(active), error: { code, message, retryable: true } };
@@ -1736,8 +1736,8 @@ export class AgentRuntime {
               attemptIndex += 1;
               continue;
             }
-            const pauseEmpty = policy && recoverableEmptyReply(policy, failure, attempt.stream.contentEvents);
-            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy, pauseEmpty);
+            const pauseRejected = policy && recoverableRejectedReply(policy, failure, attempt.stream.contentEvents);
+            return this.#failRun(active, failure.code, failure.message, failure.retryable, policy, pauseRejected);
           }
           if (attempt.finishReason === null) {
             this.#sessions.settleRuntimeOperation({

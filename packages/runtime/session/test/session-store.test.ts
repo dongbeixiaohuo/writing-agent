@@ -25,6 +25,10 @@ it("only reopens a saved empty extraction for the matching bound fact attempt", 
     ]);
   assert.deepEqual(reopen(0), { stage: 'fact_check', stopReason: 'MODEL_RESPONSE_INVALID' });
   assert.equal(reopen(1), null);
+  const conflict = '模型流包含冲突的响应 id';
+  assert.deepEqual(reopen(1, 0, 'snapshot', conflict), { stage: 'fact_check', stopReason: 'MODEL_RESPONSE_INVALID' });
+  assert.equal(reopen(1, 1, 'snapshot', conflict), null);
+  assert.equal(reopen(1, 0, '', conflict), null);
   assert.equal(reopen(0, 1), null);
   assert.equal(reopen(0, 0, ''), null);
   assert.equal(reopen(0, 0, 'snapshot', '未授权的工具'), null);

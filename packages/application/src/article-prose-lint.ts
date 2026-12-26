@@ -2,7 +2,7 @@ import type { PhrasingContent, RootContent } from 'mdast';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
 import { isPlainArticleTitle } from './paragraph-revision.js';
-import { isStudyRoundup, namesPublisherOnly } from './research-readings.js';
+import { isStudyRoundup, mentionedDays, namesPublisherOnly } from './research-readings.js';
 
 const markdown = unified().use(remarkParse);
 const sourceInventory = /(?<![\p{Script=Han}])(?:手头|现有|目前)?材料(?:里|中)?(?:(?:只能|能|可以)确认的是|只让我们看到|(?:还|仍)?没(?:有)?(?:结果|后续|(?:他|她|当事人|家属|受访者)们?(?:后来|之后|此后|随后)的(?:话|说法|反应|回应|原话|消息|下文|去向)|显示.{0,16}(?:已经|通过|采纳|落实)|(?:他们|它们|这些|这项|该项)[^。！？\n]{0,18}的记录))/gu;
@@ -473,27 +473,56 @@ function headlinePlanConflict(heading: string, text: string) {
   }
 }
 
+const optionWords = new Intl.Segmenter('zh', { granularity: 'word' });
+
 // A question can presuppose two completed actions in its opening clause.
 // Only flag a pair when the supporting text actually sets those actions
 // on opposite sides of an alternative. Do not infer either outcome here.
 export function completedOptions(heading: string, text: string) {
   const premise = heading.split(/[，,：:。！？!?]/u)[0]!.trim();
   if (/没|未|不|否|或|若|如果|假设|假如|能否|可能|打算|准备|即将|[“”「」]/u.test(premise)) return;
-  const pair = premise.match(/^(\p{Script=Han}+)过[^过、]*、(\p{Script=Han}+)过[^过、]*$/u);
+  const pair = premise.match(/^(\p{Script=Han}+)过(?:[^过、]*、)?(\p{Script=Han}+)过[^过、]*$/u);
   if (!pair || pair[1] === pair[2]) return;
+  // A location or subject may come before the first verb. Preserve the
+  // entire premise as the edit anchor, even if there is no list punctuation.
+  const verb = [...optionWords.segment(pair[1]!)].at(-1)?.segment;
+  if (verb === pair[2]) return;
   const clauses = text.split(/[，,。；;！？!?\n]/u);
   if (clauses.some(s => s.includes(premise))) return;
   for (const clause of clauses) {
     const options = clause.split(/或(?:者)?(?!许)/u);
     if (options.length !== 2) continue;
-    if (options[0]!.includes(pair[1]!) && options[1]!.startsWith(pair[2]!)) return { premise, clause };
+    if ((options[0]!.includes(pair[1]!) || (verb && options[0]!.includes(verb))) &&
+        options[1]!.trimStart().startsWith(pair[2]!)) return { premise, clause };
   }
 }
 
-export function assertEventOutline(plan: { analysisSections?: readonly { heading: string; readerGain: string }[] | undefined; ending: { focus: string } }) {
+type EventOutline = {
+  analysisSections?: readonly { heading: string; readerGain: string }[] | undefined;
+  openingSituation?: string | undefined;
+  demonstration?: { framing: string; detail: string } | null | undefined;
+  ending: { focus: string };
+};
+
+export function assertEventOutline(plan: EventOutline, inputs: readonly string[] = [], bookmarks: readonly string[] = []) {
+  // Binding the selected question and valid bookmarks cannot establish that
+  // the model's opening and documented example belong to the same story.
+  const example = plan.demonstration;
+  if (inputs.length && example?.framing === 'documented' && plan.openingSituation) {
+    const plain = (s: string) => s.normalize('NFKC').replace(/[\s\p{P}]/gu, '');
+    const opening = plain(plan.openingSituation);
+    const labels = [...example.detail.matchAll(/[“「《"]([^”」》"\n]+)[”」》"]/gu)].map(m => plain(m[1]!));
+    const source = inputs.join('\n');
+    const days = new Set(mentionedDays(source));
+    if (mentionedDays(example.detail).some(day => !days.has(day)) &&
+        labels.some(label => label && opening.includes(label) && !inputs.some(line => plain(line).includes(label)))) {
+      throw new Error('narrativePlan.openingSituation 与 demonstration.detail 共同使用了本题原文里没有的名称，例子还有无法定位的日期。请按 directionToAssess 和已选原文重新核对 readerPayoff、主问题、开头、各节和结尾。保留有效书签，不把另一件事写成已记录的现场。');
+    }
+  }
   const issues = (plan.analysisSections ?? []).flatMap(({ heading, readerGain }, i) => {
     const field = 'narrativePlan.analysisSections[' + i + ']';
-    const choice = completedOptions(heading, readerGain);
+    // The paraphrase may have already dropped the source's alternative.
+    const choice = completedOptions(heading, [readerGain, ...bookmarks].join('\n'));
     if (choice) return [field + '.heading「' + heading + '」把“' + choice.clause + '”的备选项并列成已经发生的事。保留选择关系，或只写共同事实。同步核对 readerPayoff 与书签解读，不改原引文。'];
     const conflict = headlinePlanConflict(heading, readerGain);
     if (conflict) return [field + '.heading「' + heading + '」把“' + conflict + '”里的计划数当作实绩。改用已发生的动作或明确写计划。'];
@@ -515,6 +544,17 @@ export function headlinePlanCues(body: string) {
     if (cues.length === 3) break;
   }
   return cues;
+}
+
+// The editor reads the heading together with the actual alternatives in
+// the same section. A different paragraph may document both outcomes.
+export function headingOptionCues(body: string) {
+  return body.split(/(?=^#{2,6}[ \t])/gmu).flatMap(section => {
+    const [heading, ...lines] = section.split(/\r?\n/u);
+    if (!heading || !/^#{2,6}[ \t]/u.test(heading)) return [];
+    const candidate = completedOptions(heading.replace(/^#+\s+/u, ''), lines.join('\n'));
+    return candidate ? [{ heading, alternative: candidate.clause }] : [];
+  });
 }
 
 // Negative claims also need evidence. Pass them to the publication editor

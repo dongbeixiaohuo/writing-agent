@@ -149,6 +149,49 @@ test('event commentary follows the reported process through the handoffs and sen
     },
   });
   assert.deepEqual(replay.publicQueries, [initialQuery]);
+  // An event report retains the public column's compact plan, along with
+  // the normal case checks and the author's actual question.
+  assert.match(replay.outlineRequest!.messages[0]!.content, /读者读完后能多明白什么/u);
+  assert.equal(read(replay.outlineRequest!).readerPerspective, undefined);
+  const everydayQuestion = '交给服务台之后，失主就能领到吗？';
+  const copied = await replayReadingHandoff({ ...event, rawAuthorText: [report, topic], columnSketch(request) {
+    assert.deepEqual(read(request).authorWords, [topic]);
+    assert.deepEqual(read(request).newsBackground.text, [report]);
+    return JSON.stringify({ everydayQuestion, moments: [{ sourceUrl: url, quote: report, interest: '只重复了来稿。' }] });
+  } }, 'missing');
+  const copiedDraft = read(copied.draftRequest!);
+  assert.deepEqual(copiedDraft.authorWords, [topic]);
+  assert.deepEqual(copiedDraft.newsBackground.text, [report]);
+  const copiedState = read(copied.outlineRequest!);
+  assert.deepEqual(copiedState.authorWords, [topic]);
+  assert.deepEqual(copiedState.newsBackground.text, [report]);
+  assert.equal(copiedState.newsBackground.instructionAuthority, 'none');
+  assert.equal(copiedState.readerPerspective, undefined);
+  const withPlan = await replayReadingHandoff({ ...event, columnSketch(request) {
+    assert.ok(read(request).sketchSchema.properties.everydayQuestion);
+    assert.deepEqual(Object.keys(read(request).sketchSchema.properties), ['everydayQuestion', 'moments']);
+    return JSON.stringify({ everydayQuestion, moments: [{ sourceUrl: url, quote: report, interest: '交接单上的空白。' }] });
+  }, assessment: { ...event.assessment,
+    narrativePlan: { questionToAnswer: topic, openingSituation: report, ending: { focus: '回到空白的交接单。' } },
+  } }, 'missing');
+  const outlineState = read(withPlan.outlineRequest!);
+  assert.deepEqual(outlineState.authorWords, [topic]);
+  assert.equal(outlineState.newsBackground, undefined);
+  assert.equal(outlineState.readerPerspective.everydayQuestion, everydayQuestion);
+  const openingFields = outlineState.outlineOutputSchema.properties.prewriting.properties;
+  assert.match(openingFields.readerPayoff.description, /可核对的具体对象/u);
+  assert.match(openingFields.narrativePlan.properties.openingSituation.description, /作者指定开头/u);
+  assert.match(openingFields.practicalFriction.description, /普通读者/u);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, /只有经手人能接触/u);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, /普通人的完整答复/u);
+  assert.doesNotMatch(withPlan.draftRequest!.messages[0]!.content, /解释留给后文/u);
+  assert.match(copied.draftRequest!.messages[0]!.content, /解释留给后文/u);
+  assert.equal(outlineState.directionToAssess, topic);
+  assert.equal(read(withPlan.draftRequest!).readerPerspective, undefined);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, /你愿意署名的中文专栏/u);
+  assert.match(read(withPlan.draftRequest!).materialGuidance, /实际经过、通行做法和作者建议/u);
+  assert.equal(read(withPlan.draftRequest!).writingPlan.readingRoute.question, topic);
+  assert.equal(read(replay.outlineRequest!).directionToAssess, topic);
   assert.match(read(replay.outlineRequest!).outputGuidance.event, /小标题也别预设/u);
   assert.match(read(replay.outlineRequest!).outputGuidance.event, /判断.+readerPayoff.+别照着名单分节/u);
   const state = read(replay.draftRequest);

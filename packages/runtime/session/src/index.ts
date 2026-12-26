@@ -4,7 +4,7 @@ import type {
   ProviderRequestSnapshot,
   TokenUsage,
 } from "../../llm/src/index.js";
-import { EMPTY_TOOL_FINISH, INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode, UNKNOWN_FINISH_REASON } from "../../llm/src/model-service-failures.js";
+import { CONFLICTING_RESPONSE_ID, EMPTY_TOOL_FINISH, INVALID_MESSAGE_START, isModelServicePause, recordedModelFailureCode, UNKNOWN_FINISH_REASON } from "../../llm/src/model-service-failures.js";
 import type {
   ToolEffect,
   ToolSchemaSnapshot,
@@ -138,12 +138,15 @@ export interface RuntimeEvent {
 
 const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const;
 
-// A provider can finish after sending only reasoning. Offer a manual retry
-// of the bound step. Never treat a partial reply or an invalid tool as empty.
-export function recoverableEmptyReply(request: { actor?: unknown; fixedFactBinding?: unknown },
+// An ID change invalidates the entire stream before any tool can run.
+// Allow a manual restart of a bound step without reusing its partial answer.
+// Other invalid replies still need a known empty finish and no content.
+export function recoverableRejectedReply(request: { actor?: unknown; fixedFactBinding?: unknown },
   error: { code?: unknown; message?: unknown } | undefined, contentEvents: unknown): boolean {
-  if (error?.code !== 'MODEL_RESPONSE_INVALID' || contentEvents !== 0 ||
-      (error.message !== INVALID_MESSAGE_START && error.message !== UNKNOWN_FINISH_REASON && error.message !== EMPTY_TOOL_FINISH)) return false;
+  if (error?.code !== 'MODEL_RESPONSE_INVALID') return false;
+  const empty = contentEvents === 0 && (error.message === INVALID_MESSAGE_START ||
+    error.message === UNKNOWN_FINISH_REASON || error.message === EMPTY_TOOL_FINISH);
+  if (!empty && error.message !== CONFLICTING_RESPONSE_ID) return false;
   if (request.actor === 'fact_extract' || request.actor === 'fact_check') {
     return Boolean(request.fixedFactBinding);
   }
@@ -170,7 +173,7 @@ export function retryableWritingFailure(run: RunRecord, events: readonly Pick<Ru
   const stream = failed?.stream as { contentEvents?: unknown } | undefined;
   if (stopReason && (isModelServicePause(stopReason) ||
       (draftOutput && stopReason === 'MODEL_OUTPUT_TRUNCATED') ||
-      (stopReason === 'MODEL_RESPONSE_INVALID' && recoverableEmptyReply(dispatch, error, stream?.contentEvents)) ||
+      (stopReason === 'MODEL_RESPONSE_INVALID' && recoverableRejectedReply(dispatch, error, stream?.contentEvents)) ||
       (stopReason === 'MODEL_REQUIRED_TOOL_MISSING' && stage === 'research'))) return { stage, stopReason };
   return null;
 }

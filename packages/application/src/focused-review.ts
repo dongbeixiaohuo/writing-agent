@@ -330,7 +330,8 @@ function headingQuestionEchoes(paragraphs: ReturnType<typeof articleParagraphs>)
 
 export function finalLintMessages(body: string, baseBodyVersionId: string, practicalGuide: boolean,
   revisionGroups: ReturnType<typeof linkedRevisionParagraphs> = [],
-  humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[]) {
+  humanizer = HUMANIZER_INSTRUCTIONS, audience?: string, scope?: readonly { id: string; text: string }[],
+  readingExits: readonly { screen: number; exits: number; overlap: string[] }[] = []) {
   const reviewBody = scope ? scope.map(paragraph => paragraph.text).join('\n\n') : body;
   const proseFindings = articleProseFindings(reviewBody, body);
   const repeatedContrasts = repeatedContrastExamples(reviewBody);
@@ -359,6 +360,13 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   });
   const { questionRuns, questionLinks } = practicalGuide ? { questionRuns: [], questionLinks: [] }
     : questionRunCues(paragraphs, visible);
+  // Highlight only existing pacing findings. Reading position alone never
+  // creates a reason to edit, or changes a partial pass into a full one.
+  const pacing = new Set([...questionRuns.map(q => q.id), ...sectionRecaps.map(r => r.id)]);
+  const trialPauses = scope || practicalGuide ? [] : readingExits.flatMap(row => {
+    const overlap = row.overlap.filter(id => pacing.has(id));
+    return overlap.length ? [{ exits: row.exits, overlap }] : [];
+  });
   const questionPairs = questionAnchors(paragraphs, questionRuns, visible).filter(item => item.next);
   // Link only questions that actually preview the repeated items. Don't infer
   // the direction from an unrelated question elsewhere in the same paragraph.
@@ -416,6 +424,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   const priority = [
     ...(conditionRuns.length ? ['对照 conditionRuns 里相邻的假设。换了措辞仍指向同一情形的，合写一次。会改变判断或下一步做法的差别一定留下。'] : []),
     ...(sectionRecaps.length ? ['把 sectionRecaps 逐项和 earlier 的原段对照。若只把各节问过的事再排一遍，删掉这串追问，保留带来新后果的那一笔。别把问句改成要求再列一遍。'] : []),
+    ...(trialPauses.length ? ['trialPauses 标出初稿有人划走的屏内仍原样保留的连问或复述。位置不能证明原因。通读上下文，后面已有具体答案，就把答案前那串铺垫拿掉，保留独有事实和归属。若问题各有用处或仍未有答案，不要代答。不要提试读。'] : []),
     ...(questionPairs.length ? ['连读 questionPairs 的 ask 所在段和 next 起头的下段。下段已经回答才压缩前面的设问。两段都有连问，先比较各自问了什么，在复述处改，保留第一次讲清的事实、后文的新回答和后果。各有新意或只是相邻，就不合并。'] : []),
     ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
       '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。先看谁做了什么。不同人各有职责，合写时也要让每个动作找得到自己的主语。同一件事换了语序或在结尾又列一遍，保留说得最清楚的那一次。后文没有新发现就删去复述。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
@@ -427,6 +436,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     actor: 'language_review', stage: 'language_review', baseBodyVersionId, body: reviewBody,
     ...(conditionRuns.length ? { conditionRuns } : {}),
     ...(sectionRecaps.length ? { sectionRecaps } : {}),
+    ...(trialPauses.length ? { trialPauses } : {}),
     ...(questionRuns.length ? { questionRuns } : {}),
     ...(questionPairs.length ? { questionPairs } : {}),
     ...(questionPreviews.length ? { questionPreviews } : {}),
@@ -1199,7 +1209,10 @@ export function localEditorialTarget(target: string | undefined, paragraphs: Ret
   const parts = target.split(/[，；。\n]/u);
   if (!parts.some(p => section.test(p) && move.test(p) && !/不必|不要|无需|不用|不宜|禁止/u.test(p))) {
     const quotes = Array.from(target.matchAll(/[“「]([^”」\r\n]{6,80})[”」]/gu), m => m[1]!);
-    const seen = quotes.length ? paragraphs.filter((p, i) => !targets.includes(p.id) &&
+    // A later callback must not tell the writer to cut the setup. Only
+    // passages before the earliest authorised target have already been read.
+    const first = paragraphs.findIndex(p => targets.includes(p.id));
+    const seen = quotes.length && first > 0 ? paragraphs.slice(0, first).filter((p, i) =>
       isArticleBodyBlock(p, i) && quotes.some(q => p.text.includes(q))).slice(0, 2) : [];
     return seen.length ? target + ' 提到的情节已在 ' + seen.map(p => p.id).join('、') +
       ' 写过。需要照应时直接写新的变化或后果。没有新进展就删去多余的部分，不复述这一幕。' : target;

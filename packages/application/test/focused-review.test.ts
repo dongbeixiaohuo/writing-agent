@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
-import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
+import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, headingOptionCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
@@ -433,6 +433,10 @@ test('a repair referring to a scene from another section points back to it witho
   const paragraphs = articleParagraphs(body);
   assert.match(localEditorialTarget(target, paragraphs, ['p8'])!, /p3.*新/u);
   assert.equal(localEditorialTarget(target, paragraphs, ['p3']), target);
+  const setup = '保留开头“初级员工的比例降了”这层意思，把变化讲清楚。';
+  assert.equal(localEditorialTarget(setup, paragraphs, ['p3']), setup);
+  assert.equal(localEditorialTarget(target, paragraphs, ['p8', 'p2']), target);
+  assert.equal(localEditorialTarget(target, paragraphs, ['unknown']), target);
   assert.equal(localEditorialTarget('保留“初级员工的比例降了”这句。', paragraphs, ['p8']), '保留“初级员工的比例降了”这句。');
   const read = (next: string) => JSON.parse(finalLintMessages(body.replace(initial, next), 'b', false)
     .userMessage.split('COLLABORATION_STATE=')[1]!).repeatedExamples;
@@ -1106,6 +1110,13 @@ test('pair each question run with its actual neighbor, not with reported speech 
   const state = (scope?: typeof paragraphs) => JSON.parse(finalLintMessages(
     body, 'b', false, [], undefined, undefined, scope).userMessage.split('COLLABORATION_STATE=')[1]!);
   assert.deepEqual(state().questionPairs, answers.slice(0, 1));
+  const exits = [{ screen: 1, exits: 2, overlap: ['p2', 'p4', 'p500'] }];
+  const hints = (partial?: typeof paragraphs, guide = false) => JSON.parse(finalLintMessages(
+    body, 'b', guide, [], undefined, undefined, partial, exits).userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(hints().trialPauses, [{ exits: 2, overlap: ['p4'] }]);
+  assert.equal(hints(paragraphs).trialPauses, undefined);
+  assert.equal(hints(undefined, true).trialPauses, undefined);
+  assert.equal(state().trialPauses, undefined);
   assert.deepEqual(state().questionRuns[0].quotes, ['但哪家接收、哪里存放、怎样归还？']);
   assert.equal(state(paragraphs.slice(0, 4)).questionPairs, undefined);
   assert.equal(state(paragraphs.slice(0, 3)).questionRuns, undefined);
@@ -2568,6 +2579,18 @@ test('the editor sees planned quantities reused as heading results, not unrelate
   assert.deepEqual(articleProseFindings('她说：“申请材料里还没有结果。”'), []);
 });
 
+test('an unrelated named and dated opening cannot pass on the strength of valid bookmarks alone', () => {
+  const plan = { openingSituation: '开头写“海风书屋”重新开门。', ending: { focus: '再看借书的人。' },
+    demonstration: { framing: 'documented', detail: '3月16日，“海风书屋”重新开门。' } };
+  const material = ['新渡轮怎样改变居民通勤？', '渡轮3月6日开航，之后不再绕路。'];
+  assert.throws(() => assertEventOutline(plan, material), /openingSituation.*demonstration.detail.*readerPayoff/u);
+  assertEventOutline(plan, [...material, '作者说海风书屋也是渡轮的一站。']);
+  assertEventOutline(plan, [...material, '2026-03-16 活动报道。']);
+  assertEventOutline({ ...plan, demonstration: { ...plan.demonstration, framing: 'hypothetical' } }, material);
+  assertEventOutline({ ...plan, openingSituation: '写乘客第一天上班。' }, material);
+  assertEventOutline({ ...plan, demonstration: { ...plan.demonstration, detail: '“海风书屋”的书只卖 3.16 元。' } }, material);
+});
+
 test('a news outline cannot promote an announced total or end on an internal search note', () => {
   const readerGain = '最初计划开通30站。';
   const heading = '30多站连起沿线社区';
@@ -2581,6 +2604,18 @@ test('a news outline cannot promote an announced total or end on an internal sea
   const choices = (heading: string, readerGain = '申请人可以延期或撤销申请。') =>
     assertEventOutline({ analysisSections: [{ heading, readerGain }], ending });
   assert.throws(() => choices('延期过、撤销过，申请为何还在处理'), /analysisSections\[0\]\.heading.*或.*并列/u);
+  for (const heading of ['网上延期过撤销过，申请还在吗', '网上延期过、撤销过，申请还在吗']) {
+    const plan = { analysisSections: [{ heading, readerGain: '申请经过线上办理。' }], ending };
+    assert.throws(() => assertEventOutline(plan, [], ['申请人可以延期或撤销申请。']), /heading.*备选项/u);
+    assertEventOutline(plan, [], ['一位申请人延期，另一位撤销了申请。']);
+    assertEventOutline(plan, [], ['申请人可以延期或修改地址。']);
+  }
+  const online = '## 线上延期过、撤销过，下一步如何办理';
+  const body = '申请人可以延期或撤销申请。';
+  assert.deepEqual(headingOptionCues(online + '\n\n' + body), [{ heading: online, alternative: body.slice(0, -1) }]);
+  assert.deepEqual(headingOptionCues(online + '\n\n## 另一个案例\n\n' + body), []);
+  choices('如果网上延期过撤销过，如何提交');
+  choices('网上没延期过撤销过的人怎么办');
   choices('延期或撤销，申请人如何选');
   choices('申请人沟通过、解释过，为什么仍然要等');
   choices('延期过、撤销过，申请为何还在处理', '他先申请了延期，后来又撤销了申请。');

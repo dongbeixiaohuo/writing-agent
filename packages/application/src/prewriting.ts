@@ -134,8 +134,24 @@ const columnPlan = z.strictObject({
   readingRoute: ReadingRouteSchema.omit({ question: true }),
   ...selectionSchema.pick({ transitionBridge: true, practicalFriction: true, researchGap: true, researchGaps: true }).shape,
 });
-const { $schema: _columnMeta, ...columnDefinition } = z.toJSONSchema(z.strictObject({ prewriting: columnPlan }), { target: 'draft-07', io: 'input' });
-export const COLUMN_OUTLINE_JSON_SCHEMA = columnDefinition;
+// Keep one output contract. For a public incident the same fields should
+// answer the reader before moving on to the parties who can act.
+function columnSchema(plan: typeof columnPlan) {
+  const { $schema: _meta, ...schema } = z.toJSONSchema(z.strictObject({ prewriting: plan }), { target: 'draft-07', io: 'input' });
+  return schema;
+}
+export const COLUMN_OUTLINE_JSON_SCHEMA = columnSchema(columnPlan);
+const eventPlan = columnPlan.shape.narrativePlan;
+export const PUBLIC_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
+  readerPayoff: columnPlan.shape.readerPayoff.describe('直接写出愿意给家人看的那段话。答他今天最着急的事。除了可核对的具体对象和依据，还给他一个当下顺手就能做、过后会派用场的小办法，交代现在不做以后会丢掉什么。比如手头的交易、预约或联络记录，哪条信息值得留下，到时和什么对照？这是假设性的作者建议。不编办事渠道、不假设能查内部信息，确实无招时帮他纠正误解。'),
+  practicalFriction: columnPlan.shape.practicalFriction.describe('如果个人使不上力，绑定显示这种落差的书签。谁在什么时候接触了哪样东西？它后来还在普通读者手里吗？别把从业者的条件借给读者。'),
+  narrativePlan: eventPlan.extend({
+    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则先写一个读者手上的日常动作，结合 readerPayoff，让他看见同一件事今天和明天做差在哪。把报道里能和自己对得上的全称自然带出来，讲明凭它还不能断定什么。先把这件事讲透，再谈经过和责任。'),
+    ending: eventPlan.shape.ending.extend({
+      focus: eventPlan.shape.ending.shape.focus.describe('回到最先受影响的人。哪些事他自己能分清，哪一步即使他做得再仔细也替代不了？停在那一步。'),
+    }),
+  }),
+}));
 
 // Read old in-flight sketches as provisional ideas. They can no longer
 // override an outline written after reading the sources.
@@ -150,8 +166,19 @@ const discoveryMoment = ReadingRouteSchema.shape.moments.element.pick({ sourceUr
   quote: text(260).describe('能在这一来源中定位的一小段连续原文，保留人物和限定。'),
   interest: text(180).describe('为什么值得继续追问？解释留作猜想，不代替原话。'),
 });
+const moments = z.array(discoveryMoment).max(3);
 const { $schema: _discoveryMeta, ...discoverySchema } = z.toJSONSchema(
-  z.strictObject({ moments: z.array(discoveryMoment).max(3) }), { target: 'draft-07', io: 'input' });
+  z.strictObject({ moments }), { target: 'draft-07', io: 'input' });
+// A question belongs to the prospective reader. It is neither article copy nor
+// a change to the author's commission. Only carry it with a located passage.
+const everydayQuestion = columnPlan.shape.narrativePlan.shape.questionToAnswer.describe(
+  '先站到受影响的普通人身边，用第一人称问一句与自己今天的决定有关的话。别把读完调查才知道的细节塞进问题。解答有一半也值得问，完全无关则留空。');
+const { $schema: _eventDiscoveryMeta, ...eventDiscovery } = z.toJSONSchema(
+  z.strictObject({
+    everydayQuestion: z.union([everydayQuestion, z.literal('')]),
+    moments: moments.describe('带着这个问题找原文。第一项 interest 直接回复问话的人，告诉他能对照什么或别急着下什么判断。说到确实有根据的一步。其余解释这里为什么让人看走眼或感到为难。'),
+  }), { target: 'draft-07', io: 'input' });
+export const EVENT_DISCOVERY_JSON_SCHEMA = eventDiscovery;
 export const COLUMN_DISCOVERY_JSON_SCHEMA = discoverySchema;
 
 // Some providers append an empty note to an otherwise complete example.
@@ -177,14 +204,19 @@ export function readColumnSketch(sketch: string | undefined, sources: readonly S
     const raw = JSON.parse(sketch.replace(/^\s*```(?:json)?\s*|\s*```\s*$/giu, ''));
     if (Array.isArray(raw?.moments)) {
       const discoveries: ReadingMoment[] = [];
+      let foundFirst = false;
       for (const candidate of raw.moments) {
         const parsed = discoveryMoment.safeParse(candidate);
         if (!parsed.success || inventedWitness.test(parsed.data.interest)) continue;
         const hit = bindBookmark(parsed.data, sources, 'discovery');
+        if (hit && candidate === raw.moments[0]) foundFirst = true;
         if (hit && !discoveries.some(x => x.sourceUrl === hit.sourceUrl && x.quote === hit.quote)) discoveries.push(hit);
         if (discoveries.length === 3) break;
       }
-      return discoveries.length ? { discoveries } : {};
+      if (!discoveries.length) return {};
+      const question = everydayQuestion.safeParse(raw.everydayQuestion);
+      return foundFirst && question.success && !inventedWitness.test(question.data)
+        ? { discoveries, everydayQuestion: question.data } : { discoveries };
     }
     if (inventedWitness.test(sketch)) return {};
     const parsed = columnArgument.safeParse(raw && typeof raw === 'object' ? normalizeColumnExample(raw) : raw);
@@ -401,6 +433,27 @@ function savedReferralMatches(value: string, permalink: string) {
       (k === 'gd_ext_json' || query.get(k) === q.get(k)));
 }
 
+// A model sometimes drops the closing mark of a nested name before a
+// comma. Look up one unambiguous contiguous source span. Do not loosen
+// downstream quote checks, or combine this with URL or ellipsis recovery.
+function missingClosingQuote(text: string, quote: string) {
+  const pairs = [['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』']] as const;
+  const unbalanced = pairs.filter(([left, right]) => quote.split(left).length === quote.split(right).length + 1);
+  if (unbalanced.length !== 1) return;
+  const [left, right] = unbalanced[0]!;
+  let span: string | undefined;
+  for (const p of quote.matchAll(/[，。；、：！？]/gu)) {
+    const prefix = quote.slice(0, p.index);
+    if (prefix.split(left).length <= prefix.split(right).length) continue;
+    const needle = prefix + right + quote.slice(p.index);
+    const offset = text.indexOf(needle);
+    if (offset < 0) continue;
+    if (span || text.lastIndexOf(needle) !== offset) return;
+    span = text.slice(offset, offset + needle.length);
+  }
+  return span && discoveryMoment.shape.quote.safeParse(span).success ? span : undefined;
+}
+
 function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], mode: 'exact' | 'discovery' | 'outline' = 'exact'): ReadingMoment | undefined {
   const exact = sources.filter(source => source.url === moment.sourceUrl);
   const key = mode !== 'exact' && !exact.length ? bookmarkKey(moment.sourceUrl) : undefined;
@@ -414,7 +467,8 @@ function bindBookmark(moment: ReadingMoment, sources: readonly SourceReading[], 
   }
   const matches = candidates.flatMap(source => {
     if (source.url.length > 2000) return [];
-    const quote = savedPassage(source.text, moment.quote);
+    const quote = savedPassage(source.text, moment.quote) ??
+      (mode === 'discovery' && exact.length === 1 ? missingClosingQuote(source.text, moment.quote) : undefined);
     if (quote) return quote.length <= 1200 ? [{ ...moment, sourceUrl: source.url, quote }] : [];
     if (mode !== 'outline') return [];
     const unclosed = moment.quote.match(/^(.{12,}[。！？])[”」』"]$/su)?.[1];
