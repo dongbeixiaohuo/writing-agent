@@ -37,15 +37,15 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   ARTICLE_NO_WORK_NOTES,
   '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。补设例时让读者直接看见两种说法或做法，会让谁下一步做出什么不同的事。一个日常细节就够。人物只能提醒、核对时，别让他擅自改变原意、替当事人拍板。别编造专业规则、权利或实验结果。exampleDetails 是提纲和原稿共有的设例细节。修解释时留下这些细节，让读者看出差别如何改变决定。细节本身有问题或作者不要才舍去。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
-  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述，别把几条修改逐一拼进末段。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
+  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述。审校建议里列出的前文细节供定位，别把几条修改逐一拼进末段。原文已问过的事，后文只接一个新发现或后果，别再铺一轮核对项。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
   '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。压缩一段时，先删重复的评说，保住能复原人物处境、还原经过的独有动作和物件。修正推断只收窄推断，别给事实另贴一段免责声明。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
-  '有 originQuote，或只改一条完整原句就够时，用 sentence。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
+  '有 originQuote，或只改一条完整原句就够时，用 sentence。引文是分号后带引领词的最后一项，也可用 sentence 保留项名和逗号、只替换这一项，别重抄前面的并列项。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
 ].join('\n');
 
 export const FOCUSED_REVISION_CONTRACT = [
   '只输出 JSON {"reviewEdits":{"edits":[]}}。稿件版本由程序绑定。每条修改填写 findingId 和 kind；每条 required 意见须有处置。',
-  'sentence 只填 findingId、kind 和一句 replacement，由程序定位，不回传 originQuote。审校只圈了半句时用 paragraph，交修改后的完整段落，跨段引文写 paragraphId，删整段用空串。alsoResolves 只列同段一起解决且未单列的意见编号。有 sectionHeading 的意见只改小标题，交一次 section_heading，replacement 填新标题文字，不用此编号修改正文。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
+  'sentence 只填 findingId、kind 和一句 replacement，由程序定位，不回传 originQuote。除了上述可单独替换的分号末项，审校只圈了半句时用 paragraph，交修改后的完整段落，跨段引文写 paragraphId，删整段用空串。alsoResolves 只列同段一起解决且未单列的意见编号。有 sectionHeading 的意见只改小标题，交一次 section_heading，replacement 填新标题文字，不用此编号修改正文。source 填 replacement 和 source{ id, quote }。retain 填 reason。drop_claim 填要删的完整原句 quote，程序定位段落；若同时填写 paragraphId，必须与原句所在段一致。',
   '同一意见涉及其他段时，sentence、paragraph 可加 relatedEdits[{paragraphId,quote,replacement,reason}]，直接改写引文，不要原样留下再追加解释。明确要求移动原句时用 paragraph，原处删去这句，目标段可在整段原文前或后原样接入所移引文一次，别挤掉原有细节或对话。drop_claim 的 relatedEdits 不带 replacement。只有意见点名本节小标题时才可另附同一编号的 section_heading，只填标题文字。无需修改时 edits 留空。',
 ].join('\n');
 
@@ -188,6 +188,10 @@ function questionRunCues(paragraphs: ReturnType<typeof articleParagraphs>, visib
       if (id && id !== p.id) earlier.add(id);
       else first.set(question, p.id);
     }
+    // Adjacent runs may reverse the subject and verb. Link them for comparison
+    // without assuming that the second run repeats the first.
+    const previous = paragraphs[i - 1];
+    if (previous && previous.id === questionRuns.at(-1)?.id) earlier.add(previous.id);
     // A heading can separate two takes on the same question with no literal match.
     const preceding = paragraphs[i - 2];
     const heading = paragraphs[i - 1];
@@ -315,6 +319,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     humanizer,
     '提交前按所有改动拼起来的结果连读上段末句、小标题和下段开头。转场和标题在问同一个问题时，留标题，让前一段停在具体进展上。后段直接回答，别把题再问一次。',
     ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。后文只是逐项重问就压掉重问，接着写新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
+    ...(questionEchoes.length ? ['questionEchoes 先看 later 的原句。把这串问题换成后文独有的发现、动作或后果。若只是在重问，删去重复部分，不能只删 earlier 却把最长的清单留到后面。两处都是追问时，挑能接上答案的那一问，别把其余问题换成并列要求。保留首次出现的条件、事实和确有区别的职责。'] : []),
     ...(questionPreviews.length ? ['questionPreviews 指前面连问，后面才展开。对照 questionRuns 里的原句，若 earlier 只是预告，缩短前面的问法，直接接到最值得追的那一步。保住 later 的具体解释和前文独有的线索。问题各有实质意义就保留。'] : []),
     ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
@@ -344,9 +349,9 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
   const priority = [
-    ...(questionPairs.length ? ['优先连读 questionPairs 的 ask 所在段和 next 起头的下段。后面已经给出具体做法、条件或后果，前面还逐项提问时，先提交压缩前段问句的 edit，保留回答和唯一的现场细节。没回答、各有新意或只是相邻，就不合并。'] : []),
+    ...(questionPairs.length ? ['连读 questionPairs 的 ask 所在段和 next 起头的下段。下段已经回答才压缩前面的设问。两段都有连问，先比较各自问了什么，在复述处改，保留第一次讲清的事实、后文的新回答和后果。各有新意或只是相邻，就不合并。'] : []),
     ...(questionRuns.length || questionLinks.length || headingQuestions.length || questionEchoes.length ? [
-      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。相邻两段或跨节讲同一个道理，留下后一处新增的原因、动作或结果。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
+      '同段多轮或跨段重问，合看 questionRuns、questionLinks、headingQuestions、questionEchoes 指向的同一处。已讲过的分工和步骤，不再逐项发问，也别合成一串顿号。把“谁”换成“有没有”仍在重问。同一件事换了主语、语序或在结尾又列一遍，保留说得最清楚的那一次。后文没有新发现就删去复述。保留真实对话、各有答案的追问和只出现一次的动作、条件、反差。',
     ] : []),
     ...(proseFindings.some(f => f.rule === 'stance_check') ? ['对 stance_check 做删句试读。无人主张的指控不必先反驳。连续两句都在排除猜测时，连起来看，保留前面有出处的动作，直接接后面的解释。别删改变事实、条件、归属或判断强弱的限定。'] : []),
     ...(proseFindings.some(f => f.rule === 'repeated_caveat') ? ['同一个提醒说了两遍。把范围留在事实句中，别在后文再讲一次。保留新条件、具体进展和后果。'] : []),
@@ -838,6 +843,17 @@ function completeSentenceRange(paragraph: string, quote: string, start: number) 
 function completeSentence(paragraph: string, quote: string, start: number) {
   return withinSentence(quote) && completeSentenceRange(paragraph, quote, start);
 }
+// A labelled last item is independently addressable. Restrict substitution to
+// its exact span, with the same label and a complete, non-empty new ending.
+function replacesFinalItem(prefix: string, quote: string, replacement: string) {
+  if (!/[；;]\s*$/u.test(prefix) || !withinSentence(quote) || !withinSentence(replacement)) return false;
+  const label = /^[^，,；;。！？!?\n]+[，,]/u.exec(quote)?.[0];
+  const value = replacement.trim();
+  if (!label || !value.startsWith(label) || /[；;\r\n]/u.test(quote + value)) return false;
+  if (/[“”「」『』"'‘’（）()]/u.test(outsideQuotes(prefix) + quote + value)) return false;
+  return [quote, value].every(item => /[\p{L}\p{N}][。？！!?]$/u.test(item.slice(label.length)));
+}
+
 function firstSentence(value: string) {
   const output = value.trim();
   const extra = sentenceContinuation.exec(output);
@@ -1342,7 +1358,9 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     // Only allow a precise substitution, never deletion of a clause.
     const pairedClause = companion && /[；;]\s*$/u.test(content.slice(paragraph.start, start)) && withinSentence(quote) &&
       /[。！？!?][”’」』）)"']*$/u.test(quote);
-    if (!origin && !pairedClause && change.kind === 'sentence' && !completeSentence(paragraph.text, quote, start - paragraph.start)) {
+    if (!origin && !pairedClause && change.kind === 'sentence' &&
+        !completeSentence(paragraph.text, quote, start - paragraph.start) &&
+        !(single && replacesFinalItem(paragraph.text.slice(0, start - paragraph.start), quote, change.replacement))) {
       return fail(`${field}.kind（${finding.id}）的 quote 不是完整原句。请用 paragraph 修改原句所在段。`);
     }
     if (change.kind === 'drop_claim') {

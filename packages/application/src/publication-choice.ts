@@ -12,13 +12,13 @@ export interface PublicationCandidates { id: string; bodyVersionId: string; cand
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
 const practicalTitleInstruction = '问“该做什么”“怎样避免”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
-const leadTitleInstruction = '围绕全文主线比较。问句先核对它预设的结果和先后顺序。只有部分环节有依据，就从已知的具体矛盾发问。只给陌生人看题面，能说出出了什么事、哪里出乎意料吗？遮住地名、机构和最新表态，若连事情本身都消失了，改从正文贯穿始终的具体动作或处境起题。别让导语替首推交代主角和矛盾。';
+const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，让能看见动作和后果的候选排在抽象追问、概括性比喻之前。首推的理由要在题面上找得到。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
-    candidates: { type: 'array', description: '首次提交 1–6 条，首推放第一条。' + leadTitleInstruction + '局部替换时省略。', maxItems: 6, items: {
+    candidates: { type: 'array', description: '首次只提交 candidates 数组，1–6 条，首推放第一条。opening 只填在每个候选里。' + leadTitleInstruction + '局部替换时省略。', maxItems: 6, items: {
       type: 'object', properties: {
         rationale: { type: 'string', minLength: 1, maxLength: 2000, description: '用一句话说明标题怎样带出全文的回答。' + practicalTitleInstruction },
         title: titleField, opening: { type: ['string', 'null'], maxLength: 4000 },

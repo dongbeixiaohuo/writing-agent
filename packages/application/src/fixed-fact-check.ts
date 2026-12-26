@@ -424,22 +424,25 @@ export function bookmarkedEventPassage(claim: Prepared, ledger: readonly LedgerE
 // A translated or abbreviated headline can lose its original locator during
 // matching. Revalidate its own requested source against the exact body claim.
 // This only locates the text. The title still needs its own verbatim proof.
-function linkedBodySource(title: Prepared, batch: readonly Prepared[], ledger: readonly LedgerEntry[],
-  sources: ReturnType<typeof boundLocalFactSources>) {
+function linkedBodySources(title: Prepared, batch: readonly Prepared[], ledger: readonly LedgerEntry[],
+  sources: ReturnType<typeof boundLocalFactSources>): NonNullable<Prepared['ledgerMatches']> {
   if (!title.requireTitleSupport || !title.bodyQuote || title.previousBlockerFinding ||
-      title.candidateEvidenceIds?.length !== 1 || !sharesFactContext(title.articleQuote, title.bodyQuote) ||
-      !sharesFactContext(title.articleQuote, title.claimText)) return;
-  const [candidate] = title.candidateEvidenceIds;
-  const entry = ledger.find(row => row.ledgerId === candidate);
-  if (!entry || !hasBoundLedgerReceipt(entry, sources) || !sharesFactContext(title.claimText, entry.claim_text) ||
-      selectLedgerCase(title.articleQuote, entry)) return;
+      !title.candidateEvidenceIds?.length || !sharesFactContext(title.articleQuote, title.bodyQuote) ||
+      !sharesFactContext(title.articleQuote, title.claimText)) return [];
+  // A split date can leave several originals on the same sentence. Re-open
+  // only the requested IDs which independently match that exact body claim.
   for (const other of batch) {
     if (other.location !== 'body' || other.articleQuote !== title.bodyQuote || other.previousBlockerFinding ||
-        other.matchedEvidenceIds.length !== 1 || other.matchedEvidenceIds[0] !== entry.ledgerId ||
         other.ledgerMatches?.some(m => m.caseKey) || !sharesFactContext(title.claimText, other.claimText)) continue;
-    const [match] = ledgerMatchesFor(other, ledger, sources);
-    if (match && !match.caseKey && match.ledgerId === entry.ledgerId) return match;
+    const matches = ledgerMatchesFor(other, ledger, sources).filter(match => {
+      if (match.caseKey || !title.candidateEvidenceIds!.includes(match.ledgerId)) return false;
+      const entry = ledger.find(row => row.ledgerId === match.ledgerId);
+      return entry && hasBoundLedgerReceipt(entry, sources) && sharesFactContext(title.claimText, entry.claim_text) &&
+        !selectLedgerCase(title.articleQuote, entry);
+    });
+    if (matches.length) return matches;
   }
+  return [];
 }
 
 // Two checks may describe the same title and the exact same body sentence.
@@ -453,8 +456,8 @@ export function linkedTitleLedger(c: Prepared, batch: readonly Prepared[], ledge
   // locates the event. An empty extraction can still have a matching sibling.
   if (!c.matchedEvidenceIds.length && c.candidateEvidenceIds?.length) {
     if (bookmarkedEventPassage({ ...c, matchedEvidenceIds: c.candidateEvidenceIds }, ledger, sources, bookmarks)) return c;
-    const match = linkedBodySource(c, batch, ledger, sources);
-    return match ? { ...c, matchedEvidenceIds: [match.ledgerId], ledgerMatches: [match] } : c;
+    const matches = linkedBodySources(c, batch, ledger, sources);
+    return matches.length ? { ...c, matchedEvidenceIds: matches.map(m => m.ledgerId), ledgerMatches: matches } : c;
   }
   // The linked sentence may have its own check for a date omitted from the
   // title. Treat its IDs as candidates only. Revalidate against the headline.
@@ -1384,9 +1387,10 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
     const saved = judgments.get(c.claimId);
     if (!prepared || !saved || c.status !== saved.verdict.status) fault('FACT_SUBMISSION_INCOMPLETE', '逐条判断回执未覆盖本次提交。');
     const checkedIds = ledgerMatchesFor(prepared, ledger, localSources).map(m => m.ledgerId);
-    if (!checkedIds.length && prepared.matchedEvidenceIds.length === 1) {
-      const linked = linkedBodySource(prepared, p.claims, ledger, localSources);
-      if (linked && linked.ledgerId === prepared.matchedEvidenceIds[0]) checkedIds.push(linked.ledgerId);
+    if (checkedIds.length < prepared.matchedEvidenceIds.length && prepared.requireTitleSupport) {
+      for (const { ledgerId } of linkedBodySources(prepared, p.claims, ledger, localSources)) {
+        if (prepared.matchedEvidenceIds.includes(ledgerId) && !checkedIds.includes(ledgerId)) checkedIds.push(ledgerId);
+      }
     }
     for (const part of saved.ledgerPart ? [saved.ledgerPart, saved] : [saved]) {
       if (part.group.titleClaim !== prepared.requireTitleSupport) fault('FACT_EVIDENCE_GROUP_INVALID', '判断输入中的标题核查范围与已绑定的事实不一致。');
@@ -2427,7 +2431,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         (checking.some(g => g.groupObservation) ? '\ngroupObservation 是对现场多人或部分人的描述。只有原文另有个人依据时才能把动作归到具体的人，否则判 UNSUPPORTED，说明缺哪一步。' : '') +
         (checking.some(g => g.sequenceObject) ? '\nsequenceObject 是原文提过又作罢的项目。逐项核对，先取得再放弃须有同一人对同一项目的两步原文。另一项成功、这一项只想过又取消，不能合成先成功又放弃。原文未说明是否取得就判 UNSUPPORTED，说明各自对象，保留出处，不反推失败。' : '') +
         (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。标题引文逐字比对本条来源，编号必须指向确实含有这句话的原文。涉及 statusDates 时仅凭较早的通报日不能把较晚的状态日改掉。' : '') +
-        (checking.some(g => g.titleClaim) ? '问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题依据只复制足以支持本条事实的一段连续原文，不能加省略号拼接。' : '') +
+        (checking.some(g => g.titleClaim) ? '标题劝读者“别只看、别光数”时，核实事件及劝告暗含的事实，不把劝告当成有人只这样做的报道。若是转述他人要求、声称已经发生，仍须直接依据。问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题依据只复制足以支持本条事实的一段连续原文，不能加省略号拼接。' : '') +
         validationFeedback(storage, events, key, 'record_fact_judgment', input);
       const compact = (compactPrefixes = true) => {
         const { trace, ...projection } = projectFactJudgment(checking, compactPrefixes);

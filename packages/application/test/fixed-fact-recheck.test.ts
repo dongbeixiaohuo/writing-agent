@@ -215,6 +215,20 @@ test('a title can recover its own requested source from an exact linked body fin
   assert.deepEqual(link({...title,candidateEvidenceIds:['E099']},body).matchedEvidenceIds, []);
   assert.deepEqual(link({...title,claimText:'图书馆涨价了',articleQuote:'借阅要涨价？'},body).matchedEvidenceIds, []);
   assert.deepEqual(link(title,body,[{...original,text:'相同网址，报道已更换。'}]),title);
+  const second = source(text, 'second');
+  const rows = [...ledger, { ...ledger[0]!, ledgerId: 'E077', url: second.url }];
+  const two = { ...body, matchedEvidenceIds: ['E042', 'E077'] };
+  const both = { ...title, candidateEvidenceIds: two.matchedEvidenceIds };
+  const replay = (t: typeof title, b: typeof body, originals = [original, second]) =>
+    linkedTitleLedger(t, [t, b], rows, originals);
+  assert.deepEqual(replay(both, two).matchedEvidenceIds, ['E042', 'E077']);
+  assert.deepEqual(replay(both, two, [second]).matchedEvidenceIds, ['E077']);
+  assert.deepEqual(replay(title, two).matchedEvidenceIds, ['E042']);
+  assert.deepEqual(replay(both, body).matchedEvidenceIds, ['E042']);
+  assert.deepEqual(replay(both, { ...two, articleQuote: '隔壁分馆也在登记。' }), both);
+  assert.deepEqual(replay(both, { ...two, ledgerMatches: body.ledgerMatches.map(m => ({ ...m, caseKey: 'B' })) }), both);
+  assert.equal(replay(both, two).claimText, title.claimText);
+  assert.equal(replay(both, two).requireTitleSupport, true);
 });
 
 test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {
