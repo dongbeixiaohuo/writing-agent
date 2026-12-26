@@ -110,9 +110,9 @@ const PUBLICATION_REVIEW_PREFIX = 'ACTOR=review_publish。';
 const PUBLICATION_REVIEW_CONTRACT = '只提交审校意见，不重写全文、不暴露内部字段、不因风格完成而判定可发。这轮审校不替代独立事实核查。';
 const PUBLICATION_OPENING_CONTRACT = '\nconfirmedOpening 如有，是作者确认的提纲安排。核对它与作者最新要求在稿件中的落实情况。报道与亲历的来源边界以引文、原始材料或授权的一手经历为准。条件明确、推演只在设想内的思想实验可以直接保留。';
 const EVENT_MATERIAL_GUIDANCE = [
-  '写人，选一件只有他才有的小事。讲流程，保留原文中能看出前后变化的具体动作、物件与去向。跟到改变结果的决定，让读者看清上一环节交出了什么，下一环节凭什么行动。实际经过、通行做法和作者建议要分清。时间、顺序或频率反常，不能单凭它推断意图或规模。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
+  '写人，选一件只有他才有的小事。讲过程，书签只写了常态或时段，回到同一来源找一次具体经过。写足动作和反应，把能看出反常的细节、前后差别或数字放在一起。别把不同时间的人和事拼成一幕。再顺着物件或决定的去向讲明缘由，别用解释替掉现场。实际经过、通行做法和作者建议要分清。时间、顺序或频率反常，不能单凭它推断意图或规模。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
   '报道中的愿望、表态和行动各用一个准确的动词写清，核查说明留在后台。对照 currentDate，优先写与主线有关的最新现场。只见预告就写谁当时打算做什么，别把计划数当实绩，也别据此断言至今没做。别补心理、日期或结果。',
-  '把谁观察到什么、谁提出什么直接写进句子。已经用了归属或条件，就直接解释区别和后果，不用再列不能据此指控谁。一个场面写透一次，导语、小节和结尾重逢时只写新变化。结尾落到一个能照应开头的真实细节上，别再列一遍全文。',
+  '把谁观察到什么、谁提出什么直接写进句子。已经用了归属或条件，就直接解释区别和后果，不用再列不能据此指控谁。一个场面写透一次。前面已经逐项讲过，后面挑最能改变判断的一处写出后果，不再按项发问、提建议。结尾回到开头那一幕，读者现在多看懂了什么？',
 ].join('\n');
 const PUBLICATION_OPENING_FINDINGS = '\n已确认开头被擅自更换时用 kind=other；把设想写成有出处的事或混淆来源时用 attribution，将设想推出的结果写成现实概括时用 inference。实质偏差填 severity=required；逐字引用当前初稿中能唯一定位的原句，开头缺失时引用实际替代它的正文句。issue 写明哪里偏离了约定或误认了来源，repairTarget 说明应落实的入口或要恢复的条件。evidenceIds 只填已有证据编号，没有就填空数组。';
 const PUBLICATION_REVIEW_PROMPT = defineRolePrompt('workflow.publication_review', '发布审校', agentPersonas.publisher,
@@ -832,7 +832,7 @@ export function createWritingCollaboration(options: {
           outlineOutputSchema: columnDirection ? COLUMN_OUTLINE_JSON_SCHEMA : { type: 'object', properties: { content: { type: 'string' }, prewriting: readerValueRequired ? READING_SELECTION_JSON_SCHEMA : PREWRITING_JSON_SCHEMA },
             required: ['content', 'prewriting'], additionalProperties: false },
           directionToAssess: confirmedDirection ?? (authorInputs.length ? authorInputs.map(m => m.content).join('\n') : brief?.topic),
-          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。把最重要的概述换回现场，哪处具体经过能让读者自己发现问题？把动作和使它反常的条件一起取进书签。两处都能说清经过，优先留下能解释反常结果的那一处。别用另一段概述挤掉它。若只有表态或规定，别当成已经发生的事。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
+          ...(discoveries ? { discoveries, discoveryUse: '重读 sourceReadings，尤其找第一轮漏掉的原话或动作。找一幕能让读者亲眼看见问题的现场，再找能解释它的原因或反例。两者各自有用就都留，先舍重复的概述。书签只记了时间、频率或结论，就在同一来源找一次具体经过，把动作和使它反常的条件一起取进书签。若只有表态或规定，别当成已经发生的事。interest 是读后猜想，不能直接当作标题或结论。有多份亲述时，别把其中一篇的起承转合搬过来。' } : {}),
           writingRequirements: { ...writingRequirements, topic: confirmedDirection ? undefined : writingRequirements?.topic,
             authorAuthorization: brief?.authorAuthorization },
           confirmedFocus: confirmedFocus && { ...confirmedFocus, question: undefined },
@@ -841,7 +841,7 @@ export function createWritingCollaboration(options: {
           ...voiceContext(readings.filter(r => !r.candidateOnly)),
           ...(reportedStory || eventCommentary ? recurringDetailContext(readings, research.content) : {}),
           outputGuidance: { articleTargetCharacters: target, outlineTargetCharacters: Math.min(1600, Math.max(200, Math.round(target * 0.4))),
-            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任，寻找预期与实际有落差的地方。把能解释差别的条件或当事人的取舍留进书签。只知道结果时，写什么能区分几种解释，小标题也别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。顺着一件事往下讲，每节都落在“还要继续追查”就合并，末节不再把前文清单改排成问题和建议。其余题材沿人物的经历收住。' } : {}),
+            ...(eventCommentary ? { event: '沿 authorWords 和所选方向提一个让读者在意的问题。人物是起因时，第一屏用一件只有他才有的小事让人认识他，再从他的处境写到与读者的联系。每节有新发现，合在一起说得清的别拆开。对照 currentDate，预告已有后续时优先选事后报道，标题数字区分计划和实况。只有倡议就写提出了什么、会影响谁，不能推断至今没有进展。追问原因或责任，先用现场引出疑问，再用后来的发现改变读者的理解。选规章或表态前，先给最有说服力的现场和解释留出书签。只知道结果时，写什么能区分几种解释，小标题也别预设哪一环失灵。没查清是否做过，标题和结尾就不能问‘为何没做’。末节只讲最后才看懂的一件事。遮住前文出现过的名目，若只剩“还要继续追查”，并回前节。其余题材沿人物的经历收住。' } : {}),
             ...(reportedStory ? { story: hasReportedCase(sourceReadings, research.content) ? STORY_OUTLINE_GUIDANCE : NARRATIVE_OUTLINE_GUIDANCE } : {}) },
           ...(!confirmedDirection ? { authorDiscussion: options.authorReviewDiscussion } : {}),
           authorWords,

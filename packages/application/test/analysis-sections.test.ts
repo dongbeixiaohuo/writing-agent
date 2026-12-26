@@ -130,6 +130,7 @@ test('the outline can revise the first interpretation after reading a detail and
     assert.deepEqual(state.discoveries, [moment]);
     assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
     assert.match(state.discoveryUse, /动作.*条件一起取进书签/u);
+    assert.match(state.discoveryUse, /现场.*解释.*各自/u);
     assert.equal(state.evidenceQuestion, undefined);
     assert.ok(state.outlineOutputSchema.properties.prewriting.properties.narrativePlan);
     return { prewriting: { readingRoute: { moments: [moment] }, readerPayoff: revised,

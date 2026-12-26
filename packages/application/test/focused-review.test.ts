@@ -970,6 +970,7 @@ test('the lint pass points to re-listed questions but preserves the next step an
     ['# 展品运输', prior, second].join('\n\n'), 'draft', guide, []).userMessage.split('COLLABORATION_STATE=')[1]!);
   assert.deepEqual(state(repeated + '司机却拿出了另一张单据。').questionEchoes,
     [{ earlier: 'p2', later: 'p3', quote: repeated }]);
+  assert.match(finalLintMessages([title, prior, repeated].join('\n\n'), 'draft', false).systemPrompt, /先看 later.*不能只删 earlier/u);
   assert.equal(state(repeated, true).questionEchoes, undefined);
   assert.equal(state('管理员问：“' + repeated + '”').questionEchoes, undefined);
   assert.equal(state('装箱封条、出库时间、到站情况都对上了：仓库是谁开的，钥匙在哪一班丢的？').questionEchoes, undefined);
@@ -1041,6 +1042,21 @@ test('pair each question run with its actual neighbor, not with reported speech 
   assert.deepEqual(state().questionRuns[0].quotes, ['但哪家接收、哪里存放、怎样归还？']);
   assert.equal(state(paragraphs.slice(0, 4)).questionPairs, undefined);
   assert.equal(state(paragraphs.slice(0, 3)).questionRuns, undefined);
+});
+
+test('two adjacent lists of questions are read together even when the same action changes subject', () => {
+  const before = '交接时，是否转交运单，哪辆车负责装箱，谁来点数？';
+  const after = '回到丢失的展品。关键是运单有没有转交、封条哪天换的、货单谁保管。';
+  const answer = '夜里送到仓库的，只有一张登记表。';
+  const request = (second: string, guide = false) => finalLintMessages(
+    ['# 展品运输', before, second, answer].join('\n\n'), 'b', guide);
+  const links = (second: string, guide = false) =>
+    JSON.parse(request(second, guide).userMessage.split('COLLABORATION_STATE=')[1]!).questionLinks;
+  assert.deepEqual(links(after), [{ earlier: 'p2', later: 'p3', acrossHeading: false }]);
+  assert.equal(links(answer), undefined);
+  assert.equal(links('管理员问：“' + after + '”'), undefined);
+  assert.equal(links(after, true), undefined);
+  assert.match(request(after).userMessage, /两段都有连问.*保留.*后果/u);
 });
 
 test('question runs need no matching earlier list and keep original IDs and visible neighbors only', () => {
@@ -2817,6 +2833,26 @@ test('a changed instruction reaches the action sentence and its section heading 
   ]), []);
   assert.match(noChange.rejected[0]!.message, /新小标题与原文相同/u);
   assert.equal(noChange.content, article.replace(objection, ''));
+});
+
+test('a unique labelled final clause can be replaced in place without rewriting its neighbours', () => {
+  const clause = '到站时，谁打电话，谁来接人？';
+  const before = '他问过“预约”流程。出发时，服务台把车次写在卡片上；';
+  const after = '车上还有两位乘客。';
+  const body = (text: string) => [title, before + text + after].join('\n\n');
+  const fix = '到站时，服务台按卡片上的号码联系家属。';
+  const apply = (quote: string, replacement: string, draft = body(quote)) =>
+    applyReviewEdits(draft, 'body', patch([{ kind: 'sentence', findingId: 'notice', replacement }]),
+      [{ id: 'notice', quote }], []).content;
+  assert.equal(apply(clause, fix), body(fix));
+  for (const replacement of [fix + after, '接人时，谁出示卡片？', '到站时，', '到站时，重发车次；再通知家属。']) {
+    assert.throws(() => apply(clause, replacement), { code: 'REVIEW_EDITS_INVALID' });
+  }
+  for (const draft of [body(clause).replace('；', '，'), body(clause + clause), body(clause).replace('出发时', '“出发时').replace(after, '”' + after)]) {
+    assert.throws(() => apply(clause, fix, draft), { code: 'REVIEW_EDITS_INVALID' });
+  }
+  assert.throws(() => applyReviewEdits(body(clause), 'body', patch([{ kind: 'drop_claim', findingId: 'notice' }]),
+    [{ id: 'notice', quote: clause }], []), { code: 'REVIEW_EDITS_INVALID' });
 });
 
 test('mixed review findings identify exactly which edit needs a sentence or a paragraph', () => {

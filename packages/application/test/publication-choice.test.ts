@@ -289,6 +289,11 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       assert.doesNotMatch(titleReplacementInstruction(repair), /首推/u);
       const lead = titleReplacementInstruction({ ...repair, items: [{ index: 1, unanswered: true }] });
       assert.match(lead, /首推.*retainedTitles.*主线.*具体/u);
+      for (const prompt of [publicationCandidateSubmissionSchema.properties.candidates.description, lead]) {
+        assert.match(prompt, /只看标题.*转述.*反常/u);
+        assert.match(prompt, /每条都.*先后顺序.*建议.*已经做成.*具体结果/u);
+      }
+      assert.match(publicationCandidateSubmissionSchema.properties.candidates.description, /opening 只填在每个候选里/u);
       assert.match(lead, /缺少能兑现承诺的正文原句/u);
       assert.deepEqual(JSON.parse(lead.split('\n').at(-1)!).replacements.map((item: { index: number }) => item.index), [1]);
       const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
