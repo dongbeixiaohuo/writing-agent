@@ -11,8 +11,8 @@ export interface PublicationCandidate { title: string; opening: string | null; d
 export interface PublicationCandidates { id: string; bodyVersionId: string; candidates: PublicationCandidate[] }
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
-const practicalTitleInstruction = '问“该做什么”“怎样避免”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
-const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，让能看见动作和后果的候选排在抽象追问、概括性比喻之前。首推的理由要在题面上找得到。';
+const practicalTitleInstruction = '问“该做什么”“怎样避免”“记录怎么查”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
+const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，遮住导语读首屏。优先选开头能看见、后文才解释的反常动作。去掉通报或表态，题面只剩工作步骤，就让位给能讲出这件事哪里意外的候选。若到末节才第一次提到题眼，换成贯穿首尾的具体动作或反差。首推的理由要在题面上找得到。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
@@ -132,7 +132,8 @@ function isolatedDetail(title: string, paragraphs: readonly string[], frame: str
 const practicalQuestion = /(?:该|应当|需要|必须|可以|还得|[要得先还](?=[做练学查选改问]))[^，,。？！：:]{1,12}?(?:(?<!为|凭)什么|哪(?!里|儿)|多少|几步)|(?:怎样|如何|怎么)(?:自己|亲自|才能|继续|开始)?(?:练习?|做|操作|入手|应对|解决|准备|办理|挑选|避免|防止|防范)(?!到的|了|的)/u;
 function hasPracticalAnswer({ title, rationale }: PublicationCandidate, paragraphs: readonly string[]) {
   const question = title.replace(/\s+/gu, '');
-  if (!practicalQuestion.test(question)) return true;
+  const recordLookup = /(?:记录|明细|台账|档案)(?:该|应该|应当|要)?(?:怎样|如何|怎么)(?:查|查询|核对|核查|复核)[呢吗]?[？?]?$/u;
+  if (!practicalQuestion.test(question) && !recordLookup.test(question)) return true;
   const multiple = /哪几|哪些|几步/u.test(question);
   const answers: string[] = [];
   for (const match of rationale.matchAll(/[「“『"]([^」”』"\n？?]{4,120})[」”』"]/gu)) {

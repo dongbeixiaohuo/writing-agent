@@ -101,6 +101,37 @@ test('splitting a date into a body check keeps the event as the title claim, wit
   assert.deepEqual(report.blockers, []);
 });
 
+test('a question with two independently located premises keeps the split amount on its own body sentence', async t => {
+  const original = '市交通局表示，“夜班车”票价上月已降低到2元。';
+  const next = '末班接驳要提前一小时预约，郊区乘客仍赶不上末班车。';
+  const f = fixture(t, original + '\n\n' + next, [ledgerRow('E042', original), ledgerRow('E077', next)]);
+  const headline = '夜班车降价了，郊区乘客为何仍赶不上末班车';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: '夜班车票价降到2元', matchedEvidenceIds: ['E042'] },
+    { paragraphId: 'T', bodyParagraphId: 'P3', claimText: '夜班车降价后，' + next, matchedEvidenceIds: ['E077'] },
+  ], batch => batch.map(g => g.evidence.length && !g.claimText.includes('郊区') ? supported(g) : unknown(g)));
+  const checks = batches.flat();
+  assert.equal(checks.find(g => g.titleClaim)?.claimText, '夜班车降价了');
+  assert.ok(checks.some(g => !g.titleClaim && g.articleQuote === original));
+  assert.ok(checks.some(g => g.titleClaim && g.articleQuote === headline && g.claimText.includes('郊区')));
+  assert.ok(report.blockers.length);
+});
+
+test('another action involving the same subject cannot stand in for a question premise', async t => {
+  const text = '“慢行桥”上月已维修3次。';
+  const other = '管理单位昨天已向上级部门正式提交全部维修记录。';
+  const f = fixture(t, text + '\n\n' + other, [ledgerRow('E042', text), ledgerRow('E077', other)]);
+  const headline = '慢行桥修了再修，为何施工方拒绝夜间维修';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: '慢行桥维修3次', matchedEvidenceIds: ['E042'] },
+    { paragraphId: 'T', bodyParagraphId: 'P3', claimText: '慢行桥的' + other, matchedEvidenceIds: ['E077'] },
+  ], batch => batch.map(unknown));
+  assert.ok(batches.flat().some(g => g.titleClaim && g.claimText === headline));
+  assert.ok(report.blockers.length);
+});
+
 test('after a date split, an editorial priority does not become an official action', async t => {
   const event = '市图书馆恢复夜间借阅';
   const fact = '3月6日，' + event + '。';

@@ -231,6 +231,44 @@ test('a title can recover its own requested source from an exact linked body fin
   assert.equal(replay(both, two).requireTitleSupport, true);
 });
 
+test('a quoted subject in a shortened headline can locate a split body detail in the same original, not borrow its verdict', () => {
+  const detail = '市内慢行桥最近一年已经维修过三次，夜间照明仍有时会熄灭。';
+  const original = source('城市更新正在推进。' + detail, 'city');
+  const ledger = ledgerEntries(ledgerFor(original)).map(row => ({ ...row, claim_text: '市区道路改造情况' }));
+  const sentence = detail.replace('慢行桥', '“慢行桥”');
+  const title = { articleQuote: '慢行桥修了再修，灯怎么还不亮', claimText: '慢行桥多次维修', bodyQuote: sentence,
+    location: 'title' as const, requireTitleSupport: true as const, claimId: 'C001', matchedEvidenceIds: [], ledgerMatches: [] };
+  const body = { articleQuote: sentence, claimText: sentence, location: 'body' as const, claimId: 'C002',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: '慢行桥' }] };
+  const probe = (t = title, b = body, receipts = [original]) => linkedTitleLedger(t, [t, b], ledger, receipts);
+  assert.deepEqual(probe().matchedEvidenceIds, ['E042']);
+  assert.equal(probe().requireTitleSupport, true);
+  assert.deepEqual(probe(title, body, []), title);
+  assert.deepEqual(probe(title, { ...body, articleQuote: '另一座“慢行桥”尚在建设中。' }), title);
+  assert.deepEqual(probe({ ...title, articleQuote: '南码头修了再修，灯怎么还不亮' }).matchedEvidenceIds, []);
+  assert.deepEqual(probe({ ...title, claimText: '夜间修路' }).matchedEvidenceIds, []);
+  assert.deepEqual(probe({ ...title, articleQuote: '慢行桥被拆除', claimText: '慢行桥被拆除' }).matchedEvidenceIds, []);
+  assert.deepEqual(probe({ ...title, articleQuote: '慢行桥被拆除', claimText: '慢行桥被拆除', ...{ suggestedQuery: detail } }).matchedEvidenceIds, []);
+  assert.deepEqual(probe(Object.assign({}, title, { candidateEvidenceIds: ['E088'] })).matchedEvidenceIds, []);
+  assert.deepEqual(probe(Object.assign({}, title, { previousBlockerFinding: '主体不明' })).matchedEvidenceIds, []);
+});
+
+test('a split amount still locates the bound original when the headline paraphrases the action', () => {
+  const quote = '社区开设松风班，每学期核定材料费120元，全部留给学员购买工具。';
+  const original = source(quote, 'workshop');
+  const ledger = ledgerEntries(ledgerFor(original)).map(row => ({ ...row, claim_text: '街道社区活动' }));
+  const bodyQuote = quote.replace('松风班', '“松风班”');
+  const title = { articleQuote: '松风班收费了，钱花到哪儿', claimText: '松风班收费了', bodyQuote,
+    suggestedQuery: '社区开设松风班，每学期核定材料费120元', location: 'title' as const, requireTitleSupport: true as const,
+    claimId: 'C001', matchedEvidenceIds: [], ledgerMatches: [] };
+  const body = { articleQuote: bodyQuote, claimText: bodyQuote, location: 'body' as const, claimId: 'C002',
+    matchedEvidenceIds: ['E042'], ledgerMatches: [{ ledgerId: 'E042', anchor: '120元' }] };
+  const probe = (t = title, b = body) => linkedTitleLedger(t, [t, b], ledger, [original]);
+  assert.deepEqual(probe().matchedEvidenceIds, ['E042']);
+  assert.deepEqual(probe({ ...title, suggestedQuery: '其他社区开设松风班，每学期核定材料费210元' }).matchedEvidenceIds, []);
+  assert.deepEqual(probe(title, { ...body, ledgerMatches: [{...body.ledgerMatches[0]!, ...{caseKey: 'A'}}] }).matchedEvidenceIds, []);
+});
+
 test('a shared headline sentence can locate two independently qualified sources but cannot rewrite a wrong citation', () => {
   const bodyQuote = '市图书馆共登记120人，其中45人在东区分馆。';
   const first = ledgerEntries(ledgerFor(source(bodyQuote, 'earlier')))[0]!;

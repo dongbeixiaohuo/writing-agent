@@ -7,6 +7,25 @@ import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFor
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
+test('final read compares repeated hypotheses and a closing list assembled from different sections, without imposing cuts', () => {
+  const body = ['# 迟到的邮件', '## 寄出', '柜台登记和扫描时间对不上。若地址错误，得先退回；若地址写错了，要联系寄件人；若门牌改了，就查新门牌。',
+    '## 中转', '中转仓分拣员看了运输单。', '## 签收', '前台接到电话后才签收。',
+    '回头还要问：柜台登记和扫描时间是否一致；中转仓分拣员有没有拿到运输单；前台接到电话后谁签收？'].join('\n\n');
+  const inspect = (content: string, guide = false, scope?: {id: string; text: string}[]) =>
+    JSON.parse(finalLintMessages(content, 'body', guide, [], undefined, undefined, scope).userMessage.split('COLLABORATION_STATE=')[1]!);
+  const state = inspect(body);
+  assert.deepEqual(state.conditionRuns, [{ id: 'p3', conditions: ['若地址错误', '若地址写错了', '若门牌改了'] }]);
+  assert.deepEqual(state.sectionRecaps, [{ id: 'p8', earlier: ['p3', 'p5', 'p7'] }]);
+  const compact = inspect(body.replaceAll('；', '，'));
+  assert.deepEqual(compact.sectionRecaps, state.sectionRecaps);
+  assert.deepEqual(compact.conditionRuns, state.conditionRuns);
+  assert.equal(inspect(body, true).conditionRuns, undefined);
+  assert.equal(inspect(body, true).sectionRecaps, undefined);
+  assert.equal(inspect(body, false, [{id:'p8', text:body.split('\n\n').at(-1)!}]).sectionRecaps, undefined);
+  assert.equal(inspect('“若地址错误，退回；若门牌改了，重新寄；若无人，暂存。”').conditionRuns, undefined);
+  assert.equal(inspect(body.replaceAll('## ', '')).sectionRecaps, undefined);
+});
+
 test('local copyedits cannot upgrade a scheduled action even by deleting a single character', () => {
   const change = (original: string, quote: string, replacement: string) =>
     applyLintEdits(original, 'body', { baseBodyVersionId: 'body',
@@ -906,6 +925,11 @@ test('a missing record and a claimed cause are compared without treating either 
     { openSteps: [steps], conclusions: [skipped, assumed] });
   assert.equal(mechanismCues(steps + '？如果工单送到了前台，谁收到工单，谁去处理？'), undefined);
   assert.equal(mechanismCues(steps + '？工单是否送达，若已送达，是谁签收的？'), undefined);
+  const unresolved = '记录没交代究竟由谁核过账，也没有说明款项在哪一步被划走';
+  const blanket = '经手、审核与付款的人员均已违规，不能互相推脱';
+  assert.deepEqual(mechanismCues(unresolved + '。' + blanket + '。'), { openSteps: [unresolved], conclusions: [blanket] });
+  assert.equal(mechanismCues(unresolved + '。不能认定双方均已违规。'), undefined);
+  assert.equal(mechanismCues(unresolved + '。若双方均已违规，需要追究相应责任。'), undefined);
 });
 
 test('a list can recur after a heading without repeating a sentence', () => {

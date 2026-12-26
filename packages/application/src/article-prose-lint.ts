@@ -95,13 +95,16 @@ export function receiptQuestions(body: string) {
 // Point the cold reader to both clauses. They never authorize an edit.
 export function mechanismCues(body: string) {
   const clauses = articleText(body, true).voice.split(/[。！？；\n]/u).map(s => s.trim()).filter(Boolean);
-  const openSteps = clauses.filter(s => /是否|有没有|能否|谁/u.test(s) && (
+  const openSteps = clauses.filter(s => /是否|有没有|能否|谁|哪一?步|哪一?环/u.test(s) && (
+    /(?:未|没|没有|尚未)(?:明确|交代|说明|查清)/u.test(s) ||
     /尚不清楚|仍不清楚|无法确认|未能确认|还不清楚|尚未查清|没有公开结论|尚无定论|有待(?:查明|确认|核实)|(?:仍|还)?(?:需|要|待)(?:要)?调查/u.test(s) ||
     /(?:是否|有没有)[^，,]*[，,](?:是否|有没有)/u.test(s)));
   if (!openSteps.length) return;
   const conclusions = clauses.filter(s => {
     if (/如果|假如|要是|倘若|一旦|可能|未必|也许|并非|不在|不是|若/u.test(s)) return false;
     const claim = s.split(/是否|有没有/u, 1)[0]!;
+    const collective = /(?:均|都|各自|全部)(?:已|已经|有|存在|构成)?(?:违法|违规|失职|渎职|造假)/u.exec(claim);
+    if (collective && !/不能|无法|尚无|不足以|不代表|不意味着|不等于|不表示|并不|未能|没有|涉嫌/u.test(claim.slice(0, collective.index))) return true;
     return /(?:原因|问题|症结|根源|短板|麻烦|关键|差错)(?:就|出|落|恰恰|正)?在|(?:导致|造成)了|正?是因为|由此可见|缺的(?:就)?是|(?:为什么|为何|怎么)[^，,：:]*?(?:没|未)|谁(?:收|接)到[^，,]+[，,]谁(?:去|来|负责|处理|核)/u.test(claim);
   });
   if (conclusions.length) return { openSteps, conclusions };

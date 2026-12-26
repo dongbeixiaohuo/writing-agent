@@ -538,6 +538,11 @@ it('carries only an authorized intake search into the same project, session and 
   assert.equal(draft[0]?.publishedDate, undefined);
   assert.equal(outlineSourceReadings([indexed], ledger.content)[0]?.publishedDate, undefined);
   assert.ok(eventReferences(reports, text).every(r => !r.publishedDate));
+  const printed = { ...indexed, text: '# 窗口服务\n2026-11-05 12:15\n' + text };
+  const dated = eventReferences(eventReports([printed], ledger.content), '11月2日工会提出要求。三天后，报纸刊发了消息。');
+  assert.equal(dated[0]?.publishedDate, '2026-11-05');
+  assert.equal(dated[0]?.evidence_id, 'E042');
+  assert.equal(printed.publishedDate, indexed.publishedDate);
   const condition = '系统提示可以生成待办工单。';
   const withContext = eventReports([{ ...indexed, text: text + '\n' + condition }], ledger.content);
   const focused = eventReferences(withContext, text, ['工单']);

@@ -254,7 +254,7 @@ function phrasePattern(text: string): RegExp {
   return new RegExp(`(?<![a-z0-9])${body}(?![a-z0-9])`, 'u');
 }
 
-function quotePhrases(text: string): string[] {
+export function quotePhrases(text: string): string[] {
   return Array.from(typography(text).matchAll(/"([^"\n]{2,120})"|《([^》\n]{2,120})》|(?<![a-z])'([^'\n]{2,120})'(?![a-z])/giu),
     m => (m[1] ?? m[2] ?? m[3]!).trim())
     .filter(phrase => /[\p{L}\p{N}]/u.test(phrase) && !generic.has(normalized(phrase)));
