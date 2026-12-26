@@ -11,8 +11,8 @@ export interface PublicationCandidate { title: string; opening: string | null; d
 export interface PublicationCandidates { id: string; bodyVersionId: string; candidates: PublicationCandidate[] }
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
-const practicalTitleInstruction = '问“该做什么”“怎样避免”“记录怎么查”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法，每条引文至少四字。问哪几项，就分开引出至少两项。举例或提出疑问不算回答。没有做法，换成文章讲清的那个问题。';
-const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，遮住导语读首屏。优先选开头能看见、后文才解释的反常动作。去掉通报或表态，题面只剩工作步骤，就让位给能讲出这件事哪里意外的候选。若到末节才第一次提到题眼，换成贯穿首尾的具体动作或反差。首推的理由要在题面上找得到。';
+const practicalTitleInstruction = '问“该做什么”“怎样避免”“记录怎么查”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法。问“为什么能”“为何还能”等成因时，照样引出让这个结果成为可能的具体条件或过程。每条引文至少四字。问哪几项，就分开引出至少两项。重述结果、提出疑问或建议以后做什么都不能解释成因。没有回答就换题。';
+const leadTitleInstruction = '围绕全文主线比较。每条都先核对动作、结果和先后顺序。把几处细节写成同一个人或事物的遭遇，须有原文把它们连起来。只写过一类对象或假设的情况，不用指代词写成亲眼所见的特定个体。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。只看标题，读者能用日常话转述谁遇到了什么反常的事吗？同样扣题时，遮住导语读首屏。写具体公共事件，首推保留让人认出此事的地点、人物或独有情节，再点破反常。换成另一件事也能照用的追问和口号都排后。优先选开头能看见、后文才解释的反常动作，或读到中段才明白的落差。对照正文核实范围和频率，不能把一次写成惯例。若到末节才第一次提到题眼，换成贯穿首尾的具体动作或反差。用正文里的发现直接回答标题，问的和答的要是同一件事。正文只揭示反差，就把反差写到题面。首推的理由要在题面上找得到。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
@@ -28,7 +28,7 @@ export const publicationCandidateSubmissionSchema = {
     } },
     replacements: { type: 'array', description: '仅按退回的编号局部重拟。偏离主线的条目同时换说明和配文。', maxItems: 6, items: {
       type: 'object', properties: { index: { type: 'integer', minimum: 1, maximum: 6 }, title: titleField,
-        rationale: { type: 'string', minLength: 1, maxLength: 2000 }, distributionCopy: { type: ['string', 'null'], maxLength: 2000 } },
+        rationale: { type: 'string', minLength: 1, maxLength: 2000, description: practicalTitleInstruction }, distributionCopy: { type: ['string', 'null'], maxLength: 2000 } },
       required: ['index', 'title'], additionalProperties: false,
     } },
   },
@@ -127,13 +127,16 @@ function isolatedDetail(title: string, paragraphs: readonly string[], frame: str
   return hits.length === 1 ? hits[0] : undefined;
 }
 
-// Only direct requests for a method require a passage in the finished article.
+// Direct questions about a method or an enabling condition need an answer in the finished article.
 // A headline, a brief, a suggested opening or the rationale itself cannot supply it.
 const practicalQuestion = /(?:该|应当|需要|必须|可以|还得|[要得先还](?=[做练学查选改问]))[^，,。？！：:]{1,12}?(?:(?<!为|凭)什么|哪(?!里|儿)|多少|几步)|(?:怎样|如何|怎么)(?:自己|亲自|才能|继续|开始)?(?:练习?|做|操作|入手|应对|解决|准备|办理|挑选|避免|防止|防范)(?!到的|了|的)/u;
-function hasPracticalAnswer({ title, rationale }: PublicationCandidate, paragraphs: readonly string[]) {
+// The subject may come after the question word. Keep the modal verb
+// in that clause and exclude common nouns such as 功能 and 能源.
+const enablingQuestion = /(?:为什么|为何)[^，,。？！：:；;、?!]*?(?<![功可技能体性本动智产节效])能(?!力|源|量|耗|见度|否)/u;
+function hasBodyAnswer({ title, rationale }: PublicationCandidate, paragraphs: readonly string[]) {
   const question = title.replace(/\s+/gu, '');
   const recordLookup = /(?:记录|明细|台账|档案)(?:该|应该|应当|要)?(?:怎样|如何|怎么)(?:查|查询|核对|核查|复核)[呢吗]?[？?]?$/u;
-  if (!practicalQuestion.test(question) && !recordLookup.test(question)) return true;
+  if (!practicalQuestion.test(question) && !recordLookup.test(question) && !enablingQuestion.test(question)) return true;
   const multiple = /哪几|哪些|几步/u.test(question);
   const answers: string[] = [];
   for (const match of rationale.matchAll(/[「“『"]([^」”』"\n？?]{4,120})[」”』"]/gu)) {
@@ -228,7 +231,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
     }
     const detail = isolatedDetail(title, paragraphs, frame);
     if (detail) offTopic.push({ index: i + 1, title, detail });
-    if (!detail && !prescribed && !hasPracticalAnswer(candidate, answers)) {
+    if (!detail && !prescribed && !hasBodyAnswer(candidate, answers)) {
       offTopic.push({ index: i + 1, title, unanswered: true });
     } else if (!heading && !detail && !prescribed && !requestedBulletin && (bulletinQuestion.test(title) || (i === 0 && processOnlyLead(title)))) {
       templates.push({ index: i + 1, title, template: true });
@@ -502,7 +505,7 @@ export function titleReplacementInstruction(repair: TitleRepairRequest) {
   const shape = { replacements: repair.items.map(item => ({ index: item.index, title: '替换为新的标题',
     ...(!item.heading ? { rationale: '这个切口如何回答全文的主问题', distributionCopy: '与新标题匹配的导语' } : {}) })) };
   const answer = repair.items.some(item => item.unanswered)
-    ? '标有 unanswered 的候选缺少能兑现承诺的正文原句。有做法就按下述要求补齐引用，缺做法就改问全文真正回答的问题，同步更新说明和导语。' : '';
+    ? '标有 unanswered 的候选缺少能兑现承诺的正文原句。有具体做法或成因就按下述要求补齐引用，否则改问全文真正回答的问题，同步更新说明和导语。' : '';
   const task = repair.items.some(item => item.avoidDetail)
     ? '只补列出的空位。上次拿了一个段落的插曲当主题。这次从全文主线与结尾的回答另起，标题本身就要看出主问题，同步重写 rationale 和 distributionCopy。避开 avoidDetail 中的局部细节，先看 retainedTitles 已经用了哪些切口，换一个读者关心的问题或具体画面，不能把保留项换个说法。若标了 heading，只换撞小标题的标题文字。'
     : repair.items.some(item => item.heading) ? '只为这些撞到正文小标题的候选重拟标题。' : '';

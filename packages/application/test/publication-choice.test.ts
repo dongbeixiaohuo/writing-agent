@@ -291,11 +291,17 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       assert.match(lead, /首推.*retainedTitles.*主线.*具体/u);
       for (const prompt of [publicationCandidateSubmissionSchema.properties.candidates.description, lead]) {
         assert.match(prompt, /遮住导语读首屏.*贯穿首尾/u);
+        assert.match(prompt, /具体公共事件.*认出此事.*换成另一件事.*口号.*范围.*频率/u);
         assert.match(prompt, /只看标题.*转述.*反常/u);
         assert.match(prompt, /每条都.*先后顺序.*建议.*已经做成.*具体结果/u);
+        assert.match(prompt, /同一个人或事物.*原文.*特定个体/u);
       }
       assert.match(publicationCandidateSubmissionSchema.properties.candidates.description, /opening 只填在每个候选里/u);
       assert.match(lead, /缺少能兑现承诺的正文原句/u);
+      for (const prompt of [lead, publicationCandidateSubmissionSchema.properties.candidates.items.properties.rationale.description,
+        publicationCandidateSubmissionSchema.properties.replacements.items.properties.rationale.description]) {
+        assert.match(prompt, /为什么能.*条件或过程/u);
+      }
       assert.deepEqual(JSON.parse(lead.split('\n').at(-1)!).replacements.map((item: { index: number }) => item.index), [1]);
       const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
         { index: 3, title: '师傅带徒弟，先关掉预览', rationale: '师傅留下练习机会。' },
@@ -314,6 +320,23 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'method-ok', scope.bodyVersionId,
         [choice('怎样避免剪完整条片子却没练出耳朵', '文中建议「先听一遍人声」。')], 'r'));
       assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'author', scope.bodyVersionId, [candidates[2]!], 'r', '就用《' + title + '》'));
+      const why = '关掉预览后，学徒为什么还能挑出停顿';
+      for (const [index, reason] of ['正文提出谁该复核。', '读者会问「谁来带新人」。', '来自「关掉预览」。'].entries()) {
+        assert.throws(() => savePublicationCandidates(storage, 'p', 'why-' + index, scope.bodyVersionId,
+          [choice(why, reason)], 'r'), { code: 'PUBLICATION_TITLE_OFF_TOPIC' });
+      }
+      for (const [i, q] of ['为什么他还能继续剪片', '为何这项安排能奏效', '为什么学徒仍然能听出停顿'].entries()) {
+        assert.throws(() => savePublicationCandidates(storage, 'p', 'why-subject-' + i, scope.bodyVersionId,
+          [choice(q, '学徒有了新发现。')], 'r'), { code: 'PUBLICATION_TITLE_OFF_TOPIC' });
+      }
+      for (const [i, q] of ['为什么能见度下降', '为什么剪辑室能耗上升', '为什么预览功能消失了', '为什么剪片，谁能教我'].entries()) {
+        assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'not-cause-' + i, scope.bodyVersionId,
+          [choice(q, '关注另一个问题。')], 'r'));
+      }
+      assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'why-ok', scope.bodyVersionId,
+        [choice(why, '他「先听一遍人声」，停顿听得出来。')], 'r'));
+      assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'why-prescribed', scope.bodyVersionId,
+        [choice(why, '指定题目')], 'r', '就用《' + why + '》'));
       assert.doesNotThrow(() => savePublicationCandidates(storage, 'p', 'question', scope.bodyVersionId,
         [choice('剪辑应用为什么让带徒弟更难了', '解释一个变化。')], 'r'));
     } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }

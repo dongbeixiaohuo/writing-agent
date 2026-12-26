@@ -153,6 +153,10 @@ describe("conversation intake", () => {
       assert.match(prompt.systemPrompt, /启发式对话/u);
       assert.match(prompt.systemPrompt, /默认.*三个方向.*四到五个/u);
       assert.match(prompt.systemPrompt, /自己试答每一个.*预想的回答相同/u);
+      assert.match(prompt.systemPrompt, /一句消息.*靠什么判断.*未知经过只作追问/u);
+      assert.match(prompt.systemPrompt, /哪个朋友.*流程、角色、时间.*仍是同一个方向/u);
+      assert.match(prompt.systemPrompt, /作者明确的切口.*改变读者原有判断.*选项本身.*推荐第一条/u);
+      assert.match(prompt.systemPrompt, /朋友听完消息.*和自己有关.*只列各方.*谁为什么为难/u);
       assert.match(prompt.systemPrompt, /完整列表只展示一次.*每项原文依次放入 ideation\.directions/u);
       assert.match(prompt.systemPrompt, /一个.*容易回答.*问题/u);
       assert.match(prompt.systemPrompt, /仍说不知道.*两个具体情境.*同一个自然问句.*不另建两项编号列表/u);

@@ -1505,6 +1505,18 @@ export function withoutFirstMarkdownHeading(content: string): string {
   return lines.join("\n").trim();
 }
 
+// Only remove actual inline markup. Literal stars may hide part of an
+// identifier and must survive conversion of the fact-checked article.
+function plainInline(tokens: readonly Token[]): string {
+  return tokens.map(token => {
+    if (token.type === 'strong' || token.type === 'em' || token.type === 'del' || token.type === 'link') {
+      return plainInline(token.tokens ?? []);
+    }
+    if (token.type === 'br') return "\n";
+    return 'text' in token ? String(token.text) : token.raw;
+  }).join('');
+}
+
 function markdownToPlainText(content: string): string {
   const lines = withoutFirstMarkdownHeading(content).split("\n");
   let insideFence = false;
@@ -1519,10 +1531,8 @@ function markdownToPlainText(content: string): string {
       value = value
         .replace(/^\s*#{1,6}\s+/u, "")
         .replace(/^\s*>\s?/u, "")
-        .replace(/^\s*(?:[-+*]|\d+[.)])\s+/u, "")
-        .replace(/!\[([^\]]*)\]\([^)]*\)/gu, "$1")
-        .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
-        .replace(/[*_~`]/gu, "");
+        .replace(/^\s*(?:[-+*]|\d+[.)])\s+/u, "");
+      value = plainInline(Lexer.lexInline(value));
     }
     output.push(value.trimEnd());
   }
@@ -1706,7 +1716,9 @@ export function preparePublicationContent(
   const layoutSuffix = input.format === "html" && layoutPreset !== "clean"
     ? `-${layoutPreset}`
     : "";
-  const titleSuffix = contentHash(binding.title).slice(0, 12);
+  // A corrected TXT rendering must not collide with an existing immutable export.
+  const renderedHash = contentHash(content);
+  const titleSuffix = (input.format === "txt" ? renderedHash : contentHash(binding.title)).slice(0, 12);
   const relativePath = `exports/${safeExportStem(input.project.id)}/publication/${safeExportStem(binding.title)}-${titleSuffix}-${binding.bodyHash.slice(0, 12)}${articleSuffix}${layoutSuffix}.${input.format}`;
   return {
     ...binding,
@@ -1714,7 +1726,7 @@ export function preparePublicationContent(
     format: input.format,
     relativePath,
     content,
-    contentHash: contentHash(content),
+    contentHash: renderedHash,
     manifestRelativePath: null,
     manifestContent: null,
     manifestHash: null,

@@ -257,6 +257,15 @@ describe("working-copy and publication export contracts", () => {
     assert.equal(writingCore.withoutPrivatePostscript(article + "\r\n\r\n## 给作者的说明（仅供作者参考）\r\n\r\n待核。"), article);
   });
 
+  it("preserves masked identifiers and literal punctuation in the verified text export", () => {
+    const source = fixture(undefined, undefined, "\n\n登记 **编号** A**7B，\n工号 3***8 与 file_name，标注 `a*b`。");
+    const input = { ...source, factSnapshotId: source.factCheck.currentSnapshotId };
+    const txt = requireExportApi().preparePublicationContent({ ...input, format: "txt" });
+    assert.ok(txt.content.includes("登记 编号 A**7B，\n工号 3***8 与 file_name，标注 a*b。"));
+    assert.ok(!txt.content.includes("**编号**"));
+    assert.equal(source.body.contentHash, writingCore.contentHash(source.body.content));
+  });
+
   it("uses one strict gate for TXT and HTML and renders the locked title safely", () => {
     const api = requireExportApi();
     const source = fixture();

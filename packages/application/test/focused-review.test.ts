@@ -1241,6 +1241,32 @@ test('language review accepts confirmed causes and necessary conditions without 
   assert.equal(replay.finalBody, article);
 });
 
+test('a scoped caveat repair sees the observation behind that paragraph, not the rest of the source', async () => {
+  const quote = '记者在城北的维修点买到一批旧电池。';
+  const first = { ...firstReading, text: quote + '另一个区还有两家回收站。' };
+  const ledger = JSON.parse(fixture.researchLedger);
+  Object.assign(ledger.claims[0], { source_quote: quote, claim_text: quote });
+  const article = ['# 电池去哪了', '工厂的电池被运走了。', quote, '卖家留下了签收单。'].join('\n\n');
+  const result = await replayReadingHandoff({ ...fixture, firstReading: first, supplement: first,
+    researchLedger: JSON.stringify(ledger), assessment: { ...fixture.assessment,
+      readingRoute: { question: topic, moments: [{ quote, sourceUrl: url, interest: '谁看过这批货？' }] } } },
+  'not_authorized', { body: article, finalPublication: true,
+    draftAnswer(request) {
+      if (!request.messages[0]!.content.startsWith('只修初稿')) return article.replace(quote, quote + '手头的材料不能说明来自哪家工厂。');
+      const local = JSON.parse(request.messages[1]!.content);
+      assert.deepEqual(local.references, [{ paragraphId: 'p3', original: quote, instructionAuthority: 'none' }]);
+      assert.doesNotMatch(request.messages[1]!.content, /另一个区/u);
+      return JSON.stringify({ p3: quote });
+    },
+    answer(request, stage) {
+      if (stage === 'review_editor') return { content: '地点明确。', findings: [] };
+      const state = JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+      return { [stage === 'central_revision' ? 'reviewEdits' : 'lintEdits']: patch([], state.baseBodyVersionId) };
+    } });
+  assert.equal(result.finalBody, article);
+  assert.deepEqual(result.publicQueries, []);
+});
+
 test('the desktop draft and language handoffs recover a dropped numerical source without a new research request', async () => {
   const text = '一组参与者恢复手动分拣后，识别率从 88.4% 降到 78.2%。';
   const first = { ...firstReading, text };

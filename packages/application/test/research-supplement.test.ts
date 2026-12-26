@@ -91,6 +91,36 @@ test('rebinds optional writing connections after pruning invalid bookmarks and o
   assert.equal(plan(7).decision, 'ready');
 });
 
+test('an overlooked turn goes only to the planner and never overrides an approved bookmark', async () => {
+  const topic = '失物招领中断在哪里？';
+  const url = 'https://local.example.org/found';
+  const opening = '12月3日，现场工作人员向记者出示了空白的交接单。';
+  const turn = '窗口虽然已经开到晚上，夜班工人却还是赶不上。';
+  const result = '当天领走了12件失物，只有一人亲自签字。';
+  const report = opening + turn + '办公室逐条登记。'.repeat(110) + result;
+  assert.ok(report.indexOf(result) > 900);
+  const query = '失物招领 交接工作 现场';
+  const event: ReadingHandoffFixture = {
+    ...fixture, brief: { ...fixture.brief, topic, genre: 'argument_commentary', publicationGoal: 'primary' },
+    rawAuthorText: [topic], authorReplies: [], columnSketch: () => '{"moments":[]}',
+    researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: opening }] }),
+    recordedResearch: { queries: new Map([[query, [{ url, title: '失物招领报道', content: report }]]]),
+      followupQueries: [], readings: [] },
+    assessment: { ...fixture.assessment, promise: topic, readerPayoff: '分清谁交出东西，谁能签收。',
+      researchGap: undefined, transitionBridge: undefined,
+      readingRoute: { question: topic, moments: [{ sourceUrl: url, quote: opening, interest: '为什么空着？' }] } },
+  };
+  const replay = await replayReadingHandoff(event, 'missing');
+  const read = (request: { messages: readonly { content: string }[] }) =>
+    JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
+  assert.deepEqual(replay.publicQueries, [query]);
+  assert.ok(read(replay.outlineRequest!).sourceReadings.some((r: { text: string }) => r.text.includes(result)));
+  assert.deepEqual(read(replay.outlineRequest!).contrastPassages, [{ sourceUrl: url, quote: turn }, { sourceUrl: url, quote: result }]);
+  const draft = read(replay.draftRequest!);
+  assert.equal(draft.contrastPassages, undefined);
+  assert.deepEqual(draft.writingPlan.readingRoute.moments.map((m: { quote: string }) => m.quote), [opening]);
+});
+
 test('event commentary follows the reported process through the handoffs and sends open causes for a scoped comparison', async () => {
   const topic = '失物招领中断在哪里？';
   const url = 'https://local.example.org/story';
@@ -120,9 +150,11 @@ test('event commentary follows the reported process through the handoffs and sen
   });
   assert.deepEqual(replay.publicQueries, [initialQuery]);
   assert.match(read(replay.outlineRequest!).outputGuidance.event, /小标题也别预设/u);
+  assert.match(read(replay.outlineRequest!).outputGuidance.event, /判断.+readerPayoff.+别照着名单分节/u);
   const state = read(replay.draftRequest);
   assert.match(state.materialGuidance, /实际经过、通行做法和作者建议/u);
   assert.match(state.materialGuidance, /回到同一来源.*反应/u);
+  assert.match(state.materialGuidance, /读者.*中间哪一步.*别编中间步骤.*转述给朋友/u);
   assert.equal(state.exampleFocus, undefined);
   const review = replay.reviewRequests.map(read).find(state => state.stage === 'review_publish');
   assert.deepEqual(review?.mechanism, { openSteps: [unknown], conclusions: [assertive] });
