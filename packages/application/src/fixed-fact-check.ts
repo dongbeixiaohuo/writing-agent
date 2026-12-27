@@ -1309,8 +1309,14 @@ function locateTitleProof(original: string, quote: z.infer<typeof titleProofText
 
 export function pairVerdicts(groups: readonly Group[], raw: unknown): Evaluated[] {
   const verdicts = z.array(verdictSchema).parse(raw);
-  if (groups.length !== verdicts.length || new Set(verdicts.map(v => v.claimId)).size !== groups.length) {
-    fault('FACT_SUBMISSION_INCOMPLETE', '须恰好判断本批全部事实。', { field: 'judgments[].claimId', expectedClaimIds: groups.map(group => group.claimId) });
+  const ids = verdicts.map(v => v.claimId);
+  if (groups.length !== ids.length || new Set(ids).size !== groups.length) {
+    const expectedClaimIds = groups.map(group => group.claimId);
+    const repeated = expectedClaimIds.filter(id => ids.indexOf(id) !== ids.lastIndexOf(id));
+    const correction = repeated.length
+      ? `judgments[].claimId 重复：${repeated.join('、')}。按本批 expectedClaimIds 每个编号只提交一条综合判断。多份依据放在同一项的 evidenceIds，不能分别提交。`
+      : '须恰好判断本批全部事实。';
+    fault('FACT_SUBMISSION_INCOMPLETE', correction, { field: 'judgments[].claimId', expectedClaimIds });
   }
   return verdicts.map(verdict => {
     const group = groups.find(g => g.claimId === verdict.claimId) ?? fault('FACT_EVIDENCE_GROUP_INVALID', '判断编号不属于本批。', {

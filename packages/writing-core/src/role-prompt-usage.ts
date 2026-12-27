@@ -55,6 +55,7 @@ export const rolePromptUsage: Readonly<Record<string, RolePromptUsage>> = {
   'workflow.resolution': projectUsage('集中修订 · 整稿意见处置', '已有归总的评审意见、进入旧版整稿修订时，用来处置各条意见并交付修订全文。'),
   'workflow.revision': projectUsage('集中修订 · 综合意见', '恢复旧版未归总审校意见的任务时，用来综合各方意见和作者取舍，完成一次整稿修订。'),
   'workflow.section_layout': projectUsage('分节位置修复', '提交稿件时发现正文分节没有落在已确认的位置，用来从已有段落中找每节的起点。'),
+  'research.discovery': projectUsage('选题前调研', '首轮公开事件有搜索结果且作者尚未指定写法时，包打听先找不同人物的选择与意外后果，再交给写作助手推荐选题。'),
   'research.plan': projectUsage('检索词规划', '允许公开搜索且尚无可沿用的查询词时，用来按材料缺口拟定检索词。'),
   'research.selection': projectUsage('检索材料筛选', '研究拿到候选摘录后，用来挑选实际能支撑正文的材料并记录使用边界。'),
   'fact.extraction': projectUsage('事实核查 · 定位待核事实', '正式核查开始时，用来从当前正文和已选发布标题等内容中定位可查的事实。'),

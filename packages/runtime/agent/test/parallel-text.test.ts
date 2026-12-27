@@ -179,6 +179,31 @@ it('routes every reader child to its assigned model and records the actual bindi
   } finally { f.close(); }
 });
 
+it('accepts explicit navigation with a thought only for a task that opts in', async () => {
+  const inputs: string[][] = [];
+  class Provider extends ModelProviderBase {
+    constructor() { super('parallel', '1', {protocol:'mock', streaming:'supported', tools:'supported', usage:'unknown'}); }
+    protected async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const messages = request.messages.map(m => m.content);
+      inputs.push(messages);
+      yield { type:'text_delta', delta:messages.length === 2 && messages[0] === 'persona-b' ? 'interesting. next.' : 'reaction-final' };
+      yield { type:'completed', finishReason:'stop' };
+    }
+  }
+  for (const optIn of [false, true]) {
+    const f = fixture(new Provider());
+    inputs.length = 0;
+    Object.assign(f.policy.parallelTextTasks!, {followUp:{reply:'next',userMessages:['last']},
+      ...(optIn ? {followUpChoice:(text:string) => text === 'interesting. next.' ? 'next' : undefined} : {})});
+    try {
+      await f.runtime().run({...f.input, budget:{...f.input.budget,maxModelRequests:4}});
+      assert.equal(f.saves, 1);
+      assert.equal(inputs.length, optIn ? 4 : 3);
+      if (optIn) assert.deepEqual(inputs.at(-1), ['persona-b','COMPLETE_ARTICLE','next','last']);
+    } finally { f.close(); }
+  }
+});
+
 it('does not spend beyond the budget or save actions as feedback, and resumes an exit without sending further text', async () => {
   const inputs: string[][] = [];
   class Provider extends ModelProviderBase {

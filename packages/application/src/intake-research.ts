@@ -1,9 +1,36 @@
 import type { RuntimeEvent, SessionStore } from '../../runtime/session/src/index.js';
 import type { ArtifactVersion, StoragePort } from '../../writing-core/src/index.js';
 import { savedNumberedSearchResults } from './fact-search.js';
+import { discoveryToolName, type Finding } from './intake-discovery.js';
 
 type Store = Pick<SessionStore, 'listRunEvents'> & Partial<Pick<StoragePort, 'listArtifactVersions' | 'getArtifactVersion'>>;
 type Turn = { materialId: string; contentVersionId: string };
+
+// Preserve receipt order among the first hits. A second outlet carrying
+// the same headline is still available if there is room in the preview.
+export function distinctHeadlinesFirst<T extends { title: string }>(rows: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const first: T[] = [], rest: T[] = [];
+  for (const row of rows) {
+    const title = row.title.split('__')[0]!.trim().replace(/\s+/gu, ' ');
+    (title && seen.has(title) ? rest : first).push(row);
+    if (title) seen.add(title);
+  }
+  return [...first, ...rest];
+}
+
+// Rank whole sentences from one source. The first topical mention can be
+// unrelated to the comparison the author actually chose.
+export function intakeTopicMatcher(topic: string) {
+  const phrases = [...new Set([...topic.matchAll(/(?=([\p{L}\d]{3}))/gu)].map(m => m[1]!))];
+  const numbers = (text: string) => new Set(text.match(/\d+(?:\.\d+)?/gu));
+  const selected = numbers(topic);
+  const matches = (text: string) => phrases.filter(term => text.includes(term)).length;
+  const highlight = (quotes: readonly string[]) => quotes.map(quote => ({
+    quote, overlap: matches(quote), figures: [...numbers(quote)].filter(n => selected.has(n)).length,
+  })).filter(q => q.overlap).sort((a, b) => b.figures - a.figures || b.overlap - a.overlap)[0]?.quote;
+  return { matches, highlight };
+}
 
 export function writingDate(now = new Date()) {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
@@ -60,8 +87,17 @@ export function intakeSearchReceipts(storage: Store, events: readonly RuntimeEve
             r.payload.actor === 'research' && r.payload.toolName === result.toolName &&
             r.payload.requestId === event.payload.requestId && r.payload.callId === result.callId)) return [];
       seen.add(event.id);
-      return savedNumberedSearchResults([event]).filter(row => row.excerpt.trim()).map(row =>
-        ({ ...row, sourceRunId: turn.runId, accessedAt: event.occurredAt.slice(0, 10) }));
+      const highlighted = saved.flatMap(e => {
+        if (e.type !== 'tool.completed' || e.projectSeq <= event.projectSeq) return [];
+        const item = e.payload.result as { toolName?: string; ok?: boolean; result?: { searchCallId?: string; findings?: Finding[] } } | undefined;
+        return item?.ok && item.toolName === discoveryToolName && item.result && item.result.searchCallId === result.callId &&
+          Array.isArray(item.result.findings) ? item.result.findings : [];
+      });
+      return savedNumberedSearchResults([event]).filter(row => row.excerpt.trim()).map(row => {
+        const quotes = highlighted.filter(f => f?.resultNumber === row.resultNumber && typeof f.quote === 'string' &&
+          f.quote && row.excerpt.includes(f.quote)).map(f => f.quote);
+        return { ...row, quotes, sourceRunId: turn.runId, accessedAt: event.occurredAt.slice(0, 10) };
+      });
     });
   });
 }

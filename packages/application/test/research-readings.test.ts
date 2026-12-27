@@ -7,13 +7,39 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
-import { intakeReportIds, intakeSearchReceipts, writingDate } from '../src/intake-research.js';
+import { intakeReportIds, intakeSearchReceipts, intakeTopicMatcher, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
+
+it('follows a personal predicament only when it is the chosen question', () => {
+  assert.equal(followsPersonalStakes('新规生效后，跟着夜班司机过一天'), true);
+  assert.equal(followsPersonalStakes('监管变化后，小店如何应对老顾客的质疑？'), true);
+  assert.equal(followsPersonalStakes('从夜班司机的经历看监管责任如何划分'), false);
+  assert.equal(followsPersonalStakes('从租户的困境切入，解读政策'), false);
+  assert.equal(followsPersonalStakes('从修理工的一次上门切入，问题解决了却收不到钱，为什么？'), true);
+  assert.equal(followsPersonalStakes('以家长的一次请假写起，明明补齐了手续，孩子还是没能上课'), true);
+  assert.equal(followsPersonalStakes('从修理工的一次上门切入，解决了却收不到钱，分析责任划分'), false);
+  assert.equal(followsPersonalStakes('从手机的报警声切入，已经按过按钮却没响，读者该不该买？'), false);
+  assert.equal(followsReaderDecision('从手机的报警声切入，已经按过按钮却没响，读者该不该买？'), true);
+  assert.equal(followsPersonalStakes('调查进展如何，谁来负责？'), false);
+  assert.equal(followsPersonalStakes(undefined), false);
+});
+
+it('distinguishes what public notices prove from someone defending themselves', () => {
+  const decision = '用户怎么判断申请进度？回执和通知各自证明到哪一步？';
+  assert.equal(followsPersonalStakes(decision), false);
+  assert.equal(followsReaderDecision(decision), true);
+  assert.equal(followsReaderDecision('办卡前要不要多交一笔保障费？遇到停业真的管用吗？'), true);
+  assert.equal(followsReaderDecision('要不要追责，责任划分怎么确定？'), false);
+  assert.equal(followsPersonalStakes('从被质疑到自证清白，司机保住了工作吗？'), true);
+  assert.equal(followsReaderDecision('从被质疑到自证清白，司机该不该申诉？'), false);
+  assert.equal(followsReaderDecision('梳理政策，看看监管责任如何划分，用户凭什么判断'), false);
+  assert.equal(followsReaderDecision(undefined), false);
+});
 
 it('recovers a selected interview line outside a bookmark without guessing the speaker or duplicating the line', () => {
   const quote = '这家店第一次试卖的时候没有来过顾客。';
@@ -429,6 +455,12 @@ it('retains the action after an obstacle only in a visible report selected for t
   assert.equal(extra.length, 2);
   const two = { ...packet, text: text + named + split + reason };
   assert.deepEqual(selectedSceneActions([two], eventReports([two], ledger.content), route).map(x => x.original), [split, reason]);
+  const explanation = '站长解释，末班车之所以空着走，是因为交接班改了时间。';
+  const detailed = { ...two, text: two.text + explanation };
+  const chosen = [{ sourceUrl: url, quote: reason }];
+  const detailedReports = eventReports([detailed], ledger.content);
+  assert.deepEqual(selectedSceneActions([detailed], detailedReports, chosen).map(x => x.original), [split, explanation]);
+  assert.deepEqual(selectedSceneActions([two], detailedReports, chosen).map(x => x.original), [split, reason]);
   const story = { ...packet, text: text + named + reason };
   const withName = eventReports([story], ledger.content);
   assert.deepEqual(selectedSceneActions([story], withName, route).map(x => x.original), [named, reason]);
@@ -672,6 +704,17 @@ function read(text = snapshot.content, seq = 10): RuntimeEvent[] {
   } }] as RuntimeEvent[];
 }
 
+it('keeps the actual conditional comparison instead of the first mention in the same interview', () => {
+  const { highlight } = intakeTopicMatcher('夜班车满座时，18公里能省45元吗');
+  const evidence = '跑满18公里的线路，只有满座才可能省下45元。';
+  const context = '这趟夜班车满座时也要等。';
+  assert.equal(highlight([context, evidence]), evidence);
+  assert.equal(highlight([evidence, context]), evidence);
+  assert.equal(highlight(['这个月有18人请假。']), undefined);
+  assert.equal(intakeTopicMatcher('小馆怎么留住回头客').highlight(['小馆怎么了？', '小馆怎么留住回头客要看老招牌。']),
+    '小馆怎么留住回头客要看老招牌。');
+});
+
 it('carries only an authorized intake search into the same project, session and selected dated report', () => {
   const turn = { materialId: 'intake-user-42', contentVersionId: 'v2' };
   const report: ArtifactVersion = { ...research, kind: 'report', id: 'intro', logicalKey: 'conversation-intake',
@@ -696,6 +739,18 @@ it('carries only an authorized intake search into the same project, session and 
   assert.deepEqual(intakeSearchReceipts(store, [current]), []);
   assert.deepEqual(intakeSearchReceipts(store, [current, plan]).map(row => [row.sourceRunId, row.resultNumber, row.excerpt]),
     [['intro-run', 7, text]]);
+  const quote = '服务站为夜班工人增设了一个窗口。';
+  const discovery: RuntimeEvent = { ...done, id: 'discovery', projectSeq: 12,
+    payload: { result: { ok: true, toolName: 'record_intake_discoveries', result: { searchCallId: 'call',
+      findings: [{ resultNumber: 7, quote }, { resultNumber: 1, quote: text }, { resultNumber: 7, quote: '没有增设窗口。' }],
+    } } } };
+  const later = [{ ...current, projectSeq: 14 }, { ...plan, projectSeq: 15 }];
+  const annotated = { ...store, getArtifactVersion: (id: string) => id === report.id ? { ...report, createdEventSeq: 13 } : null,
+    listRunEvents: (id: string) => id === 'intro-run' ? [...store.listRunEvents(id), discovery] : store.listRunEvents(id) };
+  assert.deepEqual(intakeSearchReceipts(annotated, [current, plan]), []);
+  assert.deepEqual(intakeSearchReceipts(annotated, later)[0]?.quotes, [quote]);
+  assert.deepEqual(intakeSearchReceipts({ ...annotated, getArtifactVersion: store.getArtifactVersion },
+    later)[0]?.quotes, []);
   const entry = { claim_type: 'case_report', claim_text: '延长服务时间的要求与后续', evidence_id: 'E042',
     verification_status: 'search_excerpt', source_url: url, source_quote: text };
   const ledger = { ...research, content: JSON.stringify({ claims: [entry] }) };

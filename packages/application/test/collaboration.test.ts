@@ -4183,6 +4183,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
       'the empty list must not trigger a retry before the one genuine heading collision');
     assert.match(titleRequest.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
     assert.match(titleRequest.messages[0]!.content, /问句拿掉疑问词.*范围和先后.*别预设全过程/u);
+    assert.match(titleRequest.messages[0]!.content, /解释或保证.*保留谁这样说.*自述.*已证实/u);
+    assert.match(titleRequest.messages[0]!.content, /题面保留决定答案的条件.*具体对象/u);
     assert.match(titleRequest.messages[0]!.content, /整组写完再排首推.*具体动作、选择或反差/u);
     assert.match(titleRequest.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);

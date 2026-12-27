@@ -360,13 +360,20 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
   });
   const { questionRuns, questionLinks } = practicalGuide ? { questionRuns: [], questionLinks: [] }
     : questionRunCues(paragraphs, visible);
-  // Highlight only existing pacing findings. Reading position alone never
-  // creates a reason to edit, or changes a partial pass into a full one.
+  // Keep the specific pacing hints. An exit can also happen where a scene
+  // gives way to commentary, without a repeated question or a recap.
   const pacing = new Set([...questionRuns.map(q => q.id), ...sectionRecaps.map(r => r.id)]);
-  const trialPauses = scope || practicalGuide ? [] : readingExits.flatMap(row => {
+  const exits = scope || practicalGuide ? [] : readingExits;
+  const trialPauses = exits.flatMap(row => {
     const overlap = row.overlap.filter(id => pacing.has(id));
     return overlap.length ? [{ exits: row.exits, overlap }] : [];
   });
+  // Only retained prose is eligible. Anchor by text since the full pass
+  // receives Markdown, and screen and paragraph numbers can both shift.
+  const retained = new Set(exits.flatMap(row => row.overlap));
+  const readingTransitions = paragraphs
+    .filter(p => retained.has(p.id) && !pacing.has(p.id) && !p.title && !p.protected && !p.listItem)
+    .map(p => ({ id: p.id, startsWith: p.text.slice(0, 80) }));
   const questionPairs = questionAnchors(paragraphs, questionRuns, visible).filter(item => item.next);
   // Link only questions that actually preview the repeated items. Don't infer
   // the direction from an unrelated question elsewhere in the same paragraph.
@@ -422,6 +429,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
       '整段重复就用 context 删除。不同人物、新变化、必要出处和有新意思的照应保留。'
     : '请通读这篇稿件。';
   const priority = [
+    ...(readingTransitions.length ? ['readingTransitions 是试读有人划走的屏内仍原样保留的段落。连着上下文读，位置不代表原因。只改能从正文确认的停顿。若具体经过被重复结论、无关的刺激性描写或表态打断，删掉多余的话，让下一个动作、反差或后果接上来。保留独有事实、必要条件和归属，不挪接不同事件，不提试读。没有问题就不改。'] : []),
     ...(conditionRuns.length ? ['对照 conditionRuns 里相邻的假设。换了措辞仍指向同一情形的，合写一次。会改变判断或下一步做法的差别一定留下。'] : []),
     ...(sectionRecaps.length ? ['把 sectionRecaps 逐项和 earlier 的原段对照。若只把各节问过的事再排一遍，删掉这串追问，保留带来新后果的那一笔。别把问句改成要求再列一遍。'] : []),
     ...(trialPauses.length ? ['trialPauses 标出初稿有人划走的屏内仍原样保留的连问或复述。位置不能证明原因。通读上下文，后面已有具体答案，就把答案前那串铺垫拿掉，保留独有事实和归属。若问题各有用处或仍未有答案，不要代答。不要提试读。'] : []),
@@ -437,6 +445,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(conditionRuns.length ? { conditionRuns } : {}),
     ...(sectionRecaps.length ? { sectionRecaps } : {}),
     ...(trialPauses.length ? { trialPauses } : {}),
+    ...(readingTransitions.length ? { readingTransitions } : {}),
     ...(questionRuns.length ? { questionRuns } : {}),
     ...(questionPairs.length ? { questionPairs } : {}),
     ...(questionPreviews.length ? { questionPreviews } : {}),

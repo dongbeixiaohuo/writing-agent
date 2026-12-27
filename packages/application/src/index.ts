@@ -904,6 +904,8 @@ export class WritingApplicationService {
         && typeof e.payload.displayInstruction === 'string' ? [e.payload.displayInstruction] : []).reverse());
     const background = createIntakeSearch({ query, storage: this.#storage, configuration: this.#factSearchConfiguration,
       ...(!intent && !materialReadBudget && state.sourceTurns.length === 1 ? { opening: userInstruction } : {}),
+      ...(!input.budget || (input.budget.maxModelRequests >= 2 && input.budget.maxToolCalls >= 3)
+        ? { discovery: { projectId, prompts: this.#storage } } : {}),
       hasBudget: !input.budget || input.budget.maxToolCalls >= (intent ? 3 : 2) });
     const intake = createConversationIntakeTool({
       storage: this.#storage,
@@ -926,7 +928,7 @@ export class WritingApplicationService {
         ].filter(Boolean).join('\n\n');
       },
     });
-    const tools = ToolRegistry.create([intake.definition, intake.proposalDefinition, guardedWebTool, ...background.definitions, ...materialTools, ...(intent ? [{ ...intent.definition, execute: async (args: import('./conversation-intent.js').ReplyIntent, context: import('../../runtime/tools/src/index.js').ToolExecutionContext) => {
+    const tools = ToolRegistry.create([intake.definition, intake.proposalDefinition, guardedWebTool, ...background.definitions, ...background.discoveryTools, ...materialTools, ...(intent ? [{ ...intent.definition, execute: async (args: import('./conversation-intent.js').ReplyIntent, context: import('../../runtime/tools/src/index.js').ToolExecutionContext) => {
       const result = await intent.definition.execute(args, context);
       if (args.intent === 'revise_direction' && state.phase === 'proposal') {
         state = invalidatePendingConversationProposal({ storage: this.#storage, projectId, operationId: `${operationId}:intent`, sessionId });
@@ -943,9 +945,9 @@ export class WritingApplicationService {
       onModelStream: this.#streamPreview.observe,
       tools,
       sessions: this.#storage,
-      requestPolicy: (runId): AgentRequestPolicy => {
+      requestPolicy: (runId, interrupted): AgentRequestPolicy => {
         if (intent && !intent.result()) return intent.policy(runId);
-        const search = background.policy(runId);
+        const search = background.policy(runId, interrupted?.scopeId);
         if (search) return search;
         const decision = intent?.result();
         const proposing = decision?.intent === 'propose_direction';

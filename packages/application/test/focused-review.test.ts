@@ -1114,6 +1114,10 @@ test('pair each question run with its actual neighbor, not with reported speech 
   const hints = (partial?: typeof paragraphs, guide = false) => JSON.parse(finalLintMessages(
     body, 'b', guide, [], undefined, undefined, partial, exits).userMessage.split('COLLABORATION_STATE=')[1]!);
   assert.deepEqual(hints().trialPauses, [{ exits: 2, overlap: ['p4'] }]);
+  assert.deepEqual(hints().readingTransitions, [{ id: 'p2', startsWith: paragraphs[1]!.text }]);
+  assert.equal(hints(paragraphs).readingTransitions, undefined);
+  assert.equal(hints(undefined, true).readingTransitions, undefined);
+  assert.equal(state().readingTransitions, undefined);
   assert.equal(hints(paragraphs).trialPauses, undefined);
   assert.equal(hints(undefined, true).trialPauses, undefined);
   assert.equal(state().trialPauses, undefined);

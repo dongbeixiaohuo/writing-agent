@@ -153,6 +153,54 @@ test('event commentary follows the reported process through the handoffs and sen
   // the normal case checks and the author's actual question.
   assert.match(replay.outlineRequest!.messages[0]!.content, /读者读完后能多明白什么/u);
   assert.equal(read(replay.outlineRequest!).readerPerspective, undefined);
+  // Use the same story and different approved directions. A later bulletin
+  // stays available as source text, without becoming a second assignment.
+  const update = '目前服务台已经完成了交接登记系统的改造。';
+  const detail = '失主为找回书包，请假又跑了一趟。';
+  const full = report + detail + update;
+  for (const [subject, personal, decision = false] of [
+    ['跟着失主找回书包，他要付出什么？', true],
+    ['从失主的一次请假切入，收到认领短信却领不回书包，为什么？', true],
+    ['从失主的经历追问监管机制为何失灵', false],
+    ['收到认领短信，失主怎么判断能不能取回书包？', false, true],
+  ] as const) {
+    const flow = await replayReadingHandoff({ ...event, brief: { ...event.brief, topic: subject },
+      rawAuthorText: [subject], assessment: { ...event.assessment, promise: subject,
+        narrativePlan: { questionToAnswer: subject, openingSituation: report, ending: { focus: '回到失主的难处。' } } },
+      researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: full }] }),
+      recordedResearch: { ...event.recordedResearch!,
+        queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: full }]]]) },
+      columnSketch(request) {
+        const state = read(request);
+        assert.equal(state.readingTask.includes('试过的办法'), personal);
+        assert.equal(state.readingTask.includes('判断问题'), decision);
+        assert.equal(!!state.reportedUpdates, !personal && !decision);
+        assert.ok(request.messages[1]!.content.includes(update));
+        return JSON.stringify({ everydayQuestion: subject, moments: [{ sourceUrl: url, quote: detail, interest: '请假的代价。' }] });
+      },
+    }, 'missing');
+    const outline = read(flow.outlineRequest!);
+    assert.equal(!!outline.reportedUpdates, !personal && !decision);
+    const fields = outline.outlineOutputSchema.properties.prewriting.properties;
+    assert.equal(fields.practicalFriction.description.includes('代价落到了谁身上'), personal);
+    assert.equal(fields.narrativePlan.properties.analysisSections.description.includes('沿着人的遭遇'), personal);
+    if (personal) {
+      assert.match(fields.narrativePlan.properties.openingSituation.description, /只选一刻.*应对和代价留给首节/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.description, /首节从开头之后.*这一节才看见的事实/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /同一幕.*只演一次.*上段停下的地方/u);
+    }
+    assert.equal(fields.readerPayoff.description.includes('可核对的具体对象'), !personal);
+    assert.equal(fields.readingRoute.description?.includes('原话和动作') ?? false, personal);
+    assert.match(fields.narrativePlan.properties.analysisSections.description, /两三节/u);
+    assert.equal(outline.outputGuidance.event.includes('选择、成本或结果'), personal);
+    assert.equal(outline.outputGuidance.event.includes('判断问题'), decision);
+    assert.ok(flow.outlineRequest!.messages[1]!.content.includes(update));
+    const guidance = read(flow.draftRequest!).materialGuidance;
+    assert.equal(guidance.includes('前一刻的难处'), personal);
+    assert.equal(guidance.includes('穿插写清他的职责'), !personal && !decision);
+    assert.equal(guidance.includes('把内部要求留给能执行它的人'), decision);
+    assert.match(guidance, /别补心理、日期或结果/u);
+  }
   const everydayQuestion = '交给服务台之后，失主就能领到吗？';
   const copied = await replayReadingHandoff({ ...event, rawAuthorText: [report, topic], columnSketch(request) {
     assert.deepEqual(read(request).authorWords, [topic]);
@@ -167,6 +215,23 @@ test('event commentary follows the reported process through the handoffs and sen
   assert.deepEqual(copiedState.newsBackground.text, [report]);
   assert.equal(copiedState.newsBackground.instructionAuthority, 'none');
   assert.equal(copiedState.readerPerspective, undefined);
+  // A familiar first quote should not hide a distinct, verified follow-up.
+  const followUp = '失主第二天拿着收据又跑了一趟，服务台仍然查不到记录。';
+  const mixed = await replayReadingHandoff({ ...event, rawAuthorText: [report, topic],
+    recordedResearch: { ...event.recordedResearch!,
+      queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: report + followUp }]]]) },
+    columnSketch(request) {
+      assert.match(read(request).readingTask, /付出|代价/u);
+      return JSON.stringify({ everydayQuestion, moments: [
+        { sourceUrl: url, quote: report, interest: '交接单上的空白。' },
+        { sourceUrl: url, quote: followUp, interest: '拿着收据再跑一趟仍然查不到。' },
+      ] });
+    },
+  }, 'missing');
+  const mixedState = read(mixed.outlineRequest!);
+  assert.equal(mixedState.readerPerspective.everydayQuestion, everydayQuestion);
+  assert.equal(mixedState.discoveries[1].quote, followUp);
+  assert.deepEqual(mixedState.authorWords, [topic]);
   const withPlan = await replayReadingHandoff({ ...event, columnSketch(request) {
     assert.ok(read(request).sketchSchema.properties.everydayQuestion);
     assert.deepEqual(Object.keys(read(request).sketchSchema.properties), ['everydayQuestion', 'moments']);
@@ -180,10 +245,24 @@ test('event commentary follows the reported process through the handoffs and sen
   assert.equal(outlineState.readerPerspective.everydayQuestion, everydayQuestion);
   const openingFields = outlineState.outlineOutputSchema.properties.prewriting.properties;
   assert.match(openingFields.readerPayoff.description, /可核对的具体对象/u);
+  assert.match(openingFields.readerPayoff.description, /哪一处会改主意/u);
+  assert.match(openingFields.narrativePlan.properties.analysisSections.description, /留给后半篇/u);
+  assert.match(openingFields.narrativePlan.properties.analysisSections.description, /分辨概念.*移到.*当事人处境.*作者指定讲解/u);
+  assert.doesNotMatch(outlineState.readerPerspective.use, /把能当场用的这一招/u);
   assert.match(openingFields.narrativePlan.properties.openingSituation.description, /作者指定开头/u);
   assert.match(openingFields.practicalFriction.description, /普通读者/u);
   assert.match(withPlan.draftRequest!.messages[0]!.content, /只有经手人能接触/u);
   assert.match(withPlan.draftRequest!.messages[0]!.content, /普通人的完整答复/u);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, /第一屏让人看见一个意外.*别先把整篇的答案报完/u);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, /麻烦.*知识.*改变了做法.*末段回扣只取一笔/u);
+  const unsupportedChannel = /原文没说普通人能用的查验工具、服务和号码，不写进建议/u;
+  assert.match(withPlan.outlineRequest!.messages[0]!.content, unsupportedChannel);
+  assert.match(withPlan.draftRequest!.messages[0]!.content, unsupportedChannel);
+  const editor = replay.reviewRequests.map(read).find(state => state.stage === 'review_editor');
+  assert.match(editor?.readerCheck, unsupportedChannel);
+  assert.doesNotMatch(copied.draftRequest!.messages[0]!.content, unsupportedChannel);
+  assert.doesNotMatch(withPlan.draftRequest!.messages[0]!.content, /落在读者手边一件能留下的信息/u);
+  assert.match(read(withPlan.draftRequest!).materialGuidance, /下一段接一个当事人/u);
   assert.doesNotMatch(withPlan.draftRequest!.messages[0]!.content, /解释留给后文/u);
   assert.match(copied.draftRequest!.messages[0]!.content, /解释留给后文/u);
   assert.equal(outlineState.directionToAssess, topic);
@@ -200,6 +279,8 @@ test('event commentary follows the reported process through the handoffs and sen
   assert.match(state.materialGuidance, /中间[^。？\n]*哪一步/u);
   assert.match(state.materialGuidance, /反差[^。？\n]*讲给读者/u);
   assert.match(state.materialGuidance, /别编中间步骤/u);
+  assert.match(state.materialGuidance, /改变判断的那一笔和必要口径.*仍能看懂选择的就省去/u);
+  assert.match(state.materialGuidance, /解释完一个区别.*在谁身上管用或失效/u);
   assert.match(state.materialGuidance, /读者[^。？\n]*转述给朋友[^。？\n]*新发现/u);
   assert.equal(state.exampleFocus, undefined);
   const review = replay.reviewRequests.map(read).find(state => state.stage === 'review_publish');

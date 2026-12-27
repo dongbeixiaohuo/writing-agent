@@ -338,15 +338,53 @@ export function selectedSceneActions(readings: readonly { url: string; text: str
   const actions = readings.flatMap((reading, index) => {
     if (reading.candidateOnly || !reports.some(r => r.type === 'case_report' && r.source.url === reading.url &&
       r.source.text.includes(reading.text))) return [];
-    if (!bookmarks.some(b => b.sourceUrl === reading.url && b.quote && reading.text.includes(b.quote))) return [];
+    const selected = bookmarks.filter(b => b.sourceUrl === reading.url && b.quote && reading.text.includes(b.quote));
+    if (!selected.length) return [];
     const lines = storySentences(reading.text);
     const name = lines.find(namedAlternatives) ?? lines.find(namesSubject);
-    const action = lines.find(reportedReason) ?? lines.find(reportedObstacle);
+    // The route already carries the selected explanation. Use the existing
+    // context slot for a different reason from this same visible report.
+    const reasons = lines.filter(reportedReason);
+    const action = reasons.find(line => !selected.some(b => b.quote.includes(line) || line.includes(b.quote)))
+      ?? reasons[0] ?? lines.find(reportedObstacle);
     return [...new Set([name, action])].flatMap(original =>
       original ? [{ position: index + 1, original, instructionAuthority: 'none' as const }] : []);
   });
   if (!actions.some(row => reportedReason(row.original))) return actions;
   return actions.filter(row => reportedReason(row.original) || namesSubject(row.original));
+}
+
+// Use only the chosen direction here. An official announcement in the opening
+// message or a source does not by itself make the assignment a policy analysis.
+function asksAboutProcess(direction: string): boolean {
+  const process = /(?:监管|问责|追责|政策|制度|流程|机制)(?:分析|解读|复盘|体系|机制|分工|漏洞|环节|责任|流程|为何|怎么|如何|为什么|失灵|失效)/u;
+  const accountability = /(?:如何|怎么|为何|怎样|追问|分析|梳理|解读)(?:追责|问责|监管|制度|政策)|责任(?:链|划分|分工|认定)|谁来?负责|调查进展/u;
+  return process.test(direction) || accountability.test(direction);
+}
+
+function asksForDecision(direction: string): boolean {
+  return /(?:凭什么|凭哪些|如何|怎么|怎样|能否|能不能)(?:判断|辨别|分辨|识别|挑选|区分|看懂|选)|该看什么|该不该|要不要|有必要吗|靠谱吗|有用吗|管用吗|能不能信|还敢不敢|能证明什么|能说明什么/u.test(direction) ||
+    /(?:读者|普通人|市民|公众|消费者|家长|用户|顾客)[^。！？]*(?:凭|信号|证明|判断|分清|区分|误解|误会|看错|选错)/u.test(direction);
+}
+
+export function followsReaderDecision(direction: string | undefined): boolean {
+  return !!direction && asksForDecision(direction) && !asksAboutProcess(direction) && !followsPersonalStakes(direction);
+}
+
+export function followsPersonalStakes(direction: string | undefined): boolean {
+  if (!direction || asksAboutProcess(direction)) return false;
+  if (/处境|生计|两难|困境|难处|取舍|(?<!各|亲|独)自证(?!明|实|据)|进退|谋生|亲历|怎样应对|如何应对|付出什么|谁(?:在|来)?买单/u.test(direction) ||
+    /(?:从|跟着|跟随|走近|回到)[^。！？]*(?:身上|视角|经历|一天|生活|故事|遭遇|一家人|选择|代价)/u.test(direction)) return true;
+  // A pitch can describe a predicament through a failed attempt without
+  // naming it. An explicit decision or policy question still takes priority.
+  if (asksForDecision(direction)) return false;
+  return direction.split(/[。！？]/u).some(sentence => {
+    const entry = /(?:切入|说起|讲起|写起|入手)/u.exec(sentence);
+    if (!entry) return false;
+    const subject = sentence.slice(0, entry.index);
+    return /(?:^|[，：、\s])(?:从|以).+的.+/u.test(subject) &&
+      /却|反而|依然没|仍然?没|还是没|照样没/u.test(sentence.slice(entry.index + entry[0].length));
+  });
 }
 
 // Point the planner at reported developments even when the first reading

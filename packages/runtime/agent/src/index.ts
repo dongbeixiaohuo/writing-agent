@@ -224,6 +224,8 @@ export interface AgentRequestPolicy {
       readonly reply: string; readonly userMessages: readonly string[];
       readonly close?: { readonly reply: string; readonly userMessage: string };
     };
+    /** Optional task-specific parsing of an explicit control. Persist the raw reply. */
+    readonly followUpChoice?: (text: string) => string | undefined;
     readonly timeoutMs: number;
     readonly maxOutputTokens?: number;
     readonly validate: (text: string) => boolean;
@@ -1045,8 +1047,9 @@ export class AgentRuntime {
     // Rebuild the same private context from a durable control reply on resume.
     const nextTurn = (text: string, {turn, closing}: ParallelTurn): ParallelTurn | undefined => {
       if (!followUp || closing || turn > followUp.userMessages.length) return;
-      if (text.trim() === followUp.reply) return {turn:turn + 1};
-      if (text.trim() === followUp.close?.reply) return {turn, closing:true};
+      const reply = batch.followUpChoice ? batch.followUpChoice(text) : text.trim();
+      if (reply === followUp.reply) return {turn:turn + 1};
+      if (followUp.close && reply === followUp.close.reply) return {turn, closing:true};
     };
     for (const task of batch.tasks) {
       const event = events.findLast(e => e.payload.parallelBatchId === batchId && e.payload.parallelTaskId === task.id &&
