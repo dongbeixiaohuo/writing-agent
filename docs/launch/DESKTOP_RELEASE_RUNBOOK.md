@@ -20,7 +20,9 @@
 
 ## 3. 自动与人工验收
 
-`.github/workflows/packaging.yml` 在 PR 上运行五项必需检查。Windows 桌面任务打包一次，用同一份未签名 EXE 验证新装、自动启动、卸载和从上一公开桌面版升级，归档安装包、校验和及测试回执 7 天。上一版安装包按公开 Release 的校验值验证后再试装。
+`.github/workflows/packaging.yml` 在 PR 上运行五项必需检查。Windows 桌面任务打包一次，用同一份未签名 EXE 验证新装、自动启动、卸载和从上一公开桌面版升级。上一版安装包按公开 Release 的校验值验证后再试装。
+
+安装包、校验和及测试回执自上传起保留 1 天。合并 PR 不会重置保留时间。若计划复用这份安装包，请在到期前完成发布。已发布的 Release 附件不受影响。
 
 合并后在 Actions 从 `main` 运行 **Publish tested Desktop RC**，输入已合并 PR 的编号。默认关闭 `publish`，用于只读演练。工作流核对 PR、必需检查、合并前后的源码文件树以及安装包与测试回执的 SHA-256。演练通过后，在获授权发布时启用 `publish`，由工作流复用该安装包、发布到对应的 GitHub Pre-release，再免登录下载核对 SHA-256。
 

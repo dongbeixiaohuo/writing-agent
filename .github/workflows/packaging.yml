@@ -107,7 +107,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
-          retention-days: 7
+          retention-days: 1
           path: |
             output/desktop/Writing-Agent-Setup-*-x64.exe
             output/desktop/Writing-Agent-Setup-*-x64.exe.blockmap
