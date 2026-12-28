@@ -893,8 +893,9 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /首节接住开头.*别先开一节概述全篇/u, id);
     assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
   }
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
   for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
-    assert.match(catalog.get(id)!.text, /尽早给出具体进展.*前面别排成长串问题.*待查的事以原文为准/u, id);
+    assert.match(catalog.get(id)!.text, /尽早给出具体进展.*同一幕只演一次.*从上段停下的地方往下讲.*别把解释换成大白话再讲一遍.*待查的事以原文为准/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;

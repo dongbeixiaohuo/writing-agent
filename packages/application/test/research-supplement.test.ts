@@ -138,7 +138,8 @@ test('event commentary follows the reported process through the handoffs and sen
   };
   const unknown = '物品是否送到，谁接的，仍需调查';
   const assertive = '这里的问题在接收端';
-  const copy = ['# 失物去了哪儿', report, unknown + '。', assertive + '。'].join('\n\n');
+  const copy = ['# 失物去了哪儿', report, unknown + '。', assertive + '。',
+    '但哪家接收、哪里存放、怎样归还？', '夜班司机负责签收，钥匙在门房。'].join('\n\n');
   const read = (request: { messages: readonly {content: string}[] }) => JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
   const replay = await replayReadingHandoff(event, 'missing', {
     body: copy, finalPublication: true,
@@ -260,6 +261,8 @@ test('event commentary follows the reported process through the handoffs and sen
   assert.match(withPlan.draftRequest!.messages[0]!.content, unsupportedChannel);
   const editor = replay.reviewRequests.map(read).find(state => state.stage === 'review_editor');
   assert.match(editor?.readerCheck, unsupportedChannel);
+  assert.deepEqual(editor.questionAnchors, [{ id: 'p5', ask: '但哪家接收', next: '夜班司机负责签收' }]);
+  assert.match(editor.questionCheck, /连读下段.*后面已有回答.*前面再逐项追问.*保留各有答案的追问/u);
   assert.doesNotMatch(copied.draftRequest!.messages[0]!.content, unsupportedChannel);
   assert.doesNotMatch(withPlan.draftRequest!.messages[0]!.content, /落在读者手边一件能留下的信息/u);
   assert.match(read(withPlan.draftRequest!).materialGuidance, /下一段接一个当事人/u);
