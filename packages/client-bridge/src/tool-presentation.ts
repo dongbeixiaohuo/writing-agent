@@ -2,6 +2,7 @@
 export const TOOL_PRESENTATION: Readonly<Record<string, { label: string; description: string; category: string }>> = Object.fromEntries([
   ['search_fact_sources', '搜索事实来源', '联网检索', '按搜索设置检索公开事实；返回来源和摘录供核查专家判断，不代表事实已经通过验证。'],
   ['plan_research_queries', '确定资料检索词', '研究', '按选题保存最多四个公开检索词。'],
+  ['record_intake_discoveries', '整理选题线索', '研究', '包打听先找出报道中值得追问的原话和经历，交给写作助手推荐方向。'],
   ['record_column_sketch', '挑选原文细节', '提纲', '从资料中找值得追问的话、动作和变化，再决定文章怎样展开。'],
   ['run_research_searches', '并行检索资料', '联网检索', '逐词保存返回的来源和摘录。'],
   ['select_research_materials', '选取写作素材', '研究', '记录所选摘录、用途和使用边界。'],

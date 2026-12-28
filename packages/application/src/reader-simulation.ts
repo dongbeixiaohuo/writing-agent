@@ -5,7 +5,23 @@ import type { ConfirmedCheckpointAdvance } from './workflow-tools.js';
 
 const NEXT_SCREEN = '下一屏';
 const LEAVE = '划走';
-const REACTION = '刚才心里冒出了什么？把那一瞬间的念头直接说出来，几个字就够了。没想法也行。';
+// Some readers add a thought before pressing the button. Require a separate,
+// unambiguous final command. Never read a quoted word or a question as a tap.
+function readerChoice(text: string) {
+  const match = /(?:^|[。！!\r\n])\s*(下一屏|划走)[。！!.]?$/u.exec(text.trim());
+  if (!match || /下一屏|划走/u.test(text.trim().slice(0, match.index))) return;
+  return match[1];
+}
+const ACTIONS = ['发原文', '只说给人听', '收藏', '没动作', '没想好'] as const;
+const IN_CONVERSATION = ['给看原文', '自己讲就够', '不想聊', '说不准'] as const;
+const REACTION = [
+  '就刚才看到的，留一句脑子里还挂着的话。没感觉也行。不编经历、熟人或打断你的事。',
+  '另起两行记下选择，只模拟，不实际操作。',
+  `此刻：${ACTIONS.join('、')}。只选现在真想做的事，可用顿号隔开。`,
+  `聊起时：假如刚好聊到这件事，你会怎么做？只选一项（${IN_CONVERSATION.join('、')}）。`,
+  '两行都保留行首和冒号，后面只填所选项。聊到才给人看，不算此刻就发。',
+].join('\n');
+const LAST_SCREEN = `这屏有文章的结尾。第一行按实际写“读完”或“中途停下”，扫过结尾也可以停。\n${REACTION}`;
 const MAX_SCREENS = 4;
 
 // Keep the opening small even on long manuscripts. Prefer whole paragraphs,
@@ -29,9 +45,42 @@ function readingScreens(article: string): string[] {
 }
 
 function screenMessage(screen: string, last: boolean): string {
-  const action = last ? `到文章末尾了。${REACTION}`
-    : `看到这一屏，你会接着往下翻，还是退出去刷别的？只回“${NEXT_SCREEN}”或“${LEAVE}”，先不用说感受。`;
+  const action = last ? LAST_SCREEN
+    : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只看你读到的内容，不用解释，不编临时有事。`;
   return `${action}\n\n${screen}`;
+}
+
+// Only terminal controls count. Quoted words or a reader mentioning a friend
+// in the middle of a reaction are not a decision to send the article.
+export function readTrialResponse(text: string, lastScreen: boolean, closing: boolean) {
+  // A reader may give both the exit command and their reaction at once.
+  // Keep the thought without an extra turn or an inferred sharing decision.
+  if (!lastScreen && !closing) {
+    const exit = /^划走[。！!]\s*(\S.*)$/su.exec(text.trim());
+    if (exit && !/下一屏|划走|读完|中途停下/u.test(exit[1]!)) {
+      return { status: '划走' as const, actions: [], reaction: exit[1]! };
+    }
+  }
+  const lines = text.trim().split(/\r\n|[\r\n]/u);
+  const first = lines[0]?.trim().replace(/[。！!.]$/u, '');
+  const status = closing ? '划走' : lastScreen && (first === '读完' || first === '中途停下') ? first : undefined;
+  if (status && !closing) lines.shift();
+  // A conditional answer may contain "原文" even when the reader would do
+  // nothing now. Never fall back to parsing it as the immediate action.
+  const answer = /^聊起时[：:]\s*(.*)$/u.exec(lines.at(-1)?.trim() ?? '');
+  const conversation = IN_CONVERSATION.find(value => value === answer?.[1]);
+  const current = lines.at(answer ? -2 : -1)?.trim() ?? '';
+  const tagged = /^此刻[：:]\s*(.*)$/u.exec(current);
+  const actions = new Set((tagged?.[1] ?? current).split('、').map(value => value.trim()));
+  const known = ACTIONS.filter(action => actions.has(action));
+  const conflicting = known.length > 1 && (actions.has('没动作') || actions.has('没想好') ||
+    (actions.has('发原文') && actions.has('只说给人听')));
+  const earlierControl = lines.slice(0, answer ? -2 : -1).some(line => /^(?:此刻|聊起时)[：:]/u.test(line.trim()));
+  const validPair = !answer || (conversation && tagged);
+  const confirmed = status && validPair && !earlierControl && !conflicting && actions.size === known.length ? known : [];
+  if (confirmed.length) lines.splice(answer ? -2 : -1);
+  return { status, actions: confirmed, reaction: lines.join('\n').trim(),
+    ...(confirmed.length && conversation ? { conversation } : {}) };
 }
 
 function readingPosition(screens: readonly string[], turn: number, left: boolean): string {
@@ -263,7 +312,7 @@ export function createReaderTextTasks(input: {
   return {
     timeoutMs: 90000,
     maxOutputTokens: 2048,
-    ...(paged ? { followUp: {
+    ...(paged ? { followUpChoice: readerChoice, followUp: {
       reply: NEXT_SCREEN,
       userMessages: screens.slice(1).map((screen, i) => screenMessage(screen, i === screens.length - 2)),
       close: { reply: LEAVE, userMessage: REACTION },
@@ -274,7 +323,9 @@ export function createReaderTextTasks(input: {
       promptUses: [{ roleId: `reader.${index}`, group: '读者三人组', useName: `读者 ${reader.id.toUpperCase()} · ${reader.name}`,
         setName: group.name, start: 0, end: reader.prompt.length }],
       messages: [
-        { role: 'system', content: reader.prompt },
+        // A custom short-form reader may supply their own response format.
+        { role: 'system', content: !paged && reader.prompt.endsWith(READER_INVITATION)
+          ? `${reader.prompt}\n${LAST_SCREEN}` : reader.prompt },
         { role: 'user', content: `${scenarioPrefix}${paged ? screenMessage(screens[0]!, false) : article}` },
       ],
     })),
@@ -285,8 +336,15 @@ export function createReaderTextTasks(input: {
         const heading = `## 模拟读者 ${reader.id.toUpperCase()} · ${reader.name}`;
         const result = results.find(item => item.id === reader.id);
         if (result?.ok) {
-          const quote = result.text.trim().split(/\r\n|[\r\n]/u).map(line => `> ${line}`).join('\n');
-          return `${heading}\n\n${readingPosition(screens, result.turn ?? 1, result.closing === true)}${quote}`;
+          const turn = result.turn ?? 1;
+          const closing = result.closing === true;
+          const { status, actions, reaction, conversation } = readTrialResponse(result.text, turn === screens.length, closing);
+          const quote = reaction ? reaction.split('\n').map(line => `> ${line}`).join('\n') : '';
+          const decisions = [status && status !== '划走' ? status : '',
+            actions.length ? `模拟意愿 · ${conversation ? '此刻 ' : ''}${actions.join('、')}` : '',
+            conversation ? `聊起时 · ${conversation}` : ''].filter(Boolean);
+          const position = readingPosition(screens, turn, status === '划走').trimEnd();
+          return [heading, position, quote, decisions.join(' · ')].filter(Boolean).join('\n\n');
         }
         const serviceReasons: Readonly<Record<string, string>> = {
           AUTH_FAILED: '模型服务拒绝了访问，请在模型设置验证试读所用的连接。',

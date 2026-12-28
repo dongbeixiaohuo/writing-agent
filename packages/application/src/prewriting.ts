@@ -142,13 +142,29 @@ function columnSchema(plan: typeof columnPlan) {
 }
 export const COLUMN_OUTLINE_JSON_SCHEMA = columnSchema(columnPlan);
 const eventPlan = columnPlan.shape.narrativePlan;
-export const PUBLIC_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
-  readerPayoff: columnPlan.shape.readerPayoff.describe('直接写出愿意给家人看的那段话。答他今天最着急的事。除了可核对的具体对象和依据，还给他一个当下顺手就能做、过后会派用场的小办法，交代现在不做以后会丢掉什么。比如手头的交易、预约或联络记录，哪条信息值得留下，到时和什么对照？这是假设性的作者建议。不编办事渠道、不假设能查内部信息，确实无招时帮他纠正误解。'),
-  practicalFriction: columnPlan.shape.practicalFriction.describe('如果个人使不上力，绑定显示这种落差的书签。谁在什么时候接触了哪样东西？它后来还在普通读者手里吗？别把从业者的条件借给读者。'),
+// Same wire format and validation. For a story about a person's predicament,
+// let each field carry the next development, not a request for official action.
+export const PERSONAL_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
+  readingRoute: columnPlan.shape.readingRoute.describe('只选沿着人物的难处讲得下去的原话和动作。找他解释过、让过步或改过办法之后的意外反应。报道里的几个人可以互相映照，不要写成他们彼此见过。'),
+  readerPayoff: columnPlan.shape.readerPayoff.describe('读者本来会劝谁怎么做？哪件事让这句轻易说出口的话有了不同的分量？写出值得告诉身边人的那个区别。'),
+  practicalFriction: columnPlan.shape.practicalFriction.describe('有实事才写。谁已经试过一个看似管用的办法，哪里又卡住了？代价落到了谁身上？'),
   narrativePlan: eventPlan.extend({
-    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则先写一个读者手上的日常动作，结合 readerPayoff，让他看见同一件事今天和明天做差在哪。把报道里能和自己对得上的全称自然带出来，讲明凭它还不能断定什么。先把这件事讲透，再谈经过和责任。'),
+    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则只选一刻。谁原本有把握，遇到了什么意外？给出能看懂这一刻的真实细节就停。接下来的应对和代价留给首节。'),
+    analysisSections: eventPlan.shape.analysisSections.describe('沿着人的遭遇分节，通常两三节足够。首节从开头之后的新动作开始。readerGain 只写这一节才看见的事实和它改变的判断。两节调换顺序也讲得通，先看能否合写。末节留给最能改变理解的那一笔。'),
     ending: eventPlan.shape.ending.extend({
-      focus: eventPlan.shape.ending.shape.focus.describe('回到最先受影响的人。哪些事他自己能分清，哪一步即使他做得再仔细也替代不了？停在那一步。'),
+      focus: eventPlan.shape.ending.shape.focus.describe('重听开头那句话，哪一笔如今才听懂？选具体动作或原话收住。删掉背景、表态和建议也能成立。作者指定的落点优先。'),
+    }),
+  }),
+}));
+
+export const PUBLIC_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
+  readerPayoff: columnPlan.shape.readerPayoff.describe('给读者一段自己能用的说明。他通常凭什么判断？用书签里的可核对的具体对象和依据，让他看清哪一处会改主意。把容易混淆的名字和各自涉及的事讲清，能凭什么分清与自己有没有关系？没有直接答案时，别替他编排自救步骤。'),
+  practicalFriction: columnPlan.shape.practicalFriction.describe('普通读者看不见的那一步，当时谁看得见？选讲清这种落差的书签，把应负的责任和已知进展放在这一步，不留到文末汇报。'),
+  narrativePlan: eventPlan.extend({
+    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则挑一个读者熟悉的判断，紧接一处让他犯难的真事。不要编读者的经历。不同场次和统计区间分开，别把并列的观察排成前因后果。'),
+    analysisSections: eventPlan.shape.analysisSections.describe('从普通读者的疑惑分节，通常两三节就够。首节直奔开头还没交代的新事实。到中途，谁已经试过读者正想到的办法，结果怎样？哪件真实发生的事让人再想一遍？把它留给后半篇。若中间一节只在分辨概念或排列分工，把必要的区别移到它改变当事人处境的地方，删掉空出来的章节。作者指定讲解或比较这些区别时，直接用实例回答。'),
+    ending: eventPlan.shape.ending.extend({
+      focus: eventPlan.shape.ending.shape.focus.describe('回到开头那件事，点出一个到这里才看得出的区别，怎样改变他原先的决定？给依据或一句能问到点子上的话，没依据不编具体服务。用这笔收尾，不附责任清单或进度小结。'),
     }),
   }),
 }));

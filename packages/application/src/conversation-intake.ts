@@ -929,7 +929,7 @@ function isExplicitInteractionSelection(
   if (!/(?:自主推进|自主模式|全自动|直接推进|一次写完)/u.test(message) &&
     message.split(/[。！；;\n]/u).some(sentence =>
       !/(?:如果|假设|比如|例如|是否|[?？“”「」"'])/u.test(sentence) &&
-      sentence.split(/[，,]/u).some(part => /^(?:我想|我|请|就)?(?:用|选|选用|选择|采用|切换到|改成)?共创模式$/u.test(part.trim())))) return true;
+      sentence.split(/[，,]/u).some(part => /^(?:我想|我|请|就)?(?:用|选|选用|选择|采用|保持|切换到|改成)?共创模式$/u.test(part.trim())))) return true;
   return /(?:逐步共创|边写边确认|每(?:步|一步)[^。！？\n]{0,12}(?:让我|给我)?确认|先[^。！？\n]{0,12}确认[^。！？\n]{0,12}再)/iu.test(message);
 }
 

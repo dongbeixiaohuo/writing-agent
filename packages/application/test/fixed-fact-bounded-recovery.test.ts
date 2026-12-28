@@ -35,7 +35,7 @@ class FactProvider extends ModelProviderBase {
 
   locator?: { paragraphId: string; claimText: string };
 
-  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' | 'title-splice' = 'plain') {
+  constructor(private readonly scenario: 'plain' | 'quote' | 'repeat-quote' | 'json' | 'fourth' | 'long-details' | 'paragraphs' | 'work-title' | 'bare-paragraphs' | 'oversized-paragraph' | 'unbound-gap' | 'bad-row' | 'duplicate-repair' | 'title' | 'title-proof' | 'title-bad-proof' | 'title-ellipsis' | 'title-splice' = 'plain') {
     super('fixed-fact-bounded', '1', { protocol: 'mock', tools: 'supported', streaming: 'supported', usage: 'unknown' });
   }
 
@@ -130,7 +130,7 @@ class FactProvider extends ModelProviderBase {
       assert.equal(request.parameters.lightReasoning, true);
       const attempt = this.requests.filter(request => request.input.factPhase === 'verify').length;
       const status = this.scenario === 'fourth' && attempt < 3 ? (attempt === 1 ? 'partial' : 'unverifiable') : 'UNSUPPORTED';
-      output = { judgments: input.claims.map((claim, index) => ({
+      const judgments = input.claims.map((claim, index) => ({
         claimId: claim.claimId, status, important: this.scenario !== 'title', summary: '材料不足。', action: '补充原始材料。', evidenceIds: [],
         ...(this.scenario === 'title' && index === 0 ? { titleEvidence: null, blockerResolution: null } : {}),
         ...(titleProof && index === 0 ? { status: 'SUPPORTED', evidenceIds: ['E042'],
@@ -139,8 +139,10 @@ class FactProvider extends ModelProviderBase {
             : this.scenario === 'title-ellipsis' && attempt === 1
             ? '示例项目……在2025年发布。' : this.scenario === 'title-bad-proof' ? headQuotes[1] : headQuotes[0] } } : {}),
         ...(this.scenario === 'unbound-gap' && index === 0 ? { partial: true, gapQuote: headQuotes[1], uncoveredPoint: '相邻项目何时发布。' } : {}),
-        ...(this.scenario === 'bad-row' && index === 1 ? { evidenceIds: ['C002.5'] } : {}),
-      })) };
+        ...((this.scenario === 'bad-row' || this.scenario === 'duplicate-repair') && index === 1 ? { evidenceIds: ['C002.5'] } : {}),
+      }));
+      if (this.scenario === 'duplicate-repair' && attempt === 2) judgments.push({ ...judgments[0]!, summary: '另一条依据也不足。' });
+      output = { judgments };
     }
     yield { type: 'text_delta', delta: JSON.stringify(output) };
     yield { type: 'completed', finishReason: 'stop' };
@@ -443,6 +445,19 @@ it('keeps the valid row across a restart and asks only for the row with an undel
   assert.doesNotMatch(JSON.stringify(claims), /C002\.5/);
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
   assert.equal(f.storage.getRun(run.runId)?.status, 'completed');
+});
+
+it('identifies a repeated judgment on repair without losing the saved row or spending an extra request', async t => {
+  const provider = new FactProvider('duplicate-repair');
+  const f = fixture(headQuotes.slice(0, 2).join('\n\n'));
+  t.after(() => f.close());
+  const run = f.start(provider);
+  await run.result;
+  assert.deepEqual(provider.requests.slice(1).map(({input}) =>
+    input.factPhase === 'verify' && input.claims.map(c => c.claimId)), [['C001', 'C002'], ['C002'], ['C002']]);
+  assert.match(provider.requests[3]!.system, /judgments\[\]\.claimId.*重复.*C002.*只提交一条/u);
+  assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+  assert.deepEqual(f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims.map(c => c.claimId), ['C001', 'C002']);
 });
 
 it('submits the valid fourth short-paper judgment after a cold restart without another model dispatch', async t => {

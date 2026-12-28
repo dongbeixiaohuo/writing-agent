@@ -157,6 +157,7 @@ describe("conversation intake", () => {
       assert.match(prompt.systemPrompt, /哪个朋友.*流程、角色、时间.*仍是同一个方向/u);
       assert.match(prompt.systemPrompt, /作者明确的切口.*改变读者原有判断.*选项本身.*推荐第一条/u);
       assert.match(prompt.systemPrompt, /朋友听完消息.*和自己有关.*只列各方.*谁为什么为难/u);
+      assert.match(prompt.systemPrompt, /凭什么改变做法.*区分它们的具体事实.*选项本身/u);
       assert.match(prompt.systemPrompt, /完整列表只展示一次.*每项原文依次放入 ideation\.directions/u);
       assert.match(prompt.systemPrompt, /一个.*容易回答.*问题/u);
       assert.match(prompt.systemPrompt, /仍说不知道.*两个具体情境.*同一个自然问句.*不另建两项编号列表/u);
@@ -1273,8 +1274,10 @@ describe("conversation intake", () => {
     }
   });
 
-  it("accepts a clear co-creation choice within the full topic reply, even with null firsthand", async () => {
-    const text = "选第 2 个方向，写给带新人和刚入行的人。公众号观点文，约 1500 字，像同行聊天。共创模式，能用公开材料。";
+  for (const text of [
+    "选第 2 个方向，写给带新人和刚入行的人。公众号观点文，约 1500 字，像同行聊天。共创模式，能用公开材料。",
+    "选第1条。文体为观点评论。篇幅 2000 字左右，写给普通读者，平台不指定，保持共创模式。",
+  ]) it("accepts a clear co-creation choice within the full topic reply, even with null firsthand: " + text, async () => {
     const answer = proposalResponse("前辈的时间账");
     const f = fixture(new IntakeProvider([[{ ...answer, proposal: { ...answer.proposal, authorization: {
       firsthand: null, interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: text, mode: "co_creation" },
@@ -1403,6 +1406,10 @@ describe("conversation intake", () => {
     [
       "negated co-creation mode", "不要共创模式。",
       { interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: "不要共创模式。", mode: "co_creation" } },
+    ],
+    [
+      "hypothetical co-creation", "如果保持共创模式，会怎么样？",
+      { interaction: { sourceMaterialId: "intake-user-intake-id-2", sourceQuote: "如果保持共创模式，会怎么样？", mode: "co_creation" } },
     ],
     [
       "question about co-creation", "能用共创模式吗？",

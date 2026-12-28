@@ -893,8 +893,9 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /首节接住开头.*别先开一节概述全篇/u, id);
     assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
   }
+  assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
   for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
-    assert.match(catalog.get(id)!.text, /尽早给出具体进展.*前面别排成长串问题.*待查的事以原文为准/u, id);
+    assert.match(catalog.get(id)!.text, /尽早给出具体进展.*同一幕只演一次.*从上段停下的地方往下讲.*别把解释换成大白话再讲一遍.*待查的事以原文为准/u, id);
   }
   for (const id of ['expert.review_editor', 'workflow.editorial_quality']) {
     const prompt = catalog.get(id)!.text;
@@ -4183,6 +4184,8 @@ it('uses an isolated title expert when the final body has no explicit title inst
       'the empty list must not trigger a retry before the one genuine heading collision');
     assert.match(titleRequest.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
     assert.match(titleRequest.messages[0]!.content, /问句拿掉疑问词.*范围和先后.*别预设全过程/u);
+    assert.match(titleRequest.messages[0]!.content, /解释或保证.*保留谁这样说.*自述.*已证实/u);
+    assert.match(titleRequest.messages[0]!.content, /题面保留决定答案的条件.*具体对象/u);
     assert.match(titleRequest.messages[0]!.content, /整组写完再排首推.*具体动作、选择或反差/u);
     assert.match(titleRequest.messages[0]!.content, /读过新闻为何值得再点开[\s\S]*谁说的、对谁说的/u);
     assert.match(titleRequest.messages[0]!.content, /举例用的时长.*拿掉数字也不能断言整体增减/u);

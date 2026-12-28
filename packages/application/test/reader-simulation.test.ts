@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { createReaderTextTasks, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
+import { finalLintMessages } from '../src/focused-review.js';
 
 it('matches real exit screens to existing targets without promoting a reaction into an edit', () => {
   const article = ['# 一节夜课', '第一次来的人在等钥匙。'.repeat(30), '走廊里还亮着灯。',
@@ -26,6 +27,16 @@ it('matches real exit screens to existing targets without promoting a reaction i
   // rewritten paragraph can safely carry the location of a reader exit.
   assert.deepEqual(retainedReaderExits(input, article.replace('# 一节夜课', '# 一节夜课\n\n到得还早。')),
     [{ screen: 1, exits: 2, overlap: ['p3'] }]);
+  // No repeated questions here. The retained scene still merits a look
+  // together with its neighbors, without treating a reaction as an order.
+  const revised = article.replace('# 一节夜课', '# 一节夜课\n\n到得还早。');
+  const lint = finalLintMessages(revised, 'revised', false, [], undefined, undefined, undefined,
+    retainedReaderExits(input, revised));
+  const state = JSON.parse(lint.userMessage.split('COLLABORATION_STATE=')[1]!);
+  assert.equal(state.trialPauses, undefined);
+  assert.deepEqual(state.readingTransitions.map((p: { id: string }) => p.id), ['p3']);
+  assert.ok(state.readingTransitions[0].startsWith.startsWith('第一次来的人在等钥匙'));
+  assert.doesNotMatch(lint.userMessage, /删掉全文|第 2 屏划走/u);
   assert.deepEqual(retainedReaderExits(input, article.replace('等钥匙', '等人')), []);
   assert.deepEqual(retainedReaderExits(input, article + '\n\n' + article.split('\n\n')[1]), []);
   assert.deepEqual(retainedReaderExits({ ...input, runId: 'other' }, article), []);

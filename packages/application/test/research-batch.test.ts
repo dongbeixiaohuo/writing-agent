@@ -9,7 +9,23 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { createFactSearchTools, RESEARCH_BATCH_SEARCH_ORIGIN, resolveSavedNumberedSearchResult } from '../src/fact-search.js';
 import { executeResearchBatch } from '../src/research-batch.js';
-import { lightResearchPolicy, lightResearchTools, preferFieldReports } from '../src/light-research.js';
+import { focusResearchPassage, lightResearchPolicy, lightResearchTools, preferFieldReports } from '../src/light-research.js';
+import { SELECTED_RESEARCH_EXCERPT_LIMIT } from '../src/research-readings.js';
+
+it('retains the finding past the leading preview only in its own source, with no stitched quotation', () => {
+  const prefix = '前'.repeat(SELECTED_RESEARCH_EXCERPT_LIMIT);
+  const quote = '受访者说，邻居申请过，自己没有申请。';
+  const row = { kind: 'search_excerpt' as const, id: 'Q2R3', text: prefix + quote + '后文', url: 'https://news.test/a#new' };
+  const leads = [{ url: 'https://news.test/a#old', highlight: quote }];
+  const result = focusResearchPassage(row, leads);
+  assert.equal(result.id, 'Q2R3');
+  assert.equal(result.text.length, SELECTED_RESEARCH_EXCERPT_LIMIT);
+  assert.ok(result.text.includes(quote) && row.text.includes(result.text));
+  assert.equal(result.topicQuote, quote);
+  assert.equal(focusResearchPassage({ ...row, url: 'https://news.test/b' }, leads).text, prefix);
+  assert.equal(focusResearchPassage({ ...row, coversReference: true }, leads).topicQuote, undefined);
+  assert.equal(focusResearchPassage(row, [{ ...leads[0]!, highlight: '自己申请过' }]).text, prefix);
+});
 import { mergeResearchSupplement } from '../src/research-evidence.js';
 import { researchReadings } from '../src/research-readings.js';
 
@@ -22,6 +38,34 @@ it('surfaces a field report beyond the preview without moving another query or c
   assert.deepEqual(ranked, [hits[3], rule, hits[0], hits[1], hits[2]]);
   assert.equal(ranked[0], original[4]);
   assert.equal(original[0]!.id, 'Q1R1');
+});
+
+it('keeps the scene and a later scope clarification together only when following a public lead', () => {
+  const rows = [
+    '记者在大厅看到有人排队。',
+    '现场画面显示窗口排起了长队。',
+    '记者走访了服务站。',
+    '希望尽快回应。老人是否无需再到场？',
+    '中心回应，本次变更仅涉及首次申请，续办无需到场。',
+  ].map((text, i) => ({ id: 'Q2R' + (i + 1), group: 'second', text }));
+  const other = { id: 'Q1R1', group: 'first', text: '办理业务需要哪些材料？' };
+  const input = [rows[0]!, other, ...rows.slice(1)];
+  assert.deepEqual(preferFieldReports(input), input);
+  const result = preferFieldReports(input, true);
+  assert.deepEqual(result.map(r => r.id), ['Q2R1', 'Q1R1', 'Q2R5', 'Q2R2', 'Q2R3', 'Q2R4']);
+  assert.equal(result[2], rows[4]);
+  assert.equal(input[2], rows[1]);
+});
+
+it('gives a distinct follow-up the preview slot ahead of duplicate wire copy without losing its receipt', () => {
+  const rows = ['已开通线上申请。', '已开通线上申请。', '申请流程见通告。', '两位住户提交后仍在等上门勘察。']
+    .map((text, i) => ({ id: 'Q1R' + (i + 1), group: 'one', text }));
+  const other = { id: 'Q2R1', group: 'two', text: rows[0]!.text };
+  const ranked = preferFieldReports([rows[0]!, other, ...rows.slice(1)]);
+  assert.deepEqual(ranked.map(x => x.id), ['Q1R1', 'Q2R1', 'Q1R3', 'Q1R4', 'Q1R2']);
+  assert.equal(ranked.at(-1), rows[1]);
+  const different = { ...rows[1]!, text: '未开通线上申请。' };
+  assert.deepEqual(preferFieldReports([rows[0]!, different]), [rows[0], different]);
 });
 
 const run = { projectId: 'p', runId: 'r' };
