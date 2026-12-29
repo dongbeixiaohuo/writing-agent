@@ -697,9 +697,10 @@ it('reader-first runs give the writer trial reactions, the cold editor only the 
     assert.equal(reviewOf('review_publish'), body[3]!.id);
     const firstInput = provider.requests[first]!.messages[1]!.content;
     assert.match(firstInput, /SECRET_OPINION_review_reader/u);
+    assert.match(provider.requests[first]!.messages[0]!.content, /开头、小标题和段尾.*独有细节.*改变判断/u);
     const editorInput = provider.requests[editor]!.messages[1]!.content;
     assert.equal(collaborationState(provider.requests[editor]!)!.artifacts![0]!.content, body[1]!.content);
-    assert.doesNotMatch(editorInput, /SECRET_OPINION|readerFeedback|authorReplies|trialPauses/u);
+    assert.doesNotMatch(editorInput, /SECRET_OPINION|readerFeedback|authorReplies|trialPauses|exitTransitions/u);
     assert.doesNotMatch(provider.requests[polish]!.messages[1]!.content, /trialPauses|questionPairs|listEchoes|observationLimits/u);
     assert.doesNotMatch(provider.requests[publication]!.messages[1]!.content, /lintEdits|observationLimits|sourcePlans/u);
     assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body[3]!.id);

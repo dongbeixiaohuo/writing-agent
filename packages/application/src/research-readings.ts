@@ -816,12 +816,36 @@ export function discoveryPreviews(readings: readonly ResearchReading[], ledger: 
   const limit = 900;
   return readings.filter(source => !source.candidateOnly).map(source => {
     const { url, text } = source;
+    if (text.length <= limit) return { url, text };
     const matches = leads.filter(row => (row.url === url || row.url === source.finalUrl) && text.includes(row.quote));
-    const anchor = matches.find(row => row.type === 'case_report') ?? matches.find(row => row.type === 'action_step');
-    const at = anchor ? text.indexOf(anchor.quote) : 0;
-    const size = anchor?.quote.length ?? 0;
-    const start = at + size <= limit ? 0 : Math.min(text.length - limit, at - Math.max(0, Math.floor((limit - size) / 2)));
-    return { url, text: text.slice(start, start + limit) };
+    // A long ledger excerpt can be mostly an anonymous introduction. When
+    // it actually contains the selected interviewee's own numbered profile,
+    // center the preview on that section, leaving the full source unchanged.
+    const cases = matches.filter(row => row.type === 'case_report');
+    const primary = cases[0];
+    if (primary) {
+      const profile = [...primary.quote.matchAll(/^\s*\d+[：:、.]\s*([\p{Script=Han}·]+)[，,]\s*\d+\s*岁/gmu)]
+        .find(match => primary.lead.note.includes(match[1]!));
+      if (profile && profile.index > 0) {
+        const at = text.indexOf(primary.quote) + profile.index;
+        return { url, text: text.slice(at, at + limit) };
+      }
+    }
+    const anchors = [...cases, ...matches.filter(row => row.type === 'action_step')];
+    if (!anchors.length) return { url, text: text.slice(0, limit) };
+    // Keep the first selected case. If its context or a second selected passage
+    // fits, show it too, instead of always filling the window with the lead.
+    let start = text.indexOf(anchors[0]!.quote);
+    let end = start + anchors[0]!.quote.length;
+    for (const row of anchors.slice(1)) {
+      const at = text.indexOf(row.quote);
+      const from = Math.min(start, at);
+      const to = Math.max(end, at + row.quote.length);
+      if (to - from <= limit) { start = from; end = to; }
+    }
+    const before = Math.max(0, Math.floor((limit - (end - start)) / 2));
+    const offset = Math.min(text.length - limit, Math.max(0, start - before));
+    return { url, text: text.slice(offset, offset + limit) };
   });
 }
 
