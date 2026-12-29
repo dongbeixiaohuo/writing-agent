@@ -11,7 +11,7 @@ interface TimingEvent {
 type TimedStage = WritingWorkflowStageId | 'title'
 type ActiveInterval = [start: number, end: number]
 
-const STAGES = new Set<TimedStage>(['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review', 'fact_check', 'title'])
+const STAGES = new Set<TimedStage>(['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'reader_revision', 'central_revision', 'language_review', 'fact_check', 'title'])
 const LEGACY_ACTOR_STAGES: Readonly<Record<string, TimedStage>> = {
   researcher: 'research', planner: 'outline', writer: 'draft', editor: 'review_editor',
   publisher: 'review_publish', reader: 'review_reader', review_reader_a: 'review_reader',

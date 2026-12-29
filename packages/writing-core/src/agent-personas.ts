@@ -21,7 +21,7 @@ const actorPersonas: Readonly<Record<string, AgentPersona>> = {
   director: 'director', '写作导演': 'director',
   research: 'research', researcher: 'research', '资料研究': 'research',
   outline: 'outline', planner: 'outline', '选题策划': 'outline',
-  draft: 'writer', writer: 'writer', central_revision: 'writer', '内容主笔': 'writer', '修订主笔': 'writer',
+  draft: 'writer', writer: 'writer', reader_revision: 'writer', '试读后改稿': 'writer', central_revision: 'writer', '内容主笔': 'writer', '修订主笔': 'writer',
   review_editor: 'editor', editor: 'editor', '编辑审校': 'editor',
   review_publish: 'publisher', publisher: 'publisher', '发布审校': 'publisher',
   review_reader: 'readers', reader: 'readers', '模拟读者': 'readers',

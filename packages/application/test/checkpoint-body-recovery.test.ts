@@ -738,9 +738,9 @@ it("rebinds a manually saved draft after explicit confirmation and reviews that 
     const resumed = await approveCurrentCheckpoint(f, first.runId, "approve-current-draft");
     assert.equal(resumed.ok, false, JSON.stringify(resumed));
     assert.equal(f.storage.getRun(first.runId)?.stopReason, "CO_CREATION_CHECKPOINT");
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
     assert.equal(f.storage.inspectProject("p")!.latestBodyVersionId, edited.result.versionId);
-    const reviewMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_editor`).at(-1)!;
+    const reviewMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_reader`).at(-1)!;
     const review = f.storage.getArtifactVersion(JSON.parse(reviewMarker.content).artifactVersionId)!;
     assert.equal(JSON.parse(review.content).bodyVersionId, edited.result.versionId);
     assert.equal(f.storage.listRunEvents(first.runId).some((event) =>
@@ -758,7 +758,7 @@ it("accepts carried reviews only through their persisted source-run envelope", a
     for (let index = 0; index < 3; index += 1) {
       lastResult = await approveCurrentCheckpoint(f, first.runId, `source-approve-${index}`);
     }
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader", JSON.stringify({ lastResult, run: f.storage.getRun(first.runId), tail: f.storage.listRunEvents(first.runId).slice(-5) }));
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor", JSON.stringify({ lastResult, run: f.storage.getRun(first.runId), tail: f.storage.listRunEvents(first.runId).slice(-5) }));
     f.app.cancelDraft({ projectId: "p", runId: first.runId, operationId: "cancel-source", reason: "restart application" });
 
     const second = await f.app.runDraft({
@@ -768,7 +768,7 @@ it("accepts carried reviews only through their persisted source-run envelope", a
       userInstruction: "继续保存的流程",
     });
     assert.equal(f.storage.getRun(second.runId)?.stopReason, "CO_CREATION_CHECKPOINT");
-    assert.equal(f.storage.listRunEvents(second.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
+    assert.equal(f.storage.listRunEvents(second.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
 
     const resumed = await approveCurrentCheckpoint(f, second.runId, "approve-carried-review");
     assert.equal(resumed.ok, false, JSON.stringify(resumed));
@@ -786,8 +786,8 @@ it("invalidates stale reviews after a confirmed manual edit and then advances af
     const first = await f.app.runDraft(f.input);
     await approveCurrentCheckpoint(f, first.runId, "review-edit-outline");
     await approveCurrentCheckpoint(f, first.runId, "review-edit-draft");
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
-    const staleMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_editor`).at(-1)!;
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
+    const staleMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_reader`).at(-1)!;
 
     const beforeEdit = f.storage.inspectProject("p")!;
     const edited = f.app.saveBody({
@@ -803,17 +803,17 @@ it("invalidates stale reviews after a confirmed manual edit and then advances af
     if (!edited.ok) return;
 
     await approveCurrentCheckpoint(f, first.runId, "approve-edited-review");
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
     const invalidations = f.storage.listArtifactVersions("p", "report", `workflow-invalidated:${first.runId}`)
       .flatMap((version) => JSON.parse(version.content).markerIds ?? []);
     assert.ok(invalidations.includes(staleMarker.id));
-    const replacementMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_editor`).at(-1)!;
+    const replacementMarker = f.storage.listArtifactVersions("p", "report", `workflow:${first.runId}:review_reader`).at(-1)!;
     assert.notEqual(replacementMarker.id, staleMarker.id);
     const replacement = f.storage.getArtifactVersion(JSON.parse(replacementMarker.content).artifactVersionId)!;
     assert.equal(JSON.parse(replacement.content).bodyVersionId, edited.result.versionId);
 
     await approveCurrentCheckpoint(f, first.runId, "approve-replacement-review");
-    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
+    assert.equal(f.storage.listRunEvents(first.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
   } finally {
     f.close();
   }
@@ -918,7 +918,7 @@ it("reuses an approved rebuilt draft and resumes at its pending review without r
   try {
     const { second } = await rebuildDraftFromCarriedRevision(f, "approved-rebuild");
     await approveCurrentCheckpoint(f, second.runId, "approve-rebuilt-draft");
-    assert.equal(f.storage.listRunEvents(second.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
+    assert.equal(f.storage.listRunEvents(second.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
     const rebuiltBodyId = f.storage.inspectProject("p")!.latestBodyVersionId!;
     const rebuiltMarker = f.storage.listArtifactVersions("p", "report", `workflow:${second.runId}:draft`).at(-1)!;
     const rebuiltArtifactId = JSON.parse(rebuiltMarker.content).artifactVersionId;
@@ -931,7 +931,7 @@ it("reuses an approved rebuilt draft and resumes at its pending review without r
       expectedProjectRevision: f.storage.inspectProject("p")!.revision,
       userInstruction: "恢复已认可的返工稿",
     });
-    assert.equal(f.storage.listRunEvents(third.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_editor");
+    assert.equal(f.storage.listRunEvents(third.runId).findLast((event) => event.type === "run.waiting_user")?.payload.stage, "review_reader");
     assert.equal(f.storage.inspectProject("p")!.latestBodyVersionId, rebuiltBodyId);
     assert.equal(f.provider.requests.slice(requestCount).some(request => collaborationState(request)?.stage === "draft"), false);
     const carriedMarker = f.storage.listArtifactVersions("p", "report", `workflow:${third.runId}:draft`).at(-1)!;

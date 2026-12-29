@@ -442,7 +442,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(!scope && revisionGroups.length ? ['revisionGroups 标出前一轮为同一问题改过的几段。放在一起读，只删意思相同的复述，留下各段独有的判断、条件和呼应。'] : []),
     ...(revisionEchoes.length ? ['revisionEchoes 是修订后与前文重复的条件。前文已经讲过、后来只换种说法时，让后段接着讲主角，别把旁人的处境再带回来。条件或后果有变化时保留。'] : []),
     ...(practicalGuide ? ['这是实用指南。写清原有步骤时，保留原稿中的操作人、顺序和入口。'] : []),
-    '每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
+    '删去工作备注，保留有新意的照应。每条 quote 只逐字引用同一段内的文字。两段都要改时分两条提交，别把没改的邻段带进来。reason 用一句话说明。改小标题须引用带 Markdown 标记的整行，replacement 只填新标题文字，原有编号和主标题会保留。',
     '只回复 JSON {"lintEdits":{"edits":[]}}，稿件版本由程序绑定。每项填 kind、quote、replacement、reason。改小标题用 section_heading，改操作句或删半句用 wording，整段改写用 context，quote 须逐字引用完整原段，有无段号都一样。删除整段时 replacement 为空字符串。合并或压缩跨节的重复时，在保留的段落放完整意思，待删改的段落分别提交，不跨小标题引用。删整句的 replacement 留空，删半句时保留其余文字所需的句末标点。确实无需改动时 edits 可为空。',
   ].join('\n');
   const task = scope ? '请润色本次返工涉及的句段。' : openingRepeat
@@ -1868,7 +1868,7 @@ function restoresOrder(quote: string, replacement: string, cues: readonly OrderC
   });
 }
 
-type LintOptions = { checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
+type LintOptions = { sentenceOnly?: boolean; checkIntroducedRepeats?: boolean; checkDetachedReferences?: boolean; checkLocalSampleSizes?: boolean;
   orderCues?: () => readonly OrderCue[];
   /** Only for verifying a past receipt against a body already saved on disk. */
   legacySentenceChecks?: boolean;
@@ -2067,6 +2067,14 @@ function applyLocalEdits(content: string, bodyVersionId: string, input: unknown,
       if (!decoded.success) {
         const issue = decoded.error.issues[0]!;
         fail(`这条修改的字段不符合格式（${issue.path.join('.') || '整条'}）。`);
+      }
+      if (options.sentenceOnly) {
+        const item = decoded.data!;
+        if (item.kind !== 'wording' || !withinSentence(item.quote) || !withinSentence(item.replacement) ||
+            /[\r\n]/u.test(item.quote + item.replacement) ||
+            (!item.replacement.trim() && lintSentenceEnd.test(item.quote.trimEnd()))) {
+          fail('语言终审只润色同一句内的措辞，保留完整句子、标题与段落结构。');
+        }
       }
       const edit = narrowDeletion(decoded.data!);
       const change = locateEdit(edit);

@@ -67,7 +67,7 @@ const AUTHOR_HANDOFF_PROMPT = defineRolePrompt('conversation.handoff', '作者�
 export const AUTHOR_CONVERSATION_PROMPTS = [AUTHOR_DISCUSSION_PROMPT, AUTHOR_BODY_REVISION_PROMPT, AUTHOR_FACT_REVISION_PROMPT, AUTHOR_HANDOFF_PROMPT];
 
 export const AUTHOR_CONVERSATION_PURPOSE = 'writing-pack:author-conversation';
-const ROLES = ['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'central_revision', 'language_review', 'fact_check',
+const ROLES = ['research', 'outline', 'draft', 'review_editor', 'review_publish', 'review_reader', 'reader_revision', 'central_revision', 'language_review', 'fact_check',
   'topic_generator', 'topic_research', 'position', 'concretizer', 'empathy', 'title', 'opening', 'style_modeler', 'illustrator', 'memory', 'retrospective'] as const;
 
 function value<T>(result: MutationResult<T>): T {
@@ -208,7 +208,7 @@ export function startAuthorConversation(options: {
       }
     }
     if (pendingReview && requestedAction === null) {
-      const next = pendingReview.stage === 'review_editor' ? (pendingReview.finalPublication ? '读者三人组' : '发布审校专家')
+      const next = pendingReview.stage === 'review_editor' ? (pendingReview.readerFirst ? '周一稿' : pendingReview.finalPublication ? '读者三人组' : '发布审校专家')
         : pendingReview.finalPublication ? '事实核查' : '读者三人组';
       // Replace only a redundant generic handoff question, never substantive
       // review questions or findings. One program-owned question names the recipient.
@@ -232,7 +232,7 @@ export function startAuthorConversation(options: {
         reply = '这组标题先保留。你想用哪一个？告诉我序号、标题或描述你喜欢的那个即可，也可以继续调整。确认标题后再继续核查，正文不重写。';
       }
     }
-    if (!readerRetestBinding && !/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者试读、事实核查），不要求用户填写它们。');
+    if (!readerRetestBinding && !/(?:ID|UUID|内部|技术)/iu.test(input.userInstruction) && /(?:contentHash|versionId|candidateVersionId|publicationCandidates|reader_revision|central_revision|language_review|review_editor|review_publish|review_reader|fact_check|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-)/iu.test(reply)) throw new ToolExecutionFault('AUTHOR_REPLY_TOO_TECHNICAL', '用普通作者能理解的语言回复，不暴露内部ID、hash、工具字段或英文阶段名（改为：集中修订、语言终审、编辑审校、发布审校、读者试读、事实核查），不要求用户填写它们。');
     const recordedBodyVersionId = savedBodyVersionId !== undefined ? savedBodyVersionId : (body?.versionId ?? null);
     const saved = value(storage.commitArtifactVersion({ operationId: context.operationId, projectId: project.id,
       expectedProjectRevision: storage.inspectProject(project.id)!.revision, kind: 'report', logicalKey: `author-turn:${context.runId}`,
@@ -514,7 +514,7 @@ export function startAuthorConversation(options: {
     illustrationPlan: storage.listArtifactVersions(project.id, 'report', 'author-illustration-plan').slice(-1).map(plan => ({ id: plan.id, ...JSON.parse(plan.content) })),
     selectedPublication: project.currentTitleVersionId ? storage.getArtifactVersion(project.currentTitleVersionId)?.content : null,
     locks: storage.listBodyBlockLocks(project.id) };
-  const uncertainScope = checkpoint?.nextStage === 'central_revision' && !!body && needsScopedPreview(input.userInstruction, body.content);
+  const uncertainScope = (checkpoint?.nextStage === 'central_revision' || checkpoint?.nextStage === 'reader_revision') && !!body && needsScopedPreview(input.userInstruction, body.content);
   const previewOnlyRevision = uncertainScope || isPreviewOnlyRevisionRequest(input.userInstruction);
   const mayResume = (decision: string) => !previewOnlyRevision && isCheckpointTransitionIntent(decision, checkpoint);
   const intent = createConversationIntent({ storage, projectId: project.id, sessionId: input.sessionId, uncertainScope,
@@ -547,7 +547,7 @@ export function startAuthorConversation(options: {
       ...(checkpoint ? [
         'approve_checkpoint',
         ...(!pendingReview ? ['revise_checkpoint' as const] : []),
-        ...(checkpoint.nextStage === 'central_revision' && body ? ['revise_body' as const] : []),
+        ...((checkpoint.nextStage === 'central_revision' || checkpoint.nextStage === 'reader_revision') && body ? ['revise_body' as const] : []),
       ] as const : []),
       'discuss',
       ...(bodyVersions.length >= 2 ? ['rollback_body' as const] : []),

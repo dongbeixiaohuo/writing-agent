@@ -12,8 +12,8 @@ test('reader simulation and final review responsibilities are explicit', () => {
   assert.match(stageRoleCopy('review_reader').action, /各自试读.*当时的感受/u);
   assert.match(stageRoleCopy('review_editor').action, /角度、特色和读感/);
   assert.match(stageRoleCopy('language_review').role, /终审/);
-  assert.match(stageRoleCopy('language_review').action, /去掉工作腔.*保留作者声音/);
-  assert.match(stageRoleCopy('review_publish').action, /逻辑与语病/);
+  assert.match(stageRoleCopy('language_review').action, /润色句内措辞.*保留作者声音/);
+  assert.match(stageRoleCopy('review_publish').action, /前后矛盾和歧义/);
 });
 
 test('program generated confirmation summaries render Markdown in the actual user bubble', () => {

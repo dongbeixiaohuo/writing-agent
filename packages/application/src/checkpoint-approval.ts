@@ -11,7 +11,7 @@ export interface CheckpointApproval {
 /** A labelled UI action is already a decision, not text requiring NLP. Save it
  * through the same durable receipt/outbox used by conversation handoffs. */
 export async function approveStageCheckpoint(storage: WritingApplicationStorage, input: {
-  projectId: string; runId: string; operationId: string; approval: CheckpointApproval;
+  projectId: string; runId: string; operationId: string; approval: CheckpointApproval; keepTrialDraft?: boolean;
 }): Promise<void> {
   let operationId = input.operationId;
   let sourceRunId = `checkpoint-approval:${operationId}`;
@@ -53,7 +53,8 @@ export async function approveStageCheckpoint(storage: WritingApplicationStorage,
   if (storage.listRuns(project.id).some(r => ['running', 'queued', 'paused'].includes(r.status) && r.id !== sourceRunId)) {
     throw new ToolExecutionFault('RUN_ALREADY_ACTIVE', '请等待当前运行完成后确认。');
   }
-  const userMessage = '认可当前阶段，继续下一步';
+  const userMessage = input.keepTrialDraft && checkpoint.stage === 'review_reader' && checkpoint.nextStage === 'reader_revision'
+    ? '跳过本次修改，保留原稿继续' : '认可当前阶段，继续下一步';
   if (!previous) storage.startRun({ projectId: project.id, sessionId: run.sessionId, runId: sourceRunId,
     operationId, purpose: 'writing-pack:author-conversation',
     planVersion: 'explicit-checkpoint-approval-v1', displayInstruction: userMessage });

@@ -1,5 +1,5 @@
 import type { WritingApplicationStorage } from './index.js';
-import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
+import { isPublicationPlan, READER_FIRST_PLAN } from '../../writing-pack/src/index.js';
 
 export const reviewStages = ['review_editor', 'review_publish'] as const;
 export type ReviewStage = typeof reviewStages[number];
@@ -14,5 +14,5 @@ export function pendingReviewCheckpoint(storage: WritingApplicationStorage, proj
   const stage = wait?.payload.stage;
   if (!isReviewStage(stage)) return null;
   const artifact = storage.listArtifactVersions(projectId, 'review', `${stage}:${run.id}`).at(-1);
-  return { runId: run.id, stage, artifact, eventSeq: wait!.projectSeq, finalPublication: run.planVersion === FINAL_PUBLICATION_PLAN };
+  return { runId: run.id, stage, artifact, eventSeq: wait!.projectSeq, readerFirst: run.planVersion === READER_FIRST_PLAN, finalPublication: isPublicationPlan(run.planVersion) };
 }

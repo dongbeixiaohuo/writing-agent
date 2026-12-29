@@ -102,11 +102,15 @@ function structuredStageFixtureArgs(state: CollaborationFixtureState, args: Reco
   } };
   if (state.stage === 'research' && state.editorialPlanRequired) return { ...args, content: plannedResearchContent(args.content) };
   if (state.stage === 'review_publish' && state.baseBodyVersionId) {
+    if (state.reviewOutputSchema && !state.reviewOutputSchema.required.includes('lintEdits')) {
+      return { ...args, findings: args.findings ?? [] };
+    }
     return { ...args, findings: args.findings ?? [], lintEdits: args.lintEdits ?? { baseBodyVersionId: state.baseBodyVersionId, edits: [] } };
   }
   if (state.stage === 'language_review' && state.baseBodyVersionId) {
-    const before = state.body?.split('\n\n') ?? [];
-    const after = typeof args.content === 'string' ? args.content.split('\n\n') : [];
+    const sentences = (value: string) => value.split(/\n\n|(?<=[。！？])(?=[^\n])/u);
+    const before = sentences(state.body ?? '');
+    const after = typeof args.content === 'string' ? sentences(args.content) : [];
     const edits = before.length === after.length ? before.flatMap((quote, index) =>
       quote !== after[index] && !quote.startsWith('#') ? [{
         kind: 'wording', quote, replacement: after[index], reason: '按夹具保存可定位的措辞变化。',
@@ -160,6 +164,7 @@ export interface CollaborationFixtureState {
   readerValueRequired?: boolean;
   factCheck?: { status: string };
   reviewFindingsRequired?: boolean;
+  reviewOutputSchema?: { required: string[] };
   baseBodyVersionId?: string;
   body?: string;
   reviewClosure?: { findings: BoundReviewFinding[]; reviewVersionIds: string[]; reportVersionIds: string[]; evidenceIds: string[] };

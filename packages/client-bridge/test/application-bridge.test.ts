@@ -156,6 +156,7 @@ class BridgeWritingProvider extends ModelProviderBase {
         research: JSON.stringify({ claims: [], notes: '仅使用授权材料，没有外部事实。' }),
         outline: '# 提纲\n\n1. 现状\n2. 方法\n3. 行动',
         draft: '# Bridge 持久草稿\n\n正文只来自自有 Application Service。',
+        reader_revision: '# Bridge 持久草稿\n\n正文只来自自有 Application Service，并已完成试读后改稿。',
         review_editor: '结构完整；没有发现越权补写。',
         review_reader: '读者可以理解，建议保留当前表达。',
         review_publish: '发布边界明确。',
@@ -1129,7 +1130,7 @@ describe("Application Service client bridge", () => {
       await waitUntil(() => storage.getRun(first.runId)?.status === "completed");
       await bridge.refresh();
       const snapshot = bridge.getSnapshot();
-      assert.equal(snapshot.previewDocument.version, 3);
+      assert.equal(snapshot.previewDocument.version, 4);
       assert.match(snapshot.previewDocument.body, /Bridge 持久草稿/u);
       assert.equal(snapshot.activeRunId, null);
       const timeline = snapshot.timelineBySession[snapshot.selectedSessionId] ?? [];
@@ -1199,8 +1200,9 @@ describe("Application Service client bridge", () => {
           ["research", "completed"],
           ["outline", "completed"],
           ["draft", "completed"],
-          ["review_editor", "completed"],
           ["review_reader", "completed"],
+          ["reader_revision", "completed"],
+          ["review_editor", "completed"],
           ["central_revision", "completed"],
           ["language_review", "completed"],
           ["review_publish", "completed"],
@@ -1217,13 +1219,15 @@ describe("Application Service client bridge", () => {
       assert.match(process.outline?.content ?? "", /提纲/u);
       assert.deepEqual(
         process.reviews.map((review) => review.stage),
-        ["review_editor", "review_reader", "review_publish"],
+        ["review_reader", "review_editor", "review_publish"],
       );
       const draftVersionId = snapshot.revisionWorkspace.versions[0]?.id;
       assert.notEqual(draftVersionId, undefined);
       assert.equal(process.reviews[0]?.bodyVersionId, draftVersionId);
-      assert.equal(process.reviews[1]?.bodyVersionId, draftVersionId);
-      assert.equal(process.reviews[1]?.label, '读者试读');
+      const revisedVersionId = snapshot.revisionWorkspace.versions[1]?.id;
+      assert.ok(revisedVersionId && revisedVersionId !== draftVersionId);
+      assert.equal(process.reviews[1]?.bodyVersionId, revisedVersionId);
+      assert.equal(process.reviews[0]?.label, '读者试读');
       assert.notEqual(snapshot.previewDocument.id, draftVersionId);
       assert.equal(process.reviews[2]?.bodyVersionId, snapshot.previewDocument.id);
 
@@ -1235,7 +1239,7 @@ describe("Application Service client bridge", () => {
       const latestProcess = bridge.getSnapshot().materialProcessWorkspace;
       assert.deepEqual(
         latestProcess.reviews.map((review) => review.stage),
-        ["review_editor", "review_reader", "review_publish"],
+        ["review_reader", "review_editor", "review_publish"],
       );
       assert.equal(
         latestProcess.reviews.every((review) => review.runId === second.runId),
@@ -1456,7 +1460,7 @@ describe("Application Service client bridge", () => {
       await waitUntil(() => storage.getRun(runId)?.status === "cancelled");
       await new Promise((resolve) => setTimeout(resolve, 20));
       await bridge.refresh();
-      assert.equal(storage.listArtifactVersions("project-1", "body", "main").length, 3);
+      assert.equal(storage.listArtifactVersions("project-1", "body", "main").length, 4);
       assert.notEqual(bridge.getSnapshot().previewDocument.id, null);
       assert.equal(bridge.getSnapshot().activeRunId, null);
     } finally {

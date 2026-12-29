@@ -102,7 +102,7 @@ export interface ToolActivity {
     state: ToolState;
 }
 export type TimelineItem = ChatMessage | ToolActivity;
-export type WritingWorkflowStageId = 'research' | 'outline' | 'draft' | 'review_editor' | 'review_publish' | 'review_reader' | 'central_revision' | 'language_review' | 'fact_check';
+export type WritingWorkflowStageId = 'research' | 'outline' | 'draft' | 'review_editor' | 'review_publish' | 'review_reader' | 'reader_revision' | 'central_revision' | 'language_review' | 'fact_check';
 export interface WorkflowStageView {
     id: WritingWorkflowStageId | 'title';
     label: string;
@@ -250,7 +250,7 @@ export interface ModelFailureEvidence {
     connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused';
     retryAfterMs?: number;
     /** Safe structured classification for MODEL_RESPONSE_INVALID (no raw secrets or transcripts). */
-    responseIssue?: 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
+    responseIssue?: 'conflicting_response' | 'provider_stream_error' | 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
     toolName?: string;
     invalidFields?: readonly string[];
     itemRefs?: readonly string[];

@@ -33,7 +33,7 @@ import { intakeSearchSources } from '../../application/src/intake-search.js';
 import { hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from '../../application/src/collaboration.js';
 import { hasPendingFixedFactAssignment, RESTORED_APPROVED_CENTRAL_REVISION } from '../../application/src/workflow-tools.js';
 import {
-  FINAL_PUBLICATION_PLAN, workflowStageSequence,
+  isPublicationPlan, READER_FIRST_PLAN, workflowStageSequence,
   type WritingWorkflowStage,
 } from "../../writing-pack/src/index.js";
 import {
@@ -176,6 +176,7 @@ const AUTHOR_ACTOR_LABELS: Readonly<Record<string, string>> = {
   review_editor: "编辑审校",
   review_publish: "发布审校",
   review_reader: "模拟读者",
+  reader_revision: "试读后改稿",
   central_revision: "修订主笔",
   language_review: "语言终审",
   fact_check: "事实核查",
@@ -898,7 +899,7 @@ function timelineForSession(
       }
       if (reason === 'PARALLEL_TEXT_ALL_FAILED') {
         items.push({ id:event.id, kind:'tool', audience:'conversation', label:'模拟读者未完成',
-          detail:'模拟读者 Agent 暂时没能完成反馈。稿件和之前的审校意见仍在，可以只重试读者反馈这一步。', state:'failure' });
+          detail:'模拟读者 Agent 暂时没能完成反馈。已保存的稿件仍在，可以只重试读者反馈这一步。', state:'failure' });
         continue;
       }
       if (reason === 'STAGE_OUTPUT_NOT_SAVED') {
@@ -923,11 +924,13 @@ function timelineForSession(
         if (researchVersionId) appendSavedStage(event, event.runId, 'research', researchVersionId, createdAt);
         const question = stage === 'research' ? '可以用这版资料开始做提纲吗？想重点写哪件事，也可以直接告诉我。'
           : stage === 'outline' ? '要按这份安排写初稿吗？也可以直接告诉我怎么改。'
+          : stage === 'draft' && textPayload(event.payload, 'nextStage') === 'review_reader' ? '确认后交给三位读者分别试读，也可以先说说想改哪里。'
           : stage === 'draft' ? '初稿这样写可以吗？确认后我继续审校，也可以直接告诉我怎么改。'
-          : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后${textPayload(event.payload, 'nextStage') === 'review_publish' ? '交给发布审校专家' : '由读者三人组试读'}。`
+          : stage === 'review_editor' ? `编辑审校的建议你认可吗？可以先讨论、调整；确认后${textPayload(event.payload, 'nextStage') === 'review_publish' ? '交给发布审校专家' : textPayload(event.payload, 'nextStage') === 'central_revision' ? '由周一稿按意见修订' : '由读者三人组试读'}。`
           : stage === 'review_publish' ? '发布审校的建议你认可吗？可以先讨论、调整，再继续。'
+          : stage === 'review_reader' && textPayload(event.payload, 'nextStage') === 'reader_revision' ? '继续后周一稿会参考试读原话自主改稿，再交挑刺姐独立审读。你也可以指定改法。'
           : stage === 'review_reader' ? '试读结束。你可以直接继续，也可以说说你想改哪里。'
-          : stage === 'central_revision' ? '集中修订后的全文这样可以吗？确认后交给终审 Agent 复核问题是否解决，并打磨文字；也可以直接提出修改。'
+          : stage === 'central_revision' ? '集中修订后的全文这样可以吗？确认后交给林顺句润色语句；也可以直接提出修改。'
           : stage === 'language_review' && textPayload(event.payload, 'nextStage') === 'review_publish'
             ? '这一版文字你认可吗？确认后交给陆把关检查前后矛盾和语病。'
           : stage === 'language_review' ? '这一版文字你认可吗？确认后继续下一步，也可以直接说想改哪里。'
@@ -1019,7 +1022,7 @@ function runRecordView(
   const factCheckOnly = purpose === 'writing-pack:fact-check' || displayInstruction === "重新核查当前稿件";
   const planned: readonly WritingWorkflowStage[] = ['writing-pack:intake', 'writing-pack:author-conversation'].includes(purpose ?? '') ? [] : factCheckOnly
     ? ["fact_check"]
-    : workflowStageSequence(projection.project.mode, run.planVersion === FINAL_PUBLICATION_PLAN);
+    : workflowStageSequence(projection.project.mode, isPublicationPlan(run.planVersion), run.planVersion === READER_FIRST_PLAN);
   const state = new Map<WorkflowStageView['id'], WorkflowStageView["status"]>();
   const rework = new Map<WritingWorkflowStage, NonNullable<WorkflowStageView['rework']>>();
   const carriedStages = new Set<WritingWorkflowStage>();
@@ -2437,7 +2440,10 @@ export class ApplicationClientBridge implements ClientBridge {
         if (options.checkpointApproval) {
           if (decision !== 'resume' || feedback) throw new Error('CHECKPOINT_DECISION_REQUIRED');
           await this.#service.approveStageCheckpoint({ projectId, runId, operationId,
-            approval: options.checkpointApproval });
+            approval: options.checkpointApproval,
+            // The paired action explicitly promises to skip the edit and keep the draft.
+            keepTrialDraft: this.#snapshot.recoverableRuns.some(item => item.sessionId === run.sessionId &&
+              item.stopReason === 'CONVERSATION_TURN_RETRY') });
           await this.refresh();
           return;
         }
