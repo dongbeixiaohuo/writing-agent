@@ -26,6 +26,7 @@ export class ImmediateWorkflowProvider extends ModelProviderBase {
         research: JSON.stringify({ claims: [], notes: '合成测试材料不包含外部事实。' }),
         outline: '# 提纲\n\n1. 背景\n2. 方法\n3. 结论',
         draft: '# 回归草稿\n\n快速项目已成功生成初稿。',
+        reader_revision: '# 回归草稿\n\n试读之后，主笔保留了草稿的故事。',
         review_editor: '结构清楚，没有发现材料越权。',
         review_reader: '读者可以理解当前稿件。',
         review_publish: '发布边界明确。',

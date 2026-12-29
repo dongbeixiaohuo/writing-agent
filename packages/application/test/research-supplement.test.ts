@@ -267,6 +267,9 @@ test('event commentary follows the reported process through the handoffs and sen
   assert.match(openingFields.readerPayoff.description, /可核对的具体对象/u);
   assert.match(openingFields.readerPayoff.description, /哪一处会改主意/u);
   assert.match(openingFields.narrativePlan.properties.analysisSections.description, /留给后半篇/u);
+  assert.match(openingFields.narrativePlan.properties.analysisSections.description, /新原因、例外或后果留给后半篇.*难处.*早看见/u);
+  assert.match(openingFields.narrativePlan.properties.openingSituation.description, /动作或一句原话起笔/u);
+  assert.doesNotMatch(withPlan.outlineRequest!.messages[0]!.content, /最耐人寻味的落差留到后半篇/u);
   assert.match(openingFields.narrativePlan.properties.analysisSections.description, /分辨概念.*移到.*当事人处境.*作者指定讲解/u);
   assert.doesNotMatch(outlineState.readerPerspective.use, /把能当场用的这一招/u);
   assert.match(openingFields.narrativePlan.properties.openingSituation.description, /作者指定开头/u);
@@ -577,4 +580,32 @@ test('an unequal rule must be grounded in both the original speaker and the sele
   assert.deepEqual(confirmedWritingFocus(question, ['老师总说接送要准时，自己却经常拖堂']).comparison?.sides, ['老师', '家长']);
   assert.equal(confirmedWritingFocus(question, ['介绍接送安排']).comparison, undefined);
   assert.equal(confirmedWritingFocus('接送时间怎么安排？', ['老师总说放学不要迟到']).comparison, undefined);
+});
+
+test('discovery keeps a case and its later consequence together in one verbatim preview when they fit', () => {
+  const first = '他把店里最后一盏灯留给了夜班的邮递员。';
+  const later = '隔天，邮递员带着修灯师傅又回来了。';
+  const text = '地名由来。'.repeat(166) + first + '入冬了。'.repeat(80) + later + '店里安静了。'.repeat(250);
+  assert.ok(text.slice(0, 900).includes(first) && !text.slice(0, 900).includes(later));
+  const ledger = JSON.stringify({ claims: [first, later].map((quote, i) => ({ source_url: publicUrl,
+    source_quote: quote, claim_text: '不能用作引语的归纳', claim_type: 'case_report', evidence_id: i ? 'E042' : 'E023' })) });
+  const preview = discoveryPreviews([source(publicUrl, text)], ledger)[0]!.text;
+  assert.equal(preview.length, 900);
+  assert.ok(text.includes(preview) && preview.includes(first) && preview.includes(later));
+});
+
+test('an indexed interview preview starts with the selected speaker rather than an unrelated opening example', () => {
+  const intro = '有人把工牌交还给了门卫。' + '城市里的变化。'.repeat(88);
+  const profile = '02：陈诚，31岁，质检员\n他把工牌放回抽屉，去隔壁借了扳手。';
+  const text = intro + '\n' + profile + '后来他才知道那台机器为什么停了。'.repeat(80);
+  const ledger = (name: string) => JSON.stringify({ claims: [{ source_url: publicUrl,
+    source_quote: text.slice(0, 900), claim_text: name + '去借扳手', claim_type: 'case_report', evidence_id: 'E042' }] });
+  const reading = source(publicUrl, text);
+  const chosen = discoveryPreviews([reading], ledger('陈诚'))[0]!.text;
+  assert.ok(chosen.trimStart().startsWith(profile) && text.includes(chosen));
+  assert.ok(!chosen.includes('交还给了门卫') && chosen.length <= 900);
+  assert.equal(discoveryPreviews([reading], ledger('其他人'))[0]!.text, text.slice(0, 900));
+  assert.equal(reading.text, text);
+  const short = text.slice(0, 900);
+  assert.equal(discoveryPreviews([source(publicUrl, short)], ledger('陈诚'))[0]!.text, short);
 });

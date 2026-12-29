@@ -126,12 +126,14 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
       revisionReturn?: { reportId: string; bodyVersionId: string };
       revisionComparison?: { originalVersionId: string; revisedVersionId: string };
       baseBodyVersionId?: string;
+      currentArticle?: string;
+      reviewOutputSchema?: { required: string[] };
       artifacts?: Array<{ id: string; kind?: string; content: string }>;
     };
     const expert = collaboration !== null && collaboration.actor !== "director";
     const reading = (article: string) => ({ verdict: 'delivered', takeaway: '理解作者的散步感受。',
       quote: article.trim().slice(0, 200), reason: '离线流程演示，不评价真实文章质量。', repairTarget: '保留当前合成文本。', queries: [], questions: [] });
-    const boundBody = collaboration?.artifacts?.find(artifact => artifact.kind === 'body')?.content;
+    const boundBody = collaboration?.currentArticle ?? collaboration?.artifacts?.find(artifact => artifact.kind === 'body')?.content;
     if (collaboration?.stage === 'review_editor' && !request.tools?.some(tool => tool.name === 'submit_writing_stage')) {
       const content = '保留克制的第一人称和散步时的具体感受。';
       yield { type: 'text_delta', delta: collaboration.reviewFindingsRequired ? JSON.stringify({ content, findings: [],
@@ -140,7 +142,8 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
     }
     if ((collaboration?.stage === 'language_review' || collaboration?.stage === 'review_publish') && collaboration.baseBodyVersionId) {
       const lintEdits = { baseBodyVersionId: collaboration.baseBodyVersionId, edits: [] };
-      const output = collaboration.stage === 'review_publish' ? { content: '已复核成稿。', findings: [], lintEdits } : { lintEdits };
+      const output = collaboration.stage === 'review_publish' ? { content: '已复核成稿。', findings: [],
+        ...(collaboration.reviewOutputSchema?.required.includes('lintEdits') ? { lintEdits } : {}) } : { lintEdits };
       yield { type: 'text_delta', delta: JSON.stringify(output) };
       yield { type: 'completed', finishReason: 'stop' }; return;
     }
@@ -268,6 +271,7 @@ class DeterministicWritingMockProvider extends ModelProviderBase {
         ? [["review_publish", "必须修改：无。\n\n可选优化：发布前检查标题。\n\n建议保留：不夸大材料。"]] as const
         : []),
       ["review_reader", "# 模拟读者反应\n\n离线模拟：还行，能读懂，可能留着再读。"],
+      ["reader_revision", savedDraft],
       ["central_revision", savedDraft],
       ["language_review", savedDraft],
     ];

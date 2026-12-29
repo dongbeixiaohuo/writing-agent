@@ -92,12 +92,16 @@ export function readTrialResponse(text: string, lastScreen: boolean, closing: bo
     ...(confirmed.length && conversation ? { conversation } : {}) };
 }
 
+function endOfScreen(page: string) {
+  const tail = page.trim().split(/\r?\n/u).at(-1)!;
+  const chars = Array.from(tail);
+  return chars.length > 36 ? `…${chars.slice(-35).join('')}` : tail;
+}
+
 function readingPosition(screens: readonly string[], turn: number, left: boolean): string {
   if (screens.length === 1) return '';
   if (turn === screens.length) return `滑到第 ${turn} 屏（末屏）\n\n`;
-  const tail = screens[turn - 1]!.trim().split(/\r?\n/u).at(-1)!;
-  const chars = Array.from(tail);
-  const excerpt = chars.length > 36 ? `…${chars.slice(-35).join('')}` : tail;
+  const excerpt = endOfScreen(screens[turn - 1]!);
   const status = left ? `第 ${turn} 屏划走` : `展示到第 ${turn} 屏`;
   return `${status} · 这屏到「${excerpt}」\n\n`;
 }
@@ -201,6 +205,19 @@ export function readerExitScreens(article: string, report: string,
   });
 }
 
+/** Reuse only explicit exits matching this rendering. The next sentence
+ * locates the transition for the writer, never for the trial reader. */
+export function readerExitTransitions(article: string, report: string) {
+  const pages = readingScreens(article);
+  const matches = readerExitScreens(article, report, [{ id: 'body', start: 0, end: article.length }]);
+  return matches.map(({ screen, exits }) => {
+    const visibleThrough = endOfScreen(pages[screen - 1]!);
+    const following = pages[screen]!.trimStart();
+    return { screen, exits, visibleThrough,
+      nextStartsWith: following.split(/(?<=[。！？])|\r?\n/u)[0]! };
+  });
+}
+
 function stripQuoted(text: string): string {
   return text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, '').trim();
 }
@@ -226,13 +243,19 @@ function mentionedReaderIds(clause: string, reactions: readonly ParsedReaderReac
 export function extractReaderRetestContext(instruction: string | null | undefined): string | undefined {
   const text = instruction?.trim();
   if (!text) return undefined;
-  const residual = text
-    .replace(/(?:不改正文|不要改正文|别改正文|不改稿|不要改稿|不重写|不重跑(?:写作|核查|事实核查)?|只重测|仅重测|只试读|仅试读)/gu, '')
-    .replace(/(?:请|麻烦|帮我|帮忙|按|根据|针对|基于|就|只)?(?:当前|现在|这版|最新|最终)?(?:的)?(?:成稿|正文|文章|稿件|初稿|草稿|标题|主标题|配文|分发文案)/gu, '')
-    .replace(/(?:请|麻烦|帮我|帮忙|再|重新|再让|重新让|让)?(?:三位|三名|三个)?(?:独立的?)?(?:模拟)?(?:读者)?(?:再|重新)?(?:模拟)?(?:读者)?(?:试读|重测|测|读|看|反馈|反应)(?:一遍|一次|一下|看看)?/gu, '')
-    .replace(/[和与及并、，,。！!？?；;：:\s]+/gu, '');
-  if (!residual) return undefined;
-  return text;
+  // Routing requests (including a request for a particular verdict) aren't
+  // a situation in which the reader is using their phone.
+  const scenario = text.split(/[，,。！!？?；;\n]+/u).map(part => part.trim()).filter(part => {
+    if (!part) return false;
+    const residual = part
+      .replace(/(?:不|不要|别|无需)(?:再)?(?:改动|修改|重写|改|重跑)(?:稿件|稿|正文|写作|事实核查|核查)?/gu, '')
+      .replace(/(?:三个人|三位|三名|三个)?(?:模拟)?读者(?:三人组)?|三人组|三个人|三位|三个/gu, '')
+      .replace(/重新|重测|试读|重读|反馈|评价|反应|阅读|读完|读|一遍|一次|一下|看看|再看|重跑/gu, '')
+      .replace(/当前|现在|这版|最新版?|最终|选定|完整|成稿|正文|文章|稿件|初稿|草稿|主标题|标题|配文|分发文案/gu, '')
+      .replace(/请|麻烦|帮我|帮忙|给我|独立|分别|只需|按照|根据|针对|基于|各自|各|再|让|用|按|就|只|仅|的|和|与|及|并|、|\s/gu, '');
+    return !!residual && !/^(?:只|仅|请)?(?:告诉我|给我|看看|看下|看一看).*(?:反馈|读完|愿意转发|愿意分享|读到哪|在哪.*划走)/u.test(part);
+  });
+  return scenario.join('，') || undefined;
 }
 
 /**
@@ -351,7 +374,8 @@ export function createReaderTextTasks(input: {
           const closing = result.closing === true;
           const { status, actions, reaction, conversation } = readTrialResponse(result.text, turn === screens.length, closing);
           const quote = reaction ? reaction.split('\n').map(line => `> ${line}`).join('\n') : '';
-          const decisions = [status && status !== '划走' ? status : '',
+          const decisions = [!status && (paged || reader.prompt.endsWith(READER_INVITATION)) ? '阅读选择不明' : '',
+            status && status !== '划走' ? status : '',
             actions.length ? `模拟意愿 · ${conversation ? '此刻 ' : ''}${actions.join('、')}` : '',
             conversation ? `聊起时 · ${conversation}` : ''].filter(Boolean);
           const position = readingPosition(screens, turn, status === '划走').trimEnd();

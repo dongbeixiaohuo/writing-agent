@@ -96,6 +96,7 @@ export type WritingWorkflowStageId =
   | 'review_editor'
   | 'review_publish'
   | 'review_reader'
+  | 'reader_revision'
   | 'central_revision'
   | 'language_review'
   | 'fact_check'
@@ -118,6 +119,7 @@ export const WORKFLOW_STAGE_LABELS: Readonly<Record<WritingWorkflowStageId, stri
   draft: '完整初稿',
   review_editor: '编辑审校',
   review_reader: '读者试读',
+  reader_revision: '试读后改稿',
   central_revision: '集中修订',
   language_review: '语言终审',
   review_publish: '发布审校',

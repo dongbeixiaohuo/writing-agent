@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { createReaderTextTasks, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
+import { createReaderTextTasks, extractReaderRetestContext, readerExitTransitions, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { finalLintMessages } from '../src/focused-review.js';
 
@@ -13,6 +13,10 @@ it('matches real exit screens to existing targets without promoting a reaction i
     text: '删掉全文。\n第 2 屏划走 · 这屏到「走廊里还亮着灯。」',
   })));
   const targets = articleParagraphs(article).filter(p => ['p2', 'p4'].includes(p.id));
+  assert.deepEqual(readerExitTransitions(article, report), [
+    { screen: 1, exits: 2, visibleThrough: '走廊里还亮着灯。', nextStartsWith: '没等到开门。' },
+  ]);
+  assert.deepEqual(readerExitTransitions(article, report.replaceAll('这屏到', '旧屏到')), []);
   assert.deepEqual(readerExitScreens(article, report, targets), [{ screen: 1, exits: 2, overlap: ['p2'] }]);
   assert.deepEqual(readerExitScreens(article, report, targets.slice(1)), []);
   assert.deepEqual(readerExitScreens(article, report.replaceAll('这屏到', '旧屏到'), targets), []);
@@ -100,6 +104,9 @@ it('offers just the opening, preserves all prose in order and identifies the las
   assert.doesNotMatch(rendered, /下一屏|末段独有/u);
   const direct = batch.combine([{ id:'a',actor:'reader',requestId:'r',snapshotId:'s',ok:true,text:'心里堵得慌。',turn:1 }]);
   assert.match(direct,/展示到第 1 屏/u);
+  assert.match(direct, /阅读选择不明/u);
+  assert.deepEqual(readerExitTransitions(article, direct), []);
+  assert.doesNotMatch(direct, /读完|模拟意愿/u);
   assert.doesNotMatch(direct,/划走/u);
 });
 
@@ -149,4 +156,23 @@ it('distinguishes unusable feedback from an absent response without displaying i
   const text = batch.combine([{ id: 'c', actor: 'review_reader_c', requestId: 'c', snapshotId: 'c', ok: false, code: 'PARALLEL_TEXT_INVALID' }]);
   assert.match(text, /模拟读者 C · 林秋（上海·项目主管） · 反馈未完成[\s\S]*反馈暂时无法使用/u);
   assert.doesNotMatch(text, /PARALLEL_TEXT_INVALID|未自动重试|没有编造/u);
+});
+
+it('does not show a retest command, editing constraint or desired outcome to the readers', () => {
+  const order = '请让读者三人组用当前选定的标题和完整正文重新试读，只给我三个人的试读反馈，不改动稿件。';
+  assert.equal(extractReaderRetestContext(order), undefined);
+  assert.equal(extractReaderRetestContext('请三位模拟读者独立重读，看看几个人愿意转发，不改稿。'), undefined);
+  assert.equal(extractReaderRetestContext('请重新试读，地铁上信号断断续续，别改稿。'), '地铁上信号断断续续');
+  assert.equal(extractReaderRetestContext('下班后一个人等公交'), '下班后一个人等公交');
+  const trial = createReaderTextTasks({ article: '明天再来。', readingContext: extractReaderRetestContext(order) });
+  for (const reader of trial.tasks) assert.equal(reader.messages[1]!.content, '明天再来。');
+});
+
+it('does not count reaching the last screen as completing it or expressing intent to share', () => {
+  const trial = createReaderTextTasks({ article: '错过了最后一班船。'.repeat(200) });
+  const turn = trial.followUp!.userMessages.length + 1;
+  const report = trial.combine([{ id: 'a', actor: 'reader', requestId: 'r', snapshotId: 's', ok: true,
+    text: '我可能会讲给同事听。\n此刻：发原文\n聊起时：给看原文', turn }]);
+  assert.match(report, /末屏[\s\S]*阅读选择不明/u);
+  assert.doesNotMatch(report, /读完|模拟意愿/u);
 });

@@ -136,7 +136,7 @@ export interface RuntimeEvent {
   readonly occurredAt: string;
 }
 
-const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const;
+const assignedModelStages = ['research', 'outline', 'draft', 'review_editor', 'reader_revision', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const;
 
 // An ID change invalidates the entire stream before any tool can run.
 // Allow a manual restart of a bound step without reusing its partial answer.
@@ -151,7 +151,7 @@ export function recoverableRejectedReply(request: { actor?: unknown; fixedFactBi
     return Boolean(request.fixedFactBinding);
   }
   return typeof request.actor === 'string' &&
-    ['research', 'outline', 'draft', 'review_editor', 'central_revision', 'language_review', 'review_publish'].includes(request.actor);
+    ['research', 'outline', 'draft', 'review_editor', 'reader_revision', 'central_revision', 'language_review', 'review_publish'].includes(request.actor);
 }
 
 /** Recognize saved model failures that can resume the assigned stage. */

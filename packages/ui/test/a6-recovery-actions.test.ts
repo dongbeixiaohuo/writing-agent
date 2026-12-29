@@ -95,7 +95,7 @@ class A6WorkflowProvider extends ImmediateWorkflowProvider {
       return;
     }
     const state = collaborationState(request) as unknown as Record<string, unknown> | null;
-    if (state?.actor === 'central_revision' && state.revisionMode === 'author_directed') {
+    if (state?.actor === 'reader_revision' && state.revisionMode === 'author_directed') {
       yield { type: 'text_delta', delta: this.revisedMarkdown };
       yield { type: 'completed', finishReason: 'stop' };
       return;
@@ -165,7 +165,6 @@ async function setupFailedRevisionAtReaderCheckpoint(provider: A6WorkflowProvide
     ).result;
   await approve('step-outline');
   await approve('step-draft');
-  await approve('step-editor');
 
   const wait = storage.listRunEvents(draftRun.runId).findLast(e => e.type === 'run.waiting_user');
   assert.equal(wait?.payload.stage, 'review_reader');
@@ -227,7 +226,7 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
     assert.doesNotMatch(failedHtml, />继续下一步</u, '存在未完成改稿失败卡时不得并列展示互相矛盾的「继续下一步」');
     assert.ok(failedHtml.includes('第一屏直接落到停航矛盾'), '失败卡应保留作者原话片段');
 
-    // 3) 分支 A：点击「按刚才的要求重试」（含防双击校验） -> 走 author_directed central_revision
+    // 3) 分支 A：点击「按刚才的要求重试」（含防双击校验） -> 走 author_directed reader_revision
     providerRetry.failAuthorTurn = false;
     const reqBeforeRetry = providerRetry.requests.length;
     const click1 = cloneRetry.bridge.resumeRun(visible[0]!.recovery.runId, 'resume');
@@ -235,12 +234,12 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
     await Promise.all([click1, click2]);
     await waitUntil(() => {
       const waitEvent = cloneRetry.storage.listRunEvents(cloneRetry.draftRunId).findLast(e => e.type === 'run.waiting_user');
-      return waitEvent?.payload.stage === 'central_revision';
+      return waitEvent?.payload.stage === 'review_editor';
     });
     await cloneRetry.bridge.refresh();
 
-    const centralReqs = providerRetry.requests.slice(reqBeforeRetry).filter(r => (collaborationState(r) as any)?.actor === 'central_revision');
-    assert.equal(centralReqs.length, 1, '重试应直接走 1 次 author_directed 集中修订');
+    const centralReqs = providerRetry.requests.slice(reqBeforeRetry).filter(r => (collaborationState(r) as any)?.actor === 'reader_revision');
+    assert.equal(centralReqs.length, 1, '重试应直接走 1 次 author_directed 试读后改稿');
     assert.equal((collaborationState(centralReqs[0]!) as any)?.revisionMode, 'author_directed');
     assert.ok(JSON.stringify(centralReqs[0]!.messages).includes(instruction), '主笔请求必须携带作者完整原话');
     const revisedBody = cloneRetry.storage.getArtifactVersion(cloneRetry.storage.inspectProject('p')!.latestBodyVersionId!)!.content;
@@ -313,11 +312,14 @@ test('A6: 正常试读结束显示继续下一步；改稿失败后隐藏矛盾�
     await Promise.all([s1, s2]);
     await waitUntil(() => {
       const waitEvent = cloneSkip.storage.listRunEvents(cloneSkip.draftRunId).findLast(e => e.type === 'run.waiting_user');
-      return waitEvent?.payload.stage === 'central_revision' || cloneSkip.storage.getRun(cloneSkip.draftRunId)?.status === 'completed';
+      return waitEvent?.payload.stage === 'review_editor' || cloneSkip.storage.getRun(cloneSkip.draftRunId)?.status === 'completed';
     });
     await cloneSkip.bridge.refresh();
 
     const postSkipReqs = providerSkip.requests.slice(reqBeforeSkip);
+    assert.equal(postSkipReqs.some(r => collaborationState(r)?.actor === 'reader_revision'), false);
+    assert.equal(cloneSkip.storage.getArtifactVersion(cloneSkip.storage.inspectProject('p')!.latestBodyVersionId!)!.content,
+      cloneSkip.originalBodyContent, '跳过修改应将原稿直接交给编辑，不再自动改稿');
     assert.equal(
       postSkipReqs.some(r => (collaborationState(r) as any)?.revisionMode === 'author_directed'),
       false,

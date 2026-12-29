@@ -53,7 +53,7 @@ describe("neutral writing pack", () => {
   it("requires the same nine role-scoped stages and preserves revision budgets", () => {
     for (const mode of ["quick", "deep"] satisfies ProjectMode[]) {
       assert.deepEqual(workflowStageSequence(mode), [
-        "research", "outline", "draft", "review_editor", "review_reader",
+        "research", "outline", "draft", "review_reader", "reader_revision", "review_editor",
         "central_revision", "language_review", "review_publish", "fact_check",
       ]);
       const plan = createWritingPlan({ mode, brief: baseBrief });
@@ -104,7 +104,7 @@ describe("neutral writing pack", () => {
     assert.match(prompt.systemPrompt, /assess_writing_readiness/u);
     assert.match(prompt.systemPrompt, /按阶段交接.*独立上下文和工具权限/u);
     assert.match(prompt.systemPrompt, /林顺句润色后，陆把关复核成稿/u);
-    assert.match(prompt.systemPrompt, /须完成 9 个写作阶段/u);
+    assert.match(prompt.systemPrompt, /须完成 10 个写作阶段/u);
     assert.doesNotMatch(prompt.systemPrompt, /并非已隔离|不得声称已完成独立 specialist/u);
     assert.match(prompt.systemPrompt, /最多两个/u);
     assert.match(prompt.systemPrompt, /实际缺少.*范围.*材料/u);

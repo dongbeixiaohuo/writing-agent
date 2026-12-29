@@ -8,7 +8,9 @@ import { stageRoleCopy } from './interaction.ts'
 export type LiveRunActivity = NonNullable<BridgeSnapshot['liveActivity']>
 export type TaskWorkflowContext = Pick<BridgeSnapshot, 'brief' | 'conversationIntake' | 'deliveryWorkspace' | 'factCheckWorkspace'>
 
-const STAGE_IDS = Object.keys(WORKFLOW_STAGE_LABELS) as WritingWorkflowStageId[]
+const EDITOR_FIRST = (Object.keys(WORKFLOW_STAGE_LABELS) as WritingWorkflowStageId[]).filter(id => id !== 'reader_revision')
+const READER_FIRST = EDITOR_FIRST.flatMap<WritingWorkflowStageId>(id =>
+  id === 'review_editor' ? ['review_reader', 'reader_revision', 'review_editor'] : id === 'review_reader' ? [] : [id])
 
 export interface ActivityUsage {
   activeDurationMs: number | null
@@ -143,8 +145,10 @@ export function taskRunHistory(records: readonly RunRecordView[], activeRunId: s
   const baseline = workflows.find(entry => !isFactCheckRun(entry.run))?.run
   const total = mergeUsage(ordered.map(entry => entry.total))
   const planned = baseline?.stages.map(stage => stage.id)
-  // Keep the recorded order for a started plan, including any early title work.
-  const stageIds: WorkflowStageView['id'][] = planned?.filter(id => id !== 'title').length === STAGE_IDS.length ? [...planned] : [...STAGE_IDS]
+  // A complete saved plan owns its order (including early titles). Only fill
+  // gaps in partial history, without inventing a revision for older runs.
+  const fallback = !planned?.length || planned.includes('reader_revision') ? READER_FIRST : EDITOR_FIRST
+  const stageIds: WorkflowStageView['id'][] = planned && fallback.every(id => planned.includes(id)) ? [...planned] : [...fallback]
   if (!stageIds.includes('title')) stageIds.splice(stageIds.indexOf('fact_check'), 0, 'title')
   const writing = stageIds.map((id): TaskStageRow => {
     const stage = (id === 'fact_check' ? current : baseline)?.stages.find(stage => stage.id === id)

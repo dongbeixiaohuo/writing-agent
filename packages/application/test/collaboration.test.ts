@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { buildExpertInstructions } from '../../writing-pack/src/expert-instructions.js';
-import { FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
+import { READER_FIRST_PLAN, FINAL_PUBLICATION_PLAN } from '../../writing-pack/src/index.js';
 import { RUN_PLAN_VERSION } from '../../runtime/agent/src/index.js';
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -544,14 +544,14 @@ it('keeps saved numbered excerpts when selection times out and resumes writing w
   } finally { globalThis.fetch = original; f.close(); }
 });
 
-function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation', finalPublication = false) {
+function setup(provider: CollaborationProvider, interactionMode: "autonomous" | "co_creation" = "autonomous", materialCount = 0, mode: 'quick' | 'deep' = 'quick', materialContent?: string, sourceKind: 'pasted_text' | 'web_snapshot' = 'pasted_text', sourceReference: string | null = 'conversation', finalPublication: boolean | 'readerFirst' = false) {
   const path = mkdtempSync(join(tmpdir(), "writing-collaboration-"));
   const storage = openWorkspaceStorage({ workspacePath: path });
-  if (!finalPublication) {
+  if (finalPublication !== 'readerFirst') {
     // The archived collaboration fixtures submit the original review and audit contracts.
     const startRun = storage.startRun.bind(storage);
-    storage.startRun = input => startRun(input.planVersion === FINAL_PUBLICATION_PLAN
-      ? { ...input, planVersion: RUN_PLAN_VERSION } : input);
+    storage.startRun = input => startRun(input.planVersion === READER_FIRST_PLAN
+      ? { ...input, planVersion: finalPublication ? FINAL_PUBLICATION_PLAN : RUN_PLAN_VERSION } : input);
   }
   const app = new WritingApplicationService({ storage, provider });
   const actor = { kind: "user", id: "u" } as const;
@@ -654,7 +654,60 @@ it('resumes a rejected title binding and then fills a separate ledger gap once i
     (e.payload.result as { toolName?: string })?.toolName === 'submit_fact_check').length, 1);
 });
 
-for (const interrupted of [false, true]) it(`runs editorial review, final polish, publication and fact checking in the new application order (interrupted=${interrupted})`, async () => {
+it('reader-first runs give the writer trial reactions, the cold editor only the revised article, and publication no write access', async () => {
+  class ReaderFirstProvider extends CollaborationProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      if (state?.actor === 'language_review') {
+        this.requests.push(request);
+        yield* researchJson({ lintEdits: { edits: [
+          { kind: 'wording', quote: '这样的安静', replacement: '这份安静', reason: '局部润色。' },
+          { kind: 'context', quote: state.body, replacement: '', reason: '越权删段。' },
+        ] } });
+        return;
+      }
+      if (state?.actor === 'review_publish') {
+        this.requests.push(request);
+        yield* researchJson({ content: '没有发现前后矛盾。', findings: [] });
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new ReaderFirstProvider();
+  const f = setup(provider, 'autonomous', 0, 'quick', undefined, 'pasted_text', 'conversation', 'readerFirst');
+  try {
+    const result = await f.app.runDraft(f.input);
+    const events = f.storage.listRunEvents(result.runId);
+    const actors = provider.requests.map(r => collaborationState(r)?.actor);
+    assert.ok(result.ok, JSON.stringify({ actors, last: events.slice(-2), errors: events.filter(e => e.type === 'tool.failed').map(e => e.payload.result) }));
+    assert.equal(f.storage.getRun(result.runId)?.planVersion, READER_FIRST_PLAN);
+    const trial = actors.lastIndexOf('review_reader');
+    const first = actors.indexOf('reader_revision');
+    const editor = actors.indexOf('review_editor');
+    const polish = actors.indexOf('language_review');
+    const publication = actors.indexOf('review_publish');
+    assert.ok(trial >= 0 && trial < first && first < editor && editor < polish && polish < publication);
+    const body = f.storage.listArtifactVersions('p', 'body', 'main');
+    assert.deepEqual(body.map(v => v.reason), ['workflow:draft', 'workflow:reader_revision', 'workflow:central_revision', 'workflow:language_review']);
+    assert.equal(body[3]!.content, body[2]!.content.replace('这样的安静', '这份安静'));
+    const reviewOf = (stage: string) => JSON.parse(f.storage.listArtifactVersions('p', 'review', `${stage}:${result.runId}`)[0]!.content).bodyVersionId;
+    assert.equal(reviewOf('review_reader'), body[0]!.id);
+    assert.equal(reviewOf('review_editor'), body[1]!.id);
+    assert.equal(reviewOf('review_publish'), body[3]!.id);
+    const firstInput = provider.requests[first]!.messages[1]!.content;
+    assert.match(firstInput, /SECRET_OPINION_review_reader/u);
+    assert.match(provider.requests[first]!.messages[0]!.content, /开头、小标题和段尾.*独有细节.*改变判断/u);
+    const editorInput = provider.requests[editor]!.messages[1]!.content;
+    assert.equal(collaborationState(provider.requests[editor]!)!.artifacts![0]!.content, body[1]!.content);
+    assert.doesNotMatch(editorInput, /SECRET_OPINION|readerFeedback|authorReplies|trialPauses|exitTransitions/u);
+    assert.doesNotMatch(provider.requests[polish]!.messages[1]!.content, /trialPauses|questionPairs|listEchoes|observationLimits/u);
+    assert.doesNotMatch(provider.requests[publication]!.messages[1]!.content, /lintEdits|observationLimits|sourcePlans/u);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body[3]!.id);
+  } finally { f.close(); }
+});
+
+for (const interrupted of [false, true]) it(`runs editorial review, final polish, publication and fact checking in the RC184 order (interrupted=${interrupted})`, async () => {
   class FinalPublicationProvider extends CollaborationProvider {
     protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
       const state = collaborationState(request);
@@ -3560,14 +3613,17 @@ it('continues a multi-confirmation workflow beyond its cumulative limit without 
   } finally { f.close(); }
 });
 
-for (const finalPublication of [false, true]) it(`asks for each co-creation confirmation once at the end of the saved result, including after refresh (finalPublication=${finalPublication})`, async () => {
+for (const finalPublication of [false, true, 'readerFirst'] as const) it(`asks for each co-creation confirmation once at the end of the saved result, including after refresh (finalPublication=${finalPublication})`, async () => {
   const f = setup(new CollaborationProvider(), 'co_creation', 0, 'quick', undefined, 'pasted_text', 'conversation', finalPublication);
   const bridge = createApplicationBridge({ service: f.app, workspaceId: 'checkpoint-copy', model: { model: 'mock', providerLabel: 'test', credentialReference: null, parameters: {}, budget: f.input.budget } });
   try {
     const result = await f.app.runDraft(f.input);
     await bridge.selectSession('p', result.sessionId);
     const languageQuestion = '这一版文字你认可吗？';
-    const prompts = ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？',
+    const prompts = finalPublication === 'readerFirst' ? [
+      '要按这份安排写初稿吗？', '确认后交给三位读者分别试读', '继续后周一稿会参考试读原话自主改稿',
+      '确认后由周一稿按意见修订', '集中修订后的全文这样可以吗？', languageQuestion,
+    ] : ['要按这份安排写初稿吗？', '初稿这样写可以吗？', '编辑审校的建议你认可吗？',
       ...(finalPublication ? [] : ['发布审校的建议你认可吗？']),
       '试读结束。你可以直接继续', '集中修订后的全文这样可以吗？', languageQuestion];
     for (const [index, phrase] of prompts.entries()) {

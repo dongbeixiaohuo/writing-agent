@@ -17,7 +17,7 @@ import type { RunRecord, RuntimeEvent, SessionStore } from "../../runtime/sessio
 import type { AgentRequestPolicy } from '../../runtime/agent/src/index.js';
 import type { WorkspaceStorage } from '../../storage/src/index.js';
 import {
-  FINAL_PUBLICATION_PLAN,
+  READER_FIRST_PLAN, isPublicationPlan,
   workflowStageSequence,
   type WritingWorkflowStage,
 } from "../../writing-pack/src/index.js";
@@ -63,7 +63,7 @@ import { enforceScopedBodyRevision } from './scoped-body-revision.js';
 import { JSON_SCHEMA as REVIEW_FINDINGS_SCHEMA, EDITORIAL_FINDINGS_JSON_SCHEMA, SOURCE_FOCUS_FINDINGS_SCHEMA, RESOLUTIONS_JSON_SCHEMA, REVISION_AUDIT_JSON_SCHEMA,
   validateReviewFindings, validatePublicationFindings, validateColdReviewFindings, validateEditorialFindings, validatePersuasionFindings, parseReadingAssessment, parseReviewResolutions, parseRevisionAudit, READING_JSON_SCHEMA, needsArticleRedevelopment, groupSharedReviewFindings,
   type ReadingAssessment, type ReviewFinding, type BoundReviewFinding } from './review-closure.js';
-type BodyStage = Extract<ContentStage, "draft" | "central_revision" | "language_review">;
+type BodyStage = Extract<ContentStage, "draft" | "reader_revision" | "central_revision" | "language_review">;
 
 export const SECTION_LAYOUT_PROMPT = defineRolePrompt('workflow.section_layout', '分节位置修复', agentPersonas.writer,
   '你负责为已写好的文章标出分节起点。阅读每节要给读者的收获，选它真正开始展开的已有段落。按原文顺序，每节选择一个不同的段落编号；引入全文的开场可以留在第一个小标题之前。');
@@ -189,11 +189,18 @@ const CO_CREATION_CHECKPOINT_STAGES = new Set<ContentStage>([
 export const RESTORED_APPROVED_CENTRAL_REVISION = 'workflow-stage-restored-approved-central-revision';
 
 export function usesFinalPublicationReview(storage: Pick<WorkflowStorage, 'getRun'>, runId: string): boolean {
-  return storage.getRun(runId)?.planVersion === FINAL_PUBLICATION_PLAN;
+  return isPublicationPlan(storage.getRun(runId)?.planVersion);
+}
+
+export function usesReaderRevision(storage: Pick<WorkflowStorage, 'getRun'>, runId: string): boolean {
+  return storage.getRun(runId)?.planVersion === READER_FIRST_PLAN;
+}
+export function editorSourceStage(storage: Pick<WorkflowStorage, 'getRun'>, runId: string) {
+  return usesReaderRevision(storage, runId) ? 'reader_revision' : 'draft';
 }
 
 export function runWritingStages(storage: Pick<WorkflowStorage, 'getRun'>, mode: ProjectMode, runId: string) {
-  return workflowStageSequence(mode, usesFinalPublicationReview(storage, runId));
+  return workflowStageSequence(mode, usesFinalPublicationReview(storage, runId), usesReaderRevision(storage, runId));
 }
 
 function value<T>(result: MutationResult<T>): T {
@@ -673,11 +680,13 @@ export function researchRework(storage: StoragePort, projectId: string, runId: s
 function continuationContextStages(
   nextStage: WritingWorkflowStage | null,
   finalPublication: boolean,
+  editorSource: "reader_revision" | "draft",
 ): readonly WritingWorkflowStage[] {
   if (nextStage === null || nextStage === "research") return [];
   if (nextStage === "outline") return ["research"];
   if (nextStage === "draft") return ["research", "outline"];
-  if (nextStage === 'review_editor') return ['draft'];
+  if (nextStage === 'reader_revision') return ['research', 'draft', 'review_reader'];
+  if (nextStage === 'review_editor') return [editorSource];
   if (nextStage === 'review_publish' && finalPublication) return ['language_review'];
   if (
     nextStage === "review_publish" ||
@@ -688,7 +697,7 @@ function continuationContextStages(
   if (nextStage === "central_revision") {
     return [
       "research",
-      "draft",
+      editorSource,
       "review_editor",
       ...(finalPublication ? [] : ["review_publish"] as const),
     ];
@@ -726,7 +735,7 @@ function continuationContextArtifacts(
   }
   const artifacts: Array<{ stage: WritingWorkflowStage; artifactVersionId: string }> = [];
   const seen = new Set<string>();
-  for (const stage of continuationContextStages(nextStage, usesFinalPublicationReview(storage, runId))) {
+  for (const stage of continuationContextStages(nextStage, usesFinalPublicationReview(storage, runId), editorSourceStage(storage, runId))) {
     const marker = markerPayload(stageMarker(storage, projectId, runId, stage));
     if (marker === null || seen.has(marker.artifactVersionId)) continue;
     seen.add(marker.artifactVersionId);
@@ -739,9 +748,10 @@ function draftVersionForReview(
   storage: StoragePort,
   context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   requireCurrentDraft = true,
-): string {
+  source: "reader_revision" | "draft" = "draft",
+) {
   const draftMarker = markerPayload(
-    stageMarker(storage, context.projectId, context.runId, "draft"),
+    stageMarker(storage, context.projectId, context.runId, source),
   );
   if (draftMarker === null) {
     throw new ToolExecutionFault(
@@ -763,7 +773,7 @@ function draftVersionForReview(
       "The body changed after the workflow draft was saved; start a new run before reviewing",
     );
   }
-  return draft.id;
+  return draft;
 }
 
 function reviewEnvelopeContent(
@@ -779,7 +789,7 @@ function reviewEnvelopeContent(
     schemaVersion: "writing-review-v1",
     reviewType: stage,
     runId: context.runId,
-    bodyVersionId: reviewedBodyVersionId ?? draftVersionForReview(storage, context),
+    bodyVersionId: reviewedBodyVersionId ?? draftVersionForReview(storage, context).id,
     content: content.trim(),
     ...(findings ? { findings } : {}),
     ...(reading ? { reading } : {}),
@@ -791,16 +801,19 @@ function assertReviewsBoundToDraft(
   storage: WorkflowStorage,
   context: Pick<ToolExecutionContext, 'projectId' | 'runId'>,
   mode: ProjectMode,
+  readersOnly = false,
 ): void {
   // Review reports remain bound to their original draft. A later authorized
   // central rework reads the current body; its write is guarded by assignment CAS.
-  const draftVersionId = draftVersionForReview(storage, context, false);
+
   const stages = runWritingStages(storage, mode, context.runId);
-  const reviewStages = stages.slice(0, stages.indexOf('central_revision')).filter(
+  const reviewStages = stages.slice(0, stages.indexOf(readersOnly ? 'reader_revision' : 'central_revision')).filter(
     (stage): stage is Extract<ContentStage, `review_${string}`> =>
       stage.startsWith("review_"),
   );
   for (const stage of reviewStages) {
+    const draftVersionId = draftVersionForReview(storage, context, false,
+      stage === 'review_editor' ? editorSourceStage(storage, context.runId) : 'draft').id;
     const stageReceipt = stageMarker(storage, context.projectId, context.runId, stage);
     const marker = markerPayload(stageReceipt);
     const review = marker === null
@@ -1184,7 +1197,7 @@ function confirmedCheckpointDecision(
         const intent = data.intent as unknown;
         const sourceRun = storage.getRun(data.sourceRunId);
         const validIntent = intent === "approve_checkpoint" || intent === "revise_checkpoint" ||
-          (intent === "revise_body" && data.checkpoint?.nextStage === "central_revision");
+          (intent === "revise_body" && ['reader_revision', 'central_revision'].includes(data.checkpoint?.nextStage));
         if (!validIntent ||
           (explicit?.intent !== undefined && explicit.intent !== intent) ||
           data.checkpoint?.runId !== run.id || data.checkpoint?.eventSeq !== wait.projectSeq ||
@@ -1228,7 +1241,7 @@ export function confirmedCheckpointAdvance(
   if (!approval || (approval.intent !== 'approve_checkpoint' && approval.intent !== 'revise_body') ||
       approval.resumeEventId !== resume.id || approval.bodyVersionId !== project.latestBodyVersionId ||
       approval.briefVersionId !== project.currentBriefVersionId) return null;
-  if (approval.intent === 'revise_body' && nextStage !== 'central_revision') return null;
+  if (approval.intent === 'revise_body' && nextStage !== 'central_revision' && nextStage !== 'reader_revision') return null;
   return {
     intent: approval.intent,
     decisionSource: approval.decisionSource,
@@ -1353,6 +1366,8 @@ function seedCarriedStageMarkers(
   for (const stage of sequence) {
     // fact_check completion stays with the project-level gate; never carried.
     if (stage === "fact_check") continue;
+    // The two review orders disagree on what the editor saw. Only the draft can cross that boundary.
+    if (stage.startsWith('review_') && usesReaderRevision(storage, runId) !== usesReaderRevision(storage, source.id)) break;
     if (stage === 'review_publish' && usesFinalPublicationReview(storage, runId) !== usesFinalPublicationReview(storage, source.id)) break;
     const marker = stageMarker(storage, projectId, source.id, stage);
     if (marker === null) break; // contiguous prefix only
@@ -1405,6 +1420,7 @@ const WRITING_STAGE_SCHEMA = {
         "review_editor",
         "review_publish",
         "review_reader",
+        "reader_revision",
         "central_revision",
         "language_review",
       ],
@@ -1594,7 +1610,7 @@ export function createWritingWorkflowTools(options: {
       } catch { /* Ignore unreadable legacy invalidation records. */ }
     }
     const sequence = runWritingStages(storage, mode, runId);
-    const centralIndex = sequence.indexOf('central_revision');
+    const centralIndex = sequence.indexOf(nextStageForRun(runId) === 'reader_revision' ? 'reader_revision' : 'central_revision');
     const previous = centralIndex > 0 ? sequence[centralIndex - 1] : undefined;
     if (!previous) return null;
     const marker = stageMarker(storage, projectId, runId, previous);
@@ -1812,10 +1828,11 @@ export function createWritingWorkflowTools(options: {
     options: Parameters<typeof applyLintEdits>[5] = {}, legacyInferenceVeto = false) => {
     const editorialPolicy = !isReadingFirstRun(storage, projectId, runId) ? false : legacyInferenceVeto ? true : 'reader_review';
     const layout = sectionLayout(runId);
+    const sentenceOnly = usesReaderRevision(storage, runId);
     const baseHasLayout = !legacyInferenceVeto && layout.sections.length > 0 && analysisSectionRepair(base.content, layout.sections).layoutMatches;
     return applyLintEdits(base.content, base.id, edits, lintSources(runId), protectedHypotheses(runId), {
       ...options,
-      trimEditorialAsides: editorialPolicy === 'reader_review',
+      sentenceOnly, trimEditorialAsides: !sentenceOnly && editorialPolicy === 'reader_review',
       validateBody: (content, headingBaseline) => {
         if (content.length > 1_000_000) throw new ToolExecutionFault('FINAL_LINT_INVALID', '这条修改使稿件超出可保存长度。');
         assertCleanBodyStageContent('language_review', content, headingBaseline, editorialPolicy);
@@ -2033,7 +2050,7 @@ export function createWritingWorkflowTools(options: {
     const evidence = stageArtifact(storage, projectId, runId, 'research');
     // Existing runs remain resumable without manufacturing a plan retrospectively.
     if (!evidence || (!prewritingRequired(runId) && !JSON.parse(evidence.content).editorialPlan)) return null;
-    const original = stageArtifact(storage, projectId, runId, 'draft');
+    const original = stageArtifact(storage, projectId, runId, editorSourceStage(storage, runId));
     const revised = stageArtifact(storage, projectId, runId, 'central_revision');
     if (!original || !revised) return null;
     const marker = stageMarker(storage, projectId, runId, 'central_revision');
@@ -2535,8 +2552,12 @@ export function createWritingWorkflowTools(options: {
     if (scoped && findings.some(finding => !scoped.some(paragraph => paragraph.text.includes(finding.quote)))) {
       throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '局部复核的意见须引用本轮提供的正文原句。', true);
     }
+    const readOnly = usesReaderRevision(storage, context.runId);
+    if (readOnly && args.lintEdits !== undefined) {
+      throw new ToolExecutionFault('FINAL_LINT_INVALID', '发布审校只交硬伤和原句，不直接修改正文。', true);
+    }
     const patch = args.lintEdits as { edits?: { kind?: string; quote?: unknown; replacement?: unknown }[] } | undefined;
-    if (!Array.isArray(patch?.edits) || patch.edits.some(edit => edit?.kind !== 'wording')) {
+    if (!readOnly && (!Array.isArray(patch?.edits) || patch.edits.some(edit => edit?.kind !== 'wording'))) {
       throw new ToolExecutionFault('FINAL_LINT_INVALID', '仅用 wording 提交明显语病的局部修改。', true);
     }
     if (required.length) {
@@ -2546,7 +2567,12 @@ export function createWritingWorkflowTools(options: {
       return { handoff: { kind: 'revision_required', reportId: report.id, bodyVersionId: base.id },
         message: '陆把关发现会影响文章结论的硬伤，已交回主笔。当前成稿已保留。' };
     }
-    const edits = patch.edits.flatMap((edit, index) => isParagraphSpacingEdit(edit) ? [] : [{ edit, index: index + 1 }]);
+    if (readOnly) {
+      const review = commitStageArtifact(storage, context, 'review_publish', args.content, findings, undefined, undefined, base.id);
+      markStage(storage, context, 'review_publish', review.id, undefined, undefined, base.id, { reviewedBodyVersionId: base.id, bodyVersionId: base.id });
+      return writingStageReceipt(context.runId, 'review_publish', review.id, base.id);
+    }
+    const edits = patch!.edits!.flatMap((edit, index) => isParagraphSpacingEdit(edit) ? [] : [{ edit, index: index + 1 }]);
     const orderCues = () => {
       const moments = prewritingApproval(context.runId)?.readingRoute?.moments;
       if (!moments?.length) return [];
@@ -2695,13 +2721,20 @@ export function createWritingWorkflowTools(options: {
       } else if (args.lintEdits !== undefined) {
         throw new ToolExecutionFault('FINAL_LINT_INVALID', '只有终稿检查可以提交这组局部修改。', true);
       }
-      const authorDirected = args.stage === 'central_revision' ? authorDirectedRevision(context.runId) : null;
+      if (args.stage === 'reader_revision') {
+        const draftId = draftVersionForReview(storage, context, false).id;
+        assertReviewsBoundToDraft(storage, context, mode, true);
+        if (context.expectedBodyVersionId !== draftId) {
+          throw new ToolExecutionFault('REVIEW_DRAFT_CHANGED', '稿件已变化，请以当前稿件重新试读。');
+        }
+      }
+      const authorDirected = args.stage === 'reader_revision' || args.stage === 'central_revision' ? authorDirectedRevision(context.runId) : null;
       if (focused && args.stage === 'central_revision' && args.reviewEdits === undefined && !authorDirected) {
         throw new ToolExecutionFault('REVIEW_EDITS_INVALID', '仅提交绑定审稿原句的局部修改，没出处的反例用假设。', true);
       }
       let content = lint?.content ?? paragraphRepair?.content ?? (typeof args.content === 'string' ? args.content : JSON.stringify(args.content));
       if (content.length > 1_000_000) throw new ToolExecutionFault('TOOL_INPUT_INVALID', 'Stage content exceeds the supported size; no content was saved or truncated.');
-      const isBody = args.stage === 'draft' || args.stage === 'central_revision' || args.stage === 'language_review';
+      const isBody = args.stage === 'draft' || args.stage === 'reader_revision' || args.stage === 'central_revision' || args.stage === 'language_review';
       const readOnlyAudit = args.stage === 'language_review' && !focusedLint && isReadOnlyRevisionAudit(storage, projectId, context.runId);
       if (isBody && !readOnlyAudit && !lint) content = withoutPrivatePostscript(content);
       const layout = isBody && !readOnlyAudit ? sectionLayout(context.runId) : undefined;
@@ -2862,20 +2895,22 @@ export function createWritingWorkflowTools(options: {
       }
       const closure = args.stage === 'central_revision'
         ? revisionWork(context.runId, context.expectedBodyVersionId)?.closure ?? null : reviewClosure(context.runId);
+      const reviewedBody = args.stage === 'review_editor'
+        ? draftVersionForReview(storage, context, true, editorSourceStage(storage, context.runId)) : undefined;
       const reviewStage = args.stage === 'review_editor' || args.stage === 'review_publish';
       if (focusedCritic && args.reading !== undefined) {
         throw new ToolExecutionFault('REVIEW_FINDINGS_INVALID', '本轮审稿只提交最多两条论点漏洞或现实反例。', true);
       }
       if (args.reading !== undefined && args.stage !== 'review_editor') throw new ToolExecutionFault('READING_ASSESSMENT_UNEXPECTED', 'Only the cold editor submits the initial reading assessment.');
       const reading = args.stage === 'review_editor' && !focusedCritic && !finalPublication && (readerValueRequired(context.runId) || args.reading !== undefined)
-        ? parseReadingAssessment(args.reading, stageArtifact(storage, projectId, context.runId, 'draft')!.content, 'REVIEW_FINDINGS_INVALID', true) : undefined;
+        ? parseReadingAssessment(args.reading, reviewedBody!.content, 'REVIEW_FINDINGS_INVALID', true) : undefined;
       const findings = focusedCritic ? validatePersuasionFindings(args.findings,
-        stageArtifact(storage, projectId, context.runId, 'draft')!.content, Boolean(sourceArticleUse))
+        reviewedBody!.content, Boolean(sourceArticleUse))
         : reviewStage && (finalPublication || reviewFindingsRequired(context.runId) || focused && args.stage === 'review_publish' || args.findings !== undefined)
         ? args.stage === 'review_editor'
           ? finalPublication
-            ? validateEditorialFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, content)
-            : validateColdReviewFindings(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content, reading)
+            ? validateEditorialFindings(args.findings, reviewedBody!.content, content)
+            : validateColdReviewFindings(args.findings, reviewedBody!.content, reading)
           : (focused ? validatePublicationFindings : validateReviewFindings)(args.findings, stageArtifact(storage, projectId, context.runId, 'draft')!.content,
             new Set(evidenceIdsFromLedger(stageArtifact(storage, projectId, context.runId, 'research')?.content ?? '')))
         : undefined;
@@ -2909,7 +2944,7 @@ export function createWritingWorkflowTools(options: {
       const comparison = candidates ? parseRevisionComparison(args.comparison, readOnlyAudit ? { ...candidates, allowOriginal: false } : candidates, content) : null;
       if (args.comparison !== undefined && !candidates) throw new ToolExecutionFault('REVISION_COMPARISON_UNEXPECTED', 'Comparison is only accepted for the bound final review.');
       let restoredProtectedTargets: readonly string[] = [];
-      if (args.stage === 'central_revision' && authorDirected && context.expectedBodyVersionId) {
+      if (authorDirected && context.expectedBodyVersionId) {
         const baseArticle = storage.getArtifactVersion(context.expectedBodyVersionId)?.content;
         if (baseArticle) {
           const scoped = enforceScopedBodyRevision(baseArticle, content, authorDirected.instruction);
@@ -2925,7 +2960,7 @@ export function createWritingWorkflowTools(options: {
           }
         }
       }
-      if (!lint && (args.stage === "central_revision" || args.stage === "language_review")) {
+      if (!lint && (args.stage === "reader_revision" || args.stage === "central_revision" || args.stage === "language_review")) {
         const languageSource = args.stage === "language_review" ? markerPayload(stageMarker(storage, context.projectId, context.runId, "central_revision")) : null;
         const selected = candidates && comparison ? (comparison.selectedVersionId === candidates.original.id ? candidates.original : candidates.revised) : null;
         const structureBaseline = selected?.content ??
@@ -2950,14 +2985,18 @@ export function createWritingWorkflowTools(options: {
             (proseFindings.some(f => f.rule === 'caveat_budget') ? '把出处、对象和限制放回事实句中，别把长声明缩成另一句声明。独立的范围声明全文最多留两处。保留实际发生的动作与尚未确认的区别，不得扩大结论。' : ''),
         });
       }
-      const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting);
+      const artifact = commitStageArtifact(storage, context, args.stage, content, findings, reading, prewriting, reviewedBody?.id);
       if (prewriting) savePrewriting(context, prewriting, artifact.id);
       if (comparison && candidates) {
         commitRevisionComparison(storage, context, artifact.id, revisionComparisonContent(context.runId, candidates, artifact.id, comparison,
           audit && closure ? { ...audit, reviewVersionIds: closure.reviewVersionIds } : undefined));
       }
-      markStage(storage, context, args.stage, artifact.id, undefined, undefined, args.stage === 'draft' || lint || comparison || resolutions || args.stage === 'central_revision' && (closure || authorDirected) ? artifact.id : undefined,
-        { ...(prewriting?.readingRoute ? { readingFirst: true, focusedReview: true } : {}),
+      markStage(storage, context, args.stage, artifact.id, undefined, undefined, args.stage === 'draft' || args.stage === 'reader_revision' || lint || comparison || resolutions || args.stage === 'central_revision' && (closure || authorDirected) ? artifact.id : undefined,
+        { ...(args.stage === 'reader_revision' ? { baseBodyVersionId: context.expectedBodyVersionId,
+            revisionMode: authorDirected ? 'author_directed' : content === storage.getArtifactVersion(context.expectedBodyVersionId!)?.content ? 'retained' : 'autonomous',
+            ...(authorDirected ? { authorRevisionReceiptId: authorDirected.receiptId } : {}),
+            reviewVersionIds: [stageArtifact(storage, projectId, context.runId, 'review_reader')!.id] } : {}),
+          ...(prewriting?.readingRoute ? { readingFirst: true, focusedReview: true } : {}),
           ...(lint ? lintStageData(lint) : {}),
           ...(args.stage === 'central_revision' && (closure || authorDirected) ? { ...(resolutions ? { resolutions } : { revisionMode: paragraphRepair ? 'paragraphs' : authorDirected ? 'author_directed' : 'redevelop' }),
           ...(authorDirected ? { authorRevisionReceiptId: authorDirected.receiptId, ...(restoredProtectedTargets.length ? { restoredProtectedTargets: [...restoredProtectedTargets] } : {}) } : {}),
@@ -3276,10 +3315,11 @@ export function createWritingWorkflowTools(options: {
     // later edit is a new boundary and must never be silently adopted.
     if (!project || project.latestBodyVersionId !== candidate.decision.bodyVersionId || body?.kind !== "body") return existing;
 
+    const reviewSource = candidate.stage === 'review_editor' ? editorSourceStage(storage, runId) : 'draft';
     const boundBodyMarker = candidate.stage === 'review_publish' && usesFinalPublicationReview(storage, runId)
       ? markerPayload(candidate.marker)
       : candidate.stage.startsWith("review_")
-      ? markerPayload(stageMarker(storage, projectId, runId, "draft"))
+      ? markerPayload(stageMarker(storage, projectId, runId, reviewSource))
       : candidate.stage === "draft" || candidate.stage === "central_revision" || candidate.stage === "language_review"
         ? markerPayload(candidate.marker)
         : null;
@@ -3289,18 +3329,18 @@ export function createWritingWorkflowTools(options: {
 
     const operationBase = `checkpoint-body-rebind:${runId}:${candidate.decision.resumeEventId}`;
     const latePublication = candidate.stage === 'review_publish' && usesFinalPublicationReview(storage, runId);
-    const bodyStages = new Set<WritingWorkflowStage>(["draft", "central_revision", "language_review"]);
+    const bodyStages = new Set<WritingWorkflowStage>(["draft", "reader_revision", "central_revision", "language_review"]);
     if (bodyStages.has(candidate.stage) || latePublication) {
       markStage(storage, { projectId, runId, operationId: `${operationBase}:stage` } as ToolExecutionContext,
         latePublication ? 'language_review' : candidate.stage, body.id, "workflow-stage-rebound-to-confirmed-body", "approve_checkpoint");
     } else if (candidate.stage.startsWith("review_")) {
       markStage(storage, { projectId, runId, operationId: `${operationBase}:draft` } as ToolExecutionContext,
-        "draft", body.id, "workflow-draft-rebound-to-confirmed-body", "approve_checkpoint");
+        reviewSource, body.id, "workflow-draft-rebound-to-confirmed-body", "approve_checkpoint");
     }
 
     const affectedStart = latePublication ? sequence.indexOf('review_publish')
       : candidate.stage === "draft" || candidate.stage.startsWith("review_")
-      ? sequence.indexOf("review_editor")
+      ? sequence.indexOf(reviewSource) + 1
       : candidate.stage === "central_revision"
         ? sequence.indexOf("language_review")
         : candidate.stage === "language_review"

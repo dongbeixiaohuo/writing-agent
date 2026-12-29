@@ -137,7 +137,7 @@ export function isCheckpointTransitionIntent(
   if (userMessage && isPreviewOnlyRevisionRequest(userMessage)) return false;
   return intent === 'approve_checkpoint' ||
     intent === 'revise_checkpoint' ||
-    (intent === 'revise_body' && checkpoint?.nextStage === 'central_revision');
+    (intent === 'revise_body' && (checkpoint?.nextStage === 'central_revision' || checkpoint?.nextStage === 'reader_revision'));
 }
 
 function factReplyCommand(message: string): 'revise_fact_check' | 'fact_check' | 'discuss' | null {
@@ -174,7 +174,7 @@ function guardAuthorIntent(
   // Apply the author's restrictions before choosing a handoff. Each of the
   // approve/rework/edit routes can otherwise turn the same preview into a write.
   if (isPreviewOnlyRevisionRequest(message)) {
-    return !checkpoint || checkpoint.nextStage === 'central_revision' ? 'revise_body' : 'discuss';
+    return !checkpoint || (checkpoint.nextStage === 'central_revision' || checkpoint.nextStage === 'reader_revision') ? 'revise_body' : 'discuss';
   }
   const advanceUnchanged = /(?:继续|往下走|进入下一步|接着来|照原思路|按原(?:来|有)?(?:的)?思路)/u.test(text);
   const readOnly = isNoWriteYetIntent(text);
@@ -342,7 +342,9 @@ export function createConversationIntent(options: {
       userMessage: JSON.stringify({ currentUserMessage: userMessage, checkpoint, context: options.context,
         ...(checkpoint?.stage === 'outline' && checkpoint.nextStage === 'draft' ? { outlineCheckpointPolicy: '明确按当前提纲写正文或初稿，选 approve_checkpoint。篇幅、语气和正文重点交给主笔，保留原话。只有明确要改提纲本身才选 revise_checkpoint。要求改后再确认时停在新提纲，讨论、暂缓或有未解决的前提时选 discuss。' } : {}),
         ...(checkpoint?.stage === 'research' ? { researchCheckpointPolicy: '明确要求继续找材料时才选 revise_checkpoint。作者说文章重点写什么、追问什么，不等于要求再查。只讨论写法、来源或取舍时选 discuss。明确同意用这版资料做提纲时选 approve_checkpoint，保留作者附带的写作重点。' } : {}),
-        ...(readerToRevisionCheckpoint ? { readerCheckpointPolicy: '读者试读结果已在对话中展示。读者反馈不会自动改稿，完全按作者本轮真实意思处理：(1) 作者说继续/就这样往下写，或表示不用改、按原思路继续 -> 选 approve_checkpoint（不按读者意见改稿）；(2) 作者明确要求按全部或部分读者意见改稿，或提出具体修改/保留要求（如“按试读意见改……”“只采用第二位的意见改一下”“开头改短一点，第三节不要动”） -> 选 revise_body；如果作者要求“先看改稿对比，等我确认再动正文”，也选 revise_body，程序会自动走不改动当前稿的预览对比；(3) 只有作者明确要求重新找模拟读者再试读一遍 -> 选 revise_checkpoint；(4) 暂停、暂不推进、追问原因、分析改动影响、仅表达认同（如只说“第二位说得有道理”而未要求改稿）、拒绝重测、要求先别动笔，或点名专家先看某节但不改稿 -> 选 discuss。' } : {}),
+        ...(checkpoint?.nextStage === 'reader_revision' ? {
+          readerCheckpointPolicy: '继续表示交给主笔自主取舍。要求只改某处、保留或只采纳某人意见选 revise_body。要求读者重新试读选 revise_checkpoint。追问或暂不推进选 discuss。'
+        } : readerToRevisionCheckpoint ? { readerCheckpointPolicy: '读者试读结果已在对话中展示。读者反馈不会自动改稿，完全按作者本轮真实意思处理：(1) 作者说继续/就这样往下写，或表示不用改、按原思路继续 -> 选 approve_checkpoint（不按读者意见改稿）；(2) 作者明确要求按全部或部分读者意见改稿，或提出具体修改/保留要求（如“按试读意见改……”“只采用第二位的意见改一下”“开头改短一点，第三节不要动”） -> 选 revise_body；如果作者要求“先看改稿对比，等我确认再动正文”，也选 revise_body，程序会自动走不改动当前稿的预览对比；(3) 只有作者明确要求重新找模拟读者再试读一遍 -> 选 revise_checkpoint；(4) 暂停、暂不推进、追问原因、分析改动影响、仅表达认同（如只说“第二位说得有道理”而未要求改稿）、拒绝重测、要求先别动笔，或点名专家先看某节但不改稿 -> 选 discuss。' } : {}),
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',
         ...(!checkpoint && options.allowedIntents.includes('revise_body') ? {
           bodyRevisionPolicy: '已有正文。作者要局部改稿、改错或看修改对比，含先对照来源再改，选 revise_body，交主笔出预览。只要求正式核查用 fact_check。明确要求重新从头写一篇才用 full_writing。单独换标题用 generate_titles。拿不准或只讨论如何改用 discuss。',

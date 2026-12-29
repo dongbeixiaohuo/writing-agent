@@ -44,7 +44,7 @@ import {
   createBuiltinReadTools,
 } from "../../runtime/tools/src/index.js";
 import {
-  FINAL_PUBLICATION_PLAN,
+  READER_FIRST_PLAN,
   WRITING_PACK_CAPABILITIES,
   buildWritingPrompt,
   createWritingPlan,
@@ -567,7 +567,7 @@ export class WritingApplicationService {
       eventSeq: checkpoint.eventSeq, bodyVersionId: project.latestBodyVersionId, briefVersionId: project.currentBriefVersionId,
     } : null;
   }
-  approveStageCheckpoint(input: { projectId: string; runId: string; operationId: string; approval: CheckpointApproval }): Promise<void> {
+  approveStageCheckpoint(input: { projectId: string; runId: string; operationId: string; approval: CheckpointApproval; keepTrialDraft?: boolean }): Promise<void> {
     return approveStageCheckpoint(this.#storage, input);
   }
   readonly #streamPreview = new ConversationStreamPreview();
@@ -1647,6 +1647,7 @@ export class WritingApplicationService {
       mode: project.mode,
       brief: briefVersion.brief,
       materials,
+      readerFirst: recoveringRunId === null || this.#storage.getRun(recoveringRunId)?.planVersion === READER_FIRST_PLAN,
       finalPublication: recoveringRunId === null || usesFinalPublicationReview(this.#storage, recoveringRunId),
     });
     const recoveryProgress = recoveringRunId === null
@@ -1868,7 +1869,7 @@ export class WritingApplicationService {
       input: {
         projectId,
         purpose: "writing-pack:draft",
-        planVersion: FINAL_PUBLICATION_PLAN,
+        planVersion: READER_FIRST_PLAN,
         factCheckProtocol: 'fixed-v1',
         model: input.model,
         systemPrompt: prompt.systemPrompt,

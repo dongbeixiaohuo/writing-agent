@@ -81,9 +81,8 @@ async function reachReader(f: ReturnType<typeof setup>) {
   const first = await f.app.runDraft(f.input);
   assert.equal(f.storage.getRun(first.runId)?.stopReason, 'CO_CREATION_CHECKPOINT');
   await f.resume(first.runId, 'approve-outline').result;
-  await f.resume(first.runId, 'approve-draft').result;
-  assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'review_editor');
-  return { first, handle:f.resume(first.runId, 'approve-editor') };
+  assert.equal(f.storage.listRunEvents(first.runId).findLast(e => e.type === 'run.waiting_user')?.payload.stage, 'draft');
+  return { first, handle:f.resume(first.runId, 'approve-draft') };
 }
 const report = (f:ReturnType<typeof setup>, runId:string) => f.storage.listArtifactVersions('p', 'report', `workflow:${runId}:review_reader`);
 
@@ -197,7 +196,7 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
       assert.ok(message?.kind === 'message');
       assert.equal(message.body, `**读者试读 · 已保存**\n\n${recordedReview.content}`);
       assert.doesNotMatch(message.body, /导演解读|交给修订主笔/u);
-      assert.match(message.checkpointQuestion ?? '', /可以直接继续/u);
+      assert.match(message.checkpointQuestion ?? '', /继续后周一稿会参考试读原话自主改稿/u);
     } finally { bridge.dispose(); }
     assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, body.id);
     assert.equal(f.storage.listArtifactVersions('p', 'report', `workflow:${first.runId}:central_revision`).length, 0);
@@ -211,11 +210,21 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     await f.resume(first.runId, 'continue-after-trial', restarted).result;
     assert.equal(provider.requests.filter(readerSimulationFixtureIdentity).length, 3);
     assert.equal(report(f, first.runId).length, 1);
-    const revisionRequests = provider.requests.map(collaborationState).filter(state => state?.actor === 'central_revision');
+    const afterTrial = provider.requests.slice(requestCount);
+    const writer = afterTrial.find(request => collaborationState(request)?.actor === 'reader_revision');
+    assert.ok(writer);
+    assert.equal((collaborationState(writer) as any).readerFeedback, recordedReview.content);
+    const cold = afterTrial.find(request => collaborationState(request)?.actor === 'review_editor');
+    assert.ok(cold);
+    const revised = f.storage.inspectProject('p')!.latestBodyVersionId;
+    assert.equal(collaborationState(cold)?.artifacts?.[0]?.id, revised);
+    await f.resume(first.runId, 'approve-editor', restarted).result;
+    const revisionRequests = f.storage.listRunEvents(first.runId).filter(e => e.type === 'tool.completed')
+      .map(e => (e.payload.result as any)?.result?.collaboration).filter(state => state?.stage === 'central_revision');
     assert.ok(revisionRequests.length > 0);
-    assert.ok(revisionRequests.every(state => !state?.inputVersionIds.includes(artifact.id) &&
-      !state?.revisionReviews?.some(review => review.stage === 'review_reader')));
+    assert.ok(revisionRequests.every(state => !state.inputVersionIds.includes(artifact.id)));
     for (const request of provider.requests.slice(requestCount)) {
+      if (collaborationState(request)?.actor === 'reader_revision') continue;
       const messages = JSON.stringify(request.messages);
       for (const reaction of Object.values(plainReactions)) assert.ok(!messages.includes(reaction.split('\n')[0]!));
       assert.doesNotMatch(messages, /导演解读（非读者原话）/u);
@@ -230,7 +239,9 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
     const readerReceipt = succeeded('review_reader');
     const editorReceipt = succeeded('review_editor');
     assert.ok(editorReceipt && readerReceipt && revision);
-    assert.ok(editorReceipt.projectSeq < readerReceipt.projectSeq && readerReceipt.projectSeq < revision.projectSeq);
+    const writerReceipt = succeeded('reader_revision');
+    assert.ok(writerReceipt && readerReceipt.projectSeq < writerReceipt.projectSeq &&
+      writerReceipt.projectSeq < editorReceipt.projectSeq && editorReceipt.projectSeq < revision.projectSeq);
     assert.equal(succeeded('review_publish'), undefined);
   } finally { provider.release(); f.close(); }
 });

@@ -53,7 +53,7 @@ class NaturalLanguageWorkflowProvider extends ImmediateWorkflowProvider {
       yield { type: 'completed', finishReason: 'stop' };
       return;
     }
-    if (state?.actor === 'central_revision' && state.revisionMode === 'author_directed') {
+    if (state?.actor === 'reader_revision' && state.revisionMode === 'author_directed') {
       yield { type: 'text_delta', delta: this.nextRevisedMarkdown };
       yield { type: 'completed', finishReason: 'stop' };
       return;
@@ -140,7 +140,6 @@ async function setupAtReaderCheckpoint(provider: NaturalLanguageWorkflowProvider
     ).result;
   await approve('step-outline');
   await approve('step-draft');
-  await approve('step-editor');
   const wait = storage.listRunEvents(run.runId).findLast(e => e.type === 'run.waiting_user');
   assert.equal(wait?.payload.stage, 'review_reader');
   return {
@@ -157,7 +156,7 @@ async function setupAtReaderCheckpoint(provider: NaturalLanguageWorkflowProvider
 }
 
 describe('自然语言交互与全阶段工作流交接回归测试', () => {
-  it('读者试读后提出多条件改稿（含哈尔滨故障三原句、部分采纳与局部保留），完整送达集中修订主笔且保留未改部分', async () => {
+  it('读者试读后提出多条件改稿（含哈尔滨故障三原句、部分采纳与局部保留），完整送达试读后改稿主笔且保留未改部分', async () => {
     const scenarios = [
       {
         label: '哈尔滨故障三多条件改稿',
@@ -220,7 +219,7 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
         assert.ok(enumValues.includes('revise_checkpoint'), `${scenario.label}: 应允许显式重测 revise_checkpoint`);
         assert.ok(intentReq.messages[1]!.content.includes(JSON.parse(readerArtifact.content).content.slice(0, 12)));
 
-        // 验证交接出队并进入主工作流的 central_revision（零额外导演 LLM 调用）
+        // 验证交接出队并进入试读后改稿 reader_revision（零额外导演 LLM 调用）
         const handoffs = pendingWorkflowHandoffs(f.storage, 'p');
         assert.equal(handoffs.length, 1);
         assert.equal(handoffs[0]!.action, 'resume_checkpoint');
@@ -238,8 +237,8 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
           false,
           `${scenario.label}: 已确认的交接应由程序本地调度，无需额外导演请求`,
         );
-        const centralReq = afterReqs.find(r => collaborationState(r)?.actor === 'central_revision');
-        assert.ok(centralReq, `${scenario.label}: 必须调度到集中修订主笔`);
+        const centralReq = afterReqs.find(r => collaborationState(r)?.actor === 'reader_revision');
+        assert.ok(centralReq, `${scenario.label}: 必须调度到试读后改稿主笔`);
         const centralState = collaborationState(centralReq)! as unknown as Record<string, unknown>;
         assert.equal(centralState.revisionMode, 'author_directed');
         assert.equal(centralState.authorRevisionInstruction, scenario.text, '作者完整原话必须逐字传给主笔');
@@ -250,7 +249,7 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
         }
         assert.ok(typeof centralState.currentArticle === 'string' && centralState.currentArticle.length > 0);
 
-        // 验证新正文已保存且停在 central_revision 共创确认点，不跳过语言终审与事实核查
+        // 验证新正文已保存且停在 review_editor 共创确认点，不跳过语言终审与事实核查
         const newBodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
         assert.notEqual(newBodyId, draftBodyId, scenario.label);
         if (provider.draftMarkdown) {
@@ -260,18 +259,18 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
             original.replace('原来的开头太长。', '开船了。').replace('原来的开头。', '催款电话在清晨响起。')
               .replace('原来的收尾。', '灯灭了。'));
         }
-        const marker = stageMarker(f.storage, 'p', f.runId, 'central_revision');
+        const marker = stageMarker(f.storage, 'p', f.runId, 'reader_revision');
         assert.ok(marker);
         assert.equal(JSON.parse(marker.content).revisionMode, 'author_directed');
         const nextWait = f.storage.listRunEvents(f.runId).findLast(e => e.type === 'run.waiting_user');
-        assert.equal(nextWait?.payload.stage, 'central_revision');
+        assert.equal(nextWait?.payload.stage, 'review_editor');
       } finally {
         f.close();
       }
     }
   });
 
-  it('简短/口语化确认与“不同意读者意见按原思路继续”：与按钮一致推进，绝不把读者反馈塞给主笔', async () => {
+  it('作者明确保留原稿或拒绝读者意见时，保留原文进入独立冷读', async () => {
     for (const phrase of ['行，照原样继续', '我不同意这个意见，按照原来的思路继续。']) {
       const provider = new NaturalLanguageWorkflowProvider();
       const f = await setupAtReaderCheckpoint(provider);
@@ -301,7 +300,10 @@ describe('自然语言交互与全阶段工作流交接回归测试', () => {
           assert.ok(!serialized.includes(readerArtifact.id), `“${phrase}”不得把读者反馈版本传给后续阶段`);
           assert.ok(!serialized.includes(readerText.slice(0, 20)), `“${phrase}”不得把读者原话注入主笔`);
         }
-        assert.ok(stageMarker(f.storage, 'p', f.runId, 'central_revision'));
+        assert.ok(stageMarker(f.storage, 'p', f.runId, 'reader_revision'));
+        assert.equal(stageArtifact(f.storage, 'p', f.runId, 'reader_revision')!.content,
+          stageArtifact(f.storage, 'p', f.runId, 'draft')!.content);
+        assert.ok(stageMarker(f.storage, 'p', f.runId, 'review_editor'));
       } finally {
         f.close();
       }

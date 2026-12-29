@@ -198,6 +198,24 @@ test('task history shows one canonical stage table and actual usage, with other 
   assert.equal(history.other[0]?.usage.reportedTokens, null)
 })
 
+test('reader-first history retains a separate writer stage between trial and cold review, including its usage', () => {
+  const order = ['research', 'outline', 'draft', 'review_reader', 'reader_revision', 'review_editor', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const
+  const run: RunRecordView = {
+    ...stagedRun(), status: 'running', completedAt: null, publicationReady: false, completedStages: 4, totalStages: order.length,
+    stages: order.map((id, index) => ({
+      id, label: WORKFLOW_STAGE_LABELS[id], detail: WORKFLOW_STAGE_LABELS[id],
+      status: index < 4 ? 'completed' : index === 4 ? 'running' : 'pending',
+      ...(id === 'reader_revision' ? { metrics: stageMetrics(['reader_revision'], [], { reportedTokens: 4268 }) } : {}),
+    })),
+  }
+  const expected = [...order.slice(0, -1), 'title', 'fact_check']
+  for (const stages of [run.stages, run.stages.slice(0, 5)]) {
+    const html = renderToStaticMarkup(<RunRecords records={[{ ...run, stages }]} activeRunId={run.id} />)
+    assert.deepEqual([...html.matchAll(/data-stage-id="([^"]+)"/gu)].map(match => match[1]).slice(2, -2), expected)
+    assert.match(html, /data-stage-id="reader_revision" data-stage-status="running"[^>]*>(?:(?!<\/tr>).)*4,268/u)
+  }
+})
+
 test('the stage table follows the writing run plan while a late publication review is still pending', () => {
   const order = ['research', 'outline', 'draft', 'review_editor', 'review_reader', 'central_revision', 'language_review', 'review_publish', 'fact_check'] as const
   const run: RunRecordView = {

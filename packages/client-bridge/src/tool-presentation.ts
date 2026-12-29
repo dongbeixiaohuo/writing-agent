@@ -47,7 +47,7 @@ export const TOOL_PRESENTATION: Readonly<Record<string, { label: string; descrip
 
 const ACTORS: Readonly<Record<string, string>> = {
   intake: '需求澄清助手', director: '写作导演', researcher: '资料研究', research: '资料研究',
-  planner: '选题策划', outline: '选题策划', writer: '内容主笔', draft: '内容主笔', central_revision: '修订主笔',
+  planner: '选题策划', outline: '选题策划', writer: '内容主笔', draft: '内容主笔', reader_revision: '试读后改稿', central_revision: '修订主笔',
   editor: '编辑审校', review_editor: '编辑审校', publisher: '发布审校', review_publish: '发布审校',
   reader: '模拟读者', review_reader: '模拟读者', language_reviewer: '语言终审', language_review: '语言终审',
   review_reader_a: '模拟读者 A', review_reader_b: '模拟读者 B', review_reader_c: '模拟读者 C',
