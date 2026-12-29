@@ -371,6 +371,84 @@ it('keeps a separately located title premise through a numeric split and retries
   ]);
 });
 
+for (const scenario of ['verified', 'missing-sibling', 'wrong-gap', 'wrong-source', 'wrong-action',
+  'qualified', 'other-object', 'negated'] as const)
+it('keeps split headline ownership on a row retry and rechecks both old locators: ' + scenario, async t => {
+  const first = '博物馆延长开放时间2小时';
+  const lead = scenario === 'qualified' ? '巡检发现疑似故障设备。' :
+    scenario === 'other-object' ? '巡检发现疑似故障电梯。' :
+    scenario === 'negated' ? '巡检未发现疑似故障设备。' : '';
+  const second = lead ? '疑似故障设备停用30天' : '图书馆恢复借阅服务30天';
+  const cited = lead ? '故障设备停用30天' : second;
+  const unrelated = '图书馆整修用了30天';
+  const title = first + '，' + second;
+  const sources = [first + '。', second + '。'];
+  const f = fixture(['# ' + title, ...sources].join('\n\n'), JSON.stringify({ claims: [first + '。', lead + cited + '。' + unrelated].map((source_quote, i) => ({
+    evidence_id: 'E04' + (i + 2), claim_type: 'fact', claim_text: source_quote, source_quote,
+    source_title: '城市文化服务', source_publisher: '城市日报', source_url: 'https://example.test/' + i,
+    accessed_at: '2026-12-01', reliability: 'high', use_boundary: '采访', verification_status: 'search_excerpt',
+  })) }));
+  t.after(() => f.close());
+  let initial = true;
+  const checks: { claimId: string; claimText: string; evidence: { id: string }[] }[][] = [];
+  const scopes: unknown[] = [];
+  const provider = new class extends FactProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      if (input.factPhase === 'verify') {
+        checks.push(input.claims);
+        scopes.push(input.titleScopes);
+      }
+      const output = input.factPhase === 'extract' ? { claims: [
+        { paragraphId: 'T', bodyParagraphId: 'P2', claimText: first, matchedEvidenceIds: ['E042'] },
+        // A fresh extraction need not rediscover the second title locator.
+        ...(initial ? [{ paragraphId: 'T', bodyParagraphId: 'P3', claimText: second, matchedEvidenceIds: ['E043'] }] : []),
+      ] } : { judgments: input.claims.map(({ claimId, claimText }: { claimId: string; claimText: string }) => {
+        const id = claimText === first ? 'E042' : 'E043';
+        const base = { claimId, important: true, action: '核对。', summary: '对照报道。', evidenceIds: [id] };
+        if (initial && claimText === first) {
+          if (checks.length === 1) return { ...base, status: 'SUPPORTED', evidenceIds: ['E042', 'E043'],
+            titleEvidence: { evidenceId: 'E043', sourceQuote: second } };
+          return { ...base, status: 'UNSUPPORTED', partial: true, gapQuote: scenario === 'wrong-gap' ? first : second,
+            uncoveredPoint: '需要确认开放安排。', supplementQuery: '文化服务 开放安排' };
+        }
+        if (!initial && scenario === 'missing-sibling' && claimText === second) return { ...base, status: 'UNSUPPORTED' };
+        return { ...base, status: 'SUPPORTED', summary: claimText === first ? 'E043也提到了延长时间。' : base.summary, titleEvidence: { evidenceId: id,
+          sourceQuote: !initial && scenario === 'wrong-source' && claimText === second ? first :
+            !initial && scenario === 'wrong-action' && claimText === second ? unrelated : claimText === first ? first : cited } };
+      }) };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  const run = async () => {
+    const result = await f.start(provider).result;
+    assert.ok(result.ok, JSON.stringify(f.storage.listRunEvents(result.runId).slice(-2)));
+    return f.storage.getFactCheckStatus(f.projectId).assessment!.payload.claims;
+  };
+  const old = await run();
+  assert.deepEqual(checks.map(rows => rows.map(c => c.claimId)), [['C001', 'C002'], ['C001']]);
+  assert.deepEqual(scopes[1], [{ claimId: 'C001', claimText: first }, { claimId: 'C002', claimText: second }]);
+  assert.deepEqual(scopes[0], scopes[1]);
+  assert.deepEqual(checks[1]![0]!.evidence.map(e => e.id), ['E042']);
+  assert.deepEqual(old.map(c => c.status), ['UNSUPPORTED', 'SUPPORTED']);
+  initial = false;
+  const current = await run();
+  if (scenario !== 'wrong-gap') assert.deepEqual(checks[2]!.map(c => c.evidence.map(e => e.id)), [['E042'], ['E043']]);
+  const passed = scenario === 'verified' || scenario === 'qualified';
+  assert.equal(current[0]?.priorBlocker?.status, passed ? 'resolved_by_evidence' : 'unresolved');
+  assert.equal(f.storage.getFactCheckStatus(f.projectId).status, passed ? 'passed' : 'blocked');
+  if (passed) {
+    assert.equal(current[0]?.evidenceSummary, 'E042 原文「' + first + '」');
+    const project = f.storage.inspectProject(f.projectId)!;
+    const binding = { body: f.storage.getArtifactVersion(project.latestBodyVersionId!)!,
+      evidence: f.storage.getArtifactVersion(project.currentEvidenceVersionId!)!, titleVersionId: project.currentTitleVersionId, finalTitle: title };
+    assert.deepEqual(activeFactBlockers(f.storage, f.projectId, 'future', binding), []);
+    assert.equal(activeFactBlockers(f.storage, f.projectId, 'future',
+      { ...binding, evidence: { ...binding.evidence, id: 'new-version' } }).length, 1);
+  }
+});
+
 for (const scenario of ['verified', 'expanded', 'opposite', 'missing-subject', 'wrong-amount', 'different-gap'] as const)
 it('rechecks both premises of a previously blocked question after a collapsed extraction: ' + scenario, async t => {
   const premise = '80元补给维修站';

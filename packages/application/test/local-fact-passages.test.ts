@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { titleDurationExample, additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, bookmarkedGapPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
 import { ledgerEntries } from '../src/fact-ledger-comparison.js';
+import { projectFactJudgment } from '../src/fact-judgment-wire.js';
 import { bookmarkedEventPassage, linkedTitlePassage, linkedTitleSentence, prepareWithLocalSources, quotedReadingClaims, quotedStatusInTitle } from '../src/fixed-fact-check.js';
 
 type Claim = Parameters<typeof localFactPassage>[0];
@@ -161,6 +162,39 @@ it('treats a named outlet reporting a number as a byline only on its selected so
   assert.equal(localFactPassage(point, [selected]), undefined);
   for (const title of ['《港口年鉴》记录了', '《城市新闻》报道《内河年鉴》提到', '《城市新闻》这本书写到'])
     assert.equal(localFactPassage(claim(title + detail), [selected], [selected.url]), undefined);
+});
+
+it('keeps the separately credited explanation alongside the named rule, using its own research receipt', () => {
+  const rule = '《借阅管理办法》规定借书证可在全市通用。';
+  const detail = '滨江市图书馆的说明区分了馆际预约服务和读者自行到馆办理的临时借阅手续。';
+  const point = { articleQuote: rule + detail, location: 'body' as const,
+    claimText: '《借阅管理办法》规定借书证全市通用；滨江市图书馆说明馆际预约服务与到馆办理的临时借阅手续有区别。',
+    matchedEvidenceIds: ['E041', 'E042'], suggestedQuery: '' };
+  const records = [rule, '来源：滨江市图书馆读者服务部\n馆际预约服务可线上申请。临时借阅手续需要读者自行到馆办理。'];
+  const prepare = (input = point, lines = records, saved = lines) => {
+    const rows = lines.map((text, i) => ({ evidence_id: 'E04' + (i + 1), source_url: 'https://example.org/' + i,
+      claim_text: i ? '当地发布借阅说明' : rule, source_quote: text, use_boundary: '按原文' }));
+    const ledger = ledgerEntries(JSON.stringify({ claims: rows }));
+    const prepared = prepareWithLocalSources(input, 0, ledger, saved.map((text, i) => source(rows[i]!.source_url, text)));
+    const evidence = prepared.matchedEvidenceIds.map(id => ({
+      ...ledger.find(row => row.ledgerId === id)!, id, claimId: prepared.claimId,
+    }));
+    const { articleQuote, claimText, claimId } = prepared;
+    const wire = projectFactJudgment([{ articleQuote, claimText, claimId, evidence, route: 'ledger', searchLimitations: [] }]);
+    return wire.claims[0]!.evidence.map(item => {
+      const delivered = wire.sources[item.ref]!;
+      assert.ok('source_quote' in delivered);
+      assert.equal(delivered.source_quote, ledger.find(row => row.ledgerId === item.id)!.source_quote);
+      return item.id;
+    });
+  };
+  assert.deepEqual(prepare(), ['E041', 'E042']);
+  assert.deepEqual(prepare(point, records, records.slice(0, 1)), ['E041']);
+  assert.deepEqual(prepare(point, [rule, '来源：滨江市图书馆\n今天闭馆。']), ['E041']);
+  assert.deepEqual(prepare(point, [rule, records[1]!.replace('滨江市', '江北市')]), ['E041']);
+  assert.deepEqual(prepare(point, [rule, records[1]!.replace('图书馆', '档案馆')]), ['E041']);
+  assert.deepEqual(prepare({ ...point, claimText: rule }), ['E041']);
+  assert.deepEqual(prepare({ ...point, matchedEvidenceIds: ['E041'] }), ['E041']);
 });
 
 it('binds both actions when a headline hands a dated sequence back to the body', () => {

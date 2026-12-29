@@ -47,7 +47,7 @@ import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedResearchTask, confirmedWritingDirection } from './conversation-intake.js';
-import { eventReports, openingSourceLine, researchReadings, storyReferences, writingSourceBoundary, writingSourceReading } from './research-readings.js';
+import { eventReports, openingSourceLine, researchReadings, revisionPassages, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceBoundary, writingSourceReading } from './research-readings.js';
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
@@ -148,7 +148,7 @@ export interface WritingWorkflowTools {
   revisionWork(runId: string, bodyVersionId: string | null): { closure: ReviewClosure; returnReportId: string | null } | null;
   reviewExcerpt(base: ArtifactVersion, findings: readonly BoundReviewFinding[]): ReturnType<typeof bindReviewExcerpt<BoundReviewFinding>> | null;
   reviewFindingsRequired(runId: string): boolean;
-  lintSources(runId: string, requested?: { evidenceIds: readonly string[]; text: string }): LintSource[];
+  lintSources(runId: string, requested?: ReturnType<typeof revisionEvidenceScope>): LintSource[];
   protectedHypotheses(runId: string): string[];
   finalReviewGroups(runId: string, body: ArtifactVersion): ReturnType<typeof linkedRevisionParagraphs>;
   currentLintSubmission(runId: string, base: ArtifactVersion, edits: unknown): ReturnType<typeof applyLintEdits>;
@@ -514,7 +514,21 @@ interface ReviewClosure {
 
 export function revisionEvidenceScope(findings: readonly Pick<ReviewFinding, 'evidenceIds' | 'quote' | 'issue' | 'repairTarget'>[]) {
   return { evidenceIds: findings.flatMap(finding => finding.evidenceIds),
+    passages: findings.flatMap(({ evidenceIds, quote, issue }) => evidenceIds.length || /\bE\d{3,}\b/u.test(quote + '\n' + issue)
+      ? [] : [quote, ...[...issue.matchAll(/[“「]([^”」\n]+)[”」]/gu)].map(m => m[1]!)]),
     text: findings.map(finding => [finding.quote, finding.issue, finding.repairTarget].join('\n')).join('\n') };
+}
+
+export function revisionSources(content: string, requested: ReturnType<typeof revisionEvidenceScope>): LintSource[] {
+  const ids = new Set([...requested.evidenceIds, ...(requested.text.match(/\bE\d{3,}\b/gu) ?? [])]);
+  const entries = ledgerEntries(content).filter(e => e.url && e.source_quote);
+  const bound = entries.filter(e => ids.has(e.ledgerId) || requested.text.includes(e.url) ||
+    (e.claim_text.length >= 12 && requested.text.includes(e.claim_text)));
+  const originals = revisionPassages(entries.filter(e => !e.use_boundary.trimEnd().endsWith(UNSELECTED_RESEARCH_BOUNDARY)),
+    requested.passages);
+  return [...bound.map(entry => ({ entry, text: entry.source_quote })),
+    ...originals.filter(({ entry }) => !bound.includes(entry))]
+    .map(({ entry, text }) => ({ id: entry.url, text, useBoundary: writingSourceBoundary(entry.use_boundary), instructionAuthority: 'none' }));
 }
 
 function markerPayload(marker: ArtifactVersion | null): WorkflowStageMarkerPayload | null {
@@ -1764,17 +1778,10 @@ export function createWritingWorkflowTools(options: {
   };
   const reviewFindingsRequired = (runId: string) => Boolean(options.requireEditorialPlan &&
     (prewritingRequired(runId) || JSON.parse(stageArtifact(storage, projectId, runId, 'research')?.content ?? '{}').editorialPlan));
-  const lintSources = (runId: string, requested?: { evidenceIds: readonly string[]; text: string }): LintSource[] => {
+  const lintSources = (runId: string, requested?: ReturnType<typeof revisionEvidenceScope>): LintSource[] => {
     const research = stageArtifact(storage, projectId, runId, 'research');
     if (!research) return [];
-    if (requested) {
-      const ids = new Set([...requested.evidenceIds, ...(requested.text.match(/\bE\d{3,}\b/gu) ?? [])]);
-      return ledgerEntries(research.content).flatMap(entry => entry.url && entry.source_quote &&
-        (ids.has(entry.ledgerId) || requested.text.includes(entry.url) ||
-          (entry.claim_text.length >= 12 && requested.text.includes(entry.claim_text)))
-        ? [{ id: entry.url, text: entry.source_quote, useBoundary: writingSourceBoundary(entry.use_boundary), instructionAuthority: 'none' as const }]
-        : []);
-    }
+    if (requested) return revisionSources(research.content, requested);
     const briefId = storage.inspectProject(projectId)?.currentBriefVersionId;
     const brief = briefId ? storage.getWritingBriefVersion(briefId) : null;
     const materials = storage.listMaterials(projectId).filter(material => brief?.brief.materialIds.includes(material.id));

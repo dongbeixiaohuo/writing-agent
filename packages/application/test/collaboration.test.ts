@@ -443,6 +443,13 @@ for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'deni
         const state = JSON.parse(request.messages[1]!.content.split('COLLABORATION_STATE=')[1]!);
         planned.push(state.canSupplementResearch);
         const found = state.sourceReadings.find((source: { url: string }) => source.url === url);
+        if (found) {
+          assert.equal(state.checkedQuestion, '不查明谁有权关机，就无法判断夜间安静是怎样实现的。');
+          assert.equal(found.text, quote);
+          assert.ok(state.sourceReadings.some((item: { url: string }) => item.url === 'https://example.org/story'));
+          assert.deepEqual(request.messages.map(m => m.role), ['system', 'user']);
+          assert.match(request.messages[0]!.content, /提交完整 JSON 提纲/u);
+        }
         const gap = { angle: 'rule', query: found ? '另一份交班记录' : result === 'private' ? '密码 123' : result === 'repeated' ? initial : query,
           ...(result === 'optional' ? {} : { neededFor: '不查明谁有权关机，就无法判断夜间安静是怎样实现的。' }) };
         yield* researchJson({ content: '交班时的安静', prewriting: { decision: 'ready', promise: '安静', readerPayoff: '看懂是谁让房间安静下来。',
@@ -894,6 +901,8 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
   }
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
+  assert.match(catalog.get('workflow.column_outline')!.text, /readerPayoff.*别照搬成开头.*各节 readerGain 和结尾/u);
+  assert.match(catalog.get('workflow.column_draft')!.text, /省掉重新下定义.*末节已经落地/u);
   for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
     assert.match(catalog.get(id)!.text, /尽早给出具体进展.*同一幕只演一次.*从上段停下的地方往下讲.*别把解释换成大白话再讲一遍.*待查的事以原文为准/u, id);
   }

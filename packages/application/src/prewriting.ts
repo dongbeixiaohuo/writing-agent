@@ -164,7 +164,7 @@ export const PUBLIC_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
     openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则挑一个读者熟悉的判断，紧接一处让他犯难的真事。不要编读者的经历。不同场次和统计区间分开，别把并列的观察排成前因后果。'),
     analysisSections: eventPlan.shape.analysisSections.describe('从普通读者的疑惑分节，通常两三节就够。首节直奔开头还没交代的新事实。到中途，谁已经试过读者正想到的办法，结果怎样？哪件真实发生的事让人再想一遍？把它留给后半篇。若中间一节只在分辨概念或排列分工，把必要的区别移到它改变当事人处境的地方，删掉空出来的章节。作者指定讲解或比较这些区别时，直接用实例回答。'),
     ending: eventPlan.shape.ending.extend({
-      focus: eventPlan.shape.ending.shape.focus.describe('回到开头那件事，点出一个到这里才看得出的区别，怎样改变他原先的决定？给依据或一句能问到点子上的话，没依据不编具体服务。用这笔收尾，不附责任清单或进度小结。'),
+      focus: eventPlan.shape.ending.shape.focus.describe('只留一个能改变开头那个决定的细节。末节已经给出具体做法，就停在这一步，别把步骤、道理和进展再排一次。没有实际经过，不推定当事人作过某个决定。'),
     }),
   }),
 }));

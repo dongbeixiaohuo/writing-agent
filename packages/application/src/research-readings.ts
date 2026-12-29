@@ -187,6 +187,50 @@ export function eventWriterSource(reading: ResearchReading, bookmarks: readonly 
 }
 
 const eventSentences = new Intl.Segmenter('zh', { granularity: 'sentence' });
+const sharedEventPhrases = (text: string, body: string) =>
+  [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!));
+
+// Locate the original action even when the editor supplied no evidence id.
+// A matching phrase is a lookup key, never a new binding or a claim of support.
+export function revisionPassages<T extends { source_quote: string }>(entries: readonly T[], passages: readonly string[]) {
+  if (!passages.length) return [];
+  const lines = entries.flatMap(entry => [...eventSentences.segment(entry.source_quote)].flatMap(({ segment }) => {
+    const text = segment.trim();
+    return /[。！？.!?][”」’"』]?$/u.test(text) ? [{ entry, text }] : [];
+  }));
+  const selected = new Set<typeof lines[number]>();
+  for (const passage of passages) {
+    for (const clause of passage.split(/[；;。！？\n]/u)) {
+      const matches = lines.map(line => ({ line, hits: sharedEventPhrases(clause, line.text).length }))
+        .filter(match => match.hits);
+      if (!matches.length) continue;
+      // Disambiguate similar steps by their surrounding conditions. A tie
+      // between unrelated accounts is not safe to attach to an edit.
+      const terms = new Set([...clause.matchAll(/(?=([\p{L}\p{N}]{3}))/gu)].map(m => m[1]!));
+      const ranked = matches.map(m => ({ ...m, context: [...terms].filter(t => m.line.text.includes(t)).length }))
+        .sort((a, b) => b.hits - a.hits || b.context - a.context);
+      const [first, next] = ranked;
+      if (first && (first.hits !== next?.hits || first.context !== next.context)) selected.add(first.line);
+    }
+  }
+  return [...selected];
+}
+
+// The editor may have missed a usable action while rightly objecting to a
+// stronger promised result. Point back to the existing, untrusted excerpt;
+// neither the suggested replacement nor a shared noun is evidence of access.
+const readerStep = /索要|申请|查询|领取|调取|出示|办理|联系|查看|核对|查阅|登录|获取|拨打/u;
+function actionable(text: string) {
+  return readerStep.test(text) && /(?:可以|可向|可凭|应当|须向|可通过|能够|可在)/u.test(text) &&
+    !/(?:不可|不应|不能|无权|无法|禁止|不得)/u.test(text.split(/[，,；]/u).find(part => readerStep.test(part)) ?? '');
+}
+export function readerActionTarget(quote: string, sources: readonly { text: string }[]) {
+  const matches = revisionPassages(sources.map(({ text }, index) => ({ source_quote: text, index })), [quote])
+    .filter(({ text }) => actionable(text) && sharedEventPhrases(quote, text).some(m => readerStep.test(m[1]!)));
+  if (matches.length !== 1) return;
+  return '先核对 sources 第' + (matches[0]!.entry.index + 1) +
+    '条的适用对象和条件。原文若给了这位读者能试的一步，保留遇到的困难，换回原文支持的动作和用途。删掉需要额外权限的部分，不承诺结果，不用前文定义代替做法。条件不符或只是别人的经历就收回建议。';
+}
 
 // Day and month are a lookup cue only. A match is never proof of the year.
 export function mentionedDays(text: string) {
@@ -197,7 +241,8 @@ export function mentionedDays(text: string) {
 // Give editors a couple of actual sentences for each selected event, not the
 // entire ledger or the planner's interpretation. Include later lines even
 // when the evidence index stopped halfway through a sentence.
-export function eventReferences(reports: ReturnType<typeof eventReports>, body: string, receiptObjects: readonly string[] = []) {
+export function eventReferences(reports: ReturnType<typeof eventReports>, body: string, receiptObjects: readonly string[] = [],
+  bookmarks: readonly StoryMoment[] = []) {
   // A report can describe different dates. Prefer a day used in the
   // article over the date of the first event in the source.
   const days = new Set(mentionedDays(body));
@@ -207,18 +252,44 @@ export function eventReferences(reports: ReturnType<typeof eventReports>, body: 
     const lines = [...eventSentences.segment(source.text)].flatMap(m => {
       const text = m.segment.trim();
       if (text.length < 9 || text.length > 340 || !/[。！？.!?][”」’"』]?$/.test(text)) return [];
-      const shared = [...text.matchAll(/(?=([\p{L}\p{N}]{5}))/gu)].filter(p => body.includes(p[1]!));
+      const shared = sharedEventPhrases(text, body);
       const usedScene = shared.length > 0 && reportedObstacle(text);
+      const usedAction = shared.some(hit => readerStep.test(hit[1]!)) && actionable(text);
       const usedDay = mentionedDays(text).some(day => days.has(day));
       const score = Math.min(10, terms.filter(t => text.includes(t)).length) +
         Math.min(2, [...family].filter(role => text.includes(role)).length) * 9 +
         (/(?:要求|提出|呼吁|发起|回应|举行|抵达|取消|延期|呼籲|舉行|planned|announced|turned out|cancelled)/iu.test(text) ? 4 : 0) +
         Math.min(4, shared.length);
       const receipt = receiptObjects.some(object => text.includes(object));
-      return score || receipt ? [{ text, score, receipt, usedScene, usedDay, index: m.index }] : [];
+      const index = m.index + m.segment.indexOf(text);
+      return score || receipt ? [{ text, score, receipt, usedScene, usedAction, usedDay, shared, index }] : [];
     });
+    // A dated lead and the next action may be one bookmarked observation.
+    // Don't substitute a different incident just because it describes a
+    // setback. Require a detail the other lines don't also share.
+    const paired = new Set<number>();
+    const scope = new Set<number>();
+    for (const { sourceUrl, quote } of bookmarks) {
+      if (sourceUrl !== source.url && sourceUrl !== source.finalUrl) continue;
+      const start = source.text.indexOf(quote);
+      if (!quote || start < 0 || start !== source.text.lastIndexOf(quote)) continue;
+      const within = lines.filter(line => line.shared.length && line.index >= start && line.index + line.text.length <= start + quote.length);
+      for (const line of within) {
+        if (/所有|全部|一律|均|都|仅限|只有|部分/u.test(line.text)) scope.add(line.index);
+      }
+      const dated = within.find(line => line.usedDay);
+      if (!dated) continue;
+      for (const line of within) {
+        if (line === dated || !line.shared.some(hit => !lines.some(other => other !== line && other.text.includes(hit[1]!)))) continue;
+        paired.add(dated.index);
+        paired.add(line.index);
+      }
+    }
     const selected = lines.sort((a, b) => Number(b.receipt) - Number(a.receipt) ||
-      Number(b.usedScene) - Number(a.usedScene) || Number(b.usedDay) - Number(a.usedDay) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
+      Number(paired.has(b.index)) - Number(paired.has(a.index)) ||
+      Number(b.usedScene) - Number(a.usedScene) || Number(b.usedAction) - Number(a.usedAction) ||
+      Number(scope.has(b.index)) - Number(scope.has(a.index)) ||
+      Number(b.usedDay) - Number(a.usedDay) || b.score - a.score).slice(0, 2).sort((a, b) => a.index - b.index);
     // Extract the dateline before reducing the report to a few sentences,
     // just as the writer does. A search timestamp is not a dateline.
     const publishedDate = searchDayHint(writingSourceReading(source).publishedDate);
