@@ -1,7 +1,7 @@
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { blocksPublication, contentHash, finalLockedTitle, lockedDistributionCopy, type FactClaim, type PersistedFactAssessment, type StoragePort } from '../../writing-core/src/index.js';
 import type { FactBinding, FactPreparation } from './fact-context.js';
-import { restoreFactJudgment } from './fact-judgment-wire.js';
+import { isLedger, restoreFactJudgment, type Group } from './fact-judgment-wire.js';
 import { completeCitationLocator, factClaimText, ledgerEntries } from './fact-ledger-comparison.js';
 import { defaultFactTitleContent } from './publication-choice.js';
 
@@ -14,7 +14,7 @@ export type FactBlocker = {
   prepared: Prepared | undefined;
   knownProofs: Proof[];
   /** Actual prior judgment inputs, not the current extractor's interpretation. */
-  priorReview?: { gapTarget?: string; adviceContext?: string; originalQuotes: string[] };
+  priorReview?: { gapTarget?: string; adviceContext?: string; originalQuotes: string[]; titlePremises?: Prepared[] };
 };
 
 const normalized = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').toLowerCase();
@@ -138,12 +138,25 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
       const input = JSON.parse(snapshot.request.messages[1]?.content ?? 'null');
       if (input?.factPhase !== 'verify' || input.bodyVersionId !== bodyId || input.evidenceVersionId !== evidenceId ||
           input.titleVersionId !== preparation.titleVersionId || !Array.isArray(input.claims)) return [];
-      const delivered = restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
-      return delivered as { claimId: string; articleQuote: string; claimText: string; route?: string; adviceContext?: string;
-        evidence: { text?: string; source_quote?: string; url?: string }[] }[];
+      return restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
     } catch { return []; }
   });
   return { preparation, groups };
+}
+
+// Recover the locator, not the verdict. It must belong to the same title
+// and have been sent and cited as an independent fact on this manuscript.
+function otherTitlePremises(title: FactClaim, body: string, claims: FactClaim[], prepared: Prepared[], groups: Group[]) {
+  return prepared.filter(p => {
+    if (p.location !== 'title' || !p.requireTitleSupport || p.articleQuote !== title.articleQuote ||
+        !p.bodyQuote || p.bodyQuote === title.bodyQuote || !body.includes(p.bodyQuote)) return false;
+    const c = claims.find(c => c.claimId === p.claimId);
+    if (!c || c.location !== 'title' || c.claimText !== p.claimText || c.articleQuote !== p.articleQuote ||
+        c.bodyQuote !== p.bodyQuote || c.status !== 'SUPPORTED' || c.supportScope !== 'full' || c.risk !== 'green') return false;
+    return groups.some(g => g.claimId === p.claimId && g.titleClaim && g.route === 'ledger' &&
+      g.articleQuote === p.articleQuote && g.claimText === p.claimText && g.bodyQuote === p.bodyQuote &&
+      g.evidence.some(e => isLedger(e) && e.id === c.matchedEvidenceId && p.matchedEvidenceIds.includes(e.id)));
+  });
 }
 
 // A new extraction is a sample, not evidence that an earlier uncertainty
@@ -205,16 +218,18 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
     for (const claim of comparable) {
       const followUp = claim.priorBlocker;
       if (followUp?.status !== 'resolved_by_evidence' || !followUp.evidence || claim.status !== 'SUPPORTED' || claim.risk !== 'green') continue;
-      // A recommendation was disambiguated by its wording in that draft.
-      // A changed body must establish the scope anew.
+      // A split title or recommendation depends on that draft's context.
+      // Its recorded primary proof alone cannot establish both premises.
+      const resolved = references.get(identity(followUp.snapshotId, followUp.claimId));
+      const blocker = resolved ? pending.get(resolved) : undefined;
+      if (claim.location === 'title' && blocker && claim.claimText !== blocker.claim.claimText &&
+          (!sameBody || snapshot.evidenceHash !== evidenceHash || snapshot.evidenceVersionId !== binding.evidence.id)) continue;
       if (!sameBody && claim.location === 'title' && historicalInput(storage, assessment,
         snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId).groups
           .some(g => g.claimId === claim.claimId && g.adviceContext)) continue;
       const proof = followUp.evidence;
       if (proof.ledgerId && !currentLedger.some(row => row.ledgerId === proof.ledgerId && row.source_quote.includes(proof.quote) &&
         sourceKey(row.url || undefined) === sourceKey(proof.sourceReference))) continue;
-      const resolved = references.get(identity(followUp.snapshotId, followUp.claimId));
-      const blocker = resolved ? pending.get(resolved) : undefined;
       if (resolved && blocker?.snapshotId === followUp.snapshotId && blocker.claim.claimId === followUp.claimId) pending.delete(resolved);
     }
     // Keep an unresolved locator across independent title/copy edits and
@@ -250,7 +265,7 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
       const knownProofs: Proof[] = [
         ...groups.filter(group => group.claimId === claim.claimId && (group.route === 'gap' ||
           group.articleQuote === articleQuote && group.claimText === claim.claimText)).flatMap(group => group.evidence.map(row => ({
-            quote: row.source_quote ?? row.text ?? '', ...(row.url ? { sourceReference: row.url } : {}),
+            quote: isLedger(row) ? row.source_quote : row.text, ...(row.url ? { sourceReference: row.url } : {}),
           }))),
         ...ledger.filter(row => row.ledgerId === claim.matchedEvidenceId && row.source_quote.trim()).map(row => ({ quote: row.source_quote,
           ...(row.url ? { sourceReference: row.url } : {}),
@@ -272,10 +287,14 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
           g.articleQuote === articleQuote && g.claimText === claim.claimText);
         const gap = groups.find(g => g.claimId === claim.claimId && g.route === 'gap' &&
           g.articleQuote === claim.externalGap?.articleQuote);
+        const titlePremises = sameBody && sameLedger && original?.titleClaim && original.bodyQuote === claim.bodyQuote &&
+          gap && claim.location === 'title' && preparation
+          ? otherTitlePremises(anchored, binding.body.content, comparable, preparation.claims, groups) : undefined;
         const priorReview = original && sameBody ? {
+          ...(titlePremises?.length ? { titlePremises } : {}),
           ...(original.adviceContext ? { adviceContext: original.adviceContext } : {}),
           ...(gap ? { gapTarget: gap.claimText } : {}),
-          originalQuotes: original.evidence.map(e => e.source_quote ?? e.text ?? ''),
+          originalQuotes: original.evidence.map(e => isLedger(e) ? e.source_quote : e.text),
         } : undefined;
         pending.set(key, { snapshotId: snapshot.snapshotId, claim: anchored, prepared, knownProofs,
           ...(priorReview ? { priorReview } : {}) });

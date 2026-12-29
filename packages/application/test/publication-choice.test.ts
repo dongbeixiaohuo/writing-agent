@@ -211,6 +211,41 @@ it('removes a template working H1 from naming input only, never the opening or s
 });
 
 for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+  it('returns only a headline that converts a possible price into a sale: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-estimate-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '旧物', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, reason: 'test', actor,
+        content: '师傅说一台旧机最多能按每斤4元回收，也就是1200元。这只是估价，未必成交。\n\n另一台估价900元。后来卖了900元。' });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
+      const candidates = ['旧机卖1200元，谁在收', '旧机估价1200元', '一台旧机卖了900元', '旧机真能卖1200元吗？', '旧机能卖1200元，谁还拿去修？']
+        .map(title => ({ title, distributionCopy: null, rationale: '回收的价差', opening: null }));
+      storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), error => {
+        assert.ok(error instanceof ToolExecutionFault);
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items, [{ index: 1, estimatedAmount: '1200元' }, { index: 5, estimatedAmount: '1200元' }]);
+      assert.match(titleReplacementInstruction(repair), /估价/u);
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
+        { index: 1, title: '谁愿来收这台旧机', rationale: '回到交易的双方' },
+        { index: 5, title: '这台旧机最多能卖1200元，修还是换', rationale: '保留估算上限' },
+      ] });
+      assert.deepEqual(saved.candidates.slice(1, 4), candidates.slice(1, 4));
+      assert.equal(saved.candidates[4]?.title, '这台旧机最多能卖1200元，修还是换');
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+
   it('replaces only a shifted decimal and preserves genuine comparisons and unit conversions: ' + toolName, () => {
     const path = mkdtempSync(join(tmpdir(), 'title-decimal-'));
     const storage = openWorkspaceStorage({ workspacePath: path });

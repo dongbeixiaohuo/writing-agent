@@ -150,7 +150,7 @@ export const PERSONAL_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
   practicalFriction: columnPlan.shape.practicalFriction.describe('有实事才写。谁已经试过一个看似管用的办法，哪里又卡住了？代价落到了谁身上？'),
   narrativePlan: eventPlan.extend({
     openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则只选一刻。谁原本有把握，遇到了什么意外？给出能看懂这一刻的真实细节就停。接下来的应对和代价留给首节。'),
-    analysisSections: eventPlan.shape.analysisSections.describe('沿着人的遭遇分节，通常两三节足够。首节从开头之后的新动作开始。readerGain 只写这一节才看见的事实和它改变的判断。两节调换顺序也讲得通，先看能否合写。末节留给最能改变理解的那一笔。'),
+    analysisSections: eventPlan.shape.analysisSections.describe('沿着人的遭遇分节，通常两三节足够。首节从开头之后的新动作或新阻力开始。readerGain 写上一节留下的难题、这一节才看见的事实和它怎样改变当事人能做的事。末节只剩手续、表态或同类遭遇就并回它影响的选择。'),
     ending: eventPlan.shape.ending.extend({
       focus: eventPlan.shape.ending.shape.focus.describe('重听开头那句话，哪一笔如今才听懂？选具体动作或原话收住。删掉背景、表态和建议也能成立。作者指定的落点优先。'),
     }),

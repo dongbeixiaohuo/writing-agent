@@ -5,9 +5,18 @@ import type { ConfirmedCheckpointAdvance } from './workflow-tools.js';
 
 const NEXT_SCREEN = '下一屏';
 const LEAVE = '划走';
+const buttonLines = (text: string) => text.trim().split(/[\r\n]+/u).map(line => line.trim()).filter(Boolean);
+const isButton = (line: string) => /^(?:下一屏|划走)[。！!.]?$/u.test(line);
 // Some readers add a thought before pressing the button. Require a separate,
 // unambiguous final command. Never read a quoted word or a question as a tap.
 function readerChoice(text: string) {
+  // A model can script a sequence of future taps, one per line. Only the
+  // first applies to the visible page. Never advance after an exit.
+  const lines = buttonLines(text);
+  if (lines.length > 1 && lines.every(isButton)) {
+    if (lines.every(line => line.startsWith(LEAVE))) return LEAVE;
+    return lines.slice(0, -1).every(line => line.startsWith(NEXT_SCREEN)) ? NEXT_SCREEN : undefined;
+  }
   const match = /(?:^|[。！!\r\n])\s*(下一屏|划走)[。！!.]?$/u.exec(text.trim());
   if (!match || /下一屏|划走/u.test(text.trim().slice(0, match.index))) return;
   return match[1];
@@ -46,7 +55,7 @@ function readingScreens(article: string): string[] {
 
 function screenMessage(screen: string, last: boolean): string {
   const action = last ? LAST_SCREEN
-    : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只看你读到的内容，不用解释，不编临时有事。`;
+    : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只点一次，只回一行。看到下一屏再决定下一步，不用解释，不编临时有事。`;
   return `${action}\n\n${screen}`;
 }
 
@@ -329,7 +338,7 @@ export function createReaderTextTasks(input: {
         { role: 'user', content: `${scenarioPrefix}${paged ? screenMessage(screens[0]!, false) : article}` },
       ],
     })),
-    validate: text => !!text.trim() && (!paged || ![NEXT_SCREEN, LEAVE].includes(text.trim())),
+    validate: text => !!text.trim() && (!paged || !buttonLines(text).every(isButton)),
     combine: results => [
       ...(input.standalone ? ['# 读者试读'] : []),
       ...readers.map(reader => {

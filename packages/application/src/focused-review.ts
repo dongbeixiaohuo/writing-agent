@@ -7,6 +7,7 @@ import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
 import { articleParagraphs, isPlainArticleTitle } from './paragraph-revision.js';
 import { upgradesPlannedAction } from './action-timing.js';
+import { factValues } from './fact-ledger-comparison.js';
 import { articleProseFindings, articleSourceFormFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
 
@@ -74,6 +75,7 @@ function repeatedDialogue(paragraphs: ReturnType<typeof articleParagraphs>) {
 // telling of the same action; don't make the whole paragraph a deletion target.
 function sectionEchoes(paragraphs: ReturnType<typeof articleParagraphs>, allowed?: Set<string>) {
   const cues: { paragraphId: string; earlier: string; later: string }[] = [];
+  const figures = new Map<string, string>();
   const prose = (p: typeof paragraphs[number], i: number) => isArticleBodyBlock(p, i) &&
     !p.listItem && !p.text.includes('`') && (!allowed || allowed.has(p.id));
   const suffix = (a: string, b: string) => {
@@ -89,10 +91,32 @@ function sectionEchoes(paragraphs: ReturnType<typeof articleParagraphs>, allowed
       return a && b && a.length >= 6 && b.length >= 4 ? [{ line, a, b }] : [];
     });
   for (const [i, p] of paragraphs.entries()) {
-    if (!prose(p, i)) continue;
+    if (!prose(p, i)) {
+      figures.clear();
+      continue;
+    }
     // A label after a quotation that simply names what was just said.
     for (const [, speech, gloss, phrase] of p.text.matchAll(/[“「]([^“”「」\n]{8,240})[”」]\s*((?:这句(?:话)?|这段话|这番话|换句话说|也就是说|说白了)[^。！？\n]{0,36}?(?:是|在于|[：:，,])([\p{Script=Han}]{4,18})。)/gu)) {
       if (speech!.includes(phrase!)) cues.push({ paragraphId: p.id, earlier: phrase!, later: gloss! });
+      if (cues.length === 3) return cues;
+    }
+    // Follow a figure within this section, including a gloss tacked onto
+    // a paragraph with new information. A match only prompts a comparison.
+    // Mask speech before splitting sentences so punctuation inside a
+    // quotation cannot turn the speaker's words into the writer's gloss.
+    const proseOnly = p.text.replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, quote => ' '.repeat(quote.length));
+    for (const match of proseOnly.matchAll(/[^。！？\n]+[。！？]?/gu)) {
+      const voice = match[0];
+      if (!/[元镑%％]|百分之/u.test(voice)) continue;
+      const line = p.text.slice(match.index, match.index + voice.length);
+      const values = factValues(voice).filter(key => /^(?:[A-Z]{3}|percent):/u.test(key));
+      if (!values.length) continue;
+      const previous = figures.get(values[0]!);
+      if (previous && values.every(v => figures.get(v) === previous) &&
+        /^(?:也就是说|换句话说|换言之|说白了|通俗地说|这意味着)[，,：:]|把[^，,。]+(?:误?当成|看作|理解为|说成)/u.test(voice)) {
+        cues.push({ paragraphId: p.id, earlier: previous, later: line });
+      }
+      for (const v of values) figures.set(v, line);
       if (cues.length === 3) return cues;
     }
     const next = paragraphs[i + 1];
@@ -401,7 +425,7 @@ export function finalLintMessages(body: string, baseBodyVersionId: string, pract
     ...(listEchoes.length ? ['listEchoes 标出同一组细节先后被列举的位置。保留讲清分工或步骤的那一处。改成陈述、换个出处或逐项重问，若意思没变，用 wording 删去重述，留下新增的动作或后果。对照有变化、引语、必要条件和有意照应照留。'] : []),
     ...(questionEchoes.length ? ['questionEchoes 先看 later 的原句。把这串问题换成后文独有的发现、动作或后果。若只是在重问，删去重复部分，不能只删 earlier 却把最长的清单留到后面。两处都是追问时，挑能接上答案的那一问，别把其余问题换成并列要求。保留首次出现的条件、事实和确有区别的职责。'] : []),
     ...(questionPreviews.length ? ['questionPreviews 指前面连问，后面才展开。对照 questionRuns 里的原句，若 earlier 只是预告，缩短前面的问法，直接接到最值得追的那一步。保住 later 的具体解释和前文独有的线索。问题各有实质意义就保留。'] : []),
-    ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。条件、人物或结果有变化时保留新意。'] : []),
+    ...(echoes.length ? ['sectionEchoes 对照原话和紧跟的解释、相邻段里的同一动作或数字。保留当事人原话及出处。若 later 只给原话划重点，或把刚讲过的做法换成提问，用 wording 删去这句，保留同段新内容。相同数字不一定重复，条件、人物或结果有变化时保留新意。'] : []),
     ...(adjacent.length ? ['adjacent 标出相邻段的相似句。连同前后的分句一起看，同一动作说一次，后一段接着写人物自己的选择或新进展。保留不同的人、数字、时间和立场。'] : []),
     ...(repeatedQuotes.length ? ['repeatedQuotes 标出两段里重复出现的原话。对照前后情境，若只是在重讲同一幕，保留最有分量的一次，另一段只留新进展。情境变了、同一句话有了新意思时保留呼应。不要改写引号里的话。'] : []),
     ...(scope ? ['本轮只润色返工涉及的句段和相邻上下文。paragraphIds 按 body 中各段的实际编号顺序提供，不重新编号。'] : []),

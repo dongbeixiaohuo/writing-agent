@@ -91,6 +91,24 @@ export function receiptQuestions(body: string) {
   return questions;
 }
 
+// A missing source of reimbursement says nothing about the other sources.
+// Give the cold reader the author's actual assertions, not a verdict.
+export function burdenCues(body: string) {
+  const voice = articleText(body, true).voice;
+  return voice.split(/[。！!；;\n]/u).flatMap(sentence => {
+    if (/[？?]|如果|假如|倘若|一旦|未必|不代表|不等于|不能|无法确认|并非|不需要|不必|是否/u.test(sentence)) return [];
+    const clauses = sentence.split(/[，,：:]/u).map(s => s.trim());
+    const cost = /费用|支出|开销|成本|损失|代价|负担|风险/u;
+    return clauses.flatMap((s, i) => {
+      if (/可能|部分|其中|不全|并不|不用/u.test(s) ||
+        !/(?:独自|单独|自己|个人|一人)(?:来|去)?(?:承担|负担|扛|支付|掏)|(?:承担|扛下|负担|支付)(?:全部|所有|全额|大半)|(?:主要|完整|完全|全都|全部|全额|全)(?:落在|压在|由|靠|得|要)/u.test(s)) return [];
+      if (cost.test(s)) return [s];
+      const subject = clauses[i - 1];
+      return subject && cost.test(subject) && sentence.includes(subject + '，' + s) ? [subject + '，' + s] : [];
+    });
+  });
+}
+
 // A stated uncertainty and an explanation may refer to different steps.
 // Point the cold reader to both clauses. They never authorize an edit.
 export function mechanismCues(body: string) {

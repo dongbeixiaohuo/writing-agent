@@ -24,6 +24,13 @@ it('follows a personal predicament only when it is the chosen question', () => {
   assert.equal(followsPersonalStakes('以家长的一次请假写起，明明补齐了手续，孩子还是没能上课'), true);
   assert.equal(followsPersonalStakes('从修理工的一次上门切入，解决了却收不到钱，分析责任划分'), false);
   assert.equal(followsPersonalStakes('从手机的报警声切入，已经按过按钮却没响，读者该不该买？'), false);
+  assert.equal(followsPersonalStakes('同样是调班，临时工得承受哪些损失？这会怎样改变他们的选择？'), true);
+  assert.equal(followsPersonalStakes('通勤成本如何改变了返岗职工的选择？'), true);
+  assert.equal(followsPersonalStakes('退租时租客要承担什么？'), true);
+  assert.equal(followsPersonalStakes('签字人要承担哪些职责？'), false);
+  assert.equal(followsPersonalStakes('违约要承担什么责任，如何划分责任链？'), false);
+  assert.equal(followsPersonalStakes('月供压力如何影响选择，购房者怎么选贷款期限？'), false);
+  assert.equal(followsPersonalStakes('考试压力如何影响选择题得分？'), false);
   assert.equal(followsReaderDecision('从手机的报警声切入，已经按过按钮却没响，读者该不该买？'), true);
   assert.equal(followsPersonalStakes('调查进展如何，谁来负责？'), false);
   assert.equal(followsPersonalStakes(undefined), false);

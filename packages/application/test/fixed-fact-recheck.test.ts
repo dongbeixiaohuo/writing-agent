@@ -9,7 +9,7 @@ import { WritingApplicationService } from '../src/index.js';
 import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
 import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
-import { eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { completeTitleCitations, eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
 import { matchesLocalPassage } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
@@ -224,6 +224,43 @@ test('separate title passages must be complete, in source order and on the same 
   }
   assert.throws(() => check([]));
   assert.throws(() => check(['甲'.repeat(600), '乙'.repeat(601)]));
+});
+
+test('title recheck restores only uniquely located sentences with a document or purpose introduction', () => {
+  const first = '申请人为社区图书馆。', last = '每馆每年最多申请三次。';
+  const purpose = '二、资金用途：专项经费主要用于图书采购，', rule = '依据《图书采购办法》规定，';
+  const original = purpose + first + '申请需提交清单。' + rule + last;
+  const group: Group = { route: 'ledger', claimId: 'C020', titleClaim: true, previousBlockerFinding: '未明确适用对象和次数。',
+    articleQuote: '社区图书馆每年最多申请三次', claimText: '社区图书馆每年最多申请三次', searchLimitations: [],
+    evidence: [{ ...ledgerEntries(ledgerFor(source(original, 'notice')))[0]!, id: 'E042', claimId: 'C020' }] };
+  const verdict = { claimId: 'C020', status: 'SUPPORTED', important: true, evidenceIds: ['E042'],
+    titleEvidence: { evidenceId: 'E042', sourceQuote: [first, last] },
+    blockerResolution: { evidenceId: 'E042', sourceQuote: first, explanation: '明确申请人和次数。' },
+    summary: '申请人和次数都有原文。', action: '无需修改。' };
+  const wire = projectFactJudgment([group]);
+  const complete = (text: string, row = verdict) => completeTitleCitations({ judgments: [row] }, {
+    claims: wire.claims, sources: { S1: { ...wire.sources.S1!, source_quote: text } },
+  }).judgments;
+  assert.equal(pairVerdicts([group], [verdict])[0]!.verdict.status, 'UNSUPPORTED');
+  const completed = complete(original);
+  assert.deepEqual(completed, [{ ...verdict, titleEvidence: { evidenceId: 'E042', sourceQuote: [purpose + first, rule + last] } }]);
+  assert.equal(pairVerdicts([group], completed)[0]!.verdict.status, 'SUPPORTED');
+  assert.deepEqual(verdict.titleEvidence.sourceQuote, [first, last]);
+  for (const prefix of ['截至周日，', '仅限试点地区，', '如经审批，', '此前曾规定，', '有人误称，', '依据《旧办法》但现已作废，']) {
+    assert.deepEqual(complete(original.replace(rule, prefix)), [verdict]);
+  }
+  for (const text of [original + last, original.replace('三次', '四次'), rule + last + purpose + first, purpose + first]) {
+    assert.deepEqual(complete(text), [verdict]);
+  }
+  const wrong = { ...verdict, blockerResolution: { ...verdict.blockerResolution, evidenceId: 'E077' } };
+  assert.deepEqual(complete(original, wrong), [wrong]);
+  const single = { ...verdict, titleEvidence: { ...verdict.titleEvidence, sourceQuote: [first] } };
+  assert.deepEqual(complete(original, single), [single]);
+  const negative = { ...verdict, status: 'CONTRADICTED' };
+  assert.deepEqual(complete(original, negative), [negative]);
+  const { previousBlockerFinding: _finding, ...initial } = group;
+  const noBlocker = projectFactJudgment([initial]);
+  assert.deepEqual(completeTitleCitations({ judgments: [verdict] }, noBlocker).judgments, [verdict]);
 });
 
 test('a dated prior notice must quote the same statement, not just a similar event or a dated URL', () => {
@@ -722,4 +759,27 @@ test('only a newly supplied explicit suggestion can disambiguate a script in a h
   assert.ok(!correctedReviewContext({ ...b, priorReview: { ...priorReview, adviceContext: tip } }, group, fact, body));
   assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, status: 'CONTRADICTED' } }, group, fact, body));
   assert.ok(!correctedReviewContext({ ...b, claim: { ...b.claim, claimText: tip } }, { ...group, claimText: tip }, fact, body));
+});
+test('a payment condition cannot prove the final burden or an advance payment', () => {
+  const policy = '交通补助直接发给承运公司。是否能报销，要看乘客有没有买保险。';
+  function check(articleQuote: string, source_quote: string, status = 'SUPPORTED', checkPayments = true) {
+    const g: Group = { claimId: 'C001', articleQuote, claimText: articleQuote, route: 'ledger', searchLimitations: [],
+      evidence: [{ id: 'E042', ledgerId: 'E042', claimId: 'C001', source_quote, claim_text: articleQuote,
+        use_boundary: '票务补助', url: 'https://example.org/ticket' }] };
+    return pairVerdicts([g], [{ claimId: 'C001', status, important: false, summary: '乘客没有拿到这项补助。',
+      evidenceIds: ['E042'], action: '无需修改。' }], checkPayments)[0]!.verdict;
+  }
+  for (const claim of ['损失仍主要落在乘客身上。', '没有投保，返程成本自己承担。', '乘客报销的代价是先花钱。']) {
+    assert.equal(check(claim, policy).status, 'UNSUPPORTED');
+    assert.equal(check(claim, policy + claim).status, 'SUPPORTED');
+    assert.equal(check(claim, policy, 'CONTRADICTED').status, 'CONTRADICTED');
+  }
+  assert.equal(check('如果费用全部由乘客承担，谁还会坐车？', policy).status, 'SUPPORTED');
+  assert.equal(check('乘客无需垫付。', policy + '所有乘客无需垫付。').status, 'SUPPORTED');
+  assert.equal(check('乘客需要垫付。', policy + '所有乘客无需垫付。').status, 'UNSUPPORTED');
+  assert.equal(check('损失仍主要落在乘客身上。', policy, 'SUPPORTED', false).status, 'SUPPORTED',
+    'an archived receipt without the new check must retain its original verdict');
+  assert.equal(check('交通补助直接发给承运公司。', policy).status, 'SUPPORTED');
+  assert.equal(check('损失仍主要落在乘客身上。', policy + '公司承担全部设备采购费用。').status, 'UNSUPPORTED');
+  assert.equal(check('损失仍主要落在乘客身上。', policy + '乘客最终自付了八成车费。').status, 'SUPPORTED');
 });

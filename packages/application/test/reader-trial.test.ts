@@ -14,6 +14,20 @@ it('accepts a separate last navigation command without guessing from a thought',
   assert.equal(createReaderTextTasks({ article: '就一句话。' }).followUpChoice, undefined);
 });
 
+it('takes one tap from an ordered list, never credits unseen screens or treats buttons as feedback', () => {
+  const batch = createReaderTextTasks({ article: '他在站台又等了一趟。'.repeat(210) });
+  const queued = '下一屏\r\n\r\n下一屏\r\n\r\n划走';
+  assert.equal(batch.followUpChoice!(queued), '下一屏');
+  assert.equal(batch.followUpChoice!('下一屏\n下一屏'), '下一屏');
+  assert.equal(batch.followUpChoice!('划走\n下一屏'), undefined);
+  assert.equal(batch.followUpChoice!('下一屏\n划走\n下一屏'), undefined);
+  assert.equal(batch.followUpChoice!('下一屏\n他说要划走'), undefined);
+  assert.equal(batch.validate(queued), false);
+  assert.equal(batch.validate('划走\n下一屏'), false);
+  assert.equal(batch.validate('看到“划走”我就笑了。'), true);
+  assert.equal(batch.validate('读完\n明天再试。\n此刻：没动作\n聊起时：自己讲就够'), true);
+});
+
 it('keeps an explicit exit followed by a thought without asking again or inferring a send', () => {
   const batch = createReaderTextTasks({ article: '周日去山里徒步。'.repeat(250) });
   const text = '划走。数字堆太多，来回都是同一个意思，看不动了。';
