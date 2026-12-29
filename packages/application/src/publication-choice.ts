@@ -12,7 +12,7 @@ export interface PublicationCandidates { id: string; bodyVersionId: string; cand
 export type PublicationCandidateSubmission = { candidates?: PublicationCandidate[]; replacements?: { index: number; title: string; rationale?: string; distributionCopy?: string | null }[] };
 
 const practicalTitleInstruction = '问“该做什么”“怎样避免”“记录怎么查”等实操题，在 rationale 里用「」逐字引用正文给这个人的具体做法。问“为什么能”“为何还能”等成因时，照样引出让这个结果成为可能的具体条件或过程。每条引文至少四字。问哪几项，就分开引出至少两项。重述结果、提出疑问或建议以后做什么都不能解释成因。没有回答就换题。';
-const leadTitleInstruction = '围绕全文主线比较。每条都先把题面当成陈述，逐个对照原话里的动作、地点、对象、结果和先后顺序。正文推想的地点和原因不能做题目前提。原文的备选项不能并列成已发生的结果；写过哪件事，要能指出这件事实际发生的原句。并排比较时别让不同动作看起来像同一规律。删掉没有出处的修饰，仍有反差才留。把几处细节写成同一个人或事物的遭遇，须有原文把它们连起来。只写过一类对象或假设的情况，不用指代词写成亲眼所见的特定个体。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。用假设推演出的机会不能当成现场已经具备的条件，别把分节数写成事实数字，把“本可、本能、原本可以”改成原文里实际看见的动作。只看标题，读者能用日常话转述谁碰到了什么反常的事吗？同样扣题时，遮住导语读首屏。写具体公共事件，用正文里熟悉的场所、事物和动作让人认出此事。先比读者原以为靠得住的东西在哪一刻出了意外。把这对照写在题面，排在机构名加表态、处置消息加追问之前。除非文章要解开的正是表态本身，否则消息放导语，别让读者先读完公文才看见跟自己的关系。换成另一件事也能照用的口号和泛问排后。保留范围和频率，不把一次写成惯例。读者早看过新闻。首推让他认出跟自己有关的日常选择和新的发现。如果读者正担心自己也会碰到，而文章能纠正误解、帮他分辨波及范围，优先把他眼下真想问的那个问题放在题面。保留辨认事件的线索，胜过复述坏消息、数关卡或笼统追问谁负责。文章没办法判断到个人，标题就不能承诺能避险。核对贯穿首尾的矛盾，用正文里的发现回答标题。首推理由指出读者熟悉的事物和题面上出乎意料的一笔，别靠说明补卖点。';
+const leadTitleInstruction = '围绕全文主线比较。每条都先把题面当成陈述，逐个对照原话里的动作、地点、对象、结果和先后顺序。标题和导语保留金额的条件，估价、上限、报价不能写成实际成交或到手。正文推想的地点和原因不能做题目前提。原文的备选项不能并列成已发生的结果；写过哪件事，要能指出这件事实际发生的原句。并排比较时别让不同动作看起来像同一规律。删掉没有出处的修饰，仍有反差才留。把几处细节写成同一个人或事物的遭遇，须有原文把它们连起来。只写过一类对象或假设的情况，不用指代词写成亲眼所见的特定个体。正文只提出建议，就写明该做什么，别省掉语气词让人以为已经做成。读者会期待得知一个具体结果而正文没给，就改用已知的矛盾。用假设推演出的机会不能当成现场已经具备的条件，别把分节数写成事实数字，把“本可、本能、原本可以”改成原文里实际看见的动作。只看标题，读者能用日常话转述谁碰到了什么反常的事吗？同样扣题时，遮住导语读首屏。写具体公共事件，用正文里熟悉的场所、事物和动作让人认出此事。先比读者原以为靠得住的东西在哪一刻出了意外。把这对照写在题面，排在机构名加表态、处置消息加追问之前。除非文章要解开的正是表态本身，否则消息放导语，别让读者先读完公文才看见跟自己的关系。换成另一件事也能照用的口号和泛问排后。保留范围和频率，不把一次写成惯例。读者早看过新闻。首推让他认出跟自己有关的日常选择和新的发现。如果读者正担心自己也会碰到，而文章能纠正误解、帮他分辨波及范围，优先把他眼下真想问的那个问题放在题面。保留辨认事件的线索，胜过复述坏消息、数关卡或笼统追问谁负责。文章没办法判断到个人，标题就不能承诺能避险。核对贯穿首尾的矛盾，用正文里的发现回答标题。首推理由指出读者熟悉的事物和题面上出乎意料的一笔，别靠说明补卖点。';
 const titleField = { type: 'string', minLength: 1, maxLength: 200,
   description: '每条都要单独扣住正文主问题。作者未指定时，首推避开“不是…而是…”“不等于”等对称辨析，别照抄稿首的工作题。写特定人群时，首推让人认出谁遇到了什么事。可借动作带出全文，别让单段插曲成了题目。' };
 export const publicationCandidateSubmissionSchema = {
@@ -56,7 +56,7 @@ function headingText(node: HeadingText): string {
 }
 const headingKey = (text: string) => comparableTitle(text).replace(/[\s\p{P}]/gu, '');
 
-type TitleRepair = { index: number; title: string } & ({ duplicateOf: number } | { heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string } | { scaleMismatch: true });
+type TitleRepair = { index: number; title: string } & ({ duplicateOf: number } | { heading: string } | { detail: string } | { template: true } | { unanswered: true } | { illustrativeDuration: string } | { unsupportedOutcome: string } | { estimatedAmount: string } | { scaleMismatch: true });
 // A generic question appended to a bulletin repeats the news without
 // identifying a particular action, decision or consequence the article explains.
 const bulletinQuestion = /[：:，,]\s*(?:[^，,：:？?]*(?:事件|事故|风波|问题|争议|案件))?(?:接下来|今后|下一步)?(?:应当|应该|该|要|需)?(?:如何看待|怎么看|(?:如何|怎么|怎样)(?:查清|厘清|追究|认定|界定|落实|追查|解决|处理|应对|问责|追责|整改|看待|办)(?:责任|问题|此事|真相)?|(?:查清|查明|查|追问|关注)什么)[呢吗]?[？?]?$/u;
@@ -212,6 +212,40 @@ function quantitiesForTitle(text: string) {
   return factValues(text.replace(/(\d[万亿])(?:余|多)/gu, '$1')).filter(key => !key.startsWith('date:'));
 }
 
+// A sale or payment verb turns a bare amount into an assertion. Collect
+// estimates separately so a documented transaction at the same price wins.
+const estimateCue = /估价|估值|报价|预估|预计|估算|有机会|可能|有望|最多|最高|上限|按.+(?:折算|算出)/u;
+function estimatedPayments(paragraphs: readonly string[]) {
+  const estimates = new Set<string>(), settled = new Set<string>();
+  for (const paragraph of paragraphs) {
+    for (const sentence of paragraph.split(/[。！？；;\n]/u)) {
+      if (!/元|英镑/u.test(sentence)) continue;
+      let fromEstimate = false;
+      for (const clause of sentence.split(/[，：:]|,(?!\d)/u)) {
+        fromEstimate = estimateCue.test(clause) || (fromEstimate && /^(?:也就是|即|合计|折合|算下来)/u.test(clause.trim()));
+        if (!fromEstimate && (!/成交|卖了|卖出|到手|收到|实付|到账|赚了|花了/u.test(clause) ||
+          /没有|并未|尚未|未能|不代表|不是|并非|未必|不能|不一定/u.test(clause))) continue;
+        for (const key of quantitiesForTitle(clause)) {
+          if (/^[A-Z]{3}:/u.test(key)) (fromEstimate ? estimates : settled).add(key);
+        }
+      }
+    }
+  }
+  for (const key of settled) estimates.delete(key);
+  return estimates;
+}
+
+function assertedPayment(title: string, estimates: ReadonlySet<string>) {
+  if (!estimates.size) return;
+  // A question in the second half does not qualify the price asserted
+  // in the first. Keep a genuine question about the estimate itself.
+  for (const clause of title.replace(/\s+/gu, '').split(/[，,。！：:；;]|(?<=[?？])/u)) {
+    if (estimateCue.test(clause) || /能否|如果|假如|未必|没卖|[吗么][?？]?$|[?？]$/u.test(clause)) continue;
+    const amount = /(?:卖|买|售出|卖出|成交|赚|收到|拿到|到手|入账|赔付|实付|花)(?:了|到|出)?(\d+(?:\.\d+)?[万亿]?(?:美元|欧元|英镑|元))/u.exec(clause)?.[1];
+    if (amount && quantitiesForTitle(amount).some(key => estimates.has(key))) return amount;
+  }
+}
+
 function shiftedScale(candidate: PublicationCandidate, body: ReadonlySet<string>) {
   if (!candidate.distributionCopy) return false;
   const digits = (key: string) => key.replace('.', '').replace(/:0+/u, ':').replace(/0+$/u, '');
@@ -233,6 +267,7 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
   const templates: TitleRepair[] = [];
   const durations = new Set(examples.flatMap(text => listFactDurations(text).map(d => d.key)));
   const bodyValues = new Set(quantitiesForTitle(answers.join('\n')));
+  const estimates = estimatedPayments(answers);
   let retainedContrast = false;
   const requestedBulletin = /(?:请用|写成|采用|保留|指定)(?:新闻)?通稿(?:体|式|标题|风格)/u.test(authorRequest);
   const requestedStyle = /(?:^|[，。！？\s]|请|(?<!不)要|就|都|指定|首推)(?:用|写成|采用|保留)[「《“"『]?(?:不是.{0,16}而是|不等于|对称辨析)/u.test(authorRequest);
@@ -241,6 +276,11 @@ function titleProblems(content: string, candidates: readonly PublicationCandidat
     const heading = byKey.get(headingKey(title));
     if (heading) collisions.push({ index: i + 1, title, heading });
     const prescribed = authorRequest.includes(title) && /保留|就用|指定|照用/u.test(authorRequest);
+    const estimatedAmount = !prescribed && assertedPayment(title, estimates);
+    if (estimatedAmount) {
+      offTopic.push({ index: i + 1, title, estimatedAmount });
+      continue;
+    }
     if (!prescribed && shiftedScale(candidate, bodyValues)) {
       offTopic.push({ index: i + 1, title, scaleMismatch: true });
       continue;
@@ -506,6 +546,7 @@ function repairRequest(batch: RejectedBatch) {
     items: batch.problems.map(p => 'duplicateOf' in p ? { index: p.index, duplicateOf: p.duplicateOf, duplicateTitle: p.title } :
       'unanswered' in p ? { index: p.index, unanswered: true } :
       'scaleMismatch' in p ? { index: p.index, scaleMismatch: true } :
+      'estimatedAmount' in p ? { index: p.index, estimatedAmount: p.estimatedAmount } :
       'illustrativeDuration' in p ? { index: p.index, illustrativeDuration: p.illustrativeDuration } :
       'unsupportedOutcome' in p ? { index: p.index, unsupportedOutcome: p.unsupportedOutcome } :
       'detail' in p ? { index: p.index, avoidDetail: p.detail } :
@@ -548,7 +589,9 @@ export function titleReplacementInstruction(repair: TitleRepairRequest) {
     ? 'scaleMismatch 表示标题与导语里同一单位的数字量级不一致。对照正文核对小数点、单位和范围，无法确认就换用具体动作。' : '';
   const duplicate = repair.items.some(item => item.duplicateOf)
     ? 'duplicateOf 是要保留的编号，不得重用 duplicateTitle。' : '';
-  return lead + duplicate + task + style + answer + illustrative + outcome + scale + (answer ? practicalTitleInstruction : '') + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
+  const estimate = repair.items.some(item => item.estimatedAmount)
+    ? 'estimatedAmount 是正文里的估价或可能金额。保留估算对象和上限，“能卖”“能拿到”也可能把个别估算写成普遍行情。条件说不清就改用正文中的动作，别把估价写成成交价。' : '';
+  return lead + duplicate + task + style + answer + illustrative + outcome + scale + estimate + (answer ? practicalTitleInstruction : '') + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
 }
 
 /** Repair only the titles identified in a prior rejected batch for this run and body. */

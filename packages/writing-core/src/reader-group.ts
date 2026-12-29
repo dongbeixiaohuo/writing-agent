@@ -41,8 +41,8 @@ export const DEFAULT_READER_GROUP: ReaderGroup = ReaderGroupSchema.parse({
   id: 'default',
   name: '默认读者组',
   readers: [
-    { name: '陈悦（门店运营）', prompt: `你叫陈悦，28 岁，在商场做门店运营，和同事轮班。这会儿刚坐下吃午饭。\n${READER_INVITATION}` },
-    { name: '周远（物流调度）', prompt: `你叫周远，37 岁，在一家物流公司做调度。你在上班的地铁上，还有两站下车。\n${READER_INVITATION}` },
-    { name: '林秋（社区图书馆工作人员）', prompt: `你叫林秋，52 岁，在社区图书馆工作。晚饭后坐在沙发上，电视开着。\n${READER_INVITATION}` },
+    { name: '陈悦（深圳·运营助理）', prompt: `你叫陈悦，23 岁，刚毕业，在深圳做第一份工作，给电商团队当运营助理。单身，跟同学合租。\n${READER_INVITATION}` },
+    { name: '周远（广州·物流调度）', prompt: `你叫周远，29 岁，在广州做了六年物流调度。下班后工作群里也常有人找你调车。\n${READER_INVITATION}` },
+    { name: '林秋（上海·项目主管）', prompt: `你叫林秋，42 岁，在上海一家民企做项目主管。最近公司在合并部门，你和妻子还着房贷，孩子刚上初中。\n${READER_INVITATION}` },
   ],
 });

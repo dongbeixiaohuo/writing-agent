@@ -9,6 +9,7 @@ import { ModelProviderBase, type ModelRequest, type ProviderStreamEvent } from '
 import { openWorkspaceStorage, type WorkspaceStorage } from '../../storage/src/index.js';
 import type { RunBudget } from '../../runtime/session/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
+import { activeFactBlockers } from '../src/fact-blocker-follow-up.js';
 
 const actor = { kind: 'user', id: 'fact-fixture' } as const;
 const model = { model: 'offline', parameters: {} };
@@ -164,6 +165,20 @@ it('supplies feedback to the first model request when the author resumes the sam
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
 });
 
+it('locates a total burden separately from eligibility without adding a fact round or putting prose in the system message', async t => {
+  const line = '小章返程的开销，仍要由自己承担。';
+  const f = fixture('# 出差\n\n这家公司不再报销车票。\n\n' + line + '\n\n“费用全由她承担。”');
+  t.after(() => f.close());
+  const provider = new FactProvider();
+  provider.locator = { paragraphId: 'P3', claimText: line };
+  await f.start(provider).result;
+  assert.deepEqual(provider.requests.map(r => r.input.factPhase), ['extract', 'verify']);
+  assert.match(provider.requests[0]!.system, /核对 P3 中谁实际承担/u);
+  assert.doesNotMatch(provider.requests[0]!.system, /小章/u);
+  const check = provider.requests[1]!.input;
+  assert.ok(check.factPhase === 'verify' && check.claims[0]?.articleQuote === line);
+});
+
 it('recovers adjacent paragraph coordinates and a semicolon counted as two sentences without another model request', async t => {
   const start = '维修班从旧仓库领走了一套备用传动装置。';
   const end = '维修班把备用传动装置运到车间；当天傍晚安装在二号机组上。';
@@ -309,6 +324,139 @@ it('completes the report without rejudging other claims when a partial gap quote
   assert.match(claims[0]?.evidenceSummary ?? '', /未能对应到所选成稿原句/u);
   assert.equal(claims[1]?.evidenceSummary, '材料不足。');
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
+});
+
+it('keeps a separately located title premise through a numeric split and retries only its misbound proof', async t => {
+  const premise = '80元补给维修站';
+  const title = premise + '，没投保的车主损失谁接';
+  const first = '接单满30天的维修站领取80元维修补贴。';
+  const second = '受访的几位车主说自己没有投保。';
+  const source = '这80元维修补贴发给维修站。';
+  const f = fixture(['# ' + title, first, second].join('\n\n'), JSON.stringify({ claims:
+    [first, source + second].map((source_quote, i) => ({
+      evidence_id: 'E04' + (i + 2), claim_type: 'fact', claim_text: source_quote, source_quote,
+      source_title: '维修补助', source_publisher: '城市日报', source_url: 'https://example.test/' + i,
+      accessed_at: '2026-12-01', reliability: 'high', use_boundary: '采访', verification_status: 'search_excerpt',
+    })) }));
+  t.after(() => f.close());
+  const provider = new class extends FactProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      this.requests.push({ input, system: request.messages[0]!.content, size: 0 });
+      const output = input.factPhase === 'extract' ? { claims: [
+        { paragraphId: 'T', bodyParagraphId: 'P2', claimText: first, matchedEvidenceIds: ['E042'] },
+        { paragraphId: 'T', bodyParagraphId: 'P3', claimText: second, matchedEvidenceIds: ['E043'] },
+      ] } : { judgments: input.claims.map(({ claimId }: {claimId: string}) => {
+        if (claimId === 'C003') return { claimId, status: 'SUPPORTED', important: false, summary: '补贴要求接单满30天。',
+          action: '无需修改。', evidenceIds: ['E042'] };
+        const wrong = claimId === 'C001' && this.requests.length === 2;
+        return { claimId, status: 'SUPPORTED', important: false, summary: '报道记载了这项事实。', action: '无需修改。',
+          evidenceIds: wrong ? ['E042','E043'] : ['E043'],
+          titleEvidence: { evidenceId: wrong ? 'E042' : 'E043', sourceQuote: claimId === 'C001' ? source : second } };
+      }) };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  await f.start(provider).result;
+  const checks = provider.requests.flatMap(r => r.input.factPhase === 'verify' ? [r.input.claims] : []);
+  assert.equal(checks[0]?.[0]?.claimText, premise);
+  assert.equal(checks[0]?.[0]?.articleQuote, title);
+  assert.equal(checks[0]?.[1]?.claimText, second);
+  assert.equal(checks[0]?.[2]?.articleQuote, first);
+  assert.deepEqual(checks.map(batch => batch.map(c => c.claimId)), [['C001','C002','C003'], ['C001']]);
+  const result = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(result?.map(c => [c.status, c.ledgerComparison?.evidenceIds]), [
+    ['SUPPORTED', ['E043']], ['SUPPORTED', ['E043']], ['SUPPORTED', ['E042']],
+  ]);
+});
+
+for (const scenario of ['verified', 'expanded', 'opposite', 'missing-subject', 'wrong-amount', 'different-gap'] as const)
+it('rechecks both premises of a previously blocked question after a collapsed extraction: ' + scenario, async t => {
+  const premise = '80元补给维修站';
+  const question = '没投保的车主损失谁承担';
+  const title = premise + '，' + question;
+  const first = '这笔80元维修补贴补给承担交通事故车辆维修任务的指定维修站。';
+  const expanded = '每辆车80元补给承担交通事故车辆维修任务的指定维修站。';
+  const opposite = expanded.replace('元补给', '元不补给');
+  const second = '受访的几位车主说自己没有投保。';
+  const f = fixture(['# ' + title, first, second].join('\n\n'), JSON.stringify({ claims:
+    [first, '记者走访了领取80元补贴的维修站。' + second].map((source_quote, i) => ({
+      evidence_id: 'E04' + (i + 2), claim_type: 'fact', claim_text: source_quote, source_quote,
+      source_title: '车辆维修', source_publisher: '城市日报', source_url: 'https://example.test/' + i,
+      accessed_at: '2026-12-01', reliability: 'high', use_boundary: '采访', verification_status: 'search_excerpt',
+    })) }));
+  t.after(() => f.close());
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ results: [
+    { title: '车主损失与车辆维修', url: 'https://example.test/gap',
+      content: '受访车主介绍，维修站可以领取补贴。没有投保的车主损失由谁承担，具体办法还在讨论中。' },
+  ] }));
+  let initial = true;
+  const provider = new class extends FactProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      this.requests.push({ input, system: request.messages[0]!.content, size: 0 });
+      const output = input.factPhase === 'extract' ? { claims: [
+        !initial && (scenario === 'expanded' || scenario === 'opposite')
+          ? { paragraphId: 'T', claimText: scenario === 'expanded' ? expanded : opposite, matchedEvidenceIds: ['E042', 'E043'] }
+          : { paragraphId: 'T', bodyParagraphId: 'P2', claimText: title, matchedEvidenceIds: ['E042'] },
+        ...(initial ? [{ paragraphId: 'T', bodyParagraphId: 'P3', claimText: second, matchedEvidenceIds: ['E043'] }] : []),
+      ] } : { judgments: input.claims.map(({ claimId, claimText, route }: {claimId: string; claimText: string; route: string}) => {
+        const id = claimText === second ? 'E043' : 'E042';
+        const base = { claimId, important: true, action: '核对。', summary: '对照采访。', evidenceIds: [id] };
+        if (route === 'gap') return { ...base, status: 'UNSUPPORTED', evidenceIds: ['C001.1'] };
+        if (initial && claimText === title) return { ...base, status: 'UNSUPPORTED', partial: true, gapQuote: question,
+          uncoveredPoint: scenario === 'different-gap' ? '车主是否真的没有投保' : '没有投保的车主损失由谁承担',
+          supplementQuery: '车主 车辆维修 补贴 保险' };
+        if (!initial && scenario === 'missing-subject' && claimText === second) return { ...base, status: 'UNSUPPORTED' };
+        if (claimText === opposite) return { ...base, status: 'CONTRADICTED' };
+        const sourceQuote = claimText === second ? second : scenario === 'wrong-amount' ? '指定维修站。' : first;
+        return { ...base, status: 'SUPPORTED', titleEvidence: { evidenceId: id, sourceQuote } };
+      }) };
+      yield { type: 'text_delta', delta: JSON.stringify(output) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  const service = new WritingApplicationService({ storage: f.storage, provider, factSearchConfiguration: () => ({
+    parallelEnabled: false, tavilyEnabled: true, authorizationMode: 'enabled_services', getTavilyKey: async () => 'fixture',
+  }) });
+  const run = async () => {
+    const result = await service.startFactCheck({ ...model, projectId: f.projectId,
+      expectedProjectRevision: f.storage.inspectProject(f.projectId)!.revision }).result;
+    assert.ok(result.ok, JSON.stringify(f.storage.listRunEvents(result.runId).slice(-2)));
+    return f.storage.getFactCheckStatus(f.projectId).assessment!.payload.claims;
+  };
+  const old = await run();
+  assert.equal(old[0]?.externalGap?.status, 'UNSUPPORTED');
+  assert.equal(old[1]?.status, 'SUPPORTED');
+  initial = false;
+  const current = await run();
+  const project = f.storage.inspectProject(f.projectId)!;
+  const binding = { body: f.storage.getArtifactVersion(project.latestBodyVersionId!)!,
+    evidence: f.storage.getArtifactVersion(project.currentEvidenceVersionId!)!, titleVersionId: project.currentTitleVersionId,
+    finalTitle: title };
+  const verified = scenario === 'verified' || scenario === 'expanded';
+  const exported = service.exportPublication({ projectId: f.projectId, actor, operationId: 'publish',
+    expectedProjectRevision: project.revision, bodyVersionId: binding.body.id, format: 'txt',
+    factSnapshotId: f.storage.getFactCheckStatus(f.projectId).assessment!.snapshotId });
+  assert.equal(exported.ok, verified);
+  if (!exported.ok) assert.equal(exported.code, 'FACT_GATE_NOT_PASSED');
+  if (scenario === 'opposite') {
+    assert.deepEqual(current.map(c => c.claimText), [premise, second, opposite]);
+    assert.equal(current[2]?.status, 'CONTRADICTED');
+    assert.equal(current[2]?.risk, 'red');
+    return;
+  }
+  assert.deepEqual(current.map(c => c.claimText), scenario === 'different-gap' ? [title] :
+    [scenario === 'expanded' ? expanded : premise, second]);
+  assert.equal(current[0]?.priorBlocker?.status, verified ? 'resolved_by_evidence' : 'unresolved');
+  if (verified) {
+    assert.equal(current[0]?.priorBlocker?.previousFinding, old[0]?.evidenceSummary);
+    assert.deepEqual(current.map(c => c.matchedEvidenceId), ['E042', 'E043']);
+    assert.deepEqual(activeFactBlockers(f.storage, f.projectId, 'future', binding), []);
+    assert.equal(activeFactBlockers(f.storage, f.projectId, 'future',
+      { ...binding, evidence: { ...binding.evidence, id: 'different-ledger' } }).length, 1);
+  } else assert.equal(current[0]?.risk, 'red');
 });
 
 it('judges a shared title and body fact only once and blocks the unsupported title, leaving a body-only gap nonblocking', async t => {

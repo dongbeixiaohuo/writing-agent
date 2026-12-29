@@ -29,7 +29,7 @@ import { writingDate } from './intake-research.js';
 import { lightResearchTools, lightResearchPolicy, researchDeadline, isResearchInterruption, selectedResearchGaps, type ResearchInterruption } from './light-research.js';
 import { redevelopmentReference, redevelopmentProblems, redevelopmentHistory } from './revision-context.js';
 import { articleParagraphs, paragraphEditsOutputSchema, paragraphRepairScope } from './paragraph-revision.js';
-import { borrowedVoiceCues, closingActionCues, mechanismCues, receiptQuestions, untracedSpeechCues, eventProgressCues, exampleCues, headingOptionCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, narrativePurposeCues, simultaneousActionCues, storyOrderCues, unconfirmedStatusCues } from './article-prose-lint.js';
+import { borrowedVoiceCues, burdenCues, closingActionCues, mechanismCues, receiptQuestions, untracedSpeechCues, eventProgressCues, exampleCues, headingOptionCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, narrativePurposeCues, simultaneousActionCues, storyOrderCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { sectionLayoutPrompt } from './analysis-sections.js';
 import { finalLintMessages, questionRefinement, publicationWordingEdit, bindModelEdits, normalizeFinalLintResponse, FOCUSED_REVISION_CONTRACT, FOCUSED_REVISION_INSTRUCTIONS, PERSUASION_REVIEW_INSTRUCTIONS, LINT_REPLY_SCHEMA,
   REVIEW_EXCERPT_REPLY, SECTION_MERGE_CONTRACT, recoverReviewEdits, normalizeSectionEdits, localEditorialTarget, isArticleHeading, reviewHeadingTarget, reviewSectionTarget, reviewOriginQuote, reviewTargetParagraphs, openingReplay, parallelListEchoes, editorialBackgroundTurn, editorialQuestionAnchors } from './focused-review.js';
@@ -118,8 +118,9 @@ const PUBLICATION_REVIEW_CONTRACT = '只提交审校意见，不重写全文、�
 const PUBLICATION_OPENING_CONTRACT = '\nconfirmedOpening 如有，是作者确认的提纲安排。核对它与作者最新要求在稿件中的落实情况。报道与亲历的来源边界以引文、原始材料或授权的一手经历为准。条件明确、推演只在设想内的思想实验可以直接保留。';
 const EVENT_ADVICE_EVIDENCE = '原文没说普通人能用的查验工具、服务和号码，不写进建议。提纲和常识不能当作来源。';
 const READER_DECISION = '守住作者选定的判断问题。未指定开头时，快讯只交代缘起。读者正在犹豫要不要做哪件小事？先把材料里能让他重新考虑的一笔讲明白。后面用发生过的事解释这个意外，再看换个场合还成立吗。术语放到非讲不可时随事解释。把内部要求留给能执行它的人，地方做法说清适用范围。缺少可行办法，讲清一个容易误传的具体差别就好。省掉刺激细节和处置清单。';
-const PERSONAL_STAKES_OUTLINE = '把当事人碰到的意外、试过的办法和后来付的代价分开放到各自起作用的地方。读到中途，什么新证据会让人收回原先想给他的那句建议？把这笔留在它能改变判断的地方。末节若只剩表态或同类遭遇，合到前文。作者指定的结构、分析和后续优先。';
-const PERSONAL_STAKES_CONTINUITY = '前一刻的难处怎样引出下一件事？同一层难处，换人只作对照。规定、进展只写到能解释这次选择、成本或结果。分清不同人的经历。';
+const PERSONAL_STAKES_OUTLINE = '先选当事人碰到难处的那一刻。读者很容易劝他怎么做？从原文找一件让这句建议行不通或代价出人意料的事，留给后半篇。没有同一人的后续，可对照条件不同的人有哪些出路，别替谁决定。作者指定的结构、分析和后续优先。';
+const PERSONAL_STAKES_CONTINUITY = '前一刻的难处怎样引出下一件事？写到规定或进展，落回它改变了谁的选择、成本或结果。没有这种变化就不单列流程。分清不同人的经历。';
+const PERSONAL_STAKES_EDIT = '在可改的句段里，保住当事人的原话、动作和改变他选择的条件。几段分别讲规定、翻译规定、再下判断，意思相同就合在具体遭遇里讲一次。保留新后果。某条路走不通，只能推出这条路的结果。没记载的结果别写成没发生。作者明确要求优先。';
 const EVENT_MATERIAL_GUIDANCE = [
   '先讲一个选择、一句原话或一次转手。写人，选一件只有他才有的小事。讲原因，回到同一来源找当事人为何换了做法，连着阻力和反应写。已经用转手、时段或选择讲清问题，就到这里。不要因为读到了更多经过，再添受伤、受虐、病状或致死过程的镜头。还原事发现场本就是作者的题目时，留必要的经过。分清不同时间的人和事。顺着物件或决定讲到下一步之前，原文有没有把两处记录连起来？同类不等于同一批，不能用一个地点的见闻证明另一个地点的去向。缺这一步就停在各自能看见的动作上。实际经过、通行做法和作者建议要分清。时间、顺序或频率反常，不能单凭它推断意图或规模。没记录不代表没做。有迹象不代表有人发过通知。前一步不明就从它问起，先别问谁收到、为何没处置。',
   '报道中的愿望、表态和行动各用一个准确的动词写清，核查说明留在后台。对照 currentDate，优先写与主线有关的最新现场。报道未涉及的事不写成迄今未公布，点明这份报道能告诉我们什么。只见预告就写谁当时打算做什么，别把计划数当实绩，也别据此断言至今没做。别补心理、日期或结果。',
@@ -127,8 +128,9 @@ const EVENT_MATERIAL_GUIDANCE = [
 const PROCESS_MATERIAL_GUIDANCE = '中间最费解的是哪一步？把反差讲给读者，下一段接一个当事人实际作过的选择。写他为何仍然为难，穿插写清他的职责、得失和实际后果。解释完一个区别，下一段就看它在谁身上管用或失效，别把几个名词拆开讲一遍再合起来讲一遍。一组数字只取改变判断的那一笔和必要口径。分项和条款去掉仍能看懂选择的就省去。两处独立见闻各写各的时间，别编中间步骤。观察期内的一天不能当作整段观察的起点。后半篇，读者能转述给朋友的新发现是什么？新进展放在它改变的那一步，不在结尾汇报。';
 const PERSONAL_MATERIAL_GUIDANCE = [
   PERSONAL_STAKES_CONTINUITY,
-  '跟主角走一段，听听他原话里最让人意外的半句。读者正觉得换个做法就行时，让他看当事人试过以后碰到了什么。另一方没说过的心思，别代答。',
-  'readerGain 留在心里。后半篇写出让你重新理解开头的那一笔。若抽掉议论只剩前文的重述，把真正有分量的动作留到这里写足。收尾落在当事人身上。确认过的分节和作者要求优先。',
+  '接着上一段还没解开的难处写。换到另一方，讲他做了什么，让原先那个人多了一条路，或少了一个办法。缺少直接联系就分开对照。别代答动机。',
+  '每节只把 readerGain 讲透一次。已经说清一个区别，就接着写当事人下一步遇到了什么。别把同一个结论依次写成规定、白话解释、正反对比和段尾总结。后半篇留一笔能让人重新听懂开头的原话或动作。',
+  '提纲给方向，事实以原文为准。少了一条途径只写它直接影响的那一项，别推出所有出路都断了、代价全由某人承担。估计、打算和实得分清。没有后续就停在已知的选择上，别替人补原因和结果。确认过的分节和作者要求优先。',
   '留住原话的分寸。试过不保证奏效，别人的要求不代表当事人照办。没有证据把两人连起来，就明确换个场合再讲。',
 ].join('\n');
 
@@ -1133,7 +1135,7 @@ export function createWritingCollaboration(options: {
           userMessage: `${styleContext(selectedStyle, 'draft')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'review_editor', stage: 'review_editor', writingRequirements, confirmedFocus, authorWords, authorReplies: extraReplies, authorClarifications,
             ...sceneContext(body.content),
-            ...(publicColumn && references.length ? { readerCheck: '读者能不能在最需要的时候弄明白与自己有什么关系？若有用的区别埋在文末，前面却在重复讲道理，在 findings 指出最该替换的原句和能接上的具体事实。保留独有事实、来源和条件。若建议需要未经说明的权限、工具或联络方式，指出应拿掉的部分，不要当作新增步骤要求保留。判断已有根据，别再补一段免责声明。' + EVENT_ADVICE_EVIDENCE } : {}),
+            ...(publicColumn && references.length ? { readerCheck: '读者能不能在最需要的时候弄明白与自己有什么关系？若有用的区别埋在文末，前面却在重复讲道理，在 findings 指出最该替换的原句和能接上的具体事实。保留独有事实、来源和条件。若建议需要未经说明的权限、工具或联络方式，指出应拿掉的部分，不要当作新增步骤要求保留。同一结论换几种说法时定位后面的复述。缺少一种途径就断言全部后果，要求把结论收回到具体条件，别补免责声明。' + EVENT_ADVICE_EVIDENCE } : {}),
             ...(passageMatches.length ? { passageMatches, attributionCheck: BOOKMARK_REVIEW_GUIDANCE } : {}),
             ...(qualifications ? { scopeExamples: qualifications.examples, scopeCheck: '连读这些句子。若反复解释证据能说明什么，挤掉了人物的选择或下一步，指出最影响阅读的一处，用原文中具体的条件和动作接回。保留真正影响判断的限制。' } : {}),
             // Don't give the independent editor the planner's proposed answer.
@@ -1219,6 +1221,7 @@ export function createWritingCollaboration(options: {
         const sourcePlans = sourcePlanCues(ledger, body.content);
         const closingActions = recheck?.paragraphs ? [] : closingActionCues(body.content);
         const mechanism = commentary && !recheck?.paragraphs ? mechanismCues(body.content) : undefined;
+        const burdens = commentary && !recheck?.paragraphs ? burdenCues(body.content) : [];
         const receipts = commentary && !recheck?.paragraphs ? receiptQuestions(body.content) : [];
         const optionCues = commentary && !recheck?.paragraphs ? headingOptionCues(body.content) : [];
         const references = compareStory
@@ -1230,6 +1233,7 @@ export function createWritingCollaboration(options: {
         return {
           scopeId: `final-publication:${assignment.decisionId}:${body.id}`, actor: 'review_publish', expectedBodyVersionId: body.id,
           systemPrompt: workPrompt(FINAL_PUBLICATION_PROMPT) + '\n只输出 JSON。content 写简短回执。lintEdits 只填 edits 数组，稿件版本由程序绑定。小错在同一段内用 kind=wording、quote、replacement、reason。小标题也用 wording，引用完整一行，只交新标题文字。正文列出不同可能，小标题却说全都发生了，改准小标题。段间空行由程序整理。需要改变中心判断时放 findings，引用原句，kind=inference、severity=required、evidenceIds=[]，并填写 issue 与 repairTarget。没有问题时两处数组留空。' +
+            (burdens.length ? '逐句核对 burdens。若保留谁独自承担或承担大头的判断，在回执引用能确定实际负担的依据。排除一项补偿不够。缺依据用 lintEdits 只写确定得不到的那一项，重复的解释直接删。保留有依据的结论与明确假设。' : '') +
             (closingActions.length ? '先检查 closingActions 中的被动句。回执先写出开头实际被处置的人或物，再核对结尾“被”前的主语。若把物品写成地点、工具或错归他人，必须用 lintEdits 就地改正。意思准确的保留。' : '') +
             (purposes.length && references.length ? '把人物行动当作动机的证明是推理跳步。对照 purposes 和报道原句，保留意图时在回执引出交代意图的原话。只写了他做过什么，不能证明他为此而来。若后文依赖这层猜测，用 findings 把断言及相关设问一起交回主笔，否则用 lintEdits 局部收回。' : '') +
             (partialReceipt ? '\n这是局部返工复核。只依据 changedContext 中的当前原文，逐项说明上轮问题是否解决，给出原文依据。引文须来自当前原文，回执限于这些问题，全文结论留给全文审读。'
@@ -1244,6 +1248,7 @@ export function createWritingCollaboration(options: {
             ...(optionCues.length ? { optionCues, optionCheck: '小标题并列了两件已经发生的事，正文却说两者选一。对照全文，若没有分别发生的依据，只用 lintEdits 改对应小标题，写清共同事实，别把备选说成全做过。' } : {}),
             ...(purposes.length && references.length ? { purposes } : {}),
             ...(closingActions.length ? { closingActions } : {}),
+            ...(burdens.length ? { burdens } : {}),
             ...(receipts.length ? { receiptQuestions: receipts, receiptCheck: '逐个检查这些追问的前提。可供识别的迹象、应当发送的要求，都不能证明已经发出并送达。若保留询问接收者的写法，在回执中引出送达依据。缺依据且只涉及局部，在 lintEdits 中改成先问是否发生，或只保留有根据的动作，不另加免责声明。' } : {}),
             ...(mechanism ? { mechanism, mechanismCheck: '对照文中仍未知的步骤和归因。若是同一环节且没有新依据，不能凭缺少记录或最终结果认定它出了错。多人参与不等于人人有过错。局部把职责写成集体定责就用 lintEdits 收回断言，保留动作，别补免责。问句也要看前提。先问动作有没有发生，再问由谁经手、为何没奏效。不能预设动作已经发生或被跳过。影响中心判断就把断言原句交回主笔，在 issue 引出前文。不同环节、有新证据或明确的条件推演照留。' } : {}),
             ...(sourcePlans.length ? { sourcePlans,
@@ -1320,6 +1325,8 @@ export function createWritingCollaboration(options: {
     }
     const revisionReviewInstruction = revisionReviews.length
       ? '结合 revisionReviews 处理有依据的发布风险，优先遵循作者明确的取舍。改稿依据现有事实和作者要求，报告文字、处理标签及示例留在审校记录。' : '';
+    const preserveStakes = publicColumn && commentary && followsPersonalStakes(confirmedDirection) &&
+      !storage.getRolePromptOverride?.(COLUMN_DRAFT_PROMPT.id, projectId) ? PERSONAL_STAKES_EDIT : '';
     const authorDirected = assignment?.stage === 'central_revision' ? workflow.authorDirectedRevision(runId) : null;
     const authorRevisionBody = authorDirected && current.expectedBodyVersionId
       ? storage.getArtifactVersion(current.expectedBodyVersionId) : null;
@@ -1424,7 +1431,7 @@ export function createWritingCollaboration(options: {
         return {
           scopeId: `excerpt-revision:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
           systemPrompt: [workPrompt(EXCERPT_REVISION_PROMPT) + EXCERPT_REVISION_PROMPT_CONTRACT,
-            exits.length ? exitGuidance : '', revisionReviewInstruction].filter(Boolean).join('\n'),
+            exits.length ? exitGuidance : '', revisionReviewInstruction, preserveStakes].filter(Boolean).join('\n'),
           userMessage: `${styleContext(selectedStyle, 'central_revision')}\nCOLLABORATION_STATE=${JSON.stringify({
             actor: 'central_revision', stage: 'central_revision', baseBodyVersionId: repairBody.id,
             target: { paragraphId: excerpt.paragraphId, quote: excerpt.quote },
@@ -1510,7 +1517,7 @@ export function createWritingCollaboration(options: {
         scopeId: `paragraph-revision:${assignment.decisionId}:${repairBody.id}`, actor: 'central_revision', expectedBodyVersionId: repairBody.id,
         systemPrompt: [focusedReview ? `${workPrompt(FOCUSED_REVISION_PROMPT)}\n${FOCUSED_REVISION_CONTRACT}` : readingFirst ? workPrompt(READING_REVISION_PROMPT) + READING_REVISION_PROMPT_CONTRACT : workPrompt(PARAGRAPH_REVISION_PROMPT) + PARAGRAPH_REVISION_PROMPT_CONTRACT,
           exits.length ? exitGuidance : '', attributionMatches.size ? BOOKMARK_REVIEW_GUIDANCE : '',
-          merging ? SECTION_MERGE_CONTRACT : '', revisionReviewInstruction,
+          merging ? SECTION_MERGE_CONTRACT : '', revisionReviewInstruction, preserveStakes,
           focusedReview && findings.some(f => f.kind === 'inference') && revisionNeighbors.length
             ? '收回推断时连读前后两段。相邻段落已经交代了事实，问题段又只剩这层推断，就用 paragraph 交空串删去。删后检查引出它的设问和下文回答，必要时用 relatedEdits 一并改通，别再抄一遍前文。' : '',
           !focusedReview && scope.duplicateParagraphIds.length ? '旧审校引文已无法定位当前稿。本轮只删除 duplicateParagraphIds 中与上一段逐字相同的重复段，每段的 replacement 必须为空字符串。其余段落原样保留。'
@@ -1587,7 +1594,7 @@ export function createWritingCollaboration(options: {
         lightReasoning: true,
         disableConfiguredThinking: true,
         ...finalLintMessages(body.content, body.id, practicalGuide, workflow.finalReviewGroups(runId, body),
-          expertInstructions(storage, 'language_review', projectId), writingBrief?.audience, scope,
+          [expertInstructions(storage, 'language_review', projectId), preserveStakes].filter(Boolean).join('\n'), writingBrief?.audience, scope,
           trial ? retainedReaderExits(trial, body.content) : []),
         ...(!practicalGuide && !scope ? { refineTextOutput: (args: Readonly<Record<string, ModelJsonValue>>) =>
           questionRefinement(body.content, args, edits => workflow.currentLintSubmission(runId, body, edits), workflow.protectedHypotheses(runId)) } : {}),

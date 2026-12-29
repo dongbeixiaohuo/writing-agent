@@ -375,10 +375,13 @@ export function followsPersonalStakes(direction: string | undefined): boolean {
   if (!direction || asksAboutProcess(direction)) return false;
   if (/处境|生计|两难|困境|难处|取舍|(?<!各|亲|独)自证(?!明|实|据)|进退|谋生|亲历|怎样应对|如何应对|付出什么|谁(?:在|来)?买单/u.test(direction) ||
     /(?:从|跟着|跟随|走近|回到)[^。！？]*(?:身上|视角|经历|一天|生活|故事|遭遇|一家人|选择|代价)/u.test(direction)) return true;
-  // A pitch can describe a predicament through a failed attempt without
-  // naming it. An explicit decision or policy question still takes priority.
+  // Some pitches ask what an option costs the person taking it, without
+  // naming a dilemma. Keep explicit advice and process requests separate.
   if (asksForDecision(direction)) return false;
+  if (/(?:要|得|需|须|会|能)(?:自己|独自|额外)?(?:承担|承受|损失|失去|放弃|赔上)(?:什么|哪些|多大|多少)(?!责任|职能|职责|义务|任务)/u.test(direction)) return true;
   return direction.split(/[。！？]/u).some(sentence => {
+    if (/(?:代价|成本|损失|开销|收入|压力|风险|负担|顾虑|落差)/u.test(sentence) &&
+      /(?:如何|怎么|怎样)(?:影响|改变|限制|左右)(?:了)?(?:[^，、：；]*的)?(?:选择|决定|打算)(?!题|权|器)/u.test(sentence)) return true;
     const entry = /(?:切入|说起|讲起|写起|入手)/u.exec(sentence);
     if (!entry) return false;
     const subject = sentence.slice(0, entry.index);

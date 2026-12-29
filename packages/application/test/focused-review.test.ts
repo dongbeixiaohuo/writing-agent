@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
-import { mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, headingOptionCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
+import { burdenCues, mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, headingOptionCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
 import { validateEditorialFindings, validatePersuasionFindings, validatePublicationFindings } from '../src/review-closure.js';
 
@@ -125,6 +125,23 @@ test('language review locates a gloss after a quote and an action repeated as a 
     return JSON.parse(msg.userMessage.split('COLLABORATION_STATE=')[1]!).sectionEchoes;
   };
   const echoes = sent(story);
+  const amount = '补偿标准是每人200元。钱直接打给培训学校。';
+  const again = '也就是说，这200元付给了学校。';
+  const laterChoice = '小李改报了离家最近的夜校。';
+  const repeated = [...begin, amount, again + laterChoice].join('\n\n');
+  assert.equal(sent(repeated)?.[0].later, again);
+  const aside = '学校改成了晚班。';
+  const mistaken = '把200元当成学员的收入，就算错了。';
+  const echo = [...begin, amount, aside + again, laterChoice + mistaken].join('\n\n');
+  assert.deepEqual(sent(echo)?.map((x: {later: string}) => x.later), [again, mistaken]);
+  const correction = '所以，把200元说成“学员领的钱”，就理解错了。';
+  assert.equal(sent([...begin, amount, aside, correction + laterChoice].join('\n\n'))?.[0].later, correction);
+  assert.equal(sent([...begin, amount, '“把200元当成零花钱吧。”她说。'].join('\n\n')), undefined);
+  assert.equal(sent([...begin, amount, '## 换到另一个区', aside + again].join('\n\n')), undefined);
+  assert.equal(sent(repeated, [{ id: 'p7', text: again + laterChoice }]), undefined);
+  assert.equal(sent(repeated, undefined, true), undefined);
+  assert.equal(sent([...begin, amount, '也就是说，他还需要再加300元。'].join('\n\n')), undefined);
+  assert.equal(sent([...begin, amount, '后来，他又交了200元。'].join('\n\n')), undefined);
   assert.deepEqual(echoes?.map((e: {later: string}) => e.later), [gloss, later.slice(later.indexOf('能不能'))]);
   assert.equal(sent(story, [{ id: 'p7', text: other + later }]), undefined);
   assert.equal(sent(story, undefined, true), undefined);
@@ -947,6 +964,16 @@ test('reported evidence qualifications share the article budget without blocking
     '出库记录不能说明顾客是否已经签收。', undefined, 'reader_review'));
   assert.throws(() => assertCleanBodyStageContent('language_review',
     '手头的记录不能说明顾客是否已经签收。', undefined, 'reader_review'), { code: 'BODY_STAGE_CONTAINS_EDITORIAL_CAVEATS' });
+});
+
+test('send the publisher assertions about who bears all costs, not quotes, questions or limited denials', () => {
+  const doc = (line: string) => '# 夜校学费\n\n单位不再报销夜校学费。\n\n' + line;
+  for (const line of ['成本仍完整落在学员身上', '学员只能独自扛下全部费用', '这笔开销仍要由自己承担', '学费损失仍主要落在自己身上', '额外的费用，仍要由自己承担']) {
+    assert.deepEqual(burdenCues(doc(line + '。')), [line]);
+  }
+  for (const text of ['费用全由他承担吗？', '不能认定费用全由他承担。', '如果费用全由他承担，他就得再想想。', '这笔费用不能在公司报销。', '她承担了部分费用。', '“成本全由自己承担。”', '> 成本全由自己承担。']) {
+    assert.deepEqual(burdenCues(doc(text)), []);
+  }
 });
 
 test('a missing record and a claimed cause are compared without treating either as an automatic finding', () => {

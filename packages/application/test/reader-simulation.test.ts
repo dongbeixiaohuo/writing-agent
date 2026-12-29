@@ -50,13 +50,13 @@ it('matches real exit screens to existing targets without promoting a reaction i
   ]) assert.deepEqual(revisionReaderExits({ ...input, ...changes }), []);
 });
 
-it('shows short articles once with only the reader’s identity, everyday context and an unprompted reaction', () => {
+it('keeps each reader’s background without imposing a momentary reading situation', () => {
   const article = '# 标题\n\n长文的第一段。\n\n最后一段。';
   const batch = createReaderTextTasks({ article });
   assert.deepEqual(batch.tasks.map(task => task.actor), ['review_reader_a', 'review_reader_b', 'review_reader_c']);
   const names = ['陈悦', '周远', '林秋'];
   assert.equal(batch.followUp, undefined);
-  const settings = [/吃午饭/u, /上班的地铁/u, /沙发/u];
+  const settings = [/23 岁.*深圳.*第一份工作.*运营助理.*单身.*合租。\n/u, /29 岁.*广州.*六年.*物流调度.*下班后.*工作群.*调车。\n/u, /42 岁.*上海.*项目主管.*合并部门.*妻子.*房贷.*孩子刚上初中。\n/u];
   for (const [index, task] of batch.tasks.entries()) {
     assert.deepEqual(task.messages.map(message => message.role), ['system', 'user']);
     assert.equal(task.messages[1]!.content, article);
@@ -66,8 +66,9 @@ it('shows short articles once with only the reader’s identity, everyday contex
     assert.match(prompt, /心里冒出来的那一句/u);
     assert.doesNotMatch(prompt, /哪句话|看到哪儿|不买账|停了一下|对得上|说得很满|看不明白/u);
     assert.match(prompt, settings[index]!);
+    assert.doesNotMatch(prompt, /吃午饭|地铁上|两站下车|晚饭后|沙发上|电视开着/u);
     assert.doesNotMatch(prompt, new RegExp(names.filter((_, i) => i !== index).join('|'), 'u'));
-    assert.doesNotMatch(prompt, /READER_|JSON|编辑|问题清单|点开|转发|模板|工具|任务编号/u);
+    assert.doesNotMatch(prompt, /READER_|JSON|编辑|问题清单|点开|转发|品味|揭露|分享|模板|工具|任务编号/u);
   }
 });
 
@@ -133,15 +134,15 @@ it('keeps free reader prose and reports omissions without forcing a questionnair
     { id: 'b', actor: 'review_reader_b', requestId: 'r2', snapshotId: 's2', ok: true, text: reflection },
     { id: 'c', actor: 'review_reader_c', requestId: 'r3', snapshotId: 's3', ok: false, code: 'PARALLEL_TASK_TIMEOUT' },
   ]);
-  assert.match(rendered, /模拟读者 A · 陈悦（门店运营）\n\n> 看了两眼就划走了。/u);
-  assert.match(rendered, /模拟读者 B · 周远（物流调度）\n\n> 68%、24%放在一起，我读了两遍才懂。\n> \n> 最后一句让我想起我爸。\n> ## 我记在备忘录里的话/u);
-  assert.match(rendered, /模拟读者 C · 林秋（社区图书馆工作人员） · 反馈未完成[\s\S]*这位读者等待较久/u);
+  assert.match(rendered, /模拟读者 A · 陈悦（深圳·运营助理）\n\n> 看了两眼就划走了。/u);
+  assert.match(rendered, /模拟读者 B · 周远（广州·物流调度）\n\n> 68%、24%放在一起，我读了两遍才懂。\n> \n> 最后一句让我想起我爸。\n> ## 我记在备忘录里的话/u);
+  assert.match(rendered, /模拟读者 C · 林秋（上海·项目主管） · 反馈未完成[\s\S]*这位读者等待较久/u);
   assert.doesNotMatch(rendered, /为什么点开|哪里想划走|读完感受：|转发或收藏|最记得的一句|PARALLEL_TASK_TIMEOUT/u);
 });
 
 it('distinguishes unusable feedback from an absent response without displaying internal codes', () => {
   const batch = createReaderTextTasks({ article: '正文' });
   const text = batch.combine([{ id: 'c', actor: 'review_reader_c', requestId: 'c', snapshotId: 'c', ok: false, code: 'PARALLEL_TEXT_INVALID' }]);
-  assert.match(text, /模拟读者 C · 林秋（社区图书馆工作人员） · 反馈未完成[\s\S]*反馈暂时无法使用/u);
+  assert.match(text, /模拟读者 C · 林秋（上海·项目主管） · 反馈未完成[\s\S]*反馈暂时无法使用/u);
   assert.doesNotMatch(text, /PARALLEL_TEXT_INVALID|未自动重试|没有编造/u);
 });

@@ -161,6 +161,7 @@ test('event commentary follows the reported process through the handoffs and sen
   const full = report + detail + update;
   for (const [subject, personal, decision = false] of [
     ['跟着失主找回书包，他要付出什么？', true],
+    ['请假再跑一趟，失主得承担哪些成本，这笔开销如何影响选择？', true],
     ['从失主的一次请假切入，收到认领短信却领不回书包，为什么？', true],
     ['从失主的经历追问监管机制为何失灵', false],
     ['收到认领短信，失主怎么判断能不能取回书包？', false, true],
@@ -179,7 +180,20 @@ test('event commentary follows the reported process through the handoffs and sen
         assert.ok(request.messages[1]!.content.includes(update));
         return JSON.stringify({ everydayQuestion: subject, moments: [{ sourceUrl: url, quote: detail, interest: '请假的代价。' }] });
       },
-    }, 'missing');
+    }, 'missing', {
+      body: copy, finalPublication: true,
+      answer(request, stage) {
+        if (stage === 'review_editor') return { content: '交接单空白。', findings: [
+          { quote: assertive + '。', kind: 'inference', severity: 'required', issue: '空白无法证明接收端出错。',
+            repairTarget: '只写交接单能证明什么。', evidenceIds: [] },
+        ] };
+        const { baseBodyVersionId, revisionFeedback } = read(request);
+        if (stage === 'central_revision') return { reviewEdits: { baseBodyVersionId, edits: [
+          { findingId: revisionFeedback.findings[0].id, kind: 'sentence', replacement: '交接单上没有签名。' },
+        ] } };
+        return { lintEdits: { baseBodyVersionId, edits: [] } };
+      },
+    });
     const outline = read(flow.outlineRequest!);
     assert.equal(!!outline.reportedUpdates, !personal && !decision);
     const fields = outline.outlineOutputSchema.properties.prewriting.properties;
@@ -201,6 +215,11 @@ test('event commentary follows the reported process through the handoffs and sen
     assert.equal(guidance.includes('穿插写清他的职责'), !personal && !decision);
     assert.equal(guidance.includes('把内部要求留给能执行它的人'), decision);
     assert.match(guidance, /别补心理、日期或结果/u);
+    for (const stage of ['central_revision', 'language_review']) {
+      const edit = flow.reviewRequests.find(request => read(request).stage === stage);
+      assert.ok(edit, stage);
+      assert.equal(edit.messages[0]!.content.includes('改变他选择的条件'), personal, stage);
+    }
   }
   const everydayQuestion = '交给服务台之后，失主就能领到吗？';
   const copied = await replayReadingHandoff({ ...event, rawAuthorText: [report, topic], columnSketch(request) {
