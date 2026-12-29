@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { observationLimits } from '../src/fact-ledger-comparison.js';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
@@ -167,6 +168,19 @@ test('the editor can locate a retold opening across a section break without dele
   assert.equal(check(lead, next, '## 上船之后', ...retold), undefined);
   assert.equal(check(lead, next, '~~~', ...retold, '~~~'), undefined);
   assert.equal(check('只有一个段落。', ...retold), undefined);
+});
+
+test('finds a retold lead before the first heading without treating a new detail as the repeat', () => {
+  const first = '车站称，暑期增开的所有夜班车都有空座，站外却排起了长队。';
+  const later = '司机在南门看见一排人都站在雨里。';
+  const restated = '车站的通告说，“暑期增开的所有夜班车，都有空座”。';
+  const body = (extra: string) => ['# 站外的队伍', first, later + extra, '## 等谁来接',
+    '最后来的是厂里的通勤大巴。'].join('\n\n');
+  const cue = openingReplay(articleParagraphs(body(restated)));
+  assert.deepEqual(cue?.later, [{ paragraphId: 'p3', quote: restated }]);
+  assert.deepEqual(JSON.parse(finalLintMessages(body(restated), 'draft', false).userMessage
+    .split('COLLABORATION_STATE=')[1]!).openingRepeat, cue);
+  assert.equal(openingReplay(articleParagraphs(body('车站临时借来几把伞。'))), undefined);
 });
 
 test('final language review gets the repeated sentence even when the two times are reversed', () => {
@@ -3299,4 +3313,16 @@ test('reading drafts keep ordinary uncertainty and only repair flagged work note
   }
   assert.equal(assembleDraftRepair(draft, ['p3'], { p3: '改小标题' }), undefined);
   assert.equal(assembleDraftRepair(draft, ['p2', 'p4'], repair), undefined);
+});
+
+test('shows the exact observed population at a closing callback without inventing its registration period', () => {
+  const scope = '试点的四周里，此前登记的所有夜班乘客';
+  const intro = scope + '，都领到了车票。';
+  const close = '回到开头那句“全都领到了”。';
+  const body = intro + '\n\n' + close;
+  assert.deepEqual(observationLimits([intro, intro]), [scope]);
+  assert.deepEqual(observationLimits(['试点的四周里，所有窗口都开着。']), []);
+  const message = finalLintMessages(body, 'body', false).userMessage;
+  assert.deepEqual(JSON.parse(message.split('COLLABORATION_STATE=')[1]!).observationLimits, [scope]);
+  assert.ok(!finalLintMessages(body, 'body', false, [], '', '', [{ id: 'p2', text: close }]).userMessage.includes(scope));
 });

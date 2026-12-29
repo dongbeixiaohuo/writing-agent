@@ -82,6 +82,10 @@ it('offers just the opening, preserves all prose in order and identifies the las
   assert.doesNotMatch(flow.close!.userMessage, /具体经过|后面的事|末段独有|哪句|为什么/u);
   assert.equal(batch.validate(' 下一屏\n'), false);
   assert.equal(batch.validate('划走'), false);
+  const panel = '甲：下一屏\n同事乙：下一屏\n同事丙：划走';
+  assert.equal(batch.followUpChoice?.(panel), undefined);
+  assert.equal(batch.validate(panel), false);
+  assert.equal(batch.validate('同事说：划走吧。我倒想看看结局。'), true);
   const first = batch.tasks[0]!.messages[1]!.content;
   assert.match(first, /# 新标题\n\n导语\n\n第一段/u);
   assert.doesNotMatch(first, /中间|具体经过|后面的事|末段独有|旧标题/u);

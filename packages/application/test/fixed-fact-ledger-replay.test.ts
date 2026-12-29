@@ -9,6 +9,27 @@ import { savedNumberedSearchResults } from '../src/fact-search.js';
 import { boundLocalFactSources } from '../src/local-fact-passages.js';
 import type { FactPreparation } from '../src/fact-context.js';
 import { eventFactRisks, gapStatement, pairVerdicts, validateFixedFactSubmission } from '../src/fixed-fact-check.js';
+
+test('neither an extracted qualifier nor the verifier’s caveat can narrow a universal headline or body claim', () => {
+  const source = '登记的所有夜班乘客，都领到了免费车票。';
+  const broad = '夜班乘客都领到了免费车票。';
+  const row = { id: 'E042', ledgerId: 'E042', claimId: 'C001', url: 'https://example.org/night',
+    source_quote: source, claim_text: broad, use_boundary: '' };
+  const check = (articleQuote: string, bodyQuote?: string, original = source, status = 'SUPPORTED') =>
+    pairVerdicts([{ claimId: 'C001', route: 'ledger', articleQuote, claimText: source,
+      ...(bodyQuote ? { bodyQuote, titleClaim: true as const } : {}), searchLimitations: [], evidence: [{ ...row, source_quote: original }] }],
+    [{ claimId: 'C001', status, important: false, evidenceIds: ['E042'], summary: '相符（限于登记的乘客）。',
+      action: '无需修改', titleEvidence: { evidenceId: 'E042', sourceQuote: source } }])[0]!.verdict;
+  assert.equal(check(broad).status, 'UNSUPPORTED');
+  assert.equal(check(broad, source).important, true);
+  assert.equal(check(source, broad).status, 'UNSUPPORTED');
+  assert.equal(check('已登记的夜班乘客都领到了免费车票。', source).status, 'SUPPORTED');
+  assert.equal(check('部分夜班乘客领到了免费车票。').status, 'SUPPORTED');
+  assert.equal(check('夜班乘客都在南门候车。', undefined, source + '夜班乘客都在南门候车。').status, 'SUPPORTED');
+  assert.equal(check(broad, undefined, source + '夜班乘客都在南门候车。').status, 'UNSUPPORTED');
+  assert.equal(check(broad, undefined, source + broad).status, 'SUPPORTED');
+  assert.equal(check(broad, undefined, source, 'CONTRADICTED').status, 'CONTRADICTED');
+});
 import { WritingApplicationService } from '../src/index.js';
 import { copyFactReplay, replayJudgment } from './helpers/fixed-fact-replay.js';
 import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';

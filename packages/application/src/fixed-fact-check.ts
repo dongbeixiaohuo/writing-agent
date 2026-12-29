@@ -10,7 +10,7 @@ import { factPreparation, type FactBinding, type FactPreparation } from './fact-
 import { activeFactBlockers, factFollowUps, isNewBlockerEvidence, isSpecificBlockerResolution, matchesFactBlocker, revisedFactChecks, type FactBlocker } from './fact-blocker-follow-up.js';
 import { chooseFactWindows, chooseFactGapWindows, previousFactSource, samePdfDocument, searchOriginals, type FactWindow } from './fact-evidence-windows.js';
 import { isLedger, normalizeExtractionLocators, normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Evidence, type Group, type SearchEvidence } from './fact-judgment-wire.js';
-import { articleSentences, citedSentenceRange, coveredByPriorCheck, conflictingLedgerDates, factClaimText, factValues, ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, quotePhrases, sharesFactContext, verifyLedgerCandidates, type LedgerEntry } from './fact-ledger-comparison.js';
+import { articleSentences, measuredPopulation, populationFilter, citedSentenceRange, coveredByPriorCheck, conflictingLedgerDates, factClaimText, factValues, ledgerEntries, ledgerIndex, listFactDurations, matchesLedgerEntry, quotePhrases, sharesFactContext, verifyLedgerCandidates, type LedgerEntry } from './fact-ledger-comparison.js';
 import { completedOptions, eventProgressCues, unconfirmedStatusCues } from './article-prose-lint.js';
 import { writingDate } from './intake-research.js';
 import { reportCorrections, reportedFact, reportHeader } from './report-attribution.js';
@@ -121,10 +121,11 @@ const EXTRACTION_PROMPT = defineRolePrompt('fact.extraction', '事实核查 · �
 const LEGACY_EXTRACTION_PROMPT = defineRolePrompt('fact.legacy_extraction', '事实核查 · 定位待核事实（恢复旧任务）', agentPersonas['fact-check'],
   '你是写作助手。只核对当前正文、已选标题和配文。提取最多8条对读者判断重要的可查事实。同一事件可共用查询词，英文来源请保留英文专名和关键词。');
 const JUDGMENT_PROMPT = defineRolePrompt('fact.judgment', '事实核查 · 逐条证据判断', agentPersonas['fact-check'],
-  '只核对重要事实是否说准，检查数字、日期、比较口径、引语场合和实际出处。对照原句和这篇报道的署名、发稿日，查清转载来源和相对年份。分清事件日与报道日，不能用检索时间戳认定日期。提议、计划、已举行和已解决分别核对。文中先提计划、后一句当作结果时，核对后一句。有人提出要求就能反驳“没人提出”。只提过建议，不能证明后来已提交，也不能证明至今未提交；负面断言同样要有直接依据。亲属与人名要连同各自的动作核对。');
+  '只核对重要事实是否说准，检查数字、日期、比较口径、引语场合和实际出处。对照原句和这篇报道的署名、发稿日，查清转载来源和相对年份。分清事件日与报道日，不能用检索时间戳认定日期。提议、计划、已举行和已解决分别核对。文中先提计划、后一句当作结果时，核对后一句。有人提出要求就能反驳“没人提出”。只提过建议，不能证明后来已提交，也不能证明至今未提交；负面断言同样要有直接依据。亲属与人名要连同各自的动作核对。同一报道接连写了几次相似经历，按各自的对象、先后、参与人核对。把前一次的细节接在另一次身上，不能因各句分别有出处就判整项核实。');
 export const FACT_ROLE_PROMPTS = [EXTRACTION_PROMPT, LEGACY_EXTRACTION_PROMPT, JUDGMENT_PROMPT];
 
 const VERIFY_CONTRACT = [
+  '核对原句本身的范围，不能靠 claimText 或 summary 替原句补条件。原文只覆盖已记录、受访、抽样等子集，标题或正文却说全部，或把记录推成全部实物，判 UNSUPPORTED 并指出缺少的限定。除非另有直接依据覆盖全部。原句保留了等义条件就不要求逐字照抄。',
   '原报道叙述中的相对年份按发稿日换算（relativeYears），稿件中的相对年份按写稿日算。以原文为准，claim_text 可能概括有误。只要同一事实的日期、署名、数字等有一项被原文明确否定，就判 CONTRADICTED，即使其他部分正确。没提到不等于明确否定。',
   'recheck 标出待核的原句和供比对的原文编号，仍按实际内容判断。分开核对首次发生日和截至某天的状态。原句说“某日已完成”时，若同一事项有不晚于该日的通报明说已完成，可核实截至该日的状态，说明不能据此确定启动日。仅有转载日期、网址日期或无日期的“已”不足以核实具体时间。多组数据逐项核对主体、时段、单位和流向，不把总量当成其中某一类的数量。',
   '同一对象、行为和指标下证据明确相反才用 CONTRADICTED，明确支持用 SUPPORTED。别的职业、别的工作或不同的计时范围不能反驳本句，证据不对应用 UNSUPPORTED。官方摘要或已存片段明确支持转述时即可使用，逐字引语仍须有原句。刊名或会议按实际出版信息判断，网页域名只说明取材位置。多页转述同一消息时，单独核对出处、谁作出判断和实际结果，不得把几个页面的细节拼成一家媒体的原话。summary 只写支持点或具体缺口；查阅范围另有取材记录。action 写最小订正、收窄或删去未经支持的细节，给作者的查证备注不加进正文。',
@@ -387,6 +388,31 @@ export function deliveredLedgerRow(claim: Prepared, row: LedgerEntry) {
   return selected?.key === key ? selected.row : undefined;
 }
 
+// A named document can match the first clause while the second cites a
+// separately credited issuer. Require the credit AND the detail in the
+// same clause in both texts. This only routes a source, never a verdict.
+function creditedDetailAnchor(claim: Pick<Prepared, 'articleQuote' | 'claimText'>, row: LedgerEntry) {
+  if (interviewTurns(row.source_quote).length) return;
+  const credit = /(?:来源|发布单位|发布机构)[：:]\s*([\p{L}·]+)/u.exec(row.source_quote)?.[1];
+  if (!credit) return;
+  const clauses = (text: string) => text.split(/[。！？；;\n]/u).map(part => compactFact(part).replace(/^(?:据|根据)/u, ''));
+  const details = compactFact(row.source_quote.replace(credit, ''));
+  for (const sentence of clauses(claim.articleQuote)) {
+    // The byline can name a department of the institution cited by the
+    // writer. A shared locality or other partial name isn't an attribution.
+    const issuer = sentence.startsWith(credit) ? credit : sentence.split('的', 1)[0];
+    if (!issuer || !credit.startsWith(issuer)) continue;
+    const terms = sharedAction(sentence.slice(issuer.length), details);
+    if (!terms) continue;
+    for (const focus of clauses(claim.claimText)) {
+      if (!focus.startsWith(issuer)) continue;
+      const overlap = sharedAction(focus.slice(issuer.length), details);
+      const anchor = overlap?.find(term => terms.some(part => part.includes(term)) && row.source_quote.includes(term));
+      if (anchor) return anchor;
+    }
+  }
+}
+
 function ledgerMatchesFor(claim: Pick<Prepared, 'articleQuote'|'claimText'|'suggestedQuery'|'matchedEvidenceIds'>, ledger: readonly LedgerEntry[],
   sources: ReturnType<typeof boundLocalFactSources> = []) {
   const strict: NonNullable<Prepared['ledgerMatches']> = verifyLedgerCandidates(claim.articleQuote, claim.claimText, claim.matchedEvidenceIds, ledger);
@@ -413,13 +439,15 @@ function ledgerMatchesFor(claim: Pick<Prepared, 'articleQuote'|'claimText'|'sugg
     const literal = claim.articleQuote.startsWith(claim.claimText) && row.source_quote.includes(claim.claimText) &&
       priorityParts(claim.articleQuote)?.event === claim.claimText ? claim.claimText : undefined;
     const anchor = reported?.row === row ? reported.object : report?.row === row ? report.anchor : name && claim.claimText.includes(name) && namesProposal(name, row) ? name
-      : literal ?? ledgerScopeAnchor(claim, row) ?? bilingualLedgerAnchor(claim, row, bound);
+      : literal ?? ledgerScopeAnchor(claim, row) ?? bilingualLedgerAnchor(claim, row, bound) ??
+        (bound && candidates.length > 1 && !conflict ? creditedDetailAnchor(claim, row) : undefined);
     if (anchor) strict.push({ ledgerId: row.ledgerId, anchor });
   }
   return strict.slice(0, MAX_FACT_EVIDENCE_IDS);
 }
-function prepareClaim(claim: ResolvedExtraction['claims'][number] & { previousBlockerFinding?: string }, index: number, ledger: readonly LedgerEntry[]): Prepared {
-  const ledgerMatches = ledgerMatchesFor(claim, ledger);
+function prepareClaim(claim: ResolvedExtraction['claims'][number] & { previousBlockerFinding?: string }, index: number, ledger: readonly LedgerEntry[],
+  sources: ReturnType<typeof boundLocalFactSources> = []): Prepared {
+  const ledgerMatches = ledgerMatchesFor(claim, ledger, sources);
   const { separateBodyFact: _selectionMarker, ...fact } = claim;
   return {
     ...fact,
@@ -748,7 +776,7 @@ function prepareFromLedger(claim: ResolvedExtraction['claims'][number], index: n
 }
 function prepareMatchedSources(claim: ResolvedExtraction['claims'][number], index: number, ledger: readonly LedgerEntry[],
   sources: ReturnType<typeof boundLocalFactSources>): Prepared {
-  const prepared = prepareClaim(claim, index, ledger);
+  const prepared = prepareClaim(claim, index, ledger, sources);
   if (!sources.length || prepared.ledgerMatches?.some(match => match.caseKey)) return prepared;
   const reported = reportedAction(claim.articleQuote, ledger, sources);
   if (reported) {
@@ -981,6 +1009,7 @@ export function titleEventLocator(title: ExtractedClaim, body: readonly Extracte
 }
 
 const allocationFinding = '此前把追问的答案也列为待核事实。请重新核对前句，问句中的事实前提另列一项。';
+const separateFinding = '上轮分项重试时将同题另一项列为缺口。本项按 claimText 重新查证，另一项独立核对。两项各自提交 titleEvidence。';
 const headlineWords = new Intl.Segmenter('zh', { granularity: 'word' });
 
 // The new extraction may already say the first clause more precisely.
@@ -1030,7 +1059,34 @@ function allocationRecheck(blocker: FactBlocker) {
       other.claimText === claim.articleQuote || factValues(other.claimText).length) return;
   const companion = { location: 'title' as const, articleQuote: claim.articleQuote, bodyQuote: other.bodyQuote,
     claimText: other.claimText, matchedEvidenceIds: other.matchedEvidenceIds, suggestedQuery: other.suggestedQuery ?? other.claimText };
-  return { ...split, companion, bodyQuote: claim.bodyQuote, primaryIds: claim.ledgerComparison.evidenceIds };
+  return { ...split, companion, bodyQuote: claim.bodyQuote, primaryIds: claim.ledgerComparison.evidenceIds, finding: allocationFinding };
+}
+
+// A failed retry can report a sibling's entire clause as the missing part.
+// Restore only the two locators, never the sibling's previous verdict.
+function separateTitleRecheck({ claim, prepared, priorReview, retriedTitle }: FactBlocker) {
+  const gap = claim.externalGap;
+  const subject = gap?.articleQuote;
+  const primaryIds = claim.ledgerComparison?.evidenceIds;
+  if (!retriedTitle || !priorReview?.titlePremises || priorReview.gapTarget ||
+      !prepared?.requireTitleSupport || claim.location !== 'title' || !claim.bodyQuote ||
+      prepared.bodyQuote !== claim.bodyQuote || prepared.articleQuote !== claim.articleQuote ||
+      claim.status !== 'UNSUPPORTED' || claim.supportScope !== 'partial' ||
+      claim.ledgerComparison?.status !== 'UNSUPPORTED' || !primaryIds?.length ||
+      gap?.status !== 'UNSUPPORTED' || !subject || !prepared.articleQuote.split(/[，,：:；;]/u).some(s => s.trim() === subject) ||
+      sharesFactContext(subject, claim.claimText) || sharesFactContext(subject, claim.bodyQuote)) return;
+  const matches = priorReview.titlePremises.filter(other => other.bodyQuote &&
+    sharesFactContext(subject, other.claimText) && sharesFactContext(subject, other.bodyQuote) &&
+    !other.matchedEvidenceIds.some(id => primaryIds.includes(id)));
+  const other = matches.length === 1 ? matches[0] : undefined;
+  if (!other?.bodyQuote) return;
+  const companion = { location: 'title' as const, articleQuote: other.articleQuote, bodyQuote: other.bodyQuote,
+    claimText: other.claimText, matchedEvidenceIds: other.matchedEvidenceIds, suggestedQuery: other.suggestedQuery ?? other.claimText };
+  return { premise: claim.claimText, subject, companion, bodyQuote: claim.bodyQuote, primaryIds, finding: separateFinding };
+}
+
+function titleRecheck(blocker: FactBlocker) {
+  return allocationRecheck(blocker) ?? separateTitleRecheck(blocker);
 }
 
 // When a date or quantity has to move back to the body, don't replace the
@@ -1310,16 +1366,16 @@ function priorSelectionInput(storage: Store, projectId: string, runId: string, b
       prior.claims.some(c => c.previousBlockerFinding || c.requireCorrectionSupport) ||
       !prior.claims.every(c => assessment.payload.claims.some(item => item.claimId === c.claimId &&
         item.location === c.location && item.articleQuote === c.articleQuote && item.claimText === c.claimText))) return;
-  // Usually a gap needs fresh extraction. If the missing original was already
-  // located but never delivered, retry the same assertions with that source.
+  // Reuse the exact selection only for a located but undelivered original or
+  // a misplaced sibling clause. Both paths require fresh evidence judgments.
   const unresolved = assessment.payload.claims.filter(c => c.status !== 'SUPPORTED');
   if (unresolved.length) {
     const { blockers } = factFollowUps(storage, projectId, runId, b);
     if (!unresolved.every(item => blockers.some(blocker => {
       const w = blocker.prepared?.recheck?.passage;
-      return blocker.snapshotId === snapshot.snapshotId && blocker.claim.claimId === item.claimId &&
-        !item.externalGap && item.supportScope !== 'partial' && w &&
-        isNewBlockerEvidence(blocker, { quote: w.text, sourceReference: w.url });
+      if (blocker.snapshotId !== snapshot.snapshotId || blocker.claim.claimId !== item.claimId) return false;
+      return separateTitleRecheck(blocker) || (!item.externalGap && item.supportScope !== 'partial' && w &&
+        isNewBlockerEvidence(blocker, { quote: w.text, sourceReference: w.url }));
     }))) return;
   }
   const events = storage.listRunEvents(previousId);
@@ -1450,6 +1506,32 @@ function unprovenPayment(quote: string, cited: Evidence[]) {
       !/承担[^，。；]*任务/u.test(line) && /钱|费|成本|开销|支出|支付|损失|代价|负担|自付|自掏|自费/u.test(line))) return '实际承担的损失或费用份额';
 }
 
+// A correct citation can still narrow a universal statement. Compare the
+// actual subject in the article, not a qualifier supplied by the verifier.
+function missingPopulationLimit(group: Group, cited: Evidence[]) {
+  if (!/都|均|全部|一律|所有|每一/u.test(group.articleQuote + (group.bodyQuote ?? ''))) return;
+  const originals = cited.flatMap(row => articleSentences(isLedger(row) ? row.source_quote : row.text)
+    .map(s => s.segment.trim()));
+  for (const line of originals) {
+    const limit = measuredPopulation(line);
+    if (!limit || !group.claimText.includes(limit.subject)) continue;
+    const { subject, predicate } = limit;
+    if (!sharesFactContext(group.claimText, predicate)) continue;
+    const universal = new RegExp(subject + '(?:上|中|里)?[，,]?(?:都|均|全部|一律)|(?:所有|全部|每一)' + subject, 'u');
+    if (originals.some(s => !populationFilter.test(s) && universal.test(s) && sharesFactContext(predicate, s))) continue;
+    for (const quote of [group.articleQuote, group.bodyQuote]) {
+      if (!quote) continue;
+      for (const { segment } of articleSentences(quote)) {
+        const hit = universal.exec(segment);
+        if (!hit || !sharesFactContext(predicate, segment) || /是否|能否|不一定|并非|未必|[?？]/u.test(segment)) continue;
+        const before = segment.slice(0, hit.index);
+        if (populationFilter.test(before) || /样本|调查中|记录中|名册中|其中|这些|这批/u.test(before)) continue;
+        return limit.filter + '的' + subject;
+      }
+    }
+  }
+}
+
 export function pairVerdicts(groups: readonly Group[], raw: unknown, checkPayments = true): Evaluated[] {
   const verdicts = z.array(verdictSchema).parse(raw);
   const ids = verdicts.map(v => v.claimId);
@@ -1488,6 +1570,12 @@ export function pairVerdicts(groups: readonly Group[], raw: unknown, checkPaymen
         cited.some(row => row.id === supplementId) && !cited.some(row => row.ledgerId)) {
       fault('FACT_EVIDENCE_REQUIRED', '补入的原句只核对旧缺口。请同时引用支持其余事实的本条台账依据，或标明未核实的部分。', evidenceDetails);
     }
+    const missingLimit = verdict.status === 'SUPPORTED' && group.route !== 'gap' && missingPopulationLimit(group, cited);
+    if (missingLimit) return { group, cited, limitations: group.searchLimitations, verdict: {
+      claimId: verdict.claimId, status: 'UNSUPPORTED', important: true, evidenceIds: verdict.evidenceIds,
+      summary: '所引原文只覆盖“' + missingLimit + '”，未证明其余对象也符合这一说法。',
+      action: '把原文的适用范围写回相应断言，或另找涵盖全部对象的依据。',
+    } };
     if (group.groupObservation && verdict.status === 'SUPPORTED') {
       const attribution = groupAttribution(group.articleQuote, cited.map(row => isLedger(row) ? row.source_quote : row.text));
       if (attribution?.observation === group.groupObservation) return { group, cited, limitations: group.searchLimitations, verdict: {
@@ -1715,19 +1803,48 @@ function rememberJudgment(items: Map<string, Evaluated>, item: Evaluated) {
   items.set(item.verdict.claimId, item);
 }
 
+// The reporting sentence can qualify a group just before the quoted
+// action. Require the same object in both sentences, a unique quote in
+// the same source and an explicit hedge. Never import an action or date.
+function precedingQualification(term: string, focus: string, quote: string, source: string) {
+  if (!/^(?:疑似|涉嫌|可能|疑为)$/u.test(term)) return false;
+  const at = source.indexOf(quote);
+  if (at <= 0 || at !== source.lastIndexOf(quote)) return false;
+  const sentences = articleSentences(source);
+  const index = sentences.findIndex(s => s.index === at && s.segment.startsWith(quote));
+  if (index <= 0) return false;
+  const previous = sentences[index - 1]!;
+  if (previous.index + previous.segment.length !== at) return false;
+  const lead = previous.segment.trim();
+  const prefix = lead.slice(0, lead.lastIndexOf(term));
+  if (!lead.includes(term) || /并非|不是|没有|排除|否认|不属|未见|未发现/u.test(prefix)) return false;
+  const object = /^为?(\p{Script=Han}{2,})(?=[、，,；;。]|$)/u.exec(lead.slice(prefix.length + term.length))?.[1];
+  return !!object && focus.includes(term + object) && quote.includes(object);
+}
+
 // Both title proofs must come from this run's own verified windows. In
 // particular, a positive answer for just the first clause is insufficient.
-function checkedTitleProof(item: Evaluated | undefined, focus: string) {
+function checkedTitleProof(item: Evaluated | undefined, focus: string, ownSources?: readonly string[]) {
   const proof = item?.verdict.titleEvidence;
   if (!item?.group.titleClaim || item.group.route === 'gap' || item.verdict.status !== 'SUPPORTED' ||
       item.verdict.partial || !proof) return;
   const row = item.cited.find(r => r.id === proof.evidenceId);
-  if (!row) return;
-  const exact = locateTitleProof(isLedger(row) ? row.source_quote : row.text, proof.sourceQuote);
+  if (!row || (ownSources && (!row.ledgerId || !ownSources.includes(row.ledgerId)))) return;
+  const source = isLedger(row) ? row.source_quote : row.text;
+  const exact = locateTitleProof(source, proof.sourceQuote);
   if (!exact) return;
   const parts = Array.isArray(exact) ? exact : [exact];
-  const quote = parts.find(line => sharesFactContext(focus, line));
+  const quote = ownSources ? parts.findLast(line => sharesFactContext(focus, line)) : parts.find(line => sharesFactContext(focus, line));
   const text = parts.join('\n');
+  // A verbatim citation about the same subject can still omit the action
+  // under dispute. Require the old clause's distinctive terms shared by the
+  // assertion and its body locator, across the ordered source spans.
+  if (ownSources && !item.group.previousBlockerFinding && item.group.bodyQuote) {
+    for (const { segment } of headlineWords.segment(focus)) {
+      if (sharesFactContext(segment, item.group.claimText) && sharesFactContext(segment, item.group.bodyQuote) &&
+          !text.includes(segment) && !(quote && precedingQualification(segment, focus, quote, source))) return;
+    }
+  }
   if (!quote || !factValues(focus).every(value => factValues(text).includes(value)) ||
       /没|未|不曾|尚无/u.test(focus) && !/没|未|不曾|尚无|并无/u.test(text)) return;
   return { quote,
@@ -1838,11 +1955,11 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
   let nextId = Math.max(0, ...validated.map(claim => Number(claim.claimId.slice(1)))) + 1;
   for (const blocker of activeFactBlockers(storage, projectId, runId, binding)) {
     const prior = blocker.claim;
-    const scope = allocationRecheck(blocker);
+    const scope = titleRecheck(blocker);
     const index = validated.findIndex(claim => scope
       ? claim.location === 'title' && claim.articleQuote === prior.articleQuote && claim.bodyQuote === prior.bodyQuote &&
         (claim.claimText === scope.premise || expandsPremise(scope.premise, scope.bodyQuote, claim.claimText)) &&
-        judgments.get(claim.claimId)?.group.previousBlockerFinding === allocationFinding
+        judgments.get(claim.claimId)?.group.previousBlockerFinding === scope.finding
       : matchesFactBlocker(blocker, claim));
     const current = index >= 0 ? validated[index] : undefined;
     const result = current && judgments.get(current.claimId);
@@ -1850,12 +1967,15 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
     if (scope && current?.status === 'SUPPORTED' && current.risk === 'green') {
       const other = validated.find(c => c.location === 'title' && c.articleQuote === prior.articleQuote &&
         c.bodyQuote === scope.companion.bodyQuote && c.claimText === scope.companion.claimText);
-      const primary = checkedTitleProof(result, scope.premise);
+      const separate = !('question' in scope);
+      const primary = checkedTitleProof(result, scope.premise, separate ? scope.primaryIds : undefined);
       const secondary = other?.status === 'SUPPORTED' && other.risk === 'green' &&
-        checkedTitleProof(judgments.get(other.claimId), scope.subject);
+        checkedTitleProof(judgments.get(other.claimId), scope.subject, separate ? scope.companion.matchedEvidenceIds : undefined);
       if (primary && secondary && other) {
         validated[index] = { ...current, priorBlocker: { ...reference, status: 'resolved_by_evidence',
-          reason: `本轮分开核实了「${scope.premise}」和追问所依据的事实（${other.claimId}，原文「${secondary.quote}」）。「${scope.question}」未给出答案，本次也未认定承担方。`,
+          reason: 'question' in scope
+            ? `本轮分开核实了「${scope.premise}」和追问所依据的事实（${other.claimId}，原文「${secondary.quote}」）。「${scope.question}」未给出答案，本次也未认定承担方。`
+            : `本项已有直接原文。上轮缺口「${scope.subject}」由本轮 ${other.claimId} 单独核实（原文「${secondary.quote}」）。`,
           evidence: primary } };
         continue;
       }
@@ -1876,7 +1996,7 @@ export function validateFixedFactSubmission(storage: Store, projectId: string, r
         reason: (correction ?? '') + resolution.explanation, evidence: proof } };
       continue;
     }
-    const reason = scope ? '标题的前句和追问所依据的事实还没有分别取得直接原文支持。' :
+    const reason = scope ? '标题中两项事实还没有分别取得直接原文支持。' :
       !prior.articleQuote ? '旧报告缺少可定位的逐字原句，未能确认本轮核对的是同一项。' : !current ?
       (validated.some(claim => claim.location === prior.location && claim.articleQuote === prior.articleQuote) ?
         '本轮对该原句提出了不同的待核断言，此前的问题仍需处理。' : '本轮未逐条核对这条待核断言。') :
@@ -1935,8 +2055,17 @@ function asClaim(p: Prepared, item: Evaluated): FactClaim {
   const citedCases = p.ledgerMatches?.filter(m => m.caseKey && ledgerIds.includes(m.ledgerId));
   // The model's explanation is another paraphrase. For a supported scoped
   // attempt, show precisely what was verified, without upgrading the verb again.
-  const summary = !item.ledgerPart && v.status === 'SUPPORTED' && citedCases?.length && attemptedAction.test(p.articleQuote)
+  let summary = !item.ledgerPart && v.status === 'SUPPORTED' && citedCases?.length && attemptedAction.test(p.articleQuote)
     ? `核实范围（${citedCases.map(m => m.ledgerId + ' 案例 ' + m.caseKey).join('、')}）：${p.claimText}` : v.summary;
+  // Free text sometimes names a different row than the validated citations.
+  // Display the actual proof, never guess a replacement ID or change the verdict.
+  if (v.status === 'SUPPORTED' && v.titleEvidence && !item.ledgerPart &&
+      [...summary.matchAll(/\bE\d+\b/gu)].some(([id]) => !ledgerIds.includes(id))) {
+    const proof = v.titleEvidence;
+    const source = cited.find(row => row.id === proof.evidenceId);
+    if (source?.ledgerId) summary = source.ledgerId + ' 原文' +
+      [proof.sourceQuote].flat().map(line => '「' + line + '」').join('、');
+  }
   const unsupportedTitle = p.requireTitleSupport && v.status !== 'SUPPORTED';
   return {
     claimId: p.claimId,
@@ -2231,10 +2360,10 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       const { claim, prepared } = blocker;
       const location = claim.location;
       if (!claim.articleQuote || !['body', 'title', 'distributionCopy'].includes(location)) return [];
-      const scope = plan?.titleAware && allocationRecheck(blocker);
+      const scope = plan?.titleAware && titleRecheck(blocker);
       if (scope) {
         companions.push(scope.companion);
-        const expansions = titles.filter(c => c.articleQuote === claim.articleQuote &&
+        const expansions = titles.filter(c => 'question' in scope && c.articleQuote === claim.articleQuote &&
           (!c.bodyQuote || c.bodyQuote === scope.bodyQuote) && c.claimText !== claim.articleQuote &&
           scope.primaryIds.every(id => c.matchedEvidenceIds.includes(id)) &&
           expandsPremise(scope.premise, scope.bodyQuote, c.claimText));
@@ -2242,7 +2371,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         if (expanded) reused.add(expanded);
         return [{ location: 'title' as const, articleQuote: claim.articleQuote, bodyQuote: scope.bodyQuote,
           claimText: expanded?.claimText ?? scope.premise, suggestedQuery: expanded?.suggestedQuery ?? scope.premise,
-          matchedEvidenceIds: expanded?.matchedEvidenceIds ?? scope.primaryIds, previousBlockerFinding: allocationFinding }];
+          matchedEvidenceIds: expanded?.matchedEvidenceIds ?? scope.primaryIds, previousBlockerFinding: scope.finding }];
       }
       const proposed = extracted.find(candidate => matchesFactBlocker(blocker, candidate));
       // Do not widen a known, incomplete comparison to every entry of the
@@ -2348,6 +2477,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         // still needs a quote resolving the old finding at submission.
         return { ...prepared, recheck: { ...prepared.recheck, wholeClaim: true as const } };
       }
+      if (prepared.previousBlockerFinding === separateFinding) return prepared;
       const recheck = blocker ? priorGapPassage(prepared, blocker, ledger, localSources, authorized)
         : missing && datedStatusPassage(prepared, missing, ledger, localSources);
       return recheck ? { ...prepared, recheck } : prepared;
@@ -2582,6 +2712,7 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
     const canJudge = dispatches.length < maxRequests || (dispatches.length === maxRequests && settlingJudgment);
     // Retry the exact delivered evidence, including for a supplemental batch
     // after a restart. An exhausted supplement leaves the initial unresolved verdict intact.
+    const preparedRows = p.claims;
     if (recorded?.retry.length && canJudge) return verify(structuredClone(recorded.retry), true);
     const queryLimit = search.queryLimit();
     const gaps = pendingGaps(p, queryLimit, first?.items);
@@ -2827,18 +2958,25 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
       .slice(0, MAX_FACTS_PER_REPORT));
 
     function verify(checking: Group[], repair = false) {
+      // A partial retry still needs to know which assertions belong to other
+      // rows. Never re-send their evidence, results or a request to judge them.
+      const titleScopes = preparedRows.filter(c => c.requireTitleSupport && checking.some(g =>
+        g.titleClaim && g.route !== 'gap' && g.articleQuote === c.articleQuote))
+        .map(({ claimId, claimText }) => ({ claimId, claimText }));
       const input = {
         factPhase: 'verify' as const,
         currentDate: writingDate(),
         ...factVersions(b),
         claims: checking,
+        ...(titleScopes.length > 1 ? { titleScopes } : {}),
         ...(!search.enabled() ? {
           searchNotice: '本次未启用外部搜索，仅核对本地可追溯摘录。'
         } : {})
       };
       // Preserve one source per fact where possible. An oversized ledger entry is indivisible:
       // a shortened use_boundary can reverse the meaning of its quote.
-      const prompt = rolePrompt(storage, JUDGMENT_PROMPT, projectId) + VERIFY_CONTRACT + (checking.some(group => group.previousBlockerFinding) ? blockerPrompt : '') +
+      const prompt = rolePrompt(storage, JUDGMENT_PROMPT, projectId) + VERIFY_CONTRACT + (checking.some(group => group.previousBlockerFinding && group.previousBlockerFinding !== separateFinding) ? blockerPrompt : '') +
+        (titleScopes.length > 1 ? '\ntitleScopes 说明同一标题的分工，只返回 claims 中的行。articleQuote 保留整题供定位，按本行 claimText 核实对应断言和题面限定（主体、时间、范围、语气）。另一项独立核实的事实不算本项缺口，不能借用它的编号或引文。每项只用本行 evidence，titleEvidence 逐字引出本项事实。' : '') +
         (checking.some(g => g.previousBlockerFinding === allocationFinding) ? '\n开放追问的两项须分别提供 titleEvidence。前句引全对象和数值，分散时按顺序引用原句数组。后句须有直接证据表明题中对象符合所说条件。不得推定已有答案，不能用第一项替第二项作证。' : '') +
         (checking.some(g => g.titleClaim && g.articleQuote.includes('谁')) ? '\n开放式追问只核题面已说出的事实和问题成立的前提，不要求材料给出答案。分项时按本项 claimText 对应的事实逐项核对，原文和编号都取自本项 evidence。' : '') +
         (checking.some(g => assertsAdvance(g.articleQuote) || burdenCues(g.articleQuote).length) ? '\n收款对象、报销条件、谁先付款和最终自担比例是不同事实。若只证实某项补助或理赔的条件，不能据此核实自担损失或垫付。' : '') +

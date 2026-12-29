@@ -14,6 +14,7 @@ export type FactBlocker = {
   prepared: Prepared | undefined;
   knownProofs: Proof[];
   /** Actual prior judgment inputs, not the current extractor's interpretation. */
+  retriedTitle?: true;
   priorReview?: { gapTarget?: string; adviceContext?: string; originalQuotes: string[]; titlePremises?: Prepared[] };
 };
 
@@ -124,8 +125,12 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
   const preparation = (match?.payload.result as { result?: FactPreparation } | undefined)?.result;
   const requests = new Map(events.filter(event => event.type === 'request.dispatch_attempted')
     .map(event => [event.payload.requestId, event]));
+  const requestedRetry = new Set<string>();
+  const retried = new Set<string>();
   const groups = events.flatMap(event => {
-    const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: { preparationId?: string } } | undefined;
+    const receipt = event.payload.result as { toolName?: string; ok?: boolean; result?: {
+      preparationId?: string; claimIds?: string[]; retryClaimIds?: string[];
+    } } | undefined;
     if (event.type !== 'tool.completed' || event.projectSeq >= assessment.createdEventSeq || !preparation ||
         receipt?.toolName !== 'record_fact_judgment' || !receipt.ok || receipt.result?.preparationId !== preparation.preparationId) return [];
     const recovered = typeof event.payload.recoveryOfOperationId === 'string' && events.find(row =>
@@ -138,10 +143,16 @@ function historicalInput(storage: Store, assessment: PersistedFactAssessment, bo
       const input = JSON.parse(snapshot.request.messages[1]?.content ?? 'null');
       if (input?.factPhase !== 'verify' || input.bodyVersionId !== bodyId || input.evidenceVersionId !== evidenceId ||
           input.titleVersionId !== preparation.titleVersionId || !Array.isArray(input.claims)) return [];
-      return restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
+      const restored = restoreFactJudgment(input, dispatch?.payload.fixedFactEvidence) ?? [];
+      for (const group of restored) {
+        if (receipt.result.retryClaimIds?.includes(group.claimId)) requestedRetry.add(group.claimId);
+        else if (requestedRetry.has(group.claimId) && group.route === 'ledger' &&
+            receipt.result.claimIds?.includes(group.claimId)) retried.add(group.claimId);
+      }
+      return restored;
     } catch { return []; }
   });
-  return { preparation, groups };
+  return { preparation, groups, retried };
 }
 
 // Recover the locator, not the verdict. It must belong to the same title
@@ -222,7 +233,7 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
       // Its recorded primary proof alone cannot establish both premises.
       const resolved = references.get(identity(followUp.snapshotId, followUp.claimId));
       const blocker = resolved ? pending.get(resolved) : undefined;
-      if (claim.location === 'title' && blocker && claim.claimText !== blocker.claim.claimText &&
+      if (claim.location === 'title' && blocker && (claim.claimText !== blocker.claim.claimText || blocker.retriedTitle) &&
           (!sameBody || snapshot.evidenceHash !== evidenceHash || snapshot.evidenceVersionId !== binding.evidence.id)) continue;
       if (!sameBody && claim.location === 'title' && historicalInput(storage, assessment,
         snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId).groups
@@ -242,7 +253,7 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
     }
     const unresolved = unchanged.filter(claim => claim.status === 'UNSUPPORTED' && !blocksPublication(claim));
     if (!red.length && !unresolved.length) continue;
-    const { preparation, groups } = historicalInput(storage, assessment, snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId);
+    const { preparation, groups, retried } = historicalInput(storage, assessment, snapshot.bodyVersionId, snapshot.titleVersionId, snapshot.evidenceVersionId);
     for (const claim of unresolved) {
       if (!claim.articleQuote || !articleAt(claim.location)?.includes(claim.articleQuote) ||
           (claim.bodyQuote && !binding.body.content.includes(claim.bodyQuote))) continue;
@@ -288,7 +299,7 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
         const gap = groups.find(g => g.claimId === claim.claimId && g.route === 'gap' &&
           g.articleQuote === claim.externalGap?.articleQuote);
         const titlePremises = sameBody && sameLedger && original?.titleClaim && original.bodyQuote === claim.bodyQuote &&
-          gap && claim.location === 'title' && preparation
+          (gap || retried.has(claim.claimId)) && claim.location === 'title' && preparation
           ? otherTitlePremises(anchored, binding.body.content, comparable, preparation.claims, groups) : undefined;
         const priorReview = original && sameBody ? {
           ...(titlePremises?.length ? { titlePremises } : {}),
@@ -297,6 +308,7 @@ export function factFollowUps(storage: Store, projectId: string, runId: string, 
           originalQuotes: original.evidence.map(e => isLedger(e) ? e.source_quote : e.text),
         } : undefined;
         pending.set(key, { snapshotId: snapshot.snapshotId, claim: anchored, prepared, knownProofs,
+          ...(original?.titleClaim && retried.has(claim.claimId) ? { retriedTitle: true as const } : {}),
           ...(priorReview ? { priorReview } : {}) });
       }
       references.set(identity(snapshot.snapshotId, claim.claimId), key);

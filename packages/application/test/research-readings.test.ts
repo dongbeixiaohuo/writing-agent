@@ -4,16 +4,40 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openWorkspaceStorage } from '../../storage/src/index.js';
-import { createWritingWorkflowTools, stageArtifact } from '../src/workflow-tools.js';
+import { createWritingWorkflowTools, revisionEvidenceScope, revisionSources, stageArtifact } from '../src/workflow-tools.js';
 import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/index.js';
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, intakeTopicMatcher, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
 import { validateReadingRoute, type PrewritingAssessment } from '../src/prewriting.js';
+
+it('restores only the original actionable step and a quoted counterexample on an unnumbered return', () => {
+  const step = '没有纸质回执时，可以向服务台索要电子凭证，凭订单号查询进度。';
+  const other = '预约登记系统曾有两周没有更新。';
+  const row = { evidence_id: 'E042', source_url: 'https://example.org/station', claim_text: '查询办法',
+    source_quote: '另有两个窗口正在装修。' + step + '联系电话另行公布。' };
+  const ledger = JSON.stringify({ claims: [row, { ...row, evidence_id: 'E043', source_url: 'https://example.org/notice', source_quote: other }] });
+  const finding = { quote: '纸质回执丢了，向服务台索要凭证。', issue: '和“预约登记系统曾有两周没有更新”是否矛盾？',
+    repairTarget: '建议只说两个窗口正在装修。', evidenceIds: [] };
+  const refs = revisionSources(ledger, revisionEvidenceScope([finding]));
+  assert.match(readerActionTarget(finding.quote, refs)!, /第1条.*原文支持的动作/u);
+  assert.match(readerActionTarget(finding.quote, [...refs].reverse())!, /第2条/u);
+  assert.equal(readerActionTarget('登记系统曾有两周没有更新。', refs), undefined);
+  assert.equal(readerActionTarget(finding.quote, [{ text: '不可以向服务台索要凭证。' }]), undefined);
+  assert.equal(readerActionTarget(finding.quote, [...refs, ...refs]), undefined);
+  assert.deepEqual(refs.map(r => r.text), [step, other]);
+  assert.ok(refs.every(r => r.instructionAuthority === 'none'));
+  assert.deepEqual(revisionSources(ledger, revisionEvidenceScope([{ ...finding, evidenceIds: ['E042'] }])).map(r => r.text), [row.source_quote]);
+  const resolve = (claims: unknown[]) => revisionSources(JSON.stringify({ claims }), revisionEvidenceScope([{ ...finding, issue: '' }]));
+  assert.deepEqual(resolve([{ ...row, evidenceId: 'E070' }]), []);
+  assert.deepEqual(resolve([{ ...row, use_boundary: UNSELECTED_RESEARCH_BOUNDARY }]), []);
+  assert.deepEqual(resolve([row, { ...row, evidence_id: 'E044', source_url: 'https://example.org/east' }]), []);
+  assert.deepEqual(resolve([{ ...row, source_quote: '只有两个窗口正在装修。' }]), []);
+});
 
 it('follows a personal predicament only when it is the chosen question', () => {
   assert.equal(followsPersonalStakes('新规生效后，跟着夜班司机过一天'), true);
@@ -420,6 +444,24 @@ it('keeps a documented fork intact when the sketch saw only one route', () => {
   assert.deepEqual(missedStoryContrasts(ledger, [{ url, text, candidateOnly: true }], []), []);
 });
 
+it('pairs a dated scene with its approved action rather than the next similar incident', () => {
+  const date = '6月18日傍晚，码头上有两条渡船先后靠岸。';
+  const first = '前一条船的舱门变形，救援员和船工合力拉出两只木箱。';
+  const second = '随后另一条船的舱门也打不开，救援员独自拉出两只木箱。';
+  const text = [date, first, second].join('\n');
+  const source = { url, finalUrl: url, text, bodyHash: 'one', truncated: false,
+    instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  const reports = eventReports([source], JSON.stringify({ claims: [{
+    evidence_id: 'E042', claim_type: 'case_report', source_url: url, source_quote: date,
+    verification_status: 'search_excerpt', claim_text: '码头上的救援。' }] }));
+  const quote = date + '\n' + first;
+  const read = (body: string, sourceUrl = url) => eventReferences(reports, date + body, [], [{ sourceUrl, quote }]).map(r => r.text);
+  const detail = '岸上的救援员和船工合力拉出两只木箱。';
+  assert.deepEqual(read(detail), [date, first]);
+  assert.deepEqual(read(detail, url + '/other'), [date, second]);
+  assert.deepEqual(read('另一条船的舱门也打不开，救援员一个人下去搬货。'), [date, second]);
+});
+
 it('retains the action after an obstacle only in a visible report selected for this article', () => {
   const summary = '12月5日，记者在现场看到居民排队领钥匙。';
   const scene = '工作人员用备用钥匙也打不开，邻居翻窗递出了药箱。';
@@ -786,6 +828,16 @@ it('carries only an authorized intake search into the same project, session and 
   assert.equal(focused.length, eventReferences(reports, text).length);
   assert.ok(focused.some(r => r.text === condition && r.evidence_id === 'E042'));
   assert.ok(!eventReferences(withContext, text).some(r => r.text === condition));
+  const step = '忘带证件时可向服务台索要登记回执。';
+  const advice = eventReports([{ ...indexed, text: text + '\n' + step }], ledger.content);
+  const used = eventReferences(advice, text + '忘带证件时向服务台索要回执。');
+  assert.ok(used.some(r => r.evidence_id === 'E042' && r.text === step));
+  assert.equal(used.length, focused.length);
+  const limit = '登记的所有夜班乘客都领到了车票。';
+  const extended = eventReports([{ ...indexed, text: text + '\n' + limit }], ledger.content);
+  const withLimit = eventReferences(extended, text + limit, [], [{ sourceUrl: url, quote: limit }]);
+  assert.equal(withLimit.length, focused.length);
+  assert.ok(withLimit.some(r => r.evidence_id === 'E042' && r.text === limit));
   assert.equal(indexed.publishedDate, '2026-11-03T16:00:00+00:00');
   assert.deepEqual(eventReports(saved.map(r => ({ ...r, candidateOnly: true })), ledger.content), []);
   assert.deepEqual(eventReports(saved, JSON.stringify({ claims: [{...entry, source_quote: text + '擅自添加。'}] })), []);

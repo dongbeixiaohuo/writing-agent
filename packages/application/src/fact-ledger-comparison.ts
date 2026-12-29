@@ -235,6 +235,38 @@ export function conflictingLedgerDates(article: string, claim: string, rows: rea
   }
 }
 
+export const populationFilter = /(?:上报|报送|申报|登记|注册|备案|入库|录入|收录|受访|接受采访|接受调查|参与调查|参加调查|抽查|抽检|抽样|入选|纳入统计|纳入调查)/u;
+
+// One measured population, not a claim about everyone. Match only a
+// qualifier attached to the subject, not a stray verb earlier in the story.
+export function measuredPopulation(line: string) {
+  for (const limit of line.matchAll(new RegExp(populationFilter, 'gu'))) {
+    const tail = line.slice(limit.index + limit[0].length);
+    const population = /^((?:过|在册|在内)?的(?:所有|全部|每一)?(\p{Script=Han}+?))[，,]?(?:都|均|全部|一律)/u.exec(tail);
+    if (!population) continue;
+    // Preserve the original modifier. An observation period is not
+    // necessarily the period in which someone registered.
+    const end = limit.index + limit[0].length + population[1]!.length;
+    const wording = line.slice(0, end).split(/[；;：:\n]/u).at(-1)!.trim();
+    return { filter: limit[0], subject: population[2]!, predicate: tail.slice(population[0].length), wording };
+  }
+}
+
+// Use only sentences already visible to this role. Never infer a time
+// period from a neighbouring event or turn a cue into a finding.
+export function observationLimits(texts: readonly string[]) {
+  const cues = new Set<string>();
+  for (const text of texts) {
+    if (!populationFilter.test(text)) continue;
+    for (const { segment } of articleSentences(text)) {
+      const match = measuredPopulation(segment);
+      if (!match) continue;
+      cues.add(match.wording);
+    }
+  }
+  return [...cues];
+}
+
 export function listFactDurations(text: string) {
   return quantities(text).filter(({ key }) => /^(?:approx:|(?:minutes|hours|days|weeks|months|years):)/u.test(key))
     .sort((left, right) => left.start - right.start);

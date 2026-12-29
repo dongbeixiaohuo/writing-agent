@@ -55,7 +55,7 @@ function readingScreens(article: string): string[] {
 
 function screenMessage(screen: string, last: boolean): string {
   const action = last ? LAST_SCREEN
-    : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只点一次，只回一行。看到下一屏再决定下一步，不用解释，不编临时有事。`;
+    : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只点一次，只回一行。只给自己的选择，不写姓名或其他人的回答。看到下一屏再决定下一步，不用解释，不编临时有事。`;
   return `${action}\n\n${screen}`;
 }
 
@@ -338,7 +338,9 @@ export function createReaderTextTasks(input: {
         { role: 'user', content: `${scenarioPrefix}${paged ? screenMessage(screens[0]!, false) : article}` },
       ],
     })),
-    validate: text => !!text.trim() && (!paged || !buttonLines(text).every(isButton)),
+    // A list of named votes is neither one reader's tap nor a reaction.
+    validate: text => !!text.trim() && (!paged || !buttonLines(text).every(line =>
+      isButton(line.replace(/^[^：:。！？]+[：:]\s*/u, '')))),
     combine: results => [
       ...(input.standalone ? ['# 读者试读'] : []),
       ...readers.map(reader => {
