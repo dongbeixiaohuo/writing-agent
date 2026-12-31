@@ -947,6 +947,12 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.equal(catalog.get(id)?.group, '提纲师段小纲');
   }
   assert.match(catalog.get('workflow.column_sketch')!.text, /解释不了.*当事人怎么解释/u);
+  for (const id of ['workflow.column_outline', 'workflow.confirmed_reading_selection']) {
+    assert.match(catalog.get(id)!.text, /开头停在第一个意外.*留给中后段.*不同人的经历只作对照/u, id);
+  }
+  for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
+    assert.match(catalog.get(id)!.text, /后来的应对留到正文.*让解释只出现一次/u, id);
+  }
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /前一个故事哪里变得不同.*不同选择/u);
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /读者还在犹豫.*代价.*退路.*改变他的选择/u);
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection', 'workflow.column_outline']) {

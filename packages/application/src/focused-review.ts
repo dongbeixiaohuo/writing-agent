@@ -39,7 +39,7 @@ export const FOCUSED_REVISION_INSTRUCTIONS = [
   ARTICLE_NO_WORK_NOTES,
   '审校的示例、反例和推测用来定位问题，不当作新增素材。已有依据的判断原地说准，短期观察写到当时的表现即可。删去无依据的旁例；有用的推演用具体条件写明。补设例时让读者直接看见两种说法或做法，会让谁下一步做出什么不同的事。一个日常细节就够。人物只能提醒、核对时，别让他擅自改变原意、替当事人拍板。别编造专业规则、权利或实验结果。exampleDetails 是提纲和原稿共有的设例细节。修解释时留下这些细节，让读者看出差别如何改变决定。细节本身有问题或作者不要才舍去。保留已获授权的亲历、真实归属和假设边界。实用建议的适用对象写进原句，照留必要步骤。',
   '## 跨段修订',
-  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述。每改一段，连读新增和原有的判断。几个假设能同时指同一种处境，就合并重叠部分，留下改变选择或后果的关键区别。末段用一处细节照见新的判断，别把各节和审校意见拼成清单。前文讲过的分工，后文沿一个动作写出下一步的后果。把追问改成陈述后如果还在逐项点名，留下能改变判断的区别。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
+  '从审校原句找到首次作出该判断的地方，再看邻段和结尾有没有重复。必要限定放在最需要它的句子。前文有答案就删掉后面的复述。改完按原文顺序连读。sentence 只交被点名的那一句，不带前后句。写人的难处时，保留中途改变选择的动作，别把它换成开头已说过的判断。几个假设能同时指同一种处境，就合并重叠部分，留下改变选择或后果的关键区别。末段用一处细节照见新的判断，别把各节和审校意见拼成清单。前文讲过的分工，后文沿一个动作写出下一步的后果。把追问改成陈述后如果还在逐项点名，留下能改变判断的区别。处理跨节复述时从后节第一段读起，换了场景但仍在讲同一个道理的，删掉或缩成一句短回指，直接接本节的新后果。带出新意思的照应和作者的追问可保留。',
   '先改必改项。建议与必改项争用同一句时，保留必改项，建议可以不采纳。其他段落确需同步改动时用 relatedEdits，只写正文，不动小标题。压缩一段时，先删重复的评说，保住能复原人物处境、还原经过的独有动作和物件。修正推断只收窄推断，别给事实另贴一段免责声明。保留研究发现就保住出处和条件。删掉整项发现，连带清掉只为它存在的样本数、回指和免责句，保留同段有用的动作。保留各节顺序，每段只改一次。整节没有新增内容时，只有明确授权的那一节可以合并。',
   '## 选择改法',
   '有 originQuote，或只改一条完整原句就够时，用 sentence。引文是分号后带引领词的最后一项，也可用 sentence 保留项名和逗号、只替换这一项，别重抄前面的并列项。删去无依据的断言后，本节仍能回答小标题、段尾事实仍有着落，才用 drop_claim，多句需要一起改或整段需要删时用 paragraph。按绑定材料订正用 source，只动小标题用 section_heading。有依据保留或旧引文在现稿中已不存在时用 retain。',
@@ -833,10 +833,13 @@ function appendedExplanation(before: ReturnType<typeof articleParagraphs>, after
 // Exact copies need no similarity estimate. Ignore quoted dialogue and
 // single-word refrains; a pre-existing repeat cannot veto another correction.
 function introducesDoubledSentence(before: string, paragraph: string) {
-  const lines = outsideQuotes(paragraph).match(/[^。！？!?\r\n]+[。！？!?]/gu) ?? [];
+  // Compare the actual sentences, including quoted terms. Masking “…” first
+  // made the repeated string impossible to find in the unmasked paragraph.
+  const lines = Array.from(outsideQuotes(paragraph).matchAll(/[^。！？!?\r\n]+[。！？!?]/gu),
+    match => paragraph.slice(match.index, match.index + match[0].length));
   return lines.some((line, i) => {
     if (line !== lines[i + 1] || !paragraph.includes(line + line) || before.includes(line + line)) return false;
-    return [...exampleWords.segment(line)].filter(word => word.isWordLike).some((_, index) => index > 0);
+    return [...exampleWords.segment(outsideQuotes(line))].filter(word => word.isWordLike).some((_, index) => index > 0);
   });
 }
 
@@ -1052,7 +1055,16 @@ export const REVIEW_EXCERPT_SCHEMA = excerptSchema;
 const { $schema: _excerptReply, ...excerptReply } = z.toJSONSchema(excerptEdits.omit({ baseBodyVersionId: true }), { target: 'draft-07' });
 export const REVIEW_EXCERPT_REPLY = excerptReply;
 const sentenceContinuation = /([。！？!?][”’」』）)"']*)[\t ]*[^\s”’」』）)"']/u;
-const withinSentence = (value: string) => !sentenceContinuation.test(value);
+// Keep quote boundaries and offsets. A stop inside quoted speech must not
+// truncate the replacement or make its first few words look like a neighbor.
+function continuationAfterSentence(value: string) {
+  const masked = value.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu, (speech, index) => {
+    const followedByPunctuation = /^[，。！？!?、；：]/u.test(value.slice(index + speech.length));
+    return speech.replace(/[。！？!?]/gu, (stop, i) => i === speech.length - 2 && !followedByPunctuation ? stop : '，');
+  });
+  return sentenceContinuation.exec(masked);
+}
+const withinSentence = (value: string) => !continuationAfterSentence(value);
 function completeSentenceRange(paragraph: string, quote: string, start: number) {
   const end = start + quote.length;
   const sentenceEnd = /[。！？!?][”’」』）)"']*\s*$/u;
@@ -1075,7 +1087,7 @@ function replacesFinalItem(prefix: string, quote: string, replacement: string) {
 
 function firstSentence(value: string) {
   const output = value.trim();
-  const extra = sentenceContinuation.exec(output);
+  const extra = continuationAfterSentence(output);
   return extra ? output.slice(0, extra.index + extra[1]!.length) : output;
 }
 
@@ -1438,6 +1450,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
   findings: readonly FindingAnchor[], sources: readonly LintSource[], reconcileRecorded = false, preserveSections = false) {
   const fail = (message: string): never => { throw new ToolExecutionFault('REVIEW_EDITS_INVALID', message, true); };
   const parsed = (reconcileRecorded ? recordedReviewEdits : reviewEdits).safeParse(input);
+  let scopedSentence = false;
   if (!parsed.success) return fail(`按局部修订格式提交：${parsed.error.issues.slice(0, 6).map(issue =>
     `reviewEdits.${issue.path.join('.')} ${issue.message}`).join('；')}`);
   if (parsed.data.baseBodyVersionId !== bodyVersionId) return fail('修订只能修改当前绑定的稿件版本。');
@@ -1633,6 +1646,23 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
         change.replacement.trim() === (content.slice(paragraph.start, start) + content.slice(end, paragraph.end)).trim() &&
         change.replacement.trim() && change.replacement.trim() !== quote) {
       return [dropSentence(paragraph, quote)];
+    }
+    // A one-sentence edit can echo the preceding sentence as context. Remove
+    // that exact whole sentence before taking the first sentence of the repair.
+    // Persist the scoped edit so replay never substitutes the echoed sentence.
+    if (!reconcileRecorded && change.kind === 'sentence' && completeSentence(paragraph.text, quote, start - paragraph.start)) {
+      const text = change.replacement.trim();
+      const first = firstSentence(text);
+      const preceding = content.slice(paragraph.start, start).trimEnd();
+      if (preceding.endsWith(first) && completeSentence(preceding, first, preceding.length - first.length) && first !== quote) {
+        const rest = text.slice(first.length).trim();
+        if (!rest || !withinSentence(rest) || !/[。！？!?][”’」』）)"']*$/u.test(rest) ||
+            /^(?:修改|修订|核对|核查|补充)说明[：:]/u.test(rest)) {
+          return fail('替换文字带入前一句。仅提交被点名原句的完整新写法。');
+        }
+        change.replacement = rest;
+        scopedSentence = true;
+      }
     }
     const replacement = change.kind !== 'sentence' ? change.replacement?.trim()
       : !reconcileRecorded && completeSentence(paragraph.text, quote, start - paragraph.start)
@@ -1833,6 +1863,7 @@ export function applyReviewEdits(content: string, bodyVersionId: string, input: 
     if (repeat) return fail(`修订让 ${repeat.earlier.paragraphId} 和 ${repeat.later.paragraphId} 新增了相同的句子。完整的句子留在最需要它的一段，另一段保留自己的判断或做法。`);
   }
   return { content: revised, protectedHypotheses,
+    ...(scopedSentence ? { scopedReviewEdits: parsed.data as JsonValue } : {}),
     ...(mergedSections.length ? { mergedSectionIndexes: mergedSections.map(section => section.index) } : {}) };
 }
 
@@ -1843,7 +1874,8 @@ export function applyStageReviewEdits(content: string, bodyVersionId: string, in
   findings: readonly FindingAnchor[], sources: readonly LintSource[], legacy = false, preserveSections = false) {
   const apply = (patch: JsonValue) => applyReviewEdits(content, bodyVersionId, patch, findings, sources, legacy, preserveSections);
   try {
-    return { ...apply(input), effectiveReviewEdits: input, skippedReviewSuggestions: [] as string[] };
+    const result = apply(input);
+    return { ...result, effectiveReviewEdits: result.scopedReviewEdits ?? input, skippedReviewSuggestions: [] as string[] };
   } catch (error) {
     if (legacy || !(error instanceof ToolExecutionFault) || error.code !== 'REVIEW_EDITS_INVALID' ||
         !Array.isArray(error.details.invalidIndexes) || !input || typeof input !== 'object' || Array.isArray(input) ||
@@ -1861,7 +1893,7 @@ export function applyStageReviewEdits(content: string, bodyVersionId: string, in
     // If this still fails, report the original indexes so partial retries never target a shifted edit.
     try {
       const result = apply(effectiveReviewEdits);
-      if (result.content !== content) return { ...result, effectiveReviewEdits, skippedReviewSuggestions: [...skipped] };
+      if (result.content !== content) return { ...result, effectiveReviewEdits: result.scopedReviewEdits ?? effectiveReviewEdits, skippedReviewSuggestions: [...skipped] };
     } catch (retry) {
       if (!(retry instanceof ToolExecutionFault) || retry.code !== 'REVIEW_EDITS_INVALID') throw retry;
     }

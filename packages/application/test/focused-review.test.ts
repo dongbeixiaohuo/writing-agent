@@ -506,6 +506,28 @@ const materialEdit = { kind: 'material', quote: '公开奖金区间', replacemen
 const sources = [{ id: url, text: sourceText, instructionAuthority: 'none' as const }];
 const patch = (edits: unknown[], baseBodyVersionId = 'body') => ({ edits, baseBodyVersionId });
 
+test('a sentence repair scopes out a copied neighbor with inline quotes and preserves the effective receipt', () => {
+  const neighbor = '通知中写着“可以改期”。';
+  const quote = '因此没人误车。';
+  const original = '# 标题\n\n' + neighbor + quote + '有人留了下来。';
+  const findings = [{ id: 'F1', quote, kind: 'inference', severity: 'required' as const }];
+  const edit = (replacement: string) => ({ baseBodyVersionId: 'body', edits: [{ findingId: 'F1', kind: 'sentence', replacement }] });
+  const revised = '车站延长了办理时间。';
+  const raw = edit(neighbor + revised);
+  const result = applyStageReviewEdits(original, 'body', raw, findings, []);
+  assert.equal(result.content, original.replace(quote, revised));
+  assert.deepEqual(raw, edit(neighbor + revised));
+  assert.deepEqual(result.effectiveReviewEdits, edit(revised));
+  assert.equal(applyReviewEdits(original, 'body', result.effectiveReviewEdits, findings, [], true).content, result.content);
+  assert.throws(() => applyStageReviewEdits(original, 'body', edit(neighbor), findings, []), { code: 'REVIEW_EDITS_INVALID' });
+  assert.throws(() => applyStageReviewEdits(original, 'body', edit('有人留了下来。'), findings, []), { code: 'REVIEW_EDITS_INVALID' });
+  assert.throws(() => applyStageReviewEdits(original, 'body', edit(neighbor + quote), findings, []), { code: 'REVIEW_EDITS_INVALID' });
+  const speech = '站长喊道“快走！快走！快走！”。';
+  assert.equal(applyStageReviewEdits(original, 'body', edit(speech), findings, []).content, original.replace(quote, speech));
+  const bad = { baseBodyVersionId: 'body', edits: [{ findingId: 'F1', kind: 'paragraph', replacement: neighbor + neighbor + revised }] };
+  assert.throws(() => applyStageReviewEdits(original, 'body', bad, findings, []), { code: 'REVIEW_EDITS_INVALID' });
+});
+
 test('required audience mismatch must change its bound sentence, including grouped edits', () => {
   const wrong = '读者应该立刻要求主管批准。';
   const other = '另一个判断需要修正。';

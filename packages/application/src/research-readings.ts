@@ -469,12 +469,17 @@ export function followsPersonalStakes(direction: string | undefined): boolean {
   if (asksForDecision(direction)) return false;
   if (/(?:损失|成本|代价|风险|负担|压力|开销|费用)[^，。！？；]*(?:落在谁身上|转嫁给谁|由谁(?:来)?(?:扛|承担|负担|垫付|支付))|谁(?:来|在)?(?:替[^，。！？；]+)?(?:承担|扛下|垫付)[^，。！？；]*(?:损失|成本|代价|风险|费用)/u.test(direction)) return true;
   if (/(?:要|得|需|须|会|能)(?:自己|独自|额外)?(?:承担|承受|损失|失去|放弃|赔上)(?:什么|哪些|多大|多少)(?!责任|职能|职责|义务|任务)/u.test(direction)) return true;
-  return direction.split(/[。！？]/u).some(sentence => {
+  // A pitch can state the reversal first and suggest an entry scene
+  // afterwards. Only pair adjacent clauses about a person's response.
+  const sentences = direction.split(/[。！？]/u);
+  return sentences.some((sentence, index) => {
     if (/(?:代价|成本|损失|开销|收入|压力|风险|负担|顾虑|落差)/u.test(sentence) &&
       /(?:如何|怎么|怎样)(?:影响|改变|限制|左右)(?:了)?(?:[^，、：；]*的)?(?:选择|决定|打算)(?!题|权|器)/u.test(sentence)) return true;
     const entry = /(?:切入|说起|讲起|写起|入手)/u.exec(sentence);
     if (!entry) return false;
     const subject = sentence.slice(0, entry.index);
+    if (/(?:从|以)(?:他|她|当事人|主人公|对方)[^。！？]*(?:动作|原话|回应|尝试|决定|举动|反应)/u.test(subject) &&
+        /却|反而|依然没|仍然?没|还是没|照样没/u.test((sentences[index - 1] ?? '') + subject)) return true;
     return /(?:^|[，：、\s])(?:从|以).+的.+/u.test(subject) &&
       /却|反而|依然没|仍然?没|还是没|照样没/u.test(sentence.slice(entry.index + entry[0].length));
   });

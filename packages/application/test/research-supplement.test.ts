@@ -161,6 +161,7 @@ test('event commentary follows the reported process through the handoffs and sen
   const full = report + detail + update;
   for (const [subject, personal, decision = false] of [
     ['跟着失主找回书包，他要付出什么？', true],
+    ['书包明明找到了，他却还得请假再跑一趟？从他再次递交申请的动作写起。', true],
     ['请假再跑一趟，失主得承担哪些成本，这笔开销如何影响选择？', true],
     ['从失主的一次请假切入，收到认领短信却领不回书包，为什么？', true],
     ['从失主的经历追问监管机制为何失灵', false],
@@ -201,6 +202,8 @@ test('event commentary follows the reported process through the handoffs and sen
     assert.equal(fields.narrativePlan.properties.analysisSections.description.includes('沿着人的遭遇'), personal);
     if (personal) {
       assert.match(fields.narrativePlan.properties.openingSituation.description, /只选一刻.*应对和代价留给首节/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /留给中后段.*整体变化不能反推/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /后来的应对留到正文.*别拿整体变化推断/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /首节从开头之后.*这一节才看见的事实/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /末节和开头的答案.*第一次解释/u);
       assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /末节已经回答.*个人结果留白/u);

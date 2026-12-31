@@ -8,7 +8,7 @@ import type { ModelProvider, ModelRouteResolver } from '../../runtime/llm/src/in
 import { expertInstructions } from './expert-role-prompts.js';
 import { addConversationMaterialToBrief } from './conversation-materials.js';
 import { createAuthorWebTool, authorizedAuthorWebUrls, AUTHOR_WEB_INSTRUCTIONS, type AuthorWebFetcher } from './author-web.js';
-import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissionFields, titleRepairContext, titleReplacementInstruction, submitPublicationCandidates, publicationCandidateSubmissionSchema, choosePublicationCandidate, isPublicationSelectionWait, publicationCopySelectionIndex, selectedPublicationContext, publicationFactGapContext, publicationTitleReasoning, manuscriptForNaming, type PublicationCandidateSubmission } from './publication-choice.js';
+import { getPublicationCandidates, pendingPublicationTitleRepair, titleSubmissionFields, titleRepairContext, titleReplacementInstruction, submitPublicationCandidates, publicationCandidateSubmissionSchema, choosePublicationCandidate, isPublicationSelectionWait, publicationSelectionIndex, publicationCopySelectionIndex, selectedPublicationContext, publicationFactGapContext, publicationTitleReasoning, manuscriptForNaming, type PublicationCandidateSubmission } from './publication-choice.js';
 import { listLegacyStyles, getLegacyStyle, getLegacyStyleMethodology } from '../../writing-pack/src/style-library.js';
 import { getApprovedAuthorPreferences, setAuthorPreferenceFromUserText } from './author-preferences.js';
 import { pendingReviewCheckpoint } from './review-checkpoint.js';
@@ -223,8 +223,12 @@ export function startAuthorConversation(options: {
   const history = authorConversationHistory(storage, project.id, input.sessionId, true, input.operationId)
     .filter(item => !pendingReview || item.sequence > pendingReview.eventSeq);
   const recentHistory = pendingReview ? history.slice(-30) : recentEntries(history);
-  const pendingPublicationSelection = storage.listRuns(project.id, input.sessionId).some(run => run.status === 'waiting_user' &&
-    isPublicationSelectionWait(storage.listRunEvents(run.id).filter(event => event.type === 'run.waiting_user').at(-1)?.payload));
+  const titleWaits = storage.listRuns(project.id, input.sessionId).flatMap(run => {
+    if (run.status !== 'waiting_user') return [];
+    const wait = storage.listRunEvents(run.id).findLast(event => event.type === 'run.waiting_user');
+    return wait && isPublicationSelectionWait(wait.payload) ? [wait] : [];
+  });
+  const pendingPublicationSelection = titleWaits.length > 0;
   let assignment: { role: string; task: string; id: string } | null = pendingReview ? {
     role: pendingReview.stage,
     task: `围绕你已提交的这份审校回应作者意见：${input.userInstruction}。只讨论和更新本轮建议，不交接下一位，不声称已改正文。已明确的保留、拒绝和范围不要重复询问；作者只保留一处，不代表拒绝所有其他建议。“先沟通，不进入下一位”表示这次讨论不推进，不是永久取消流程。直接解释问题、列出本轮意见如何调整，最多3个短点，不复述完整报告。不要求作者确认“是否保存本轮回复”，不要写“你回某个字我再保存”；本轮回复应立即respond_author保存。不要自行追加确认问题，程序会在回复末尾统一询问是否认可并进入下一位。`,
@@ -560,6 +564,15 @@ export function startAuthorConversation(options: {
   const uncertainScope = (checkpoint?.nextStage === 'central_revision' || checkpoint?.nextStage === 'reader_revision') && !!body && needsScopedPreview(input.userInstruction, body.content);
   const previewOnlyRevision = uncertainScope || isPreviewOnlyRevisionRequest(input.userInstruction);
   const mayResume = (decision: string) => !previewOnlyRevision && isCheckpointTransitionIntent(decision, checkpoint);
+  // Only the immediate answer to this session's displayed batch is unambiguous.
+  // Later discussions can introduce their own numbered alternatives.
+  const titleWait = titleWaits.length === 1 ? titleWaits[0] : undefined;
+  const batch = selectedCandidates && storage.getArtifactVersion(selectedCandidates.id);
+  const directTitle = titleWait && !checkpoint && !factRevision && selectedCandidates && body &&
+    batch?.actor.kind === 'agent' && batch.actor.runId === titleWait.runId &&
+    selectedCandidates.bodyVersionId === body.versionId && batch.createdEventSeq < titleWait.projectSeq &&
+    !history.some(item => item.sequence > titleWait.projectSeq)
+    ? publicationSelectionIndex(input.userInstruction, selectedCandidates) : null;
   const intent = createConversationIntent({ storage, projectId: project.id, sessionId: input.sessionId, uncertainScope,
     bodyVersionCount: bodyVersions.length,
     userMessage: input.userInstruction, context: factRevision ? {
@@ -679,9 +692,19 @@ export function startAuthorConversation(options: {
     ...(options.onModelStream ? { onModelStream: options.onModelStream } : {}),
     ...(options.idFactory ? { idFactory: options.idFactory } : {}),
     requestPolicy: (runId) => {
-      if (!intent.result()) return intent.policy(runId);
+      if (!intent.result()) {
+        const policy = intent.policy(runId);
+        if (directTitle === null) return policy;
+        return { ...policy, localTool: { name: intent.definition.name, arguments: {
+          intent: 'select_title', selectionIndex: directTitle, reason: '作者明确选中了当前展示的标题。' } } };
+      }
       const decision = intent.result()!;
       selectionIndex = decision.intent === 'select_title' ? decision.selectionIndex ?? null : null;
+      if (directTitle !== null && selectionIndex === directTitle && selectedCandidates && !titleSelected) {
+        return { scopeId: 'author-title:' + runId, actor: 'director', systemPrompt: '', userMessage: '',
+          allowedTools: ['choose_publication'], localTool: { name: 'choose_publication',
+            arguments: { candidateVersionId: selectedCandidates.id, index: directTitle } } };
+      }
       const chosenCandidate = selectionIndex === null ? undefined : selectedCandidates?.candidates[selectionIndex - 1];
       const copyIndex = publicationCopySelectionIndex(input.userInstruction, selectedCandidates);
       const expectedCopy = copyIndex === selectionIndex ? chosenCandidate?.distributionCopy ?? null : null;

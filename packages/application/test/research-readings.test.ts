@@ -41,6 +41,11 @@ it('restores only the original actionable step and a quoted counterexample on an
 
 it('follows a personal predicament only when it is the chosen question', () => {
   assert.equal(followsPersonalStakes('新规生效后，跟着夜班司机过一天'), true);
+  assert.equal(followsPersonalStakes('为什么全班都重新答对了，他却没给分？从他收起试卷的动作写起。'), true);
+  assert.equal(followsPersonalStakes('孩子赶上了末班车，却没能到家。从她打给同学的原话讲起。'), true);
+  assert.equal(followsPersonalStakes('同事却没回信。从他第二次催促的动作写起，分析责任划分。'), false);
+  assert.equal(followsPersonalStakes('她解释了，大家却不放心。从她的回应说起。顾客该如何判断？'), false);
+  assert.equal(followsPersonalStakes('你会问什么？从对方的反应写起。'), false);
   assert.equal(followsPersonalStakes('监管变化后，小店如何应对老顾客的质疑？'), true);
   assert.equal(followsPersonalStakes('从夜班司机的经历看监管责任如何划分'), false);
   assert.equal(followsPersonalStakes('从租户的困境切入，解读政策'), false);

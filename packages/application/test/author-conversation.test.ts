@@ -411,6 +411,33 @@ it('corrects a text-only formal-check handoff using the available tool, never an
   finally { f.close(); }
 });
 
+it('binds a direct number to the waiting title batch without dispatching any model request', async () => {
+  const provider = new AuthorProvider([]);
+  const f = setup(provider);
+  try {
+    f.storage.createSession({ projectId: 'p', sessionId: 'conversation', purpose: 'writing-pack:author-conversation' });
+    const session = { projectId: 'p', sessionId: 'conversation', runId: 'titles' };
+    f.storage.startRun({ ...session, planVersion: 'test', purpose: 'writing-pack:draft' });
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    const batch = savePublicationCandidates(f.storage, 'p', 'choices', bodyId, ['窗边的安静', '再坐片刻'].map(title =>
+      ({ title, opening: null, distributionCopy: '另选配文', rationale: '意象' })), session.runId);
+    f.storage.pauseRun({ ...session, operationId: 'pause', reason: 'WRITING_INPUT_REQUIRED', payload: {
+      kind: 'publication_selection', reason: '确认标题', nextStage: 'fact_check', questions: ['1. 「窗边的安静」\n2. 「再坐片刻」'] } });
+    const result = await f.service.startAuthorTurn(input('1')).result;
+    assert.equal(result.ok, true);
+    const events = f.storage.listRunEvents(result.runId);
+    assert.deepEqual(events.filter(e => e.type === 'tool.requested').map(e => e.payload.toolName),
+      ['interpret_author_reply', 'choose_publication']);
+    assert.equal(events.some(e => e.type === 'request.dispatch_attempted'), false);
+    const project = f.storage.inspectProject('p')!;
+    const title = f.storage.getArtifactVersion(project.currentTitleVersionId!)!.content;
+    assert.ok(title.includes(batch.id));
+    assert.match(title, /最终标题：「窗边的安静」/u);
+    assert.doesNotMatch(title, /另选配文/u);
+    assert.equal(project.latestBodyVersionId, bodyId);
+  } finally { f.close(); }
+});
+
 it('does not let a title selection delegate to an expert unable to save the required choice', async () => {
   const provider = new AuthorProvider([]);
   const f = setup(provider);
