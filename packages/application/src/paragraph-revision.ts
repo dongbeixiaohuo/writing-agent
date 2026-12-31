@@ -97,9 +97,9 @@ export function paragraphRepairScope(content: string, findings: readonly Problem
     duplicateParagraphIds };
 }
 
-const editSchema = z.strictObject({ baseBodyVersionId: z.string().min(1),
+export const paragraphEditSchema = z.strictObject({ baseBodyVersionId: z.string().min(1),
   edits: z.array(z.strictObject({ paragraphId: z.string().min(1), replacement: z.string().max(20_000) })).max(100) });
-const { $schema: _schema, ...definition } = z.toJSONSchema(editSchema, { target: 'draft-07' });
+const { $schema: _schema, ...definition } = z.toJSONSchema(paragraphEditSchema, { target: 'draft-07' });
 export const PARAGRAPH_EDITS_SCHEMA = definition;
 
 export function paragraphEditsOutputSchema(scope: ReturnType<typeof paragraphRepairScope>) {
@@ -117,7 +117,7 @@ export function paragraphEditsOutputSchema(scope: ReturnType<typeof paragraphRep
  * separators and paragraph order are owned by the application, not regenerated. */
 export function applyParagraphEdits(content: string, bodyVersionId: string, value: unknown, findings: readonly Problem[]) {
   const fail = (message: string): never => { throw new ToolExecutionFault('PARAGRAPH_EDITS_INVALID', message, true); };
-  const parsed = editSchema.safeParse(value);
+  const parsed = paragraphEditSchema.safeParse(value);
   if (!parsed.success) return fail(parsed.error.issues[0]!.message);
   if (parsed.data.baseBodyVersionId !== bodyVersionId) return fail('Paragraph edits must bind the current body version.');
   const paragraphs = articleParagraphs(content);

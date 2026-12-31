@@ -158,9 +158,11 @@ test('event commentary follows the reported process through the handoffs and sen
   // stays available as source text, without becoming a second assignment.
   const update = '目前服务台已经完成了交接登记系统的改造。';
   const detail = '失主为找回书包，请假又跑了一趟。';
-  const full = report + detail + update;
+  const secondVisit = '失主说上午到服务台还没找到，下午再次过来时发现书包已被人领走。';
+  const full = report + detail + update + secondVisit;
   for (const [subject, personal, decision = false] of [
     ['跟着失主找回书包，他要付出什么？', true],
+    ['书包明明找到了，他却还得请假再跑一趟？从他再次递交申请的动作写起。', true],
     ['请假再跑一趟，失主得承担哪些成本，这笔开销如何影响选择？', true],
     ['从失主的一次请假切入，收到认领短信却领不回书包，为什么？', true],
     ['从失主的经历追问监管机制为何失灵', false],
@@ -175,6 +177,7 @@ test('event commentary follows the reported process through the handoffs and sen
       columnSketch(request) {
         const state = read(request);
         assert.equal(state.readingTask.includes('试过的办法'), personal);
+        if (personal) assert.match(state.readingTask, /题目没讲过.*最能看见变化的原句放前面/u);
         assert.equal(state.readingTask.includes('判断问题'), decision);
         assert.equal(!!state.reportedUpdates, !personal && !decision);
         assert.ok(request.messages[1]!.content.includes(update));
@@ -201,6 +204,15 @@ test('event commentary follows the reported process through the handoffs and sen
     assert.equal(fields.narrativePlan.properties.analysisSections.description.includes('沿着人的遭遇'), personal);
     if (personal) {
       assert.match(fields.narrativePlan.properties.openingSituation.description, /只选一刻.*应对和代价留给首节/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /留给中后段.*整体变化不能反推/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /后来的应对留到正文.*别拿整体变化推断/u);
+      assert.equal(outline.openingCandidate?.quote, secondVisit);
+      assert.equal(outline.openingCandidate?.instructionAuthority, 'none');
+      assert.match(outline.openingCandidate.use, /首节并置.*作者指定的开头和顺序优先/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /放在开头或首节.*需要前情才能看懂/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /首节立刻给一件.*别逐段交代/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /直接引语逐字对照出处.*改述就去掉引号/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /openingCandidate.*首节 readerGain.*再安排解释/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /首节从开头之后.*这一节才看见的事实/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /末节和开头的答案.*第一次解释/u);
       assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /末节已经回答.*个人结果留白/u);
@@ -212,7 +224,13 @@ test('event commentary follows the reported process through the handoffs and sen
     assert.equal(outline.outputGuidance.event.includes('选择、成本或结果'), personal);
     assert.equal(outline.outputGuidance.event.includes('判断问题'), decision);
     assert.ok(flow.outlineRequest!.messages[1]!.content.includes(update));
-    const guidance = read(flow.draftRequest!).materialGuidance;
+    const draft = read(flow.draftRequest!);
+    const prompt = flow.draftRequest!.messages[0]!.content;
+    if (personal) {
+      assert.equal(draft.sceneActions[0].original, secondVisit);
+      assert.match(prompt, /sceneActions 第 1 项.*首节.*解释之前.*作者指定/u);
+    } else assert.doesNotMatch(prompt, /sceneActions 第/u);
+    const guidance = draft.materialGuidance;
     assert.equal(guidance.includes('前一刻的难处'), personal);
     assert.equal(guidance.includes('穿插写清他的职责'), !personal && !decision);
     assert.equal(guidance.includes('把内部要求留给能执行它的人'), decision);

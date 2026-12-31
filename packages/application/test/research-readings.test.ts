@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, intakeTopicMatcher, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, openingScene, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, openingScene, eventDraftReadings, followsPersonalStakes, followsReaderDecision, earlyScenePosition, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -41,6 +41,11 @@ it('restores only the original actionable step and a quoted counterexample on an
 
 it('follows a personal predicament only when it is the chosen question', () => {
   assert.equal(followsPersonalStakes('新规生效后，跟着夜班司机过一天'), true);
+  assert.equal(followsPersonalStakes('为什么全班都重新答对了，他却没给分？从他收起试卷的动作写起。'), true);
+  assert.equal(followsPersonalStakes('孩子赶上了末班车，却没能到家。从她打给同学的原话讲起。'), true);
+  assert.equal(followsPersonalStakes('同事却没回信。从他第二次催促的动作写起，分析责任划分。'), false);
+  assert.equal(followsPersonalStakes('她解释了，大家却不放心。从她的回应说起。顾客该如何判断？'), false);
+  assert.equal(followsPersonalStakes('你会问什么？从对方的反应写起。'), false);
   assert.equal(followsPersonalStakes('监管变化后，小店如何应对老顾客的质疑？'), true);
   assert.equal(followsPersonalStakes('从夜班司机的经历看监管责任如何划分'), false);
   assert.equal(followsPersonalStakes('从租户的困境切入，解读政策'), false);
@@ -464,6 +469,28 @@ it('pairs a dated scene with its approved action rather than the next similar in
   assert.deepEqual(read(detail), [date, first]);
   assert.deepEqual(read(detail, url + '/other'), [date, second]);
   assert.deepEqual(read('另一条船的舱门也打不开，救援员一个人下去搬货。'), [date, second]);
+});
+
+it('finds a return visit and an immediate change of plan in the visible report, once per scene', () => {
+  const summary = '新图书馆延长了开放时间。';
+  const visit = '志愿者说上午来时借阅室还空着，下午再次过来时只剩了两个空位。';
+  const choice = '她收到闭馆通知，直接退了已经买好的车票。';
+  const plan = '他计划' + visit;
+  const hearsay = '有消息称' + choice;
+  const ledger = { ...research, content: JSON.stringify({ claims: [{ evidence_id: 'E042', claim_type: 'case_report',
+    source_url: url, source_quote: summary, verification_status: 'search_excerpt', claim_text: summary }] }) };
+  const readings = [{ url, text: summary + plan + hearsay + visit + choice }];
+  const picked = [{ sourceUrl: url, quote: summary }];
+  const extra = missedStoryContrasts(ledger, readings, picked);
+  assert.deepEqual(extra.map(m => m.quote), [visit, choice]);
+  assert.deepEqual(openingScene(extra, readings), { sourceUrl: url, quote: visit });
+  const actions = [summary, plan, hearsay, visit].map(original => ({ original, position: 1, instructionAuthority: 'none' as const }));
+  assert.equal(earlyScenePosition(actions), 4);
+  assert.equal(earlyScenePosition(actions.slice(0, -1)), undefined);
+  assert.deepEqual(eventContrasts([...extra, { sourceUrl: url + '/copy', quote: visit }], picked), extra);
+  assert.deepEqual(eventContrasts(extra, [{ sourceUrl: url + '/copy', quote: visit }]), [extra[1]]);
+  assert.equal(openingScene(extra, [{ url, text: summary }]), undefined);
+  assert.equal(openingScene(extra, [{ ...readings[0]!, candidateOnly: true }]), undefined);
 });
 
 it('keeps a witnessed follow-through beside a separate explanation without joining accounts', () => {

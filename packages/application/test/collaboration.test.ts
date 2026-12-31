@@ -947,6 +947,12 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.equal(catalog.get(id)?.group, '提纲师段小纲');
   }
   assert.match(catalog.get('workflow.column_sketch')!.text, /解释不了.*当事人怎么解释/u);
+  for (const id of ['workflow.column_outline', 'workflow.confirmed_reading_selection']) {
+    assert.match(catalog.get(id)!.text, /开头停在第一个意外.*留给中后段.*不同人的经历只作对照/u, id);
+  }
+  for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
+    assert.match(catalog.get(id)!.text, /后来的应对留到正文.*让解释只出现一次/u, id);
+  }
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /前一个故事哪里变得不同.*不同选择/u);
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /读者还在犹豫.*代价.*退路.*改变他的选择/u);
   for (const id of ['expert.outline', 'workflow.outline', 'workflow.confirmed_reading_selection', 'workflow.column_outline']) {
@@ -4253,6 +4259,7 @@ it('uses an isolated title expert when the final body has no explicit title inst
     assert.equal(provider.requests.filter(request => collaborationState(request)?.actor === 'title').length, 2,
       'the empty list must not trigger a retry before the one genuine heading collision');
     assert.match(titleRequest.messages[0]!.content, /有 titleFocus 时.*每条候选都必须.*拿掉标题借用的那一段.*只有同样扣住主线、且承诺都能兑现的候选，才比较/u);
+    assert.match(titleRequest.messages[0]!.content, /选题里的假定.*整体趋势不能代替.*局部变化别扩大/u);
     assert.match(titleRequest.messages[0]!.content, /问句拿掉疑问词.*范围和先后.*别预设全过程/u);
     assert.match(titleRequest.messages[0]!.content, /解释或保证.*保留谁这样说.*自述.*已证实/u);
     assert.match(titleRequest.messages[0]!.content, /题面保留决定答案的条件.*具体对象/u);

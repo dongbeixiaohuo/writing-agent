@@ -353,6 +353,7 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       const lead = titleReplacementInstruction({ ...repair, items: [{ index: 1, unanswered: true }] });
       assert.match(lead, /首推.*retainedTitles.*主线.*具体/u);
       for (const prompt of [publicationCandidateSubmissionSchema.properties.candidates.description, lead]) {
+        assert.match(prompt, /人物线.*背景问题往后排.*群体的变化不能推出其中某个人的决定/u);
         assert.match(prompt, /遮住导语读首屏.*贯穿首尾/u);
         assert.match(prompt, /具体公共事件.*认出此事.*换成另一件事.*口号.*范围.*频率/u);
         assert.match(prompt, /只看标题.*转述.*反常/u);
@@ -375,6 +376,11 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       ] });
       assert.deepEqual(saved.candidates.slice(0, 2), candidates.slice(0, 2));
       assert.equal(saved.candidates.length, 5);
+      const observed = choice('学徒为什么还问师傅哪段该剪', '师傅没有直接交给工具。');
+      assert.equal(savePublicationCandidates(storage, 'p', 'observed', scope.bodyVersionId,
+        [observed], 'r').candidates[0]?.title, observed.title);
+      assert.throws(() => savePublicationCandidates(storage, 'p', 'advice', scope.bodyVersionId,
+        [choice('学徒还该问师傅哪些问题', '讲问问题。')], 'r'), { code: 'PUBLICATION_TITLE_OFF_TOPIC' });
       const title = candidates[2]!.title;
       assert.throws(() => savePublicationCandidates(storage, 'p', 'unanswered', scope.bodyVersionId,
         [choice('学徒该自己练什么', '开篇问了「谁来带新人」，所以标题成立。')], 'r'),

@@ -5,7 +5,7 @@ import { intakeSearchReceipts } from './intake-research.js';
 import { dateReportSummary, reportHeader, reportTime } from './report-time.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
-import { completedActionClauses } from './action-timing.js';
+import { completedActionClauses, reportedSequence } from './action-timing.js';
 
 const MAX_FULL_READINGS = 4;
 // Keep the planner and draft bookmark resolver in step with the research selector.
@@ -355,13 +355,6 @@ function reportedObstacle(sentence: string) {
     /(?:没能|始终没|怎么也没|仍未|只好|不得不|(?:也|仍|都|却|怎么)[^，。；]*不(?:动|开|了|出|到|上|下|过|进|成|起|来|走|通|回|住|着|见|响|清|掉|完))[^。！？]*[，；,][^，；,。！？]+|[，；,][^，；,。！？]*(?:只好|不得不|只得|转而|换成|改用|索性|干脆)/u.test(sentence);
 }
 
-// A witnessed sequence can show how a choice played out even when another
-// source already explains the incentives. Never join two sentences to infer it.
-function reportedSequence(sentence: string) {
-  if (/[？?]|如果|假如|假设|倘若|预计|计划|拟于|将于|建议|应当|有望|可以|可能|将会|打算|准备|(?:未|没|没有)(?:能)?(?:拍到|目睹|看到|见到)/u.test(sentence)) return false;
-  return /(?:拍到|目睹|看到|见到|记录下|赶到|递交|递上|接到|收到|交给|取出|送到|拿出|走进|带着).+[，；,](?:随后|接着|转身|当场|后来|当天|次日|最后|最终).*(?:了|到|进|出|回|走|交|改|换|跟|追|拒|退|送)/u.test(sentence);
-}
-
 function reportedFork(quote: string) {
   return /后[，,]?[^，；,]*(?:直接|分别)[^，；,]+[，；,](?:或(?!许)|另一)|一部分[^，；,]+[，；,]另一部分/u.test(quote) &&
     !/[？?]|如果|假如|倘若|假设|如有|预计|建议|可以|应当|将会|可选择|计划/u.test(quote);
@@ -400,8 +393,21 @@ export function namedAlternatives(quote: string) {
 // Keep a witnessed sequence, not every dramatic reversal of the same incident.
 export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMoment[]) {
   const moments = [...picked, ...extra];
-  return moments.some(m => namedAlternatives(m.quote)) && moments.some(m => reportedReason(m.quote))
+  const focused = moments.some(m => namedAlternatives(m.quote)) && moments.some(m => reportedReason(m.quote))
     ? extra.filter(m => reportedReason(m.quote) || namedAlternatives(m.quote) || reportedSequence(m.quote)) : extra;
+  // Syndicated copies must not occupy several callouts. Keep the original
+  // URL on each retained passage and leave all underlying readings intact.
+  const seen = new Set(picked.map(m => m.quote));
+  return focused.filter(m => {
+    if (seen.has(m.quote)) return false;
+    seen.add(m.quote);
+    return true;
+  });
+}
+
+function preferredSequence<T>(items: readonly T[], text: (item: T) => string) {
+  const witnessed = items.filter(m => reportedSequence(text(m)));
+  return witnessed.find(m => reportedObstacle(text(m)) || reportedContrast(text(m))) ?? witnessed[0];
 }
 
 // Compare witnessed actions across both discovery passes. The selected angle
@@ -409,10 +415,16 @@ export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMomen
 export function openingScene(moments: readonly StoryMoment[], readings: readonly {
   url: string; text: string; inspirationOnly?: boolean; candidateOnly?: boolean;
 }[]) {
-  const witnessed = moments.filter(m => reportedSequence(m.quote) &&
-    readings.some(r => !r.inspirationOnly && !r.candidateOnly && r.url === m.sourceUrl && r.text.includes(m.quote)));
-  const choice = witnessed.find(m => reportedObstacle(m.quote) || reportedContrast(m.quote)) ?? witnessed[0];
+  const available = moments.filter(m => readings.some(r =>
+    !r.inspirationOnly && !r.candidateOnly && r.url === m.sourceUrl && r.text.includes(m.quote)));
+  const choice = preferredSequence(available, m => m.quote);
   return choice && { sourceUrl: choice.sourceUrl, quote: choice.quote };
+}
+
+// Refer to the writer's own list, never to a planner index or an unselected source.
+export function earlyScenePosition(actions: ReturnType<typeof selectedSceneActions>) {
+  const item = preferredSequence(actions, a => a.original);
+  return item && actions.indexOf(item) + 1;
 }
 
 function namesSubject(line: string) {
@@ -469,12 +481,17 @@ export function followsPersonalStakes(direction: string | undefined): boolean {
   if (asksForDecision(direction)) return false;
   if (/(?:损失|成本|代价|风险|负担|压力|开销|费用)[^，。！？；]*(?:落在谁身上|转嫁给谁|由谁(?:来)?(?:扛|承担|负担|垫付|支付))|谁(?:来|在)?(?:替[^，。！？；]+)?(?:承担|扛下|垫付)[^，。！？；]*(?:损失|成本|代价|风险|费用)/u.test(direction)) return true;
   if (/(?:要|得|需|须|会|能)(?:自己|独自|额外)?(?:承担|承受|损失|失去|放弃|赔上)(?:什么|哪些|多大|多少)(?!责任|职能|职责|义务|任务)/u.test(direction)) return true;
-  return direction.split(/[。！？]/u).some(sentence => {
+  // A pitch can state the reversal first and suggest an entry scene
+  // afterwards. Only pair adjacent clauses about a person's response.
+  const sentences = direction.split(/[。！？]/u);
+  return sentences.some((sentence, index) => {
     if (/(?:代价|成本|损失|开销|收入|压力|风险|负担|顾虑|落差)/u.test(sentence) &&
       /(?:如何|怎么|怎样)(?:影响|改变|限制|左右)(?:了)?(?:[^，、：；]*的)?(?:选择|决定|打算)(?!题|权|器)/u.test(sentence)) return true;
     const entry = /(?:切入|说起|讲起|写起|入手)/u.exec(sentence);
     if (!entry) return false;
     const subject = sentence.slice(0, entry.index);
+    if (/(?:从|以)(?:他|她|当事人|主人公|对方)[^。！？]*(?:动作|原话|回应|尝试|决定|举动|反应)/u.test(subject) &&
+        /却|反而|依然没|仍然?没|还是没|照样没/u.test((sentences[index - 1] ?? '') + subject)) return true;
     return /(?:^|[，：、\s])(?:从|以).+的.+/u.test(subject) &&
       /却|反而|依然没|仍然?没|还是没|照样没/u.test(sentence.slice(entry.index + entry[0].length));
   });
