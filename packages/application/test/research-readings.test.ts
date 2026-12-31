@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, intakeTopicMatcher, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, openingScene, eventDraftReadings, followsPersonalStakes, followsReaderDecision, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -52,6 +52,10 @@ it('follows a personal predicament only when it is the chosen question', () => {
   assert.equal(followsPersonalStakes('通勤成本如何改变了返岗职工的选择？'), true);
   assert.equal(followsPersonalStakes('退租时租客要承担什么？'), true);
   assert.equal(followsPersonalStakes('签字人要承担哪些职责？'), false);
+  assert.equal(followsPersonalStakes('店员、顾客和房东各自怎么算账，停业损失究竟落在谁身上？'), true);
+  assert.equal(followsPersonalStakes('这笔额外开销最后由谁来承担？'), true);
+  assert.equal(followsPersonalStakes('成本最后由谁承担，顾客该怎么选套餐？'), false);
+  assert.equal(followsPersonalStakes('追问监管责任如何划分，损失落在谁身上？'), false);
   assert.equal(followsPersonalStakes('违约要承担什么责任，如何划分责任链？'), false);
   assert.equal(followsPersonalStakes('月供压力如何影响选择，购房者怎么选贷款期限？'), false);
   assert.equal(followsPersonalStakes('考试压力如何影响选择题得分？'), false);
@@ -460,6 +464,40 @@ it('pairs a dated scene with its approved action rather than the next similar in
   assert.deepEqual(read(detail), [date, first]);
   assert.deepEqual(read(detail, url + '/other'), [date, second]);
   assert.deepEqual(read('另一条船的舱门也打不开，救援员一个人下去搬货。'), [date, second]);
+});
+
+it('keeps a witnessed follow-through beside a separate explanation without joining accounts', () => {
+  const summary = '周五，记者在现场看到师傅来取件。';
+  const action = '记者拍到师傅将退货拣出，随后跟着货车一路到了另一座城的仓库。';
+  const other = '学徒递上申请，转身又去柜台排队，最终领到了补贴。';
+  const caveat = '如果记者看到师傅来取件，随后可以跟着货车去仓库。';
+  const plan = '这名顾客计划先去退货，随后再去取件。';
+  const first = { url, finalUrl: url, text: [summary, caveat, plan, action].join('\n'), bodyHash: 'one',
+    truncated: false, instructionAuthority: 'none' as const, sourceType: 'search_excerpt' as const };
+  const split = '交件后，转给远航公司（简称“远航”），或由门店办理。';
+  const reason = '店长解释，之所以改道，是因为旧库关门了。';
+  const second = { ...first, url: url + '/shop', finalUrl: url + '/shop', text: split + reason };
+  const route = [{ sourceUrl: url, quote: summary }, { sourceUrl: second.url, quote: split }];
+  const ledger = { ...research, content: JSON.stringify({ claims: route.map(({ sourceUrl, quote }, i) => ({
+    evidence_id: i ? 'E043' : 'E042', claim_type: 'case_report', source_url: sourceUrl, source_quote: quote,
+    verification_status: 'search_excerpt', claim_text: '退货经历。' })) }) };
+  const readings = [first, second];
+  const reports = eventReports(readings, ledger.content);
+  const extra = eventContrasts(missedStoryContrasts(ledger, readings, route), route);
+  assert.deepEqual(extra.map(m => m.quote), [action, reason]);
+  assert.deepEqual(openingScene([...route, ...extra], readings), { sourceUrl: url, quote: action });
+  assert.deepEqual(openingScene([extra[0]!], [first]), { sourceUrl: url, quote: action });
+  assert.equal(openingScene(extra, [{ ...first, inspirationOnly: true }, second]), undefined);
+  assert.equal(openingScene(extra, [{ ...first, candidateOnly: true }]), undefined);
+  assert.equal(openingScene([caveat, plan, other].map(quote => ({ sourceUrl: url, quote })), [first]), undefined);
+  assert.equal(openingScene([{ sourceUrl: second.url, quote: action }], readings), undefined);
+  const pins = selectedSceneActions(readings, reports, route);
+  assert.deepEqual(pins.map(p => [p.position, p.original]), [[1, action], [2, split], [2, reason]]);
+  const visible = eventWriterSource(first, route, pins.filter(p => p.position === 1).map(p => p.original));
+  assert.ok('passages' in visible && visible.passages.some(text => text.includes(action)));
+  assert.deepEqual(selectedSceneActions([first], reports, route.slice(1)), []);
+  assert.deepEqual(missedStoryContrasts(ledger, [{ ...first, text: summary + other }], route), [{ sourceUrl: url, quote: other }]);
+  assert.deepEqual(missedStoryContrasts(ledger, [{ ...first, inspirationOnly: true }], route), []);
 });
 
 it('retains the action after an obstacle only in a visible report selected for this article', () => {

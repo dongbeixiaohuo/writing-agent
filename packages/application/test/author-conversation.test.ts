@@ -130,6 +130,38 @@ it('keeps inspiration for a stuck ending scoped to the saved article, without re
   } finally { f.close(); }
 });
 
+it('dispatches a read-only retest directly from intent and compares only matching sessions and reading conditions', async () => {
+  class DirectReaders extends AuthorProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const reader = readerSimulationFixtureIdentity(request);
+      assert.ok(reader, 'no second director pass');
+      assert.doesNotMatch(JSON.stringify(request.messages), /旧评价|自己讲就够了。/u);
+      this.requests.push(request);
+      const action = reader.id === 'c' ? '发原文' : '收藏';
+      yield { type: 'text_delta', delta: '读完\n旧评价\n此刻：' + action + '\n聊起时：自己讲就够' };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const provider = new DirectReaders([]);
+  const f = setup(provider, ['reader_retest', null]);
+  try {
+    const read = async (text: string) => {
+      const run = await f.service.startAuthorTurn(input(text)).result;
+      assert.ok(run.ok, JSON.stringify(run));
+      return JSON.parse(f.storage.listArtifactVersions('p', 'report', 'author-turn:' + run.runId)[0]!.content);
+    };
+    const first = await read('请三位模拟读者独立重读，看看几个人愿意转发，不改稿。');
+    assert.equal(first.readerTrial.observations.length, 3);
+    assert.equal(first.readerTrial.summary, '');
+    const again = await read('请三位模拟读者独立重读，看看几个人愿意转发，不改稿。');
+    assert.match(again.reply, /同稿同条件 2 轮，每轮读完 3 人，想马上发原文 1 人，聊到时愿给看原文 0 人/u);
+    const changed = await read('请重新试读，地铁上信号断断续续，别改稿。');
+    assert.notEqual(changed.readerTrial.signature, first.readerTrial.signature);
+    assert.equal(changed.readerTrial.summary, '');
+    assert.equal(provider.requests.length, 9);
+  } finally { f.close(); }
+});
+
 it('retests using the project selected reader group', async () => {
   const readers = [{name:'老师', prompt:'我是老师，只讲读后感。'}, {name:'司机', prompt:'我是司机，只讲读后感。'}, {name:'护士', prompt:'我是护士，只讲读后感。'}];
   class CustomRetestProvider extends AuthorProvider {

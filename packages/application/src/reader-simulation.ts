@@ -53,6 +53,35 @@ function readingScreens(article: string): string[] {
   return [...screens, rest];
 }
 
+export interface ReaderObservation {
+  id: string;
+  screen: number;
+  status: '读完' | '划走' | '中途停下' | null;
+  actions: readonly string[];
+  conversation: string | null;
+}
+
+// Never infer a negative vote from an incomplete response. Report ranges
+// across comparable rounds only, excluding rounds with missing choices.
+export function retestSummary(rounds: readonly (readonly ReaderObservation[])[]) {
+  const complete = rounds.filter(round => round.length === DEFAULT_READER_GROUP.readers.length &&
+    round.every(item => item.status && item.actions.length && item.conversation));
+  const excluded = rounds.length - complete.length;
+  const counts = (predicate: (item: ReaderObservation) => boolean) => complete.map(r => r.filter(predicate).length);
+  const range = (values: number[]) => {
+    const min = Math.min(...values), max = Math.max(...values);
+    return min === max ? String(min) : min + '～' + max;
+  };
+  const lines = [];
+  if (complete.length > 1) {
+    lines.push('同稿同条件 ' + complete.length + ' 轮，每轮读完 ' + range(counts(q => q.status === '读完')) +
+      ' 人，想马上发原文 ' + range(counts(q => q.actions.includes('发原文'))) +
+      ' 人，聊到时愿给看原文 ' + range(counts(q => q.conversation === '给看原文')) + ' 人。');
+  }
+  if (excluded) lines.push(excluded + ' 轮选择不全，未计入比较。');
+  return lines.join(' ');
+}
+
 function screenMessage(screen: string, last: boolean): string {
   const action = last ? LAST_SCREEN
     : `就停在手机的这一屏，你的手指接下来怎么动？还想细读或往下扫就只回“${NEXT_SCREEN}”，已经准备退出就只回“${LEAVE}”。只点一次，只回一行。只给自己的选择，不写姓名或其他人的回答。看到下一屏再决定下一步，不用解释，不编临时有事。`;
@@ -89,7 +118,7 @@ export function readTrialResponse(text: string, lastScreen: boolean, closing: bo
   const confirmed = status && validPair && !earlierControl && !conflicting && actions.size === known.length ? known : [];
   if (confirmed.length) lines.splice(answer ? -2 : -1);
   return { status, actions: confirmed, reaction: lines.join('\n').trim(),
-    ...(confirmed.length && conversation ? { conversation } : {}) };
+    ...(confirmed.length && conversation ? { conversation } : {}) } as const;
 }
 
 function endOfScreen(page: string) {
@@ -139,6 +168,15 @@ export function parseReaderReactions(rawReport: string): readonly ParsedReaderRe
     if (block) out.push({ id: letter, ordinal, name, block });
   }
   return out;
+}
+
+// Only the application's final decision line counts. A quoted reaction,
+// reaching the last screen or an incomplete panel cannot protect the lead.
+export function allReadersFinished(report: string) {
+  const reactions = parseReaderReactions(report);
+  return reactions.length === SIMULATED_READERS.length &&
+    SIMULATED_READERS.every(reader => reactions.some(r => r.id === reader.id &&
+      /^读完(?: · |$)/u.test(r.block.split('\n').at(-1)!)));
 }
 
 export function allowsReaderCues(instruction: string) {
@@ -323,6 +361,7 @@ export function createReaderTextTasks(input: {
   title?: string;
   distributionCopy?: string;
   standalone?: boolean;
+  observe?: (rows: ReaderObservation[]) => void;
   readerGroup?: ReaderGroup | undefined;
   /** Temporary reading situation bound to this single retest only; never saved to global reader profiles. */
   readingContext?: string | undefined;
@@ -332,6 +371,7 @@ export function createReaderTextTasks(input: {
   const article = [input.title ? `# ${input.title}` : '', input.distributionCopy, body].filter(Boolean).join('\n\n');
   const screens = readingScreens(article);
   const paged = screens.length > 1;
+  const independent = input.standalone === true;
   const group = input.readerGroup ?? DEFAULT_READER_GROUP;
   const scenario = input.readingContext?.trim();
   const scenarioPrefix = scenario
@@ -364,15 +404,19 @@ export function createReaderTextTasks(input: {
     // A list of named votes is neither one reader's tap nor a reaction.
     validate: text => !!text.trim() && (!paged || !buttonLines(text).every(line =>
       isButton(line.replace(/^[^：:。！？]+[：:]\s*/u, '')))),
-    combine: results => [
-      ...(input.standalone ? ['# 读者试读'] : []),
-      ...readers.map(reader => {
+    combine: results => {
+      const observations: ReaderObservation[] = [];
+      const reports = readers.map(reader => {
         const heading = `## 模拟读者 ${reader.id.toUpperCase()} · ${reader.name}`;
         const result = results.find(item => item.id === reader.id);
         if (result?.ok) {
           const turn = result.turn ?? 1;
           const closing = result.closing === true;
-          const { status, actions, reaction, conversation } = readTrialResponse(result.text, turn === screens.length, closing);
+          // Accept a sentence-ending period only on an explicitly tagged
+          // decision. Prose and untagged reader reactions stay untouched.
+          const answer = independent ? result.text.replace(/^((?:此刻|聊起时)[：:][^\r\n]*)[。.]([ \t]*)$/gmu, '$1$2') : result.text;
+          const { status, actions, reaction, conversation } = readTrialResponse(answer, turn === screens.length, closing);
+          observations.push({ id: reader.id, screen: turn, status: status ?? null, actions, conversation: conversation ?? null });
           const quote = reaction ? reaction.split('\n').map(line => `> ${line}`).join('\n') : '';
           const decisions = [!status && (paged || reader.prompt.endsWith(READER_INVITATION)) ? '阅读选择不明' : '',
             status && status !== '划走' ? status : '',
@@ -393,7 +437,9 @@ export function createReaderTextTasks(input: {
           : result?.code === 'PARALLEL_TEXT_INVALID' ? '这位读者的反馈暂时无法使用。'
           : (result?.code && serviceReasons[result.code]) || '这位读者暂时没能完成反馈。';
         return `${heading} · 反馈未完成\n\n${reason}`;
-      }),
-    ].join('\n\n'),
+      });
+      if (independent) input.observe?.(observations);
+      return [...(independent ? ['# 读者试读'] : []), ...reports].join('\n\n');
+    },
   };
 }

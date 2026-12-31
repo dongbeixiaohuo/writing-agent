@@ -697,7 +697,10 @@ it('reader-first runs give the writer trial reactions, the cold editor only the 
     assert.equal(reviewOf('review_publish'), body[3]!.id);
     const firstInput = provider.requests[first]!.messages[1]!.content;
     assert.match(firstInput, /SECRET_OPINION_review_reader/u);
+    assert.match(provider.requests[editor]!.messages[0]!.content, /稿内没有记录的回应和结果，不能要求补写/u);
+    assert.match(provider.requests[polish]!.messages[0]!.content, /不把缺少记录改成事实否定/u);
     assert.match(provider.requests[first]!.messages[0]!.content, /开头、小标题和段尾.*独有细节.*改变判断/u);
+    assert.match(provider.requests[first]!.messages[0]!.content, /合起来总结.*对策.*删掉重复评说/u);
     const editorInput = provider.requests[editor]!.messages[1]!.content;
     assert.equal(collaborationState(provider.requests[editor]!)!.artifacts![0]!.content, body[1]!.content);
     assert.doesNotMatch(editorInput, /SECRET_OPINION|readerFeedback|authorReplies|trialPauses|exitTransitions/u);
@@ -956,6 +959,8 @@ it('sends the selected role text to each writing stage and preserves its actual 
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
   assert.match(catalog.get('workflow.column_outline')!.text, /readerPayoff.*别照搬成开头.*各节 readerGain 和结尾/u);
   assert.match(catalog.get('workflow.column_draft')!.text, /省掉重新下定义.*末节已经落地/u);
+  assert.match(catalog.get('workflow.column_draft')!.text, /实际做的事.*得到的回应.*意外的后果/u);
+  assert.doesNotMatch(catalog.get('workflow.column_draft')!.text, /一个办法解决了一部分/u);
   for (const id of ['workflow.column_draft', 'workflow.reading_draft']) {
     assert.match(catalog.get(id)!.text, /尽早给出具体进展.*同一幕只演一次.*从上段停下的地方往下讲.*别把解释换成大白话再讲一遍.*待查的事以原文为准/u, id);
   }

@@ -9,7 +9,7 @@ import type { WritingWorkflowStage } from '../../writing-pack/src/index.js';
 import { defersDirectionDecision, isDirectionAcknowledgment, resolveDirectionChoice } from './conversation-ideation.js';
 
 export const AUTHOR_INTENTS = ['approve_checkpoint', 'revise_checkpoint', 'confirm_direction', 'revise_direction', 'propose_direction',
-  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'rollback_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'discuss'] as const;
+  'select_title', 'clarify_title_selection', 'generate_titles', 'plan_illustrations', 'confirm_illustrations', 'fact_check', 'revise_body', 'rollback_body', 'revise_fact_check', 'defer_fact_check', 'full_writing', 'remember_preference', 'forget_preferences', 'reader_retest', 'discuss'] as const;
 export type AuthorIntent = typeof AUTHOR_INTENTS[number];
 export interface ReplyIntent { intent: AuthorIntent; sourceQuote?: string; selectionIndex?: number | null; reason: string }
 type IntentStorage = StoragePort & SessionStore;
@@ -167,6 +167,7 @@ function guardAuthorIntent(
 ): AuthorIntent {
   const text = stripQuotedSpans(message);
   if (!text) return 'discuss';
+  if (intent === 'reader_retest' && isRejectRetestIntent(text)) return 'discuss';
 
   if (!['approve_checkpoint', 'revise_checkpoint', 'revise_body', 'revise_fact_check', 'rollback_body', 'fact_check', 'full_writing'].includes(intent)) return intent;
   if (intent === 'rollback_body') return bodyRollbackTarget(message, bodyVersionCount ?? 0) === null ? 'discuss' : intent;
@@ -348,6 +349,9 @@ export function createConversationIntent(options: {
         factCheckControlPolicy: 'defer_fact_check 仅表示作者明确要求跳过、暂缓或不再继续本次事实核查，程序保留未核查工作稿，不把它算作核查通过。不要求固定句式。只关闭外部搜索但继续模型复核不等于暂缓核查；询问能否跳过、否定跳过、要求跳过且另改稿等复合指令用discuss先处理完整要求。',
         ...(!checkpoint && options.allowedIntents.includes('revise_body') ? {
           bodyRevisionPolicy: '已有正文。作者要局部改稿、改错或看修改对比，含先对照来源再改，选 revise_body，交主笔出预览。只要求正式核查用 fact_check。明确要求重新从头写一篇才用 full_writing。单独换标题用 generate_titles。拿不准或只讨论如何改用 discuss。',
+        } : {}),
+        ...(options.allowedIntents.includes('reader_retest') ? {
+          readerRetestPolicy: '只要求模拟读者独立试读当前稿或按选定标题重读，选 reader_retest。可附阅读场景。不修改、不推进写作。问之前的反馈、讨论怎么试读、否定、假设或只提到读者不算。要求按意见改稿应按改稿意图处理。',
         } : {}),
         ...(options.allowedIntents.includes('rollback_body') ? {
           rollbackPolicy: '仅当作者明确要求恢复、回退或撤回到之前的正文版本（如“刚才改得不好，恢复前一个版本”“退回上一版”“恢复到第2版”）时选 rollback_body；指定版本序号时填 selectionIndex，否则省略（默认上一版）。仅询问版本差异、犹豫或反对回退时选 discuss。',

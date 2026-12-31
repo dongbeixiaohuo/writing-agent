@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { observationLimits } from '../src/fact-ledger-comparison.js';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, applyReaderParagraphs, safeTrialRevision, readerParagraphPlan, readerRevisionEchoes, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { burdenCues, mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, headingOptionCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
@@ -3325,4 +3325,101 @@ test('shows the exact observed population at a closing callback without inventin
   const message = finalLintMessages(body, 'body', false).userMessage;
   assert.deepEqual(JSON.parse(message.split('COLLABORATION_STATE=')[1]!).observationLimits, [scope]);
   assert.ok(!finalLintMessages(body, 'body', false, [], '', '', [{ id: 'p2', text: close }]).userMessage.includes(scope));
+});
+
+test('repairing a dangling subject keeps the second action when the reply splits its bound sentence', () => {
+  const quote = '司机将车停在路边，随后步行了4公里，一直走到夜校。';
+  const original = '乘客下了车。' + quote + '教室还亮着灯。';
+  const run = (replacement: string, legacy = false) => applyReviewEdits(original, 'body', patch([
+    { kind: 'sentence', findingId: 'f1', replacement },
+  ]), [{ id: 'f1', quote }], [], legacy).content;
+  const first = '司机将车停在路边。';
+  const split = first + '乘客随后步行4公里，一直走到夜校。';
+  assert.equal(run(split), original.replace(quote, split));
+  assert.equal(run(split, true), original.replace(quote, first));
+  assert.throws(() => run(first + '乘客走了9公里，一直走到夜校。'), /数字与原句不同/u);
+  for (const extra of ['这是对主语的核对说明。', '核对说明：步行4公里，一直走到夜校。', '这是另外一件事。又补了一句。']) {
+    assert.equal(run(first + extra), original.replace(quote, first));
+  }
+});
+
+test('a requested cut must not double the surviving sentence supplied as context', () => {
+  const quote = '他还是在等车。';
+  const next = '最后一班车会停在这里吗？';
+  const edit = (before: string, after: string, replacement: string, legacy = false) => {
+    const body = '# 站牌\n\n' + before + quote + after;
+    const patch = { baseBodyVersionId: 'v1', edits: [{ findingId: 'note', kind: 'sentence', replacement }] };
+    return applyStageReviewEdits(body, 'v1', patch, [{ id: 'note', kind: 'other', severity: 'required', quote,
+      repairTarget: '删去这句重复的交代，直接接追问。' }], [], legacy).content;
+  };
+  assert.equal(edit('', next, next), '# 站牌\n\n' + next);
+  assert.equal(edit(next, '', next), '# 站牌\n\n' + next);
+  assert.equal(edit('', next, '他没看到站牌。'), '# 站牌\n\n他没看到站牌。' + next);
+  assert.equal(edit('', next, next, true), '# 站牌\n\n' + next + next);
+});
+
+test('completed reading preserves the entire sectioned lead and scopes corrections to the rest of the draft', () => {
+  const scene = '最后一班车开走了。';
+  const moment = '她还在窗口等一张迟到的证明。';
+  const next = '第二天，她带着证明又来了。';
+  const draft = ['# 窗口', scene, moment, '## 次日', next].join('\n\n');
+  const plan = readerParagraphPlan(draft, true)!;
+  assert.deepEqual(plan.scope.editableParagraphIds, ['p5']);
+  const edit = (paragraphId: string, replacement: string) =>
+    applyReaderParagraphs(draft, 'v1', { baseBodyVersionId: 'v1', edits: [{ paragraphId, replacement }] }, true);
+  assert.throws(() => edit('p2', '换个更有趣的开头'), /只能修改/u);
+  assert.throws(() => edit('p3', ''), /只能修改/u);
+  assert.equal(applyReaderParagraphs(draft, 'v1', { baseBodyVersionId: 'v1', edits: [] }, true).content, draft);
+  assert.equal(edit('p5', '这回窗口换了人。').content, draft.replace(next, '这回窗口换了人。'));
+  assert.deepEqual(readerParagraphPlan([scene, moment, next].join('\n\n'), true)!.scope.editableParagraphIds, ['p2','p3']);
+});
+
+test('optional author revision cannot add a doubled sentence, even inside a paragraph', () => {
+  const original = '最后一班公交车已经在雨里开过了学校门口。';
+  const draft = ['# 等车', original, '她在车站等了很久。'].join('\n\n');
+  assert.equal(safeTrialRevision(draft, draft.replace(original, original + original)), draft);
+  assert.equal(safeTrialRevision(draft, draft.replace('等车', '雨停时')), draft);
+  const better = draft.replace('她在车站等了很久。', '她收起伞，走回了宿舍。');
+  assert.equal(safeTrialRevision(draft, better), better);
+  assert.equal(safeTrialRevision(draft.replace(original, original + original), better.replace(original, original + original)),
+    better.replace(original, original + original));
+});
+
+test('trial edits that only re-explain the preceding contrast are rejected, a new event is not', () => {
+  const draft = ['站台上还有人在等。', '月票不是乘客支付的押金。', '第二天她来退卡。'].join('\n\n');
+  const append = (line: string) => draft.replace('第二天', line + '\n\n第二天');
+  const echo = append('换句话说，月票也不是乘客交的押金。');
+  assert.equal(safeTrialRevision(draft, echo), draft);
+  const scene = append('收银员把钱退到了另一张银行卡上。');
+  assert.equal(safeTrialRevision(draft, scene), scene);
+  const fact = append('月票不是乘客支付的50元押金，收据上另有一笔退款。');
+  assert.equal(safeTrialRevision(draft, fact), fact);
+});
+
+test('a trial repair binds real changes to the draft and leaves the surrounding scene intact', () => {
+  const before = '门票原价90元，学生实际付35元。';
+  const echo = '简单地说，35元是学生价，90元才是原价。';
+  const scene = '她递出证件，窗口却已经关了。';
+  const draft = ['# 窗口', before, '## 一张票', echo, scene].join('\n\n');
+  const plan = readerParagraphPlan(draft)!;
+  assert.deepEqual(plan.repeated, ['p2', 'p4']);
+  assert.equal(readerParagraphPlan(draft.replace(echo, '她掏出35元。')), undefined);
+  const edit = (replacement: string, paragraphId = 'p4', baseBodyVersionId = 'v1') =>
+    applyReaderParagraphs(draft, 'v1', { baseBodyVersionId, edits: [{ paragraphId, replacement }] });
+  assert.throws(() => edit(echo), /正文没有实质变化/u);
+  assert.throws(() => edit(echo.replace('。', '！')), /正文没有实质变化/u);
+  assert.throws(() => edit('换标题', 'p3'), /只能修改/u);
+  assert.throws(() => edit('', 'p4', 'v2'), /current body/u);
+  assert.deepEqual(edit('').changedParagraphIds, ['p4']);
+  const next = '她从书包里翻出学生证。';
+  assert.equal(edit(next).content, draft.replace(echo, next));
+});
+
+test('an explanation repeated in reverse across headings prompts comparison, never on one value or a quotation', () => {
+  const read = (after: string) => readerRevisionEchoes(articleParagraphs(
+    '# 票价\n\n折扣推出前，票价是90元，学生只付35元。\n\n## 优惠给了谁\n\n' + after));
+  assert.deepEqual(read('再算一遍，学生出35元，原价90元。'), ['折扣推出前', '再算一遍']);
+  assert.deepEqual(read('过了半年，学生出35元，原价降到了60元。'), []);
+  assert.deepEqual(read('她记得“学生出35元，原价90元”。'), []);
+  assert.deepEqual(read('当天票价是90元，后来仍然是90元。'), []);
 });

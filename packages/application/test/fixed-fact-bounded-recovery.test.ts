@@ -150,6 +150,34 @@ class FactProvider extends ModelProviderBase {
   }
 }
 
+it('repairs a missing locator without re-extracting or replacing its valid sibling', async t => {
+  const first = '图书馆增加两场讲座。';
+  const last = '展厅改在周二闭馆。';
+  const f = fixture('# 通知\n\n' + first + last);
+  t.after(() => f.close());
+  const missing = { claimText: last, matchedEvidenceIds: [] };
+  const attempts: { system: string; repairRows: unknown }[] = [];
+  const provider = new class extends FactProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const input = JSON.parse(request.messages[1]!.content);
+      if (input.factPhase !== 'extract') return yield* super.providerStream(request);
+      attempts.push({ system: request.messages[0]!.content, repairRows: input.repairRows });
+      const claims = attempts.length === 1
+        ? [{ paragraphId: 'P2.1', claimText: first, matchedEvidenceIds: ['E042'] }, missing]
+        : [{ ...missing, paragraphId: 'P2.2' }];
+      yield { type: 'text_delta', delta: JSON.stringify({ claims }) };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }();
+  const run = f.start(provider);
+  assert.ok((await run.result).ok);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[1]!.repairRows, [missing]);
+  assert.match(attempts[1]!.system, /claims\[1\]\.paragraphId=缺失/u);
+  const claims = f.storage.getFactCheckStatus(f.projectId).assessment?.payload.claims;
+  assert.deepEqual(claims?.map(c => [c.articleQuote, c.claimText]), [[first, first], [last, last]]);
+});
+
 it('supplies feedback to the first model request when the author resumes the same rejected fact stage', async t => {
   const f = fixture(shortBody);
   t.after(() => f.close());

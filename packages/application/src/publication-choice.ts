@@ -223,7 +223,7 @@ function estimatedPayments(paragraphs: readonly string[]) {
       let fromEstimate = false;
       for (const clause of sentence.split(/[，：:]|,(?!\d)/u)) {
         fromEstimate = estimateCue.test(clause) || (fromEstimate && /^(?:也就是|即|合计|折合|算下来)/u.test(clause.trim()));
-        if (!fromEstimate && (!/成交|卖了|卖出|到手|收到|实付|到账|赚了|花了/u.test(clause) ||
+        if (!fromEstimate && (!/成交|卖了|卖出|卖到了|到手|收到|实付|到账|赚了|花了/u.test(clause) ||
           /没有|并未|尚未|未能|不代表|不是|并非|未必|不能|不一定/u.test(clause))) continue;
         for (const key of quantitiesForTitle(clause)) {
           if (/^[A-Z]{3}:/u.test(key)) (fromEstimate ? estimates : settled).add(key);
@@ -241,7 +241,7 @@ function assertedPayment(title: string, estimates: ReadonlySet<string>) {
   // in the first. Keep a genuine question about the estimate itself.
   for (const clause of title.replace(/\s+/gu, '').split(/[，,。！：:；;]|(?<=[?？])/u)) {
     if (estimateCue.test(clause) || /能否|如果|假如|未必|没卖|[吗么][?？]?$|[?？]$/u.test(clause)) continue;
-    const amount = /(?:卖|买|售出|卖出|成交|赚|收到|拿到|到手|入账|赔付|实付|花)(?:了|到|出)?(\d+(?:\.\d+)?[万亿]?(?:美元|欧元|英镑|元))/u.exec(clause)?.[1];
+    const amount = /(?:卖|买|售出|卖出|成交|赚|收到|拿到|到手|入账|赔付|实付|花)(?:到了?|出了?|了)?(\d+(?:\.\d+)?[万亿]?(?:美元|欧元|英镑|元))/u.exec(clause)?.[1];
     if (amount && quantitiesForTitle(amount).some(key => estimates.has(key))) return amount;
   }
 }
@@ -487,7 +487,7 @@ export function savePublicationCandidates(storage: StoragePort, projectId: strin
     else fixed.set(key, index);
   }
   if (duplicates.length) throw new ToolExecutionFault('PUBLICATION_CANDIDATES_AMBIGUOUS', '候选标题同名。只改重复项，保留其余编号。', true,
-    { bodyVersionId, duplicates, collisions, offTopic, templates, correction: '按重复编号交 replacements，避开已保留标题，写清新的标题、理由与导语。' });
+    { bodyVersionId, duplicates, collisions, offTopic, templates, correction: '只为 index 写全新标题。duplicateOf 对应保留项，title 是刚被拒绝的旧文字，不能照抄或移位。用正文中另一个动作或后果，连同理由与导语交 replacements。' });
   if (templates.length) throw new ToolExecutionFault('PUBLICATION_TITLE_TEMPLATE', '标题只在消息后追加泛问，或套用了对称句式。只重拟列出的编号。', true,
     { bodyVersionId, templates, collisions, offTopic, correction: '只交 replacements。用正文主线中的动作或追问替换泛问或对称句，同步更新说明与导语。' });
   if (offTopic.length) throw new ToolExecutionFault('PUBLICATION_TITLE_OFF_TOPIC', '有候选偏离了全文主线，或标题许诺的做法没有对应的正文原句。只重拟列出的编号。', true,
@@ -568,17 +568,29 @@ export function titleSubmissionFields(repair: TitleRepairRequest | null) {
     ...(repair?.items.some(item => !item.heading) ? { allowed: ['replacements'] } : {}) };
 }
 
+// Once a repair copies a retained title, retry from the article alone.
+// Keep the full batch in storage for the same merge and uniqueness checks.
+export function titleRepairContext(repair: TitleRepairRequest) {
+  if (!repair.items.some(item => item.duplicateOf)) return repair;
+  return {
+    items: repair.items.map(item => item.duplicateOf
+      ? { index: item.index, duplicateOf: item.duplicateOf } : item),
+    retainedCount: repair.retainedTitles.length,
+  };
+}
+
 export function titleReplacementInstruction(repair: TitleRepairRequest) {
   // The accepted slots stay fixed. A replacement for #1 needs to earn the
   // recommendation again, even when the original failure was only formatting.
+  const copied = repair.items.some(item => item.duplicateOf);
   const lead = repair.items.some(item => item.index === 1)
-    ? '第1条仍是首推。和 retainedTitles 及其他补拟项一起看，' + leadTitleInstruction + '只改退回项，不调换编号。' : '';
+    ? '第1条仍是首推。' + (copied ? '' : '和 retainedTitles 及其他补拟项一起看，') + leadTitleInstruction + '只改退回项，不调换编号。' : '';
   const shape = { replacements: repair.items.map(item => ({ index: item.index, title: '替换为新的标题',
     ...(!item.heading ? { rationale: '这个切口如何回答全文的主问题', distributionCopy: '与新标题匹配的导语' } : {}) })) };
   const answer = repair.items.some(item => item.unanswered)
     ? '标有 unanswered 的候选缺少能兑现承诺的正文原句。有具体做法或成因就按下述要求补齐引用，否则改问全文真正回答的问题，同步更新说明和导语。' : '';
   const task = repair.items.some(item => item.avoidDetail)
-    ? '只补列出的空位。上次拿了一个段落的插曲当主题。这次从全文主线与结尾的回答另起，标题本身就要看出主问题，同步重写 rationale 和 distributionCopy。避开 avoidDetail 中的局部细节，先看 retainedTitles 已经用了哪些切口，换一个读者关心的问题或具体画面，不能把保留项换个说法。若标了 heading，只换撞小标题的标题文字。'
+    ? '只补列出的空位。上次拿了一个段落的插曲当主题。这次从全文主线与结尾的回答另起，标题本身就要看出主问题，同步重写 rationale 和 distributionCopy。避开 avoidDetail 中的局部细节，换一个读者关心的问题或具体画面，不能把保留项换个说法。若标了 heading，只换撞小标题的标题文字。'
     : repair.items.some(item => item.heading) ? '只为这些撞到正文小标题的候选重拟标题。' : '';
   const style = repair.items.some(item => item.avoidTemplate)
     ? '标有 avoidTemplate 的候选换掉通稿后的泛问或对称辨析句，写出正文主线里的具体动作或追问，和保留项换个切口，同步改说明和导语。不要拿单段数字代替主线。' : '';
@@ -588,8 +600,10 @@ export function titleReplacementInstruction(repair: TitleRepairRequest) {
     ? 'unsupportedOutcome 把人工修正后的结果算给了最初的产出。只写正文里的行动和处境，不断言最初就做对了。不要复用其他候选的问题。' : '';
   const scale = repair.items.some(item => item.scaleMismatch)
     ? 'scaleMismatch 表示标题与导语里同一单位的数字量级不一致。对照正文核对小数点、单位和范围，无法确认就换用具体动作。' : '';
-  const duplicate = repair.items.some(item => item.duplicateOf)
-    ? 'duplicateOf 是要保留的编号，不得重用 duplicateTitle。' : '';
+  const duplicate = copied
+    ? '退回的是同名标题。' + repair.items.filter(item => item.duplicateOf)
+      .map(item => `第${item.index}条要重写，第${item.duplicateOf}条原样保留。`).join('') +
+      '保留项由程序保管和查重。只读正文，分别从人物的实际处境和改变读者看法的新发现独立起题。' : '';
   const estimate = repair.items.some(item => item.estimatedAmount)
     ? 'estimatedAmount 是正文里的估价或可能金额。保留估算对象和上限，“能卖”“能拿到”也可能把个别估算写成普遍行情。条件说不清就改用正文中的动作，别把估价写成成交价。' : '';
   return lead + duplicate + task + style + answer + illustrative + outcome + scale + estimate + (answer ? practicalTitleInstruction : '') + '保留原编号，按此格式调用工具，省略 candidates。\n' + JSON.stringify(shape);
@@ -615,7 +629,7 @@ export function submitPublicationCandidates(storage: StoragePort & Pick<SessionS
       pending.problems.some(item => !indices.has(item.index) || !('heading' in item) &&
         !edits.find(edit => edit.index === item.index)?.rationale?.trim())) {
     throw new ToolExecutionFault('PUBLICATION_TITLE_REPAIR_REQUIRED', '只替换退回的编号，换切口或改句式的条目要补上新标题的说明和导语。', true,
-      { correction: titleReplacementInstruction(repairRequest(pending)), repair: repairRequest(pending) });
+      { correction: titleReplacementInstruction(repairRequest(pending)), repair: titleRepairContext(repairRequest(pending)) });
   }
   return savePublicationCandidates(storage, projectId, operationId, bodyVersionId, applyTitleEdits(pending, edits), runId, input.authorRequest, input.exampleDurations, indices);
 }

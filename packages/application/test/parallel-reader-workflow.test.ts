@@ -246,6 +246,81 @@ for (const failure of ['none', 'c'] as const) it(`real workflow saves one isolat
   } finally { provider.release(); f.close(); }
 });
 
+it('keeps a completed trial draft when the writer only appends a second explanation', async () => {
+  const scene = '小女孩在售票厅排了很久，终于走到玻璃窗前。';
+  const price = '月票不是乘客支付的押金。';
+  const body = ['# 窗口', scene, '## 退卡', price, '收银员让她带上旧卡再来。'].join('\n\n');
+  class Trial extends ReadersProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      const replacement = price + '\n\n换句话说，月票也不是乘客交的押金。';
+      const delta = readerSimulationFixtureIdentity(request) ? '读完\n这下又要跑一趟了。\n没动作'
+        : state?.actor === 'draft' ? body
+        : state?.actor === 'reader_revision' ? JSON.stringify({ paragraphEdits: { edits: [{ paragraphId: 'p4', replacement }] } }) : null;
+      if (delta === null) { yield* super.providerStream(request); return; }
+      this.requests.push(structuredClone(request));
+      yield { type: 'text_delta', delta };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const provider = new Trial();
+  const f = setup(provider);
+  try {
+    const { first, handle } = await reachReader(f);
+    await handle.result;
+    await f.resume(first.runId, 'trial-completed').result;
+    const states = provider.requests.map(r => collaborationState(r));
+    const writers = states.filter(s => s?.actor === 'reader_revision');
+    assert.equal(writers.length, 1);
+    const writer = writers[0];
+    assert.ok(writer && 'paragraphs' in writer && Array.isArray(writer.paragraphs));
+    const paragraphs = writer.paragraphs;
+    assert.equal(paragraphs.find(p => p.text === scene)?.editable, false);
+    assert.equal(paragraphs.find(p => p.text === price)?.editable, true);
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!;
+    assert.equal(saved.content, body);
+    assert.equal(states.find(s => s?.actor === 'review_editor')?.artifacts?.[0]?.id, saved.id);
+  } finally { provider.release(); f.close(); }
+});
+
+it('a real exit plus repeated figures sends bound paragraph edits, not an outline to copy', async () => {
+  const echo = '换句话说，学生付35元，原本门票要90元。';
+  const lead = '票上印着90元，学生只付35元。';
+  const scene = '她把学生证放上柜台，工作人员从玻璃窗的小孔里推回来一张纸条。';
+  const body = ['# 一张票', lead, '## 谁买得了', echo, scene,
+    ...Array.from({ length: 12 }, (_, i) => '第' + (i + 1) + '个窗口旁边排着长队，大厅里的人不停地挪动脚步，等着叫到自己的号码。')].join('\n\n');
+  const replacement = '轮到她时，窗口却要原价。';
+  class Trial extends ReadersProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      const delta = readerSimulationFixtureIdentity(request) ? '划走。刚才说过票价了。'
+        : state?.actor === 'draft' ? body
+        : state?.actor === 'reader_revision' ? JSON.stringify({ paragraphEdits: { edits: [{ paragraphId: 'p4', replacement }] } }) : null;
+      if (delta === null) { yield* super.providerStream(request); return; }
+      this.requests.push(structuredClone(request));
+      yield { type: 'text_delta', delta };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const provider = new Trial();
+  const f = setup(provider);
+  try {
+    const { first, handle } = await reachReader(f);
+    await handle.result;
+    await f.resume(first.runId, 'trial-repair').result;
+    const find = (role: string) => provider.requests.map(r => collaborationState(r)).find(s => s?.actor === role);
+    const writer = find('reader_revision') as any;
+    assert.deepEqual(writer?.compareParagraphs, ['p2', 'p4']);
+    assert.equal(writer.paragraphs.find((p: {id:string}) => p.id === 'p4').text, echo);
+    assert.equal(writer.currentArticle, undefined);
+    assert.equal(writer.confirmedOpening, undefined);
+    const saved = f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!;
+    assert.equal(saved.reason, 'workflow:reader_revision');
+    assert.equal(saved.content, body.replace(echo, replacement));
+    assert.equal(find('review_editor')?.artifacts?.[0]?.id, saved.id);
+  } finally { provider.release(); f.close(); }
+});
+
 it('application stop propagates to all reader requests without a saved reaction or checkpoint', {timeout:15000}, async () => {
   const provider = new ReadersProvider('none', true), f = setup(provider);
   try {

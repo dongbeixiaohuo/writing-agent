@@ -106,8 +106,8 @@ export function normalizeExtractionLocators(submitted: Readonly<Record<string, M
     for (const field of ['paragraphId', 'bodyParagraphId']) {
       const id = claim[field];
       if (typeof id !== 'string') continue;
-      const range = /^(P[1-9]\d*)\.([1-9]\d*)-\1\.([1-9]\d*)$/u.exec(id);
-      if (range && Number(range[2]) <= Number(range[3])) claim[field] = range[1] + '.' + range[2] + '-' + range[3];
+      const range = /^P([1-9]\d*)\.([1-9]\d*)-P?\1\.([1-9]\d*)$/u.exec(id);
+      if (range && Number(range[2]) <= Number(range[3])) claim[field] = 'P' + range[1] + '.' + range[2] + '-' + range[3];
     }
     // A body row sometimes echoes its own locator in the title-only link.
     // Distinct locators must still reach validation as a conflict.
