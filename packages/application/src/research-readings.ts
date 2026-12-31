@@ -5,7 +5,7 @@ import { intakeSearchReceipts } from './intake-research.js';
 import { dateReportSummary, reportHeader, reportTime } from './report-time.js';
 import type { SessionStore } from '../../runtime/session/src/index.js';
 import { coversInspirationReference, sourceArticleReferences, type SourceArticleMaterial } from './source-article-writing.js';
-import { completedActionClauses } from './action-timing.js';
+import { completedActionClauses, reportedSequence } from './action-timing.js';
 
 const MAX_FULL_READINGS = 4;
 // Keep the planner and draft bookmark resolver in step with the research selector.
@@ -355,13 +355,6 @@ function reportedObstacle(sentence: string) {
     /(?:没能|始终没|怎么也没|仍未|只好|不得不|(?:也|仍|都|却|怎么)[^，。；]*不(?:动|开|了|出|到|上|下|过|进|成|起|来|走|通|回|住|着|见|响|清|掉|完))[^。！？]*[，；,][^，；,。！？]+|[，；,][^，；,。！？]*(?:只好|不得不|只得|转而|换成|改用|索性|干脆)/u.test(sentence);
 }
 
-// A witnessed sequence can show how a choice played out even when another
-// source already explains the incentives. Never join two sentences to infer it.
-function reportedSequence(sentence: string) {
-  if (/[？?]|如果|假如|假设|倘若|预计|计划|拟于|将于|建议|应当|有望|可以|可能|将会|打算|准备|(?:未|没|没有)(?:能)?(?:拍到|目睹|看到|见到)/u.test(sentence)) return false;
-  return /(?:拍到|目睹|看到|见到|记录下|赶到|递交|递上|接到|收到|交给|取出|送到|拿出|走进|带着).+[，；,](?:随后|接着|转身|当场|后来|当天|次日|最后|最终).*(?:了|到|进|出|回|走|交|改|换|跟|追|拒|退|送)/u.test(sentence);
-}
-
 function reportedFork(quote: string) {
   return /后[，,]?[^，；,]*(?:直接|分别)[^，；,]+[，；,](?:或(?!许)|另一)|一部分[^，；,]+[，；,]另一部分/u.test(quote) &&
     !/[？?]|如果|假如|倘若|假设|如有|预计|建议|可以|应当|将会|可选择|计划/u.test(quote);
@@ -400,8 +393,21 @@ export function namedAlternatives(quote: string) {
 // Keep a witnessed sequence, not every dramatic reversal of the same incident.
 export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMoment[]) {
   const moments = [...picked, ...extra];
-  return moments.some(m => namedAlternatives(m.quote)) && moments.some(m => reportedReason(m.quote))
+  const focused = moments.some(m => namedAlternatives(m.quote)) && moments.some(m => reportedReason(m.quote))
     ? extra.filter(m => reportedReason(m.quote) || namedAlternatives(m.quote) || reportedSequence(m.quote)) : extra;
+  // Syndicated copies must not occupy several callouts. Keep the original
+  // URL on each retained passage and leave all underlying readings intact.
+  const seen = new Set(picked.map(m => m.quote));
+  return focused.filter(m => {
+    if (seen.has(m.quote)) return false;
+    seen.add(m.quote);
+    return true;
+  });
+}
+
+function preferredSequence<T>(items: readonly T[], text: (item: T) => string) {
+  const witnessed = items.filter(m => reportedSequence(text(m)));
+  return witnessed.find(m => reportedObstacle(text(m)) || reportedContrast(text(m))) ?? witnessed[0];
 }
 
 // Compare witnessed actions across both discovery passes. The selected angle
@@ -409,10 +415,16 @@ export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMomen
 export function openingScene(moments: readonly StoryMoment[], readings: readonly {
   url: string; text: string; inspirationOnly?: boolean; candidateOnly?: boolean;
 }[]) {
-  const witnessed = moments.filter(m => reportedSequence(m.quote) &&
-    readings.some(r => !r.inspirationOnly && !r.candidateOnly && r.url === m.sourceUrl && r.text.includes(m.quote)));
-  const choice = witnessed.find(m => reportedObstacle(m.quote) || reportedContrast(m.quote)) ?? witnessed[0];
+  const available = moments.filter(m => readings.some(r =>
+    !r.inspirationOnly && !r.candidateOnly && r.url === m.sourceUrl && r.text.includes(m.quote)));
+  const choice = preferredSequence(available, m => m.quote);
   return choice && { sourceUrl: choice.sourceUrl, quote: choice.quote };
+}
+
+// Refer to the writer's own list, never to a planner index or an unselected source.
+export function earlyScenePosition(actions: ReturnType<typeof selectedSceneActions>) {
+  const item = preferredSequence(actions, a => a.original);
+  return item && actions.indexOf(item) + 1;
 }
 
 function namesSubject(line: string) {

@@ -5,8 +5,8 @@ import remarkParse from 'remark-parse';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import type { JsonValue } from '../../runtime/llm/src/index.js';
 import type { ArtifactVersion } from '../../writing-core/src/index.js';
-import { applyParagraphEdits, articleParagraphs, isPlainArticleTitle, paragraphRepairScope } from './paragraph-revision.js';
-import { upgradesPlannedAction } from './action-timing.js';
+import { applyParagraphEdits, articleParagraphs, isPlainArticleTitle, paragraphEditSchema, paragraphRepairScope } from './paragraph-revision.js';
+import { reportedSequence, upgradesPlannedAction } from './action-timing.js';
 import { factValues, observationLimits } from './fact-ledger-comparison.js';
 import { articleProseFindings, articleSourceFormFindings, hasStudyCredit, repeatedContrastExamples } from './article-prose-lint.js';
 import { ADVICE_ROLE_FIT, ADVICE_ROLE_FIT_REVIEW, ARTICLE_NO_WORK_NOTES, COLUMN_PROSE_LIMITS, RESEARCH_ATTRIBUTION_GUIDANCE, REVISION_SCOPE } from './review-closure-prompts.js';
@@ -287,7 +287,11 @@ export function editorialBackgroundTurn(paragraphs: ReturnType<typeof articlePar
     const sameParagraph = mentionsRule.test(prose);
     const ruleContext = sameParagraph || previousRule;
     previousRule = sameParagraph;
-    if (!ruleContext || !duties.test(prose)) continue;
+    if (!ruleContext) continue;
+    // A rule restated immediately in plain language can be useful. Flag the
+    // passage for comparison with the surrounding prose, not automatic removal.
+    const gloss = /(?:应当|必须|不得|要求|负责|严禁)[^。！？]*[。！？]\s*(?:也就是说|换句话说|说白了|换言之)/u;
+    if (!duties.test(prose) && !gloss.test(prose)) continue;
     const opening = p.text.split(/[，,。！？!?；;：:]/u, 1)[0]?.trim();
     if (opening) return { id: p.id, opening };
   }
@@ -739,16 +743,35 @@ function examplesAcrossHeadings(paragraphs: ReturnType<typeof articleParagraphs>
   return pairs;
 }
 
+// Compare narration with narration. A character's dialogue, a heading or a
+// quoted example cannot, on its own, be the author's second explanation.
+function glossAfterComparison(previous: string, current: string) {
+  return /前者[^。！？]+后者|一边[^。！？]+另一边|换句话说|也就是说|换言之|说白了/u.test(previous) &&
+    /^(?:换句话说|也就是说|换言之|说白了|这(?:个变化|种变化|件事|一点|个差别|种差别|一幕|两句话|两者)?(?:本身|也|就|恰恰|其实|又)?(?:说明|意味着|表明|反映|揭示|告诉))/u.test(current);
+}
+
+function includesSequence(text: string) {
+  return text.split(/(?<=[。！？!?])|[\r\n]+/u).some(reportedSequence);
+}
+
 // Give the writer locations, never a deletion order. A comparison may be
 // repeated in reverse order or under another heading with a different gloss.
-export function readerRevisionEchoes(paragraphs: ReturnType<typeof articleParagraphs>) {
+function readerComparisonIds(paragraphs: ReturnType<typeof articleParagraphs>) {
   const pairs = examplesAcrossHeadings(paragraphs);
+  // Use the editor's existing signal for a scene retold in the lead or
+  // first section. A heading alone is not a pair of editable paragraphs.
+  const replay = openingReplay(paragraphs);
+  if (replay && !replay.headingEcho) {
+    const ids = new Set([...replay.earlier, ...replay.later].map(line => line.paragraphId));
+    if (ids.size > 1) pairs.push([...ids]);
+  }
   const first = new Map<string, string>();
-  const locations = new Map<string, string>();
   for (const [i, p] of paragraphs.entries()) {
     if (!isArticleBodyBlock(p, i) || p.listItem || p.text.includes('`')) continue;
     const text = outsideQuotes(p.text);
-    locations.set(p.id, p.text.split(/[，。；！？\n]/u)[0]!);
+    const prior = paragraphs[i - 1];
+    if (prior && isArticleBodyBlock(prior, i - 1) && !prior.listItem && !prior.text.includes('`') &&
+        glossAfterComparison(outsideQuotes(prior.text), text)) pairs.push([prior.id, p.id]);
     const values = new Set(factValues(text).filter(key => !key.startsWith('date:')));
     const overlap = new Set<string>();
     for (const value of values) {
@@ -758,10 +781,12 @@ export function readerRevisionEchoes(paragraphs: ReturnType<typeof articleParagr
       else overlap.add(earlier);
     }
   }
-  return [...new Set(pairs.flat())].flatMap(id => {
-    const begins = locations.get(id);
-    return begins ? [begins] : [];
-  });
+  return new Set(pairs.flat());
+}
+
+export function readerRevisionEchoes(paragraphs: ReturnType<typeof articleParagraphs>) {
+  const ids = readerComparisonIds(paragraphs);
+  return paragraphs.flatMap(p => ids.has(p.id) ? [p.text.split(/[，。；！？\n]/u)[0]!] : []).filter(Boolean);
 }
 
 // A drop-off alone does not establish a flaw. When it coincides with repeated
@@ -769,8 +794,8 @@ export function readerRevisionEchoes(paragraphs: ReturnType<typeof articleParagr
 // the same immutable paragraph spans and version checks as editorial repair.
 export function readerParagraphPlan(content: string, preserveLead = false) {
   const paragraphs = articleParagraphs(content);
-  const echoes = readerRevisionEchoes(paragraphs);
-  if (!preserveLead && (!echoes.length || paragraphs.some(p => p.listItem || p.packedInto))) return;
+  const echoes = readerComparisonIds(paragraphs);
+  if (!preserveLead && (!echoes.size || paragraphs.some(p => p.listItem || p.packedInto))) return;
   // A sectioned article has an explicit lead. In continuous prose only the
   // first narrative paragraph is identifiable without inferring a boundary.
   const section = paragraphs.findIndex(p => !p.protected && /^##\s/u.test(p.text));
@@ -781,9 +806,60 @@ export function readerParagraphPlan(content: string, preserveLead = false) {
     quote: p.text, paragraphIds: [p.id],
   }));
   const scope = paragraphRepairScope(content, targets);
-  const repeated = scope.paragraphs.filter(p => p.editable && echoes.some(start => p.text.startsWith(start)));
+  const repeated = scope.paragraphs.filter(p => p.editable && echoes.has(p.id));
   if (!preserveLead && repeated.length < 2) return;
-  return { scope, repeated: repeated.map(p => p.id), targets };
+  const scenes = scope.paragraphs.filter(p => p.editable && includesSequence(p.text)).map(p => p.id);
+  return { scope, repeated: repeated.map(p => p.id), targets, scenes };
+}
+
+// A model sometimes numbers the rewritten text instead of using source
+// IDs. Repair a displaced run only when it crosses a heading and ends with
+// an exact duplicate of an untouched paragraph. Never infer missing prose.
+export function bindReaderEdits(submitted: Readonly<Record<string, JsonValue>>, bodyId: string,
+  isStoredVersion: (id: string) => boolean, scope: ReturnType<typeof paragraphRepairScope>) {
+  const raw = submitted.paragraphEdits;
+  const wrapped = Array.isArray(raw) && Object.keys(submitted).length === 1 ? { paragraphEdits: { edits: raw } } : submitted;
+  const bound = bindModelEdits(wrapped, 'paragraphEdits', bodyId, isStoredVersion);
+  const parsed = paragraphEditSchema.safeParse(bound.paragraphEdits);
+  if (!parsed.success || parsed.data.baseBodyVersionId !== bodyId || scope.duplicateParagraphIds.length) return bound;
+  const edits = new Map(parsed.data.edits.map(e => [e.paragraphId, e.replacement]));
+  if (edits.size !== parsed.data.edits.length || [...edits.keys()].some(id => !scope.editableParagraphIds.includes(id))) return bound;
+  const rows = scope.paragraphs;
+  const unique = new Map<string, string | null>();
+  for (const p of rows) for (const s of plainSentences(p.text)) unique.set(s, unique.has(s) ? null : p.id);
+  const prose = rows.filter(p => !p.title);
+  for (let end = prose.length - 1; end > 0; end--) {
+    const last = prose[end]!;
+    if (!last.editable || edits.has(last.id) || edits.get(prose[end - 1]!.id) !== last.text) continue;
+    let start = end;
+    while (start > 0) {
+      const current = prose[start - 1]!, next = prose[start]!;
+      const line = edits.get(current.id);
+      if (!line || /[\r\n]/u.test(line) || line === current.text) break;
+      const anchors = plainSentences(line).map(s => unique.get(s)).filter(Boolean);
+      if (!anchors.length || anchors.some(id => id !== next.id)) break;
+      start--;
+    }
+    // Establish the shift on each side of the heading. A copied opening
+    // sentence followed by an untouched section is not a continuous shift.
+    let crossed = false;
+    for (let i = start + 1; i + 1 < end; i++) {
+      const p = prose[i]!;
+      if (rows[rows.indexOf(p) + 1]?.title && edits.get(prose[i - 1]!.id) === p.text &&
+          edits.get(p.id) === prose[i + 1]!.text) {
+        crossed = true;
+        break;
+      }
+    }
+    if (!crossed) continue;
+    // The duplicate is already in the right place. Shift the remaining
+    // replacements back to their source slots, not across the heading.
+    for (let i = end - 1; i > start; i--) edits.set(prose[i]!.id, edits.get(prose[i - 1]!.id)!);
+    edits.set(prose[start]!.id, '');
+    return { ...bound, paragraphEdits: { baseBodyVersionId: bodyId,
+      edits: parsed.data.edits.map(({ paragraphId }) => ({ paragraphId, replacement: edits.get(paragraphId)! })) } };
+  }
+  return bound;
 }
 
 export function applyReaderParagraphs(content: string, bodyId: string, patch: unknown, preserveLead = false) {
@@ -1370,8 +1446,15 @@ function namedRepeatToDrop(body: string, finding: FindingAnchor, sentence?: stri
 // Editorial advice may ask for a chapter move. A focused patch has fixed
 // paragraph positions. Keep the original review intact for the author.
 export function localEditorialTarget(target: string | undefined, paragraphs: ReturnType<typeof articleParagraphs> = [],
-  targets: readonly string[] = []) {
+  targets: readonly string[] = [], suggestionIssue?: string) {
   if (!target) return target;
+  // A causal objection can quote the supporting scene instead of the
+  // inference. Only qualify optional advice. Keep the finding itself intact.
+  if (suggestionIssue && /归因|因果|推断|推论|不能证明|不足以说明|不能说明|无法证明|不能推出/u.test(suggestionIssue) &&
+      /删|去掉|拿掉|省去|撤掉/u.test(target) &&
+      paragraphs.some((p, i) => targets.includes(p.id) && isArticleBodyBlock(p, i) && includesSequence(p.text))) {
+    return '分开看亲历者见到的变化和作者推测的原因。经历本身有新意就留下时间、动作、出处和反差，收窄或去掉没有依据的解释。若解释在授权段落外，保留现场并说明理由。删掉现场后不能只剩回指或免责。';
+  }
   // A suggestion to shorten a study is not authority to drop its attribution
   // while keeping a broader claim. The original finding stays in the report.
   if (/(?:^|[。！？；，：\s])(?:删掉|删除|去掉|省略|省去)(?:这[项篇份])?(?:研究|论文|调查|报告)的?(?:标题|题名|出处|来源)/u.test(target)

@@ -657,6 +657,9 @@ for (const scenario of ['title-proof', 'title-bad-proof', 'title-ellipsis', 'tit
     const verified = provider.requests.flatMap(r => r.input.factPhase === 'verify' ? [r.input.claims.map(c => c.claimId)] : []);
     assert.ok(verified[0]!.length > 1);
     assert.deepEqual(verified.slice(1), [['C001']]);
+    const requests = provider.requests.filter(r => r.input.factPhase === 'verify');
+    assert.match(requests[0]!.system, /连续原文字符串，不套数组/u);
+    assert.match(requests[1]!.system, /从原句开头引到句末/u);
   }
   assert.equal(receipts(f.storage, run.runId, 'submit_fact_check').length, 1);
 });

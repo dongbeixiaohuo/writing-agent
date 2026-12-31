@@ -20,3 +20,15 @@ export function upgradesPlannedAction(before: string, after: string) {
     return clause.includes('已会') && before.includes(clause.replace('已会', '已将会'));
   });
 }
+
+// A witnessed sequence can show how a choice played out even when another
+// source already explains the incentives. Never join two sentences to infer it.
+export function reportedSequence(sentence: string) {
+  if (/[？?]|如果|假如|假设|倘若|预计|计划|拟于|将于|建议|应当|有望|可以|可能|将会|打算|准备|(?:未|没|没有)(?:能)?(?:拍到|目睹|看到|见到)/u.test(sentence)) return false;
+  // Keep both observations together. A schedule or second-hand speculation
+  // alone is not an account of someone returning and seeing a change.
+  if (/据说|传言|网传|听说|有消息称|未经证实|尚未|未曾|并未|未能|本打算|原定|假若|将要|或将/u.test(sentence)) return false;
+  const revisit = /(?:早上|上午|中午|下午|傍晚|晚上|当天|当日|第一趟|第一次|首次)[^。！？]+[，；,](?:当天|当日|中午|下午|傍晚|晚上|次日|第二天|第二趟|第二次|后来)[^，；,。！？]*(?:再次|又|再度|再来|再去|重返|回到)[^，；,。！？]*(?:[，,]也?)?(?:看到|发现|已经|依然|仍然|几乎|只剩|只[^，；,。！？]*了)/u;
+  if (revisit.test(sentence)) return true;
+  return /(?:拍到|目睹|看到|见到|记录下|赶到|递交|递上|接到|收到|交给|取出|送到|拿出|走进|带着).+[，；,](?:随后|接着|转身|当场|后来|当天|次日|最后|最终|直接|立刻).*(?:了|到|进|出|回|走|交|改|换|跟|追|拒|退|送)/u.test(sentence);
+}

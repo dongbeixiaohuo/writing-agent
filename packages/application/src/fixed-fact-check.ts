@@ -1614,8 +1614,18 @@ function titleSourceIntroduction(prefix: string) {
     /^(?:[一二三四五六七八九十\d]+、)?[\p{Script=Han}]*用途[：:][\p{Script=Han}]+用于[\p{Script=Han}]+[，,]$/u.test(prefix);
 }
 
-// Only canonicalize incoming recheck arguments. Keep the raw model response
-// and historical receipts intact. Re-run the normal full-passage checks.
+// The reporter may introduce the very same speaker with "姓名说，".
+// Only restore a literal attribution already named by both title and claim
+// and repeated in the passage itself. Never add a missing subject.
+function sameSpeakerIntroduction(prefix: string, part: string, title: string, claim: string) {
+  if (!prefix) return true;
+  const speaker = /^(\p{Script=Han}+?)(?:说|表示|回忆道)[，,]$/u.exec(prefix)?.[1];
+  return !!speaker && !/不|未|没|假如|若|否认|听说|据说|可能|据传|曾|转述/u.test(speaker) &&
+    title.includes(speaker) && claim.includes(speaker) && part.includes(speaker);
+}
+
+// Only canonicalize incoming arguments. Keep the raw model response and
+// historical receipts intact. Re-run the normal full-passage checks.
 export function completeTitleCitations(submitted: ReturnType<typeof normalizeJudgmentCitations>,
   input: Pick<ReturnType<typeof projectFactJudgment>, 'claims' | 'sources'>) {
   if (!Array.isArray(submitted.judgments)) return submitted;
@@ -1624,15 +1634,18 @@ export function completeTitleCitations(submitted: ReturnType<typeof normalizeJud
     const parsed = verdictSchema.safeParse(row);
     if (!parsed.success || parsed.data.status !== 'SUPPORTED' || parsed.data.partial) return row;
     const { claimId, titleEvidence: proof, blockerResolution: resolution, evidenceIds } = parsed.data;
-    if (!proof || !Array.isArray(proof.sourceQuote) || proof.sourceQuote.length === 1 ||
-        !resolution || proof.evidenceId !== resolution.evidenceId ||
-        !proof.sourceQuote.includes(resolution.sourceQuote) || !evidenceIds.includes(proof.evidenceId)) return row;
+    if (!proof || !Array.isArray(proof.sourceQuote) || !evidenceIds.includes(proof.evidenceId)) return row;
     const group = input.claims.find(c => c.claimId === claimId);
-    if (!group?.titleClaim || !group.previousBlockerFinding || group.route !== 'ledger') return row;
+    if (!group?.titleClaim) return row;
     const refs = group.evidence.filter(e => e.id === proof.evidenceId);
     const source = refs.length === 1 && input.sources[refs[0]!.ref];
-    if (!source || !('source_quote' in source)) return row;
-    const original = source.source_quote;
+    if (!source) return row;
+    const attributed = group.route === 'external' && !group.previousBlockerFinding && !resolution && 'text' in source;
+    const document = group.route === 'ledger' && group.previousBlockerFinding && 'source_quote' in source &&
+      proof.sourceQuote.length > 1 && resolution && proof.evidenceId === resolution.evidenceId &&
+      proof.sourceQuote.includes(resolution.sourceQuote);
+    if (!attributed && !document) return row;
+    const original = 'source_quote' in source ? source.source_quote : source.text;
     if (locateTitleProof(original, proof.sourceQuote)) return row;
     const sentences = articleSentences(original);
     const full: string[] = [];
@@ -1641,7 +1654,10 @@ export function completeTitleCitations(submitted: ReturnType<typeof normalizeJud
       if (start < 0 || start !== original.lastIndexOf(part)) return row;
       const sentence = sentences.find(s => s.index <= start &&
         s.index + s.segment.trimEnd().length === start + part.length)?.segment.trim();
-      if (!sentence || !titleSourceIntroduction(sentence.slice(0, -part.length))) return row;
+      if (!sentence) return row;
+      const prefix = sentence.slice(0, -part.length);
+      if (attributed ? !sameSpeakerIntroduction(prefix, part, group.articleQuote, group.claimText)
+        : !titleSourceIntroduction(prefix)) return row;
       full.push(sentence);
     }
     if (!titleProofText.safeParse(full).success || !locateTitleProof(original, full)) return row;
@@ -3166,8 +3182,8 @@ export function createFixedFactCheck(storage: Store, projectId: string, bindingF
         (checking.some(g => g.recheck?.statusDates) ? '\nstatusDates 中 asOf 是稿件核对状态的时点，notice 是较早原文的通报日。逐项核对同一主体当天是否已做这件事，区分“到那天已经做了”和“那天才开始做”。仅通报日不同不能认定矛盾。若判有误，指出来源中哪句否定了该时点的状态。' : '') +
         (checking.some(g => g.groupObservation) ? '\ngroupObservation 是对现场多人或部分人的描述。只有原文另有个人依据时才能把动作归到具体的人，否则判 UNSUPPORTED，说明缺哪一步。' : '') +
         (checking.some(g => g.sequenceObject) ? '\nsequenceObject 是原文提过又作罢的项目。逐项核对，先取得再放弃须有同一人对同一项目的两步原文。另一项成功、这一项只想过又取消，不能合成先成功又放弃。原文未说明是否取得就判 UNSUPPORTED，说明各自对象，保留出处，不反推失败。' : '') +
-        (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。标题引文逐字比对本条来源，编号必须指向确实含有这句话的原文。若前后两句中间隔有别的内容，按原文顺序分别放在 titleEvidence.sourceQuote 数组里。涉及 statusDates 时仅凭较早的通报日不能把较晚的状态日改掉。' : '') +
-        (checking.some(g => g.titleClaim) ? '标题劝读者“别只看、别光数”时，核实事件及劝告暗含的事实，不把劝告当成有人只这样做的报道。若是转述他人要求、声称已经发生，仍须直接依据。问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题引文逐字复制，分散的原句用 titleEvidence.sourceQuote 数组按原顺序分开，不加省略号，不拼接，不必抄中间的无关段落。' : '') +
+        (repair ? '\n其余判断已保存。只补本次列出的事实，各判一次。evidenceIds 只能用本条实际列出的 evidence.id。标题引文逐字比对本条来源，编号必须指向确实含有这句话的原文。若用数组，每项必须从原句开头引到句末，不能从“某人说，”之后起引，或停在引号处漏掉后面的归属。涉及 statusDates 时仅凭较早的通报日不能把较晚的状态日改掉。' : '') +
+        (checking.some(g => g.titleClaim) ? '标题劝读者“别只看、别光数”时，核实事件及劝告暗含的事实，不把劝告当成有人只这样做的报道。若是转述他人要求、声称已经发生，仍须直接依据。问“如何发生”，核对事件确已发生、题面声称的范围和顺序，别把所问原因当成断言。问“能否”不预设结果。问具体处境中遇到什么困难，核对符合该条件的人确实遇到什么；问某种人为什么也做这件事，须找到符合条件且实际这样做的人。读到具体事例，别停在前面的概述。个案不能证明群体比例、普遍趋势或所有人的动机。标题依据在一处时，titleEvidence.sourceQuote 直接填一段连续原文字符串，不套数组。分散多处才用数组，按原顺序逐字引完整原句，句首的说话人、句尾的归属和限定都要保留。不加省略号，不拼接，不必抄中间的无关段落。' : '') +
         validationFeedback(storage, events, key, 'record_fact_judgment', input);
       const compact = (compactPrefixes = true) => {
         const { trace, ...projection } = projectFactJudgment(checking, compactPrefixes);

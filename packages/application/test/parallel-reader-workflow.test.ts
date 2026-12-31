@@ -286,7 +286,7 @@ it('keeps a completed trial draft when the writer only appends a second explanat
 it('a real exit plus repeated figures sends bound paragraph edits, not an outline to copy', async () => {
   const echo = '换句话说，学生付35元，原本门票要90元。';
   const lead = '票上印着90元，学生只付35元。';
-  const scene = '她把学生证放上柜台，工作人员从玻璃窗的小孔里推回来一张纸条。';
+  const scene = '她把学生证放上柜台，工作人员从玻璃窗的小孔里推回来一张纸条。她接到纸条，转身走回门口。';
   const body = ['# 一张票', lead, '## 谁买得了', echo, scene,
     ...Array.from({ length: 12 }, (_, i) => '第' + (i + 1) + '个窗口旁边排着长队，大厅里的人不停地挪动脚步，等着叫到自己的号码。')].join('\n\n');
   const replacement = '轮到她时，窗口却要原价。';
@@ -311,6 +311,7 @@ it('a real exit plus repeated figures sends bound paragraph edits, not an outlin
     const find = (role: string) => provider.requests.map(r => collaborationState(r)).find(s => s?.actor === role);
     const writer = find('reader_revision') as any;
     assert.deepEqual(writer?.compareParagraphs, ['p2', 'p4']);
+    assert.deepEqual(writer.sceneParagraphs, ['p5']);
     assert.equal(writer.paragraphs.find((p: {id:string}) => p.id === 'p4').text, echo);
     assert.equal(writer.currentArticle, undefined);
     assert.equal(writer.confirmedOpening, undefined);

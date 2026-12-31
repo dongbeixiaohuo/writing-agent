@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { observationLimits } from '../src/fact-ledger-comparison.js';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, applyReaderParagraphs, safeTrialRevision, readerParagraphPlan, readerRevisionEchoes, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
+import { applyLintEdits, applyReviewEdits, applyStageReviewEdits, bindModelEdits, bindReaderEdits, bindReviewExcerpt, editorialBackgroundTurn, editorialQuestionAnchors, finalLintMessages, findAdjacentRepeatCandidates, linkedRevisionParagraphs, localEditorialTarget, normalizeFinalLintResponse, normalizeSectionEdits, openingReplay, applyReaderParagraphs, safeTrialRevision, readerParagraphPlan, readerRevisionEchoes, publicationWordingEdit, questionRefinement, recoverReviewEdits } from '../src/focused-review.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { burdenCues, mechanismCues, receiptQuestions, articleProseFindings, articleSourceFormFindings, assertEventOutline, headingOptionCues, eventProgressCues, exampleCues, headlinePlanCues, narrativeActionCues, narrativeVoiceCues, simultaneousActionCues, unconfirmedStatusCues } from '../src/article-prose-lint.js';
 import { assembleDraftRepair, assertCleanBodyStageContent } from '../src/workflow-tools.js';
@@ -14,6 +14,13 @@ test('prompts the editor about an explanatory detour without flagging a quote or
   assert.equal(editorialBackgroundTurn(articleParagraphs(protectedText.join('\n\n'))), undefined);
   const turn = editorialBackgroundTurn(articleParagraphs([...protectedText, paragraph, '她又等了一天。'].join('\n\n')));
   assert.equal(turn?.opening, '服务规范要求');
+  const rule = '按服务规范，窗口应当一次性告知缺失的资料。';
+  const gloss = '也就是说，缺什么得一次说完。';
+  const spot = (line: string) => editorialBackgroundTurn(articleParagraphs('她又等了一天。\n\n' + line));
+  assert.equal(spot(rule + gloss)?.opening, '按服务规范');
+  assert.equal(spot(rule + '她拿到了清单。'), undefined);
+  assert.equal(spot('“' + rule + gloss + '”她念了一遍。'), undefined);
+  assert.equal(spot('这里应当是正门。' + gloss), undefined);
   const duties = '窗口应当明确办结时限。窗口应当落实回访制度。';
   for (const gap of ['', '\n\n']) {
     const text = '她又等了一天。\n\n服务规范要求窗口公布受理范围。' + gap + duties;
@@ -3418,6 +3425,19 @@ test('trial edits that only re-explain the preceding contrast are rejected, a ne
   assert.equal(safeTrialRevision(draft, fact), fact);
 });
 
+test('a first-section recap reaches the writer by paragraph id without matching a shared prefix', () => {
+  const intro = '到了大厅，女孩递上预约单，窗口却让她回家等电话。';
+  const late = '她已经递上预约单，窗口却还是让她回家等电话。';
+  const other = '到了大厅，父亲才发现自己的钱包忘在了公交车上。';
+  const draft = [intro, '## 等谁的电话', '她向旁边的人借了手机。', other, late].join('\n\n');
+  const cue = openingReplay(articleParagraphs(draft))!;
+  assert.equal(cue.later[0]!.paragraphId, 'p5');
+  assert.deepEqual(readerParagraphPlan(draft)?.repeated, ['p1', 'p5']);
+  assert.equal(readerParagraphPlan(draft.replace(late, '铃声响了。')), undefined);
+  const patch = { baseBodyVersionId: 'v1', edits: [{ paragraphId: 'p5', replacement: '铃声响了。' }] };
+  assert.equal(applyReaderParagraphs(draft, 'v1', patch).content, draft.replace(late, '铃声响了。'));
+});
+
 test('a trial repair binds real changes to the draft and leaves the surrounding scene intact', () => {
   const before = '门票原价90元，学生实际付35元。';
   const echo = '简单地说，35元是学生价，90元才是原价。';
@@ -3444,4 +3464,50 @@ test('an explanation repeated in reverse across headings prompts comparison, nev
   assert.deepEqual(read('过了半年，学生出35元，原价降到了60元。'), []);
   assert.deepEqual(read('她记得“学生出35元，原价90元”。'), []);
   assert.deepEqual(read('当天票价是90元，后来仍然是90元。'), []);
+});
+
+test('reader revision can trade a second explanation for a later visit without sacrificing its attribution', () => {
+  const first = '前者看票面，后者看车次。';
+  const repeat = '这就意味着，两个窗口的办法不一样。';
+  const visit = '她告诉记者，上午到车站，没人取票；下午再来，只剩一张票了。';
+  const draft = [first, repeat, visit, '所以大家都是特意请假来排队的。'].join('\n\n');
+  const plan = readerParagraphPlan(draft)!;
+  assert.deepEqual(plan.repeated, ['p1', 'p2']);
+  assert.deepEqual(plan.scenes, ['p3']);
+  assert.equal(readerParagraphPlan(draft.replace(first, '“' + first + '”')), undefined);
+  assert.equal(readerParagraphPlan(draft.replace(repeat, '## 下一站\n\n' + repeat)), undefined);
+  assert.deepEqual(readerParagraphPlan(draft.replace(visit, '假如' + visit))!.scenes, []);
+  const paragraphs = articleParagraphs(draft);
+  const cut = '删掉整段。';
+  assert.match(localEditorialTarget(cut, paragraphs, ['p3'], '推论没有根据')!, /亲历者/);
+  assert.equal(localEditorialTarget(cut, paragraphs, ['p3']), cut);
+  assert.equal(localEditorialTarget(cut, paragraphs, ['p3'], '人物张冠李戴'), cut);
+  assert.equal(localEditorialTarget(cut, paragraphs, ['p4'], '推断没有根据'), cut);
+});
+
+test('a shifted deletion cannot drag the next section across its heading and duplicate its ending', () => {
+  const lead = '前者看票面，后者看车次。';
+  const echo = '也就是说，这两个窗口的办法不一样。';
+  const next = '她把票塞回口袋。';
+  const station = '车刚好开走。';
+  const delay = '她赶紧打电话。等她的人已经下班了。';
+  const finish = '她在站台上一直等到最后一班车开走，终于有人从候车室里出来叫她的名字。';
+  const draft = [lead, echo, next, '## 错过', station, delay, finish].join('\n\n');
+  const { scope } = readerParagraphPlan(draft)!;
+  const change = delay.replace('赶紧', '又');
+  const edits = [next, station, change, finish].map((replacement, i) => ({ paragraphId: ['p2','p3','p5','p6'][i]!, replacement }));
+  const shifted = { baseBodyVersionId: 'v1', edits };
+  const save = (patch: unknown) => safeTrialRevision(draft, applyReaderParagraphs(draft, 'v1', patch).content);
+  assert.equal(save(shifted), draft);
+  for (const paragraphEdits of [shifted, edits]) {
+    const patch = bindReaderEdits({ paragraphEdits }, 'v1', () => false, scope).paragraphEdits;
+    assert.equal(save(patch), draft.replace(echo, '').replace(delay, change));
+  }
+  const conflict = { paragraphEdits: { ...shifted, baseBodyVersionId: 'v2' } };
+  assert.deepEqual(bindReaderEdits(conflict, 'v1', () => true, scope), conflict);
+  for (const invalid of [[...edits, edits[0]!], [...edits, { paragraphId: 'p4', replacement: station }],
+    edits.filter(edit => edit.paragraphId !== 'p5'), edits.map(e => e.paragraphId === 'p5' ? { ...e, replacement: '她回家了。' } : e)]) {
+    const payload = { paragraphEdits: { ...shifted, edits: invalid } };
+    assert.deepEqual(bindReaderEdits(payload, 'v1', () => false, scope), payload);
+  }
 });

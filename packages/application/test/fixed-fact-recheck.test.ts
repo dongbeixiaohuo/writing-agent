@@ -226,6 +226,34 @@ test('separate title passages must be complete, in source order and on the same 
   assert.throws(() => check(['甲'.repeat(600), '乙'.repeat(601)]));
 });
 
+test('a title citation may restore only the identical named speaker from the same complete source sentence', () => {
+  const line = '返程时，林师傅只等了一班车。';
+  const original = '林师傅说，' + line;
+  const title = '林师傅回程只等了一班车';
+  const group: Group = { articleQuote: title, claimText: title, claimId: 'C042', titleClaim: true,
+    route: 'external', searchLimitations: [],
+    evidence: [{ ...source(original, 'ride'), claimId: 'C042', start: 0, id: 'C042.1', callId: 'ride' }] };
+  const verdict = { claimId: 'C042', status: 'SUPPORTED', evidenceIds: ['C042.1'], important: true,
+    summary: '返程时间。', action: '无需修改。', titleEvidence: { evidenceId: 'C042.1', sourceQuote: [line] } };
+  const check = (text: string, row = verdict, context = group) => {
+    const wire = projectFactJudgment([context]);
+    return completeTitleCitations({ judgments: [row] }, {
+      claims: wire.claims, sources: { S1: { ...wire.sources.S1!, text } },
+    }).judgments;
+  };
+  assert.equal(pairVerdicts([group], [verdict])[0]!.verdict.status, 'UNSUPPORTED');
+  const corrected = check(original);
+  assert.deepEqual(corrected, [{ ...verdict, titleEvidence: { evidenceId: 'C042.1', sourceQuote: [original] } }]);
+  assert.equal(pairVerdicts([group], corrected)[0]!.verdict.status, 'SUPPORTED');
+  assert.deepEqual(verdict.titleEvidence.sourceQuote, [line]);
+  for (const text of ['王师傅说，' + line, '林师傅没说，' + line, '如果林师傅说，' + line, original + line,
+    original.replace('一班', '三班')]) assert.deepEqual(check(text), [verdict]);
+  const other = { ...verdict, evidenceIds: ['C042.2'] };
+  assert.deepEqual(check(original, other), [other]);
+  assert.deepEqual(check(original, verdict, { ...group, articleQuote: '回程需要等多久' }), [verdict]);
+  assert.deepEqual(check(original, verdict, { ...group, previousBlockerFinding: '姓名未核实' }), [verdict]);
+});
+
 test('title recheck restores only uniquely located sentences with a document or purpose introduction', () => {
   const first = '申请人为社区图书馆。', last = '每馆每年最多申请三次。';
   const purpose = '二、资金用途：专项经费主要用于图书采购，', rule = '依据《图书采购办法》规定，';
