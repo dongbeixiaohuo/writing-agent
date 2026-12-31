@@ -202,6 +202,8 @@ test('event commentary follows the reported process through the handoffs and sen
     if (personal) {
       assert.match(fields.narrativePlan.properties.openingSituation.description, /只选一刻.*应对和代价留给首节/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /首节从开头之后.*这一节才看见的事实/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.description, /末节和开头的答案.*第一次解释/u);
+      assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /末节已经回答.*个人结果留白/u);
       assert.match(flow.draftRequest!.messages[0]!.content, /同一幕.*只演一次.*上段停下的地方/u);
     }
     assert.equal(fields.readerPayoff.description.includes('可核对的具体对象'), !personal);
@@ -219,6 +221,7 @@ test('event commentary follows the reported process through the handoffs and sen
       const edit = flow.reviewRequests.find(request => read(request).stage === stage);
       assert.ok(edit, stage);
       assert.equal(edit.messages[0]!.content.includes('改变他选择的条件'), personal, stage);
+      if (stage === 'central_revision') assert.match(edit.messages[0]!.content, /缺证时撤掉推断.*相反的断言/u);
     }
   }
   const everydayQuestion = '交给服务台之后，失主就能领到吗？';

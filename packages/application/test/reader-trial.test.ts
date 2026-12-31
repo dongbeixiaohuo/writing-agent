@@ -1,6 +1,37 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { createReaderTextTasks, parseReaderReactions, readTrialResponse } from '../src/reader-simulation.js';
+import { createReaderTextTasks, parseReaderReactions, readTrialResponse, retestSummary, type ReaderObservation } from '../src/reader-simulation.js';
+
+it('reports ranges without treating a missing response, a save or a conditional share as a send', () => {
+  const observed = (status: ReaderObservation['status'], action: string, conversation: string): ReaderObservation[] =>
+    ['a', 'b', 'c'].map(id => ({ id, screen: 2, status, actions: [action], conversation }));
+  const all = observed('读完', '收藏', '给看原文');
+  const none = observed('划走', '没动作', '自己讲就够');
+  const incomplete = observed(null, '发原文', '自己讲就够');
+  assert.equal(retestSummary([all]), '');
+  const report = retestSummary([all, none, incomplete, [none[0]!]]);
+  assert.match(report, /同稿同条件 2 轮，每轮读完 0～3 人，想马上发原文 0 人，聊到时愿给看原文 0～3 人/u);
+  assert.match(report, /2 轮选择不全/u);
+});
+
+it('uses the exact original screen questions for independent trials and handles tagged sentence punctuation', () => {
+  const article = '停一会儿再看。'.repeat(180);
+  let seen: ReaderObservation[] = [];
+  const independent = createReaderTextTasks({ article, standalone: true, observe: rows => { seen = rows; } });
+  const regular = createReaderTextTasks({ article });
+  assert.deepEqual(regular.tasks, independent.tasks);
+  assert.deepEqual(regular.followUp, independent.followUp);
+  const report = independent.combine([
+    { id: 'a', actor: 'reader', requestId: 'r', snapshotId: 's', ok: true, turn: 1, closing: true,
+      text: '够了。\n此刻：只说给人听。\n聊起时：自己讲就够。' },
+    { id: 'b', actor: 'reader', requestId: 'r', snapshotId: 's', ok: true, turn: 1, closing: true,
+      text: '她让我发原文。\n此刻：没动作、发原文。\n聊起时：给看原文。' },
+  ]);
+  assert.match(report, /第 1 屏划走[\s\S]*> 够了。[\s\S]*此刻 只说给人听 · 聊起时 · 自己讲就够/u);
+  assert.deepEqual(seen[0]?.actions, ['只说给人听']);
+  assert.equal(seen[0]?.status, '划走');
+  assert.deepEqual(seen[1]?.actions, []);
+});
 
 it('accepts a separate last navigation command without guessing from a thought', () => {
   const batch = createReaderTextTasks({ article: '周日去山里徒步。'.repeat(250) });

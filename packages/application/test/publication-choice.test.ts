@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { ToolExecutionFault } from '../../runtime/tools/src/index.js';
 import { it } from 'node:test';
 import { Ajv } from 'ajv';
-import { exampleDurations, manuscriptForNaming, publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleReplacementInstruction } from '../src/publication-choice.js';
+import { exampleDurations, manuscriptForNaming, publicationCandidateSubmissionSchema, publicationTitleSupport, publicationTitleReasoning, pendingPublicationTitleRepair, titleRepairContext, titleReplacementInstruction } from '../src/publication-choice.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -211,7 +211,7 @@ it('removes a template working H1 from naming input only, never the opening or s
 });
 
 for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
-  it('returns only a headline that converts a possible price into a sale: ' + toolName, () => {
+  for (const verb of ['卖', '卖到了']) it('returns only a headline that converts a possible price into a sale: ' + toolName + ' / ' + verb, () => {
     const path = mkdtempSync(join(tmpdir(), 'title-estimate-'));
     const storage = openWorkspaceStorage({ workspacePath: path });
     const actor = { kind: 'user', id: 'test' } as const;
@@ -222,9 +222,9 @@ for (const toolName of ['submit_publication_candidates', 'propose_publication_ch
       storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
       storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
         kind: 'body', logicalKey: 'main', baseVersionId: null, reason: 'test', actor,
-        content: '师傅说一台旧机最多能按每斤4元回收，也就是1200元。这只是估价，未必成交。\n\n另一台估价900元。后来卖了900元。' });
+        content: '师傅说一台旧机最多能按每斤4元回收，也就是1200元。这只是估价，未必成交。\n\n另一台估价900元。后来' + (verb === '卖' ? '卖了' : verb) + '900元。' });
       const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
-      const candidates = ['旧机卖1200元，谁在收', '旧机估价1200元', '一台旧机卖了900元', '旧机真能卖1200元吗？', '旧机能卖1200元，谁还拿去修？']
+      const candidates = ['旧机' + verb + '1200元，谁在收', '旧机估价1200元', '一台旧机卖了900元', '旧机真能卖1200元吗？', '旧机能卖1200元，谁还拿去修？']
         .map(title => ({ title, distributionCopy: null, rationale: '回收的价差', opening: null }));
       storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
       assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), error => {
@@ -677,6 +677,11 @@ it('retains the valid slot when a repaired earlier title duplicates it', () => {
     const repair = pendingPublicationTitleRepair(storage, scope)!;
     assert.deepEqual(repair.items, [{ index: 1, duplicateOf: 2, duplicateTitle: options[1]!.title }]);
     assert.deepEqual(repair.retainedTitles, [options[1]!.title]);
+    assert.deepEqual(titleRepairContext(repair), {
+      items: [{ index: 1, duplicateOf: 2 }], retainedCount: 1,
+    });
+    assert.match(titleReplacementInstruction(repair), /第1条要重写，第2条原样保留.*程序保管和查重/u);
+    assert.ok(!JSON.stringify(titleRepairContext(repair)).includes(options[1]!.title));
     const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'last' }, {
       replacements: [{ index: 1, title: '把末班车留给刚下班的人', rationale: '发车时间影响夜班工人' }],
     });

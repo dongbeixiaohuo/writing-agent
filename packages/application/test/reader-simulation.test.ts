@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { createReaderTextTasks, extractReaderRetestContext, readerExitTransitions, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
+import { allReadersFinished, createReaderTextTasks, extractReaderRetestContext, readerExitTransitions, readerExitScreens, retainedReaderExits, revisionReaderExits } from '../src/reader-simulation.js';
 import { articleParagraphs } from '../src/paragraph-revision.js';
 import { finalLintMessages } from '../src/focused-review.js';
+
+it('protects the lead only on explicit completion by every distinct trial reader', () => {
+  const block = (id: string) => '## 模拟读者 ' + id + ' · 读者\n\n滑到第 2 屏（末屏）\n\n> 读完\n\n读完 · 模拟意愿 · 此刻 收藏';
+  const panel = (ids: string) => [...ids].map(block).join('\n\n');
+  assert.equal(allReadersFinished(panel('ABC')), true);
+  assert.equal(allReadersFinished(panel('AB')), false);
+  assert.equal(allReadersFinished(panel('ABA')), false);
+  assert.equal(allReadersFinished(panel('ABC').replace('读完 · 模拟意愿', '跳读 · 模拟意愿')), false);
+  assert.equal(allReadersFinished(panel('ABC').replace('读完 · 模拟意愿 · 此刻 收藏', '')), false);
+});
 
 it('matches real exit screens to existing targets without promoting a reaction into an edit', () => {
   const article = ['# 一节夜课', '第一次来的人在等钥匙。'.repeat(30), '走廊里还亮着灯。',

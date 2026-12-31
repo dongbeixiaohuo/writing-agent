@@ -8,8 +8,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { WritingApplicationService } from '../src/index.js';
 import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.js';
 import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
-import { normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
-import { completeTitleCitations, eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
+import { normalizeExtractionLocators, normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
+import { regionalRecheck, extractionRepair, completeTitleCitations, eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, prepareWithLocalSources, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
 import { matchesLocalPassage } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
@@ -301,6 +301,92 @@ test('a prior notice and a later status are a reason to revisit the conflicting 
   assert.ok(judgmentNeedsReview(group, mismatch));
   assert.equal(judgmentNeedsReview(group, { ...mismatch, summary: '分馆不符。', action: '核对分馆名称。' }), false);
   assert.equal(pairVerdicts([group], [mismatch])[0]!.verdict.status, 'CONTRADICTED');
+});
+
+test('recover only same-paragraph coordinates and preserve good rows on an extraction retry', () => {
+  const line = '图书馆开门。学生凭卡领书。上周领走20册。';
+  const article = { factPhase: 'extract' as const, bodyVersionId: 'b', titleVersionId: 't', evidenceVersionId: 'e',
+    body: undefined, paragraphs: { P4: line }, finalTitle: '学生领走20册', distributionCopy: '', ledgerIndex: [] };
+  const title = { paragraphId: 'T', bodyParagraphId: 'P4.2-4.3', claimText: '学生领走20册', matchedEvidenceIds: ['E042'] };
+  const body = { paragraphId: 'P4.2-4.3', bodyParagraphId: 'P4.2-4.3', claimText: '学生凭卡领书', matchedEvidenceIds: ['E077'] };
+  const valid = { ...title, bodyParagraphId: 'P4.2-3' };
+  const fixed = { paragraphId: 'P4.2-3', claimText: body.claimText, matchedEvidenceIds: ['E077'] };
+  assert.deepEqual(normalizeExtractionLocators({ claims: [title, body] }), { claims: [valid, fixed] });
+  for (const id of ['P4.2-5.3','P4.3-4.2','P4.2-04.3']) {
+    const claims = [{ ...title, bodyParagraphId: id }];
+    assert.deepEqual(normalizeExtractionLocators({ claims }), { claims });
+  }
+  const missing = { claimText: fixed.claimText, matchedEvidenceIds: ['E077'] };
+  const plan = extractionRepair({ claims: [valid, missing] }, article)!;
+  assert.deepEqual(plan.errors, [missing]);
+  assert.match(plan.feedback, /claims\[1\]\.paragraphId=缺失/u);
+  assert.deepEqual(plan.restore({ claims: [fixed] }).claims, [valid, fixed]);
+  assert.deepEqual(plan.restore({ claims: [{ ...fixed, claimText: '别的事' }] }).claims, [valid, missing]);
+  const overflow = [valid,...Array(8).fill(fixed)];
+  const select = extractionRepair({ claims: overflow }, article)!;
+  assert.match(select.feedback, /最多8条/u);
+  assert.deepEqual(select.restore({ claims: [fixed] }).claims, overflow);
+  assert.deepEqual(select.restore({ claims: [valid, fixed] }).claims, [valid, fixed]);
+});
+
+test('a shared amount cannot displace a unique local rule in the bound originals', () => {
+  const text = '青石市今年公布的通勤方案规定，学生持卡乘坐市区公交车每月补助80元。';
+  const local = source(text, 'local');
+  const other = source(text.replace('青石市', '滨海市'), 'other');
+  const ledger = [...ledgerEntries(ledgerFor(local)), { ...ledgerEntries(ledgerFor(other))[0]!, ledgerId: 'E077' }];
+  const title = { articleQuote: '学生通勤每月补助80元', claimText: '学生持卡乘坐市区公交车每月补助80元', bodyQuote: text,
+    location: 'title' as const, requireTitleSupport: true as const, claimId: 'C002',
+    matchedEvidenceIds: ['E077'], ledgerMatches: [{ ledgerId: 'E077', anchor: '80元' }] };
+  const match = linkedTitleLedger(title, [title], ledger, [other, local]);
+  assert.deepEqual(match.matchedEvidenceIds, ['E042']);
+  assert.deepEqual(match.ledgerMatches?.map(row => row.ledgerId), ['E042']);
+  assert.equal(match.claimId, 'C002');
+  assert.deepEqual(linkedTitleLedger(title, [title], ledger, [other]), title);
+  const third = source(text, 'another');
+  const ambiguous = [...ledger, { ...ledger[0]!, ledgerId: 'E090', url: third.url }];
+  assert.deepEqual(linkedTitleLedger(title, [title], ambiguous, [other, local, third]), title);
+  const conflicted = { ...title, articleQuote: '滨海市学生通勤每月补助80元' };
+  assert.deepEqual(linkedTitleLedger(conflicted, [conflicted], ledger, [other, local]), conflicted);
+  const scoped = { ...title, ledgerMatches: [{ ...title.ledgerMatches[0]!, caseKey: 'A' }] };
+  assert.deepEqual(linkedTitleLedger(scoped, [scoped], ledger, [local,other]), scoped);
+});
+
+test('a local rate and its funding split stay one open claim; an unlinked title needs a unique body anchor', () => {
+  const rate = '青石市今年公布的通勤方案规定，学生持卡乘坐市区公交车每月补助80元。';
+  const text = rate + '学校承担30元，街道承担50元。';
+  const local = source(rate, 'local');
+  const other = source(rate.replace('青石市', '滨海市') + '学校承担50元，街道承担30元。', 'other');
+  const ledger = [...ledgerEntries(ledgerFor(local)), { ...ledgerEntries(ledgerFor(other))[0]!, ledgerId: 'E077' }];
+  const originals = [other, local];
+  const title = { articleQuote: '学生通勤每月补助80元', claimText: '学生乘坐公交车每月补助80元',
+    location: 'title' as const, requireTitleSupport: true as const, claimId: 'C001',
+    matchedEvidenceIds: ['E077'], ledgerMatches: [{ ledgerId: 'E077', anchor: '80元' }] };
+  const original = { articleQuote: text, claimText: text, location: 'body' as const,
+    matchedEvidenceIds: ['E077'], suggestedQuery: '公交车学生票补助' };
+  const body = prepareWithLocalSources(original, 1, ledger, originals);
+  assert.deepEqual(body.matchedEvidenceIds, ['E042']);
+  assert.equal(body.claimText, text);
+  assert.equal(body.articleQuote, text);
+  assert.equal(body.claimId, 'C002');
+  const linked = linkedTitleLedger(title, [title,body], ledger, originals);
+  assert.deepEqual(linked.matchedEvidenceIds, ['E042']);
+  const blocked = { ...title, previousBlockerFinding: '未能证实适用地区' };
+  const prior: FactBlocker = { snapshotId: 's', prepared: title, knownProofs: [{ quote: other.text }],
+    claim: { ...title, claimType: 'policy', matchedEvidenceId: 'E077', sourceReference: other.url,
+      status: 'UNSUPPORTED', evidenceSummary: blocked.previousBlockerFinding, supportScope: 'partial',
+      checkReason: 'key_fact', risk: 'red', recommendedAction: '查当地方案' } };
+  const rerouted = regionalRecheck(blocked, [body], ledger, originals, prior);
+  assert.deepEqual(rerouted?.matchedEvidenceIds, ['E042']);
+  assert.equal(rerouted?.previousBlockerFinding, blocked.previousBlockerFinding);
+  assert.equal(regionalRecheck(blocked, [body], ledger, originals), undefined);
+  assert.equal(regionalRecheck(blocked, [body], ledger, originals, { ...prior, knownProofs: [{ quote: local.text }] }), undefined);
+  assert.equal(linked.bodyQuote, undefined);
+  assert.equal(linked.claimId, 'C001');
+  const rival = { ...body, articleQuote: text.replace('青石市', '滨海市'), claimId: 'C003' };
+  assert.deepEqual(linkedTitleLedger(title, [title,body,rival], ledger, originals), title);
+  const unrelated = { ...title, articleQuote: '雨伞押金80元', claimText: '雨伞押金80元' };
+  assert.deepEqual(linkedTitleLedger(unrelated, [unrelated,body], ledger, originals), unrelated);
+  assert.deepEqual(linkedTitleLedger(title, [title], ledger, originals), title);
 });
 
 test('a title can recover its own requested source from an exact linked body finding, never a neighbouring case or verdict', () => {

@@ -5,6 +5,7 @@ import { isPlainArticleTitle } from './paragraph-revision.js';
 import { isStudyRoundup, mentionedDays, namesPublisherOnly } from './research-readings.js';
 
 const markdown = unified().use(remarkParse);
+const draftSourceNote = /(?:稿内|本稿所用|写作所用|本轮所给)(?:材料|资料)[里中]?(?:没有|没|未|并未)(?:交代|说明|显示|提到|给出|写明)/gu;
 const sourceInventory = /(?<![\p{Script=Han}])(?:手头|现有|目前)?材料(?:里|中)?(?:(?:只能|能|可以)确认的是|只让我们看到|(?:还|仍)?没(?:有)?(?:结果|后续|(?:他|她|当事人|家属|受访者)们?(?:后来|之后|此后|随后)的(?:话|说法|反应|回应|原话|消息|下文|去向)|显示.{0,16}(?:已经|通过|采纳|落实)|(?:他们|它们|这些|这项|该项)[^。！？\n]{0,18}的记录))/gu;
 const sourceForm = /(?:暗访|采访|调查|报道|访谈|报告|论文|研究)的?摘录(?:称|说|指出|显示|提到|写道|(?:中|里)?\s*(?:没有|没|未)(?:提到|说明|交代|给出|披露|展开))|报告摘录|同一份摘录|材料摘录|文本节选|(?<!监控|视频|录像|录音|电影|影像)片段显示|参考材料[中里]提到|(?:这份|检索|搜索)摘录(?:中|里)?\s*(?:没有|没|未)(?:展开|说明|给出|交代)(?:这项|该项)?(?:研究设计|研究方法|样本|统计口径)|——[^—。！？\n]{0,90}(?:尚未见|尚未|未见)正式发表[^—。！？\n]{0,24}——/gu;
 const relayedStudy = /(?:这份|这篇|上述|该|这则)(?:参考)?材料(?:中|里)?(?:还|也|曾)?(?:转述|转引|援引|引述|引用)(?=[^。！？\n]{0,30}(?:研究|论文|调查|报告|实验|数据|问卷|统计))|一[份篇]转[述引][^，。！？\n]{0,35}(?:研究|调查|实验)的材料(?:称|写道|提到|指出)/gu;
@@ -207,6 +208,27 @@ function inlineText(node: PhrasingContent): string {
   if (node.type === 'text') return node.value;
   if ('children' in node) return node.children.map(inlineText).join('');
   return ' ';
+}
+
+// Model replies sometimes append a note to the author without a blank line.
+// Only discard a top-level, explicitly private provenance note in generated copy.
+export function withoutGeneratedSourceNote(body: string): string {
+  if (!/(?:核对|核查|写作)说明/u.test(body)) return body;
+  const nodes = markdown.parse(body).children;
+  const last = nodes.at(-1);
+  if (last?.type !== 'paragraph') return body;
+  const previous = nodes.at(-2);
+  const label = /^(?:资料)?(?:核对|核查|写作)说明[：:]?$/u;
+  const heading = previous?.type === 'heading' && label.test(previous.children.map(inlineText).join('').trim());
+  const start = (heading ? previous : last).position?.start.offset;
+  if (start == null) return body;
+  const block = body.slice(start);
+  const marker = heading ? /^.*\r?\n\s*/u : /^\*\*(?:资料)?(?:核对|核查|写作)说明[：:]?\*\*[：:]?[ \t]*/mu;
+  const match = marker.exec(block);
+  if (!match || !/^(?:本文|本稿)(?:依据|根据|基于|使用)(?:了)?(?:用户|你|您|本轮)(?:所)?提供的[^\r\n]+$/u.test(
+    block.slice(match.index + match[0].length).trim())) return body;
+  const prose = body.slice(0, start + match.index).trimEnd();
+  return prose && (match.index > 0 || nodes.slice(0, heading ? -2 : -1).some(node => node.type === 'paragraph')) ? prose : body;
 }
 
 type ArticleBlock = { text: string; prose: boolean };
@@ -715,7 +737,7 @@ function collectProseFindings(body: string, blocking: boolean, wholeArticle = bo
     const start = match.index;
     const original = prose.slice(start, start + sentence.length).trim();
     if (!blocking && possibleRedundantStance(sentence, previous, voice, start + sentence.length)) stance.push(original);
-    for (const pattern of [sourceInventory, sourceForm, relayedStudy, researchNote, researchAccessForm, searchPlatformAsVenue, editorialDirection]) {
+    for (const pattern of [sourceInventory, draftSourceNote, sourceForm, relayedStudy, researchNote, researchAccessForm, searchPlatformAsVenue, editorialDirection]) {
       for (const form of sentence.matchAll(pattern)) sources.push(prose.slice(start + form.index, start + form.index + form[0].length));
     }
     const scopePair = !blocking && scopeRestatement.exec(voice.slice(start, start + 160));

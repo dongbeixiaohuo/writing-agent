@@ -51,12 +51,13 @@ import { eventReports, openingSourceLine, researchReadings, revisionPassages, st
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
+import { allReadersFinished } from './reader-simulation.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, publicationWordingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+import { applyLintEdits, applyReaderParagraphs, safeTrialRevision, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, publicationWordingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
   REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
-import { articleSourceFormFindings, assertEventOutline, assertStudyOutline, boundStudySources, orphanedStudyReferences, storyOrderCues, studyAttributionIssues } from './article-prose-lint.js';
+import { articleSourceFormFindings, withoutGeneratedSourceNote, assertEventOutline, assertStudyOutline, boundStudySources, orphanedStudyReferences, storyOrderCues, studyAttributionIssues } from './article-prose-lint.js';
 import { afterSectionMerges, analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, SECTION_LAYOUT_REQUIRED,
   recoverMisleveledTitle, withoutArticleSubheadings, type AnalysisSectionLayout } from './analysis-sections.js';
 import { enforceScopedBodyRevision } from './scoped-body-revision.js';
@@ -1664,7 +1665,7 @@ export function createWritingWorkflowTools(options: {
         const request = events.find(e => e.operationId === last.operationId && e.type === 'tool.requested' &&
           e.payload.toolName === 'submit_writing_stage');
         const args = request?.payload.arguments as Partial<SubmitWritingStageArgs> | undefined;
-        const base = typeof args?.content === 'string' ? withoutPrivatePostscript(args.content).trim() : '';
+        const base = typeof args?.content === 'string' ? withoutGeneratedSourceNote(withoutPrivatePostscript(args.content)).trim() : '';
         if (args?.stage !== stage || !base || contentHash(base) !== details.draftRepairHash) return null;
         const neighborhoods = details.repairNeighborhoods as ReturnType<typeof draftNeighborhoods>['repairNeighborhoods'];
         const ids = neighborhoods.map(item => item.flaggedParagraphId);
@@ -1932,10 +1933,21 @@ export function createWritingWorkflowTools(options: {
   function reviewExcerpt(base: ArtifactVersion, findings: readonly BoundReviewFinding[]) {
     return options.reviewExcerpt ? bindReviewExcerpt(base, findings, options.reviewExcerpt) : null;
   }
+  function protectTrialLead(runId: string, base: ArtifactVersion) {
+    const trial = stageArtifact(storage, projectId, runId, 'review_reader');
+    const report = trial && JSON.parse(trial.content);
+    return report?.bodyVersionId === base.id && typeof report.content === 'string' && allReadersFinished(report.content);
+  }
   function paragraphSubmission(runId: string, bodyVersionId: string | null, args: Partial<SubmitWritingStageArgs>,
     receiptMode: 'current' | 'individual-findings' | 'legacy-paragraphs' = 'current') {
     if (args.paragraphEdits === undefined && args.reviewEdits === undefined) return null;
     const base = bodyVersionId ? storage.getArtifactVersion(bodyVersionId) : null;
+    if (args.stage === 'reader_revision' && base && base.projectId === projectId && base.kind === 'body' &&
+        args.content === base.content && args.reviewEdits === undefined && !authorDirectedRevision(runId) &&
+        stageArtifact(storage, projectId, runId, 'draft')?.id === base.id) {
+      const preserveLead = protectTrialLead(runId, base);
+      return { ...applyReaderParagraphs(base.content, base.id, args.paragraphEdits, preserveLead), protectedHypotheses: [] };
+    }
     const work = revisionWork(runId, bodyVersionId, receiptMode !== 'current');
     if (args.stage !== 'central_revision' || !base || base.projectId !== projectId || base.kind !== 'body' ||
         args.content !== base.content || !work || (!work.returnReportId && !isReadingFirstRun(storage, projectId, runId))) {
@@ -2734,9 +2746,17 @@ export function createWritingWorkflowTools(options: {
       }
       let content = lint?.content ?? paragraphRepair?.content ?? (typeof args.content === 'string' ? args.content : JSON.stringify(args.content));
       if (content.length > 1_000_000) throw new ToolExecutionFault('TOOL_INPUT_INVALID', 'Stage content exceeds the supported size; no content was saved or truncated.');
+      if (args.stage === 'reader_revision' && !authorDirected && context.expectedBodyVersionId) {
+        const draft = storage.getArtifactVersion(context.expectedBodyVersionId);
+        if (draft) {
+          // A whole-article submission cannot bypass the protected paragraph scope.
+          content = !paragraphRepair && protectTrialLead(context.runId, draft)
+            ? draft.content : safeTrialRevision(draft.content, content);
+        }
+      }
       const isBody = args.stage === 'draft' || args.stage === 'reader_revision' || args.stage === 'central_revision' || args.stage === 'language_review';
       const readOnlyAudit = args.stage === 'language_review' && !focusedLint && isReadOnlyRevisionAudit(storage, projectId, context.runId);
-      if (isBody && !readOnlyAudit && !lint) content = withoutPrivatePostscript(content);
+      if (isBody && !readOnlyAudit && !lint) content = withoutGeneratedSourceNote(withoutPrivatePostscript(content));
       const layout = isBody && !readOnlyAudit ? sectionLayout(context.runId) : undefined;
       if (args.stage === 'draft' && prewritingRequired(context.runId) && !prewritingApproval(context.runId)) {
         throw new ToolExecutionFault('PREWRITING_REQUIRED', 'The bound research and outline must pass the prewriting assessment before drafting. Author confirmation is not evidence.');

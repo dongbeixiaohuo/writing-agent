@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { borrowedVoiceCues, closingActionCues, untracedSpeechCues, narrativePurposeCues, narrativeVoiceCues, storyOrderCues, articleProseFindings, articleSourceFormFindings, studyAttributionIssues, boundStudySources, assertStudyOutline } from '../src/article-prose-lint.js';
+import { withoutGeneratedSourceNote, borrowedVoiceCues, closingActionCues, untracedSpeechCues, narrativePurposeCues, narrativeVoiceCues, storyOrderCues, articleProseFindings, articleSourceFormFindings, studyAttributionIssues, boundStudySources, assertStudyOutline } from '../src/article-prose-lint.js';
 import { assertStudyHandoff } from '../src/workflow-tools.js';
 import { finalLintMessages } from '../src/focused-review.js';
 
@@ -73,6 +73,8 @@ test('dialogue added around a real event is a cue, never a blanket ban on quotin
 test('a narrator reporting missing material is different from a witness or a report about workplace records', () => {
   const inspect = (text: string) => articleSourceFormFindings('# 夜班\n\n' + text).map(r => r.rule);
   assert.deepEqual(inspect('材料里没有她后来的话。'), ['source_form']);
+  assert.deepEqual(inspect('但稿内材料没有交代厂方何时回复。'), ['source_form']);
+  assert.deepEqual(inspect('该报道未交代厂方何时回复。'), []);
   assert.deepEqual(inspect('手头材料中没有他们之后的回应。'), ['source_form']);
   assert.deepEqual(inspect('其研究摘录指出，参与者并未作答。'), ['source_form']);
   assert.deepEqual(inspect('记者说：“访谈摘录指出了她当时的困境。”'), []);
@@ -308,4 +310,19 @@ test('follows an explicit relay to the same named review but never borrows a dif
   assert.throws(() => assertStudyHandoff('draft', next, sources), /E042/u);
   assert.throws(() => assertStudyHandoff('draft', group + gap + '《另一份通勤调查》讨论过班车。\n\n' + next, sources), /E042/u);
   assert.throws(() => assertStudyHandoff('draft', group + gap + poll.replace('一项', '该文还转述了一项'), sources), /E123/u);
+});
+
+test('only trailing generated author notes are removed, including a soft line break before a bold label', () => {
+  const article = '# 末班车\n\n车站的人还在等。';
+  const note = '本文依据用户提供的访谈撰写。文中姓名均为化名。';
+  const marked = '**核对说明：** ' + note;
+  for (const tail of ['\n' + marked, '\r\n\r\n' + marked, '\n\n## 核查说明\n\n' + note]) {
+    assert.equal(withoutGeneratedSourceNote(article + tail), article);
+  }
+  for (const tail of ['> ' + marked, '```\n' + marked + '\n```', marked + '\n\n下一站到了。',
+    '**核对说明：** 记者查阅了当天的记录。', '## 核查说明\n\n当天未查询到车辆记录。', '资料来源：线路运营方']) {
+    const body = article + '\n\n' + tail;
+    assert.equal(withoutGeneratedSourceNote(body), body);
+  }
+  assert.equal(withoutGeneratedSourceNote(marked), marked);
 });

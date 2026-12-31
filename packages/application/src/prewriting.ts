@@ -146,13 +146,13 @@ const eventPlan = columnPlan.shape.narrativePlan;
 // let each field carry the next development, not a request for official action.
 export const PERSONAL_EVENT_COLUMN_SCHEMA = columnSchema(columnPlan.extend({
   readingRoute: columnPlan.shape.readingRoute.describe('只选沿着人物的难处讲得下去的原话和动作。找他解释过、让过步或改过办法之后的意外反应。报道里的几个人可以互相映照，不要写成他们彼此见过。'),
-  readerPayoff: columnPlan.shape.readerPayoff.describe('读者本来会劝谁怎么做？哪件事让这句轻易说出口的话有了不同的分量？写出值得告诉身边人的那个区别。'),
+  readerPayoff: columnPlan.shape.readerPayoff.describe('读者最初会劝谁怎么做？跟到哪一步才发现漏想了什么？最后写那一步带来的变化，省掉把前面的解释再归纳一遍。'),
   practicalFriction: columnPlan.shape.practicalFriction.describe('有实事才写。谁已经试过一个看似管用的办法，哪里又卡住了？代价落到了谁身上？'),
   narrativePlan: eventPlan.extend({
-    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则只选一刻。谁原本有把握，遇到了什么意外？给出能看懂这一刻的真实细节就停。接下来的应对和代价留给首节。'),
-    analysisSections: eventPlan.shape.analysisSections.describe('沿着人的遭遇分节，通常两三节足够。首节从开头之后的新动作或新阻力开始。readerGain 写上一节留下的难题、这一节才看见的事实和它怎样改变当事人能做的事。末节只剩手续、表态或同类遭遇就并回它影响的选择。'),
+    openingSituation: eventPlan.shape.openingSituation.describe('作者指定开头就照办。否则只选一刻。谁原本有把握，遇到了什么意外？先对比可用现场，哪一个动作最让人想知道接下来发生了什么、当事人为什么这样做？从这里起笔。能解释这个动作的算账、背景和判断往后放。没有相关现场再用反常对照，先不讲成因。接下来的应对和代价留给首节。'),
+    analysisSections: eventPlan.shape.analysisSections.describe('沿着人的遭遇分节，通常两三节足够。首节从开头之后的新动作或新阻力开始。readerGain 写上一节留下的难题、这一节才看见的事实和它怎样改变当事人能做的事。把末节和开头的答案并排看。补充同一规则的金额构成、手续或表态，没让人改主意的，放回第一次解释处，不另起一节。'),
     ending: eventPlan.shape.ending.extend({
-      focus: eventPlan.shape.ending.shape.focus.describe('重听开头那句话，哪一笔如今才听懂？选具体动作或原话收住。删掉背景、表态和建议也能成立。作者指定的落点优先。'),
+      focus: eventPlan.shape.ending.shape.focus.describe('落点只选一处确有出处的动作或原话。末节已经回答就停在那里，别再重算、列对策或回放开场。没写明的个人结果留白。作者指定的落点优先。'),
     }),
   }),
 }));
