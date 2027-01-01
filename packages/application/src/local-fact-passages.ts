@@ -5,7 +5,7 @@ import { chooseFactGapWindows, type FactWindow } from './fact-evidence-windows.j
 import { savedNumberedSearchResults, searchDayHint } from './fact-search.js';
 import { criticalOutlineReceipt } from './research-supplement.js';
 import { intakeSearchReceipts } from './intake-research.js';
-import { articleSentences, listFactDurations, sharesFactContext, type LedgerEntry } from './fact-ledger-comparison.js';
+import { articleSentences, factValues, listFactDurations, sharesFactContext, type LedgerEntry } from './fact-ledger-comparison.js';
 import type { PrewritingAssessment } from './prewriting.js';
 
 type Store = Pick<StoragePort, 'getArtifactVersion' | 'getMaterial'> & Pick<SessionStore, 'listRunEvents'>;
@@ -516,9 +516,35 @@ export function bookmarkedGapPassage(claim: Claim, sources: readonly Source[], b
   }
 }
 
+// A broad local hit can be about the right topic but miss the specific
+// quantity under review. Locate the complete combination in an approved
+// original. This supplies a comparison, never a verdict or another claim's ID.
+export function quantifiedBookmark(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  previousUrls: readonly string[], local?: FactWindow): FactWindow | undefined {
+  const values = factValues(claim.articleQuote);
+  const complete = (text: string) => {
+    const actual = new Set(factValues(text));
+    return values.every(value => actual.has(value));
+  };
+  if (local && (!values.length || complete(local.text))) return;
+  if (values.length) {
+    const matching = bookmarks.filter(mark => complete(mark.quote) && sharesFactContext(claim.claimText, mark.quote));
+    if (matching.length) {
+      const selected = bookmarkedGapPassage(claim, sources, matching, previousUrls, bookmarks);
+      if (selected && complete(selected.text)) return selected;
+    }
+  }
+}
+
+export function supplementalBookmark(claim: Claim, sources: readonly Source[], bookmarks: ReadingBookmarks,
+  previousUrls: readonly string[], local: FactWindow | undefined): FactWindow | undefined {
+  return quantifiedBookmark(claim, sources, bookmarks, previousUrls, local) ??
+    (local ? undefined : bookmarkedGapPassage(claim, sources, bookmarks, previousUrls));
+}
+
 // A short title can lack enough terms to locate a passage on its own.
 // Use its linked body sentence as a second locator, never as evidence.
-function titleBookmarkMatches(claim: Claim, quote: string) {
+export function titleBookmarkMatches(claim: Claim, quote: string) {
   if (!claim.requireTitleSupport || !claim.bodyQuote) return false;
   const segments = (text: string, size: number) => {
     const runs = text.match(/\p{Script=Han}+/gu) ?? [];

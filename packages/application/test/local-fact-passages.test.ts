@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { titleDurationExample, additionalTitlePassage, boundLocalFactSources, precedingStudy, translatedStudyPassage, attributionContext, bilingualLedgerAnchor, bookmarkedFactPassage, bookmarkedGapPassage, localFactPassage, matchesLocalFactFocus, matchesLocalPassage, quoteAttribution } from '../src/local-fact-passages.js';
 import { ledgerEntries } from '../src/fact-ledger-comparison.js';
 import { projectFactJudgment } from '../src/fact-judgment-wire.js';
-import { bookmarkedEventPassage, linkedTitlePassage, linkedTitleSentence, prepareWithLocalSources, quotedReadingClaims, quotedStatusInTitle } from '../src/fixed-fact-check.js';
+import { bookmarkedEventPassage, linkedTitleLedger, linkedTitlePassage, linkedTitleSentence, prepareWithLocalSources, quotedReadingClaims, quotedStatusInTitle } from '../src/fixed-fact-check.js';
 
 type Claim = Parameters<typeof localFactPassage>[0];
 type Source = Parameters<typeof localFactPassage>[1][number];
@@ -593,4 +593,60 @@ it('uses the same speaker and duration in the article and a literal bookmark to 
   assert.equal(lookup(body, [row, source(url+'b', quote)], [mark, { ...mark, sourceUrl: url+'b' }]), undefined);
   assert.equal(lookup(body, [row], [{ ...mark, sourceUrl: url+'b' }]), undefined);
   assert.equal(titleDurationExample({ ...title, bodyQuote: '一次训练以后' }, [row], [mark], body), undefined);
+});
+
+it('locates a record and its itemized fields only on receipts naming the same service', () => {
+  const rows = ['登记人员后来复查了“江岸通”的维修档案。', '「江岸通」能看到检修时间、工单编号和完工记录。',
+    '「北门通」列出检修时间、工单编号和进度。'].map((s, i) => ({
+    evidence_id: 'E04' + (i + 1), source_url: 'https://example.org/archive/' + i, claim_text: '档案简讯', source_quote: s,
+    use_boundary: '仅限该服务'
+  }));
+  const receipts = rows.map(r => source(r.source_url, r.source_quote));
+  const ledger = ledgerEntries(JSON.stringify({ claims: rows }));
+  const title = { articleQuote: '维修档案查得到，为什么还得修？', claimText: '维修档案查得到',
+    bodyQuote: '“检修时间、工单编号”都有记录，维修档案查得到。', location: 'title' as const, matchedEvidenceIds: ['E041'], suggestedQuery: '查档' };
+  const locate = (input: typeof title, src = receipts) => prepareWithLocalSources(input, 0, ledger, src).matchedEvidenceIds;
+  assert.deepEqual(locate(title), ['E041', 'E042']);
+  assert.deepEqual(locate({ ...title, matchedEvidenceIds: rows.map(r => r.evidence_id) }), ['E041', 'E042']);
+  assert.ok(!locate(title, [receipts[0]!, receipts[2]!]).includes('E042'));
+  assert.ok(!locate({ ...title, bodyQuote: '“检修时间、工单编号”都能看到。' }).includes('E042'));
+  assert.ok(!locate({ ...title, bodyQuote: '维修档案查得到。另一处也有“检修时间、工单编号”。' }).includes('E042'));
+  assert.ok(!locate({ ...title, claimText: '为什么还得修？' }).includes('E042'));
+});
+
+it('looks outside the short index for a dated event with a reason before the action', () => {
+  const event = '市交通局、市教育局、城东区公交集团联合调整夜班车时刻表';
+  const text = '3月21日，' + event + '，起因是周末自习室延长开放。';
+  const rows = ['3月21日，市交通局研究夜班车路线。', '3月21日，针对周末自习室延长开放一事，' + event + '。',
+    '3月22日，针对周末自习室延长开放一事，' + event + '。'].map((s, i) => ({
+      evidence_id: 'E04' + (i + 1), source_url: 'https://example.org/notice/' + i, claim_text: s, source_quote: s, use_boundary: '据公告'
+    }));
+  const ledger = ledgerEntries(JSON.stringify({ claims: rows }));
+  const receipts = rows.map(r => source(r.source_url, r.source_quote));
+  const point = { articleQuote: text, claimText: text, location: 'body' as const, suggestedQuery: text, matchedEvidenceIds: ['E041'] };
+  const ids = prepareWithLocalSources(point, 0, ledger, receipts).matchedEvidenceIds;
+  assert.ok(ids.includes('E042'));
+  assert.ok(!ids.includes('E043'));
+  assert.ok(!prepareWithLocalSources(point, 0, ledger, [receipts[0]!]).matchedEvidenceIds.includes('E042'));
+});
+
+it('recovers a relevant later sentence only in the same saved result as a headline bookmark', () => {
+  const url = 'https://example.org/library';
+  const quote = '城市新闻记者拍到，文化馆的闭馆检查现场有排长队的读者，还有一些等待接孩子的家长。';
+  const detail = '在闭馆检查现场，排长队的读者仍在借阅图书，管理员同意等他们离开再关门。';
+  const copy = quote + '\n' + '图书馆自去年起开始试行新版服务时间。'.repeat(27) + '\n' + detail;
+  const title = '闭馆时，排长队的读者怎么还在借阅？';
+  const point = { ...claim(title, '城市新闻 文化馆 闭馆检查 排长队的读者'), location: 'title' as const, checkReason: 'key_fact' as const,
+    candidateEvidenceIds: ['E041'], requireTitleSupport: true as const,
+    bodyQuote: '记者在闭馆检查现场看到排长队的读者还在借阅图书。' };
+  const mark = { sourceUrl: url, quote };
+  const locate = (text: string, receipt = text, marks = [mark]) => {
+    const row = { ledgerId: 'E042', url, claim_text: '图书馆闭馆检查', source_quote: text, use_boundary: '只作线索' };
+    return linkedTitleLedger(point, [point], [row], [source(url, receipt)], marks).matchedEvidenceIds;
+  };
+  assert.ok(additionalTitlePassage(point, [source(url, copy)], [mark])?.text.includes(quote));
+  assert.deepEqual(locate(copy), ['E042']);
+  assert.deepEqual(locate(copy, copy, []), []);
+  assert.deepEqual(locate(copy, quote), []);
+  assert.deepEqual(locate(copy.replace(detail, '闭馆检查过后，工作人员去餐厅吃饭。')), []);
 });

@@ -211,6 +211,65 @@ it('removes a template working H1 from naming input only, never the opening or s
 });
 
 for (const toolName of ['submit_publication_candidates', 'propose_publication_choices']) {
+
+  it('sends back only a title that mistakes responding for initiating contact: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-request-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '维修', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, reason: 'test', actor,
+        content: '楼下有个义务维修队。住户说，发条消息就有人上门。' });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
+      const candidates = ['住户发条消息，维修队就上门', '住户怎么只收到维修队的消息']
+        .map(title => ({ title, distributionCopy: null, rationale: '谁先联系', opening: null }));
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), error => {
+        assert.ok(error instanceof ToolExecutionFault);
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        assert.match(JSON.stringify(error.details), /住户怎么只收到维修队的消息/u);
+        assert.doesNotMatch(JSON.stringify(error.details), /住户发条消息，维修队就上门/u);
+        return true;
+      });
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
+
+  it('keeps a named witness separate from the actions of neighbours: ' + toolName, () => {
+    const path = mkdtempSync(join(tmpdir(), 'title-subject-'));
+    const storage = openWorkspaceStorage({ workspacePath: path });
+    const actor = { kind: 'user', id: 'test' } as const;
+    try {
+      const run = { projectId: 'p', runId: 'r' };
+      storage.createProject({ projectId: 'p', operationId: 'create', name: '旧物', mode: 'quick', actor });
+      storage.createSession({ projectId: 'p', sessionId: 's', purpose: 'test' });
+      storage.startRun({ ...run, sessionId: 's', purpose: 'test', planVersion: 'test', operationId: 'start' });
+      storage.commitArtifactVersion({ projectId: 'p', operationId: 'body', expectedProjectRevision: storage.inspectProject('p')!.revision,
+        kind: 'body', logicalKey: 'main', baseVersionId: null, reason: 'test', actor,
+        content: '记者采访的住户林青（化名）住在这里十年，没搬过家。她把钥匙借给了母亲。\n\n邻居却把房子卖了。' });
+      const scope = { ...run, toolName, bodyVersionId: storage.inspectProject('p')!.latestBodyVersionId! };
+      const candidates = ['林青住了十年，为什么仍把房子卖了', '林青为什么把钥匙借给了母亲', '邻居把房子卖了', '林青为什么卖了房子']
+        .map(title => ({ title, distributionCopy: null, rationale: '谁选择离开', opening: null }));
+      storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.requested', payload: { toolName, arguments: { candidates } } });
+      assert.throws(() => submitPublicationCandidates(storage, { ...scope, operationId: 'try' }, { candidates }), error => {
+        assert.ok(error instanceof ToolExecutionFault);
+        assert.equal(error.code, 'PUBLICATION_TITLE_OFF_TOPIC');
+        storage.recordRunEvent({ ...run, operationId: 'try', type: 'tool.failed', payload: { result: { ok: false,
+          toolName, error: { code: error.code, details: error.details } } } });
+        return true;
+      });
+      const repair = pendingPublicationTitleRepair(storage, scope)!;
+      assert.deepEqual(repair.items, [1, 4].map(index => ({ index, unboundAction: candidates[index - 1]!.title })));
+      assert.match(titleReplacementInstruction(repair), /同一人/u);
+      const saved = submitPublicationCandidates(storage, { ...scope, operationId: 'fix' }, { replacements: [
+        { index: 1, title: '林青住了十年还没搬家', rationale: '留下的人' },
+        { index: 4, title: '谁把房子卖了', rationale: '房子的去向' },
+      ] });
+      assert.deepEqual(saved.candidates.slice(1, 3), candidates.slice(1, 3));
+    } finally { storage.close(); rmSync(path, { recursive: true, force: true }); }
+  });
   for (const verb of ['卖', '卖到了']) it('returns only a headline that converts a possible price into a sale: ' + toolName + ' / ' + verb, () => {
     const path = mkdtempSync(join(tmpdir(), 'title-estimate-'));
     const storage = openWorkspaceStorage({ workspacePath: path });

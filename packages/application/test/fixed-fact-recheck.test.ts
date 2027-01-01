@@ -10,7 +10,7 @@ import { factFollowUps, type FactBlocker } from '../src/fact-blocker-follow-up.j
 import { completeCitationLocator, ledgerEntries, verifyLedgerCandidates } from '../src/fact-ledger-comparison.js';
 import { normalizeExtractionLocators, normalizeJudgmentCitations, projectFactJudgment, recoverFactJudgmentJson, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
 import { regionalRecheck, extractionRepair, completeTitleCitations, eventFactRisks, correctedReviewContext, gapStatement, titleAdviceContext, datedStatusPassage, judgmentNeedsReview, linkedTitleLedger, prepareWithLocalSources, titleEventLocator, pairVerdicts, priorGapPassage, reportedStatusDates } from '../src/fixed-fact-check.js';
-import { matchesLocalPassage } from '../src/local-fact-passages.js';
+import { matchesLocalPassage, quantifiedBookmark, supplementalBookmark } from '../src/local-fact-passages.js';
 
 const source = (text: string, id: string) => ({ url: 'https://example.org/' + id, text, localKind: 'research' as const,
   sourceCallId: 'call-' + id, sourceRunId: 'research', resultNumber: 1 });
@@ -19,6 +19,38 @@ const ledgerFor = (entry: ReturnType<typeof source>) => JSON.stringify({ claims:
   source_title: '市图书馆简讯', source_publisher: '市图书馆', accessed_at: '2026-03-20', reliability: 'high',
   claim_type: 'number', verification_status: 'verified',
 }] });
+
+test('a missing numeric source is compared against the approved original before looking for new reports', () => {
+  const articleQuote = '报道中的工人表示，退回工具只能换回两百元。';
+  const c = { claimId: 'C042', location: 'body' as const, matchedEvidenceIds: [], claimText: articleQuote, articleQuote };
+  const original = source('记者走访了现场的多名工人。一名工人表示，退回工具还能换回两百元。', 'receipt');
+  const quote = { sourceUrl: original.url, quote: original.text };
+  const hit = quantifiedBookmark(c, [original], [quote], []);
+  assert.equal(hit?.text, original.text);
+  assert.equal(hit?.claimId, 'C042');
+  assert.equal(quantifiedBookmark(c, [original], [{...quote,quote:articleQuote}], []), undefined);
+  assert.equal(quantifiedBookmark(c, [original], [{...quote,sourceUrl:'https://example.net/unrelated'}], []), undefined);
+});
+
+test('a partial numeric match does not hide the approved passage for the missing condition', () => {
+  const articleQuote = '行李长度小于80厘米每件收取36元';
+  const claim = { claimId: 'C042', location: 'body' as const, matchedEvidenceIds: [], claimText: articleQuote, articleQuote };
+  const broad = { ...source('车站自助行李寄存，行李长度小于80厘米的使用中柜，具体收费请向工作人员咨询。', 'rules'),
+    claimId: claim.claimId, start: 0 };
+  const original = source('车站自助行李寄存规定：行李长度小于80cm的每件收取36元，其余尺寸另计。', 'fees');
+  const quote = { sourceUrl: original.url, quote: original.text };
+  const unrelated = source('旅游餐厅早餐收取36元，员工餐厅不对公众开放。', 'other');
+  const rows = [broad, unrelated, original];
+  const picks = [{ sourceUrl: unrelated.url, quote: unrelated.text }, quote];
+  const match = supplementalBookmark(claim, rows, picks, [], broad);
+  assert.equal(match?.claimId, claim.claimId);
+  assert.equal(match?.text, original.text);
+  assert.equal(match?.sourceCallId, original.sourceCallId);
+  assert.equal(supplementalBookmark(claim, rows, picks, [], match), undefined);
+  assert.equal(supplementalBookmark(claim, rows, picks, [original.url], broad), undefined);
+  assert.equal(supplementalBookmark(claim, [broad, unrelated], picks, [], broad), undefined);
+  assert.equal(supplementalBookmark(claim, rows, [{ ...quote, quote: broad.text, supportedClaim: articleQuote }], [], broad), undefined);
+});
 
 test('bounded judgment drops only an exact duplicate prefix and restores the complete citation for each owner', () => {
   const quote = '东桥图书馆恢复夜间开放。闭馆时间调整至晚上九点。';
@@ -691,6 +723,47 @@ test('a valid title quote can request correction of either id on ledger and exte
   }
 });
 
+test('a response to a request is not proof of an incoming communication', () => {
+  const check = (claim: string, original: string) => {
+    const group: Group = { claimId: 'C007', titleClaim: true, route: 'ledger', searchLimitations: [],
+      articleQuote: claim, claimText: claim,
+      evidence: [{ ...ledgerEntries(ledgerFor(source(original, 'notice')))[0]!, id: 'E042', claimId: 'C007' }] };
+    const verdict = { claimId: 'C007', status: 'SUPPORTED' as const, important: true, evidenceIds: ['E042'],
+      titleEvidence: { evidenceId: 'E042', sourceQuote: original }, summary: '站长说的。', action: '无需修改。' };
+    return pairVerdicts([group], [verdict])[0]!.verdict.status;
+  };
+  const account = '站长谈到志愿者：“打个电话就来。”';
+  const claim = '暴雨后，站长为什么只等来志愿者的电话';
+  assert.equal(check(claim, account), 'UNSUPPORTED');
+  assert.equal(check('她收到了维修员的短信', '客户发一条短信就有人上门。'), 'UNSUPPORTED');
+  assert.equal(check('打个电话就来，志愿者怎么做到的', account), 'SUPPORTED');
+  assert.equal(check(claim, account + '那天站长只接到志愿者的电话。'), 'SUPPORTED');
+});
+
+test('a search separator after a closed sentence is not part of an ordered title quotation', () => {
+  const first = '周老师说：“我们班没有调课。”';
+  const next = '隔壁班周二改上体育。';
+  const check = (original: string, sourceQuote: string[]) => {
+    const group: Group = { claimId: 'C007', titleClaim: true, route: 'ledger', searchLimitations: [],
+      articleQuote: '周老师的班没调课，隔壁班改上体育', claimText: '周老师的班没调课，隔壁班改上体育',
+      evidence: [{ ...ledgerEntries(ledgerFor(source(original, 'notice')))[0]!, id: 'E042', claimId: 'C007' }] };
+    const verdict = { claimId: 'C007', status: 'SUPPORTED' as const, important: true, evidenceIds: ['E042'],
+      titleEvidence: { evidenceId: 'E042', sourceQuote }, summary: '两班分别有记录。', action: '无需修改。' };
+    return { retry: judgmentNeedsReview(group, verdict), result: pairVerdicts([group], [verdict])[0]!.verdict };
+  };
+  const original = first + '...' + next;
+  const valid = check(original, [first, next]);
+  assert.equal(valid.retry, false);
+  assert.equal(valid.result.status, 'SUPPORTED');
+  assert.deepEqual(valid.result.titleEvidence?.sourceQuote, [first, next]);
+  for (const parts of [[next, first], [first.slice(5), next], [first, next.replace('二', '三')], [first + next]]) {
+    assert.equal(check(original, parts).result.status, 'UNSUPPORTED');
+  }
+  const unfinished = '周老师说我们班';
+  assert.equal(check(unfinished + '...' + next, [unfinished, next]).result.status, 'UNSUPPORTED');
+  assert.equal(check('有人误称，' + original, [first, next]).result.status, 'UNSUPPORTED');
+});
+
 test('a verbatim first sentence cannot authorize a corrupted title continuation', () => {
   const first = '东区分馆当天收到45册图书。';
   const text = first + '其中有两册外文书。';
@@ -888,6 +961,16 @@ test('a payment condition cannot prove the final burden or an advance payment', 
     assert.equal(check(claim, policy + claim).status, 'SUPPORTED');
     assert.equal(check(claim, policy, 'CONTRADICTED').status, 'CONTRADICTED');
   }
+  const passengers = '乘客们表示，没有买行李保险，风险全由个人担着。';
+  const reported = '他们表示，没有买行李保险，风险全由个人担着。';
+  assert.equal(check(reported, passengers).status, 'SUPPORTED');
+  assert.equal(check('他们表示没有买行李保险，风险全由个人担着。', passengers).status, 'SUPPORTED');
+  assert.equal(check('另一个乘客表示没有买行李保险，风险全由个人担着。', passengers).status, 'UNSUPPORTED');
+  assert.equal(check(reported, passengers, 'CONTRADICTED').status, 'CONTRADICTED');
+  assert.equal(check(reported, policy).status, 'UNSUPPORTED');
+  assert.equal(check(reported, '乘客没有表示，没有买行李保险，风险全由个人担着。').status, 'UNSUPPORTED');
+  assert.equal(check(reported, '乘客们表示，如果没有买行李保险，风险全由个人担着。').status, 'UNSUPPORTED');
+  assert.equal(check('他们表示，没有买行李保险，费用全由个人承担。', passengers).status, 'UNSUPPORTED');
   assert.equal(check('如果费用全部由乘客承担，谁还会坐车？', policy).status, 'SUPPORTED');
   assert.equal(check('乘客无需垫付。', policy + '所有乘客无需垫付。').status, 'SUPPORTED');
   assert.equal(check('乘客需要垫付。', policy + '所有乘客无需垫付。').status, 'UNSUPPORTED');
@@ -896,4 +979,20 @@ test('a payment condition cannot prove the final burden or an advance payment', 
   assert.equal(check('交通补助直接发给承运公司。', policy).status, 'SUPPORTED');
   assert.equal(check('损失仍主要落在乘客身上。', policy + '公司承担全部设备采购费用。').status, 'UNSUPPORTED');
   assert.equal(check('损失仍主要落在乘客身上。', policy + '乘客最终自付了八成车费。').status, 'SUPPORTED');
+});
+
+test('a missing gap description keeps a cited attribution concern without creating partial support', () => {
+  const articleQuote = '现场录像显示，乘客没有上车。';
+  const g: Group = { claimId: 'C001', articleQuote, claimText: articleQuote, route: 'ledger', searchLimitations: [],
+    evidence: [{ id: 'E042', ledgerId: 'E042', claimId: 'C001', source_quote: '乘务员说，乘客没有上车。',
+      claim_text: articleQuote, use_boundary: '仅限受访者表述', url: 'https://example.org/bus' }] };
+  const claim = { claimId: 'C001', status: 'UNSUPPORTED', important: true, summary: '这一描述来自乘务员，并未说明录像中能看到。',
+    partial: true, gapQuote: '乘客没有上车', supplementQuery: '现场录像', evidenceIds: ['E042'], action: '请核对归属。' };
+  const checked = pairVerdicts([g], [claim])[0]!;
+  assert.equal(checked.verdict.status, 'UNSUPPORTED');
+  assert.equal(checked.verdict.summary, claim.summary);
+  assert.equal(checked.verdict.partial, undefined);
+  assert.equal(checked.verdict.supplementQuery, undefined);
+  assert.deepEqual(checked.verdict.evidenceIds, ['E042']);
+  assert.equal(pairVerdicts([g], [{ ...claim, gapQuote: '乘客坐上了车' }])[0]!.cited.length, 0);
 });

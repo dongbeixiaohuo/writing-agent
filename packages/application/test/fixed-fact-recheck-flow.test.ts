@@ -85,6 +85,48 @@ function fixture(t: TestContext, text: string, sources: ReturnType<typeof ledger
   } };
 }
 
+test('a linked contrast cannot import the other speaker’s action into the headline or the body', async t => {
+  const text = '司机刘某说：“有些车队组织了培训，但我们车队一直没有。”';
+  const later = '乘客的订单照常送到。';
+  const f = fixture(t, text + '\n\n' + later, [ledgerRow('E042', text), ledgerRow('E077', later)]);
+  const headline = '刘某的车队没组织培训，订单却照常送到';
+  f.select(headline);
+  const { batches } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: '司机刘某所在车队曾组织培训但并未落实', matchedEvidenceIds: ['E042'] },
+    { paragraphId: 'T', bodyParagraphId: 'P3', claimText: '乘客的订单照常送到', matchedEvidenceIds: ['E077'] },
+  ], batch => batch.map(g => unknown(g)));
+  const [first, second] = batches[0]!;
+  assert.equal(first?.articleQuote, headline);
+  assert.equal(first?.claimText, '刘某的车队没组织培训');
+  assert.equal(first?.evidence[0]?.id, 'E042');
+  assert.equal(second?.claimText, '乘客的订单照常送到');
+  assert.equal(second?.evidence[0]?.id, 'E077');
+});
+
+test('a single body contrast keeps both speakers and the negation when extraction swaps them', async t => {
+  const text = '小陈说：“其他班组试了新的排班表，但我们组从未试过。”';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  f.select('值夜班的日子');
+  const { batches } = await f.run([
+    { paragraphId: 'P2', claimText: '小陈所在小组试过新排班表但没有沿用', matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => unknown(g)));
+  const item = batches.flat().find(row => row.articleQuote === text);
+  assert.equal(item?.claimText, text);
+  assert.equal(item?.evidence[0]?.id, 'E042');
+});
+
+test('a headline that reverses the subject’s denial still checks the actual headline, not the safer body', async t => {
+  const text = '领队说：“有些队伍去了外地，但我们队没有出发。”';
+  const f = fixture(t, text, [ledgerRow('E042', text)]);
+  const headline = '领队带队去了外地';
+  f.select(headline);
+  const { batches, report } = await f.run([
+    { paragraphId: 'T', bodyParagraphId: 'P2', claimText: '领队说他们没有出发', matchedEvidenceIds: ['E042'] },
+  ], batch => batch.map(g => unknown(g)));
+  assert.equal(batches[0]![0]?.claimText, headline);
+  assert.ok(report.blockers.length);
+});
+
 test('splitting a date into a body check keeps the event as the title claim, without treating advice as a reported demand', async t => {
   const text = '3月6日，市图书馆新增120个夜读座位。';
   const f = fixture(t, text, [ledgerRow('E042', text)]);

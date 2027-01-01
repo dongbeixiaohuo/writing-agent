@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { editorialPlanFixture } from './collaboration-fixture.js';
-import { analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, sectionLayoutPrompt, withoutArticleSubheadings } from '../src/analysis-sections.js';
+import { draftSectionDiscovery, analysisSectionLayout, analysisSectionRepair, applyAnalysisSectionAnchors, sectionLayoutPrompt, withoutArticleSubheadings } from '../src/analysis-sections.js';
 import { readColumnSketch, type PrewritingAssessment } from '../src/prewriting.js';
 import { columnSketchForAssignment, sketchInstructions } from '../src/column-sketch.js';
 import { DEFAULT_RUN_BUDGET, EMPTY_RUN_USAGE, type RunRecord, type RuntimeEvent } from '../../runtime/session/src/index.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
+
+test('turns a planning question into a private writing cue without treating a quote as a question', () => {
+  const sections = [
+    '票买好了就能走吗？大雨后车站取消了末班车。',
+    '还有公交吗？',
+    '“我怎么回家？”她把手机递给售票员。',
+    '他问，末班车开了吗？售票员摇头。',
+    '谁负责？谁知情？乘客们还在等。',
+    '公告只写了市区线路。',
+  ].map(readerGain => ({ heading: '站台上', readerGain }));
+  const old = structuredClone(sections);
+  const result = sections.map(draftSectionDiscovery);
+  assert.equal(result[0]!.readerGain, '大雨后车站取消了末班车。');
+  assert.match(result[0]!.advance, /票买好了就能走吗？/u);
+  assert.deepEqual(result.slice(1).map(x => x.readerGain), sections.slice(1).map(x => x.readerGain));
+  assert.deepEqual(sections, old);
+});
 
 test('draft flags a loss of alternatives in the working heading without changing an approved layout', () => {
   const sections = [{ heading: '退款或换货', readerGain: '顾客可以申请退款或换货。' },
@@ -166,7 +183,8 @@ test('the outline can revise the first interpretation after reading a detail and
   }, outlineAnswer(plan, request) {
     const state = stateOf(request);
     assert.deepEqual(state.discoveries, [moment]);
-    assert.match(request.messages[0]!.content, /前一节还解释不了什么.*同一节/u);
+    assert.match(request.messages[0]!.content, /readerGain 写这一节第一次让读者看到的事实和它改变的判断.*凭前文就能猜到的道理，别再开一节.*读者若已经知道前一节的答案.*证据和改变写进 readerGain.*同一节/u);
+    assert.match(request.messages[0]!.content, /从末节倒着检验.*证据和改变.*合回前节/u);
     assert.match(state.discoveryUse, /第一轮漏掉.*原话或动作/u);
     assert.match(state.discoveryUse, /动作.*条件一起取进书签/u);
     assert.match(state.discoveryUse, /现场.*解释.*各自/u);
@@ -558,4 +576,13 @@ test('an explicit author request for no subheadings overrides a saved analysis p
   });
   assert.equal(stateOf(replay.draftRequest).writingPlan.narrativePlan.analysisSections, undefined);
   assert.equal(replay.finalBody, original);
+});
+
+test('the first section owns its evidence even when the demonstration repeats it', () => {
+  const layout = { omitSubheadings: false, sections: [
+    { heading: '为什么停在门外', readerGain: '第一把钥匙打不开锁' },
+    { heading: '谁换了锁', readerGain: '换锁的是新房东' },
+  ] };
+  assert.match(sectionLayoutPrompt(layout), /首个 ##.*heading 和 readerGain.*题下首次展开.*demonstration.*下一节/u);
+  assert.doesNotMatch(sectionLayoutPrompt({ ...layout, omitSubheadings: true }), /##|readerGain/u);
 });

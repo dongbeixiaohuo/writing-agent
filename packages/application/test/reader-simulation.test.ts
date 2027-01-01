@@ -171,6 +171,7 @@ it('distinguishes unusable feedback from an absent response without displaying i
 it('does not show a retest command, editing constraint or desired outcome to the readers', () => {
   const order = '请让读者三人组用当前选定的标题和完整正文重新试读，只给我三个人的试读反馈，不改动稿件。';
   assert.equal(extractReaderRetestContext(order), undefined);
+  assert.equal(extractReaderRetestContext('请读者三人组重新试读当前定稿（含已选标题和完整正文），只看试读反馈，不改稿。'), undefined);
   assert.equal(extractReaderRetestContext('请三位模拟读者独立重读，看看几个人愿意转发，不改稿。'), undefined);
   assert.equal(extractReaderRetestContext('请重新试读，地铁上信号断断续续，别改稿。'), '地铁上信号断断续续');
   assert.equal(extractReaderRetestContext('下班后一个人等公交'), '下班后一个人等公交');
@@ -185,4 +186,18 @@ it('does not count reaching the last screen as completing it or expressing inten
     text: '我可能会讲给同事听。\n此刻：发原文\n聊起时：给看原文', turn }]);
   assert.match(report, /末屏[\s\S]*阅读选择不明/u);
   assert.doesNotMatch(report, /读完|模拟意愿/u);
+});
+
+it('shows the writer the first missed sentence underneath a page-leading heading', () => {
+  const article = ['小区里的人都在等电梯。'.repeat(34), '门开了。', '## 谁在门后', '出来的是搬家师傅。有人认出了他。'.repeat(20)].join('\n\n');
+  const flow = createReaderTextTasks({ article });
+  const report = flow.combine(['a', 'b', 'c'].map(id => ({
+    id, actor: 'reader', requestId: 'r', snapshotId: 's', ok: true, turn: 1, closing: true, text: '到这吧。',
+  })));
+  assert.deepEqual(readerExitTransitions(article, report), [
+    { screen: 1, exits: 3, visibleThrough: '门开了。', nextHeading: '## 谁在门后', nextStartsWith: '出来的是搬家师傅。' },
+  ]);
+  const [location] = readerExitTransitions(article, report, articleParagraphs(article));
+  assert.equal(location?.lastSeen, 'p2');
+  assert.equal(location?.nextParagraph, 'p4');
 });
