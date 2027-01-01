@@ -985,7 +985,7 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
     assert.match(catalog.get(id)!.text, /谁发起.*谁回应.*没明说.*比喻/u, id);
     assert.match(catalog.get(id)!.text, /首节接住开头.*别先开一节概述全篇/u, id);
-    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
+    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁。对方原来怎么想，哪件小事让他改口，或终于听懂一句很难说清的话/u, id);
   }
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
   assert.match(catalog.get('workflow.column_outline')!.text, /readerPayoff.*别照搬成开头.*各节 readerGain 和结尾/u);
