@@ -245,14 +245,24 @@ export function readerExitScreens(article: string, report: string,
 
 /** Reuse only explicit exits matching this rendering. The next sentence
  * locates the transition for the writer, never for the trial reader. */
-export function readerExitTransitions(article: string, report: string) {
+export function readerExitTransitions(article: string, report: string, paragraphs?: ReturnType<typeof articleParagraphs>) {
+  const prose = paragraphs?.filter(p => !p.title && !p.protected) ?? [];
   const pages = readingScreens(article);
   const matches = readerExitScreens(article, report, [{ id: 'body', start: 0, end: article.length }]);
   return matches.map(({ screen, exits }) => {
     const visibleThrough = endOfScreen(pages[screen - 1]!);
     const following = pages[screen]!.trimStart();
-    return { screen, exits, visibleThrough,
-      nextStartsWith: following.split(/(?<=[。！？])|\r?\n/u)[0]! };
+    // A page can start with a heading. Show the writer what readers
+    // missed under it, without changing the screens shown in the trial.
+    const heading = /^#{1,6}[ \t]+[^\r\n]+\r?\n\s*/u.exec(following)?.[0];
+    const next = following.slice(heading?.length ?? 0).split(/(?<=[。！？])|\r?\n/u)[0]!;
+    const boundary = pages.slice(0, screen).join('').length;
+    const pageStart = boundary - pages[screen - 1]!.length;
+    const lastSeen = prose.findLast(p => p.start < boundary && p.end > pageStart)?.id;
+    const nextParagraph = prose.find(p => p.end > boundary && p.start < boundary + pages[screen]!.length)?.id;
+    return { screen, exits, visibleThrough, ...(lastSeen && nextParagraph ? { lastSeen, nextParagraph } : {}),
+      ...(heading ? { nextHeading: heading.trim() } : {}),
+      nextStartsWith: next || following.split(/\r?\n/u)[0]! };
   });
 }
 
@@ -289,7 +299,8 @@ export function extractReaderRetestContext(instruction: string | null | undefine
       .replace(/(?:不|不要|别|无需)(?:再)?(?:改动|修改|重写|改|重跑)(?:稿件|稿|正文|写作|事实核查|核查)?/gu, '')
       .replace(/(?:三个人|三位|三名|三个)?(?:模拟)?读者(?:三人组)?|三人组|三个人|三位|三个/gu, '')
       .replace(/重新|重测|试读|重读|反馈|评价|反应|阅读|读完|读|一遍|一次|一下|看看|再看|重跑/gu, '')
-      .replace(/当前|现在|这版|最新版?|最终|选定|完整|成稿|正文|文章|稿件|初稿|草稿|主标题|标题|配文|分发文案/gu, '')
+      .replace(/当前|现在|这版|最新版?|最终|选定|已选|完整|成稿|定稿|正文|文章|稿件|初稿|草稿|主标题|标题|配文|分发文案/gu, '')
+      .replace(/[（(](?:含|包含)?[和与及、\s]*[）)]|^只看$/gu, '')
       .replace(/请|麻烦|帮我|帮忙|给我|独立|分别|只需|按照|根据|针对|基于|各自|各|再|让|用|按|就|只|仅|的|和|与|及|并|、|\s/gu, '');
     return !!residual && !/^(?:只|仅|请)?(?:告诉我|给我|看看|看下|看一看).*(?:反馈|读完|愿意转发|愿意分享|读到哪|在哪.*划走)/u.test(part);
   });

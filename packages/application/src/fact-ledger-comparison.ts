@@ -186,6 +186,27 @@ export function factValues(text: string) {
     .map(s => s.key + (s.year ? ':' + s.year : ''));
 }
 
+// An invitation followed by a response does not establish that the
+// responder placed the call. Only flag a specific incoming communication
+// when the cited account describes the request and no incoming contact.
+export function unsupportedIncomingContact(claim: string, evidence: string) {
+  const match = /(?:接到|收到|等来|等到)(?:了)?([^，。！？、；：\n]+?)的(电话|来电|短信|邮件|消息|微信)/u.exec(claim);
+  if (!match || /(?:没|未|不|能否|是否|能不能|有没有|会不会|如果|假如)[^，。！？；]*$/u.test(claim.slice(0, match.index))) return false;
+  const channel = match[2]!;
+  return responseWithoutIncomingContact(evidence, channel);
+}
+
+export function responseWithoutIncomingContact(evidence: string, channel: string) {
+  const phone = channel === '电话' || channel === '来电';
+  const request = phone ? /打(?:了)?(?:一)?(?:个|通)?电话/u : /发(?:了)?(?:一)?(?:个|条|封)?(?:短信|邮件|消息|微信)/u;
+  const incoming = phone ? /来电|回电|打来|打过来|打上门|回拨|打给|给[^，。！？；]*打|接到|接听|接起|收到|等来|等到/u
+    : /发来|寄来|发给|收到|接到|回复|回信|等来|等到/u;
+  if (!phone && !evidence.includes(channel)) return false;
+  const clauses = evidence.split(/[。！？；\n]/u);
+  return clauses.some(line => request.test(line) && /(?:就|便|随即|马上|立刻|很快)(?:能|会|有人|有专人)?(?:来|到|上门|赶|处理|出发|接走|送来)/u.test(line)) &&
+    !clauses.some(line => (phone ? /电话|来电|回电|回拨/u.test(line) : line.includes(channel)) && incoming.test(line));
+}
+
 /** Find competing dates only for the same action in the supplied originals.
  * An unrelated date in the same report (including the publication date) is
  * never enough. A match is a reason to compare, not proof of either date. */

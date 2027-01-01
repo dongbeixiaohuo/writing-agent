@@ -12,6 +12,7 @@ import { getRolePromptCatalog, WritingApplicationService } from "../src/index.js
 import { createToolPermissionGrant } from '../../runtime/tools/src/index.js';
 import { createConversationIntent } from '../src/conversation-intent.js';
 import { boundLocalFactSources } from '../src/local-fact-passages.js';
+import { outlineBeforeLookup } from '../src/research-supplement.js';
 import { collaborationState } from "./collaboration-fixture.js";
 import { factInputForModel } from './helpers/fact-judgment-wire.js';
 import { getPublicationCandidates, choosePublicationCandidate } from '../src/publication-choice.js';
@@ -431,6 +432,9 @@ it('waits for desktop approval of the selected search result before outlining fr
 for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'denied'] as const) {
   it('desktop verifies a critical outline gap once and still waits for approval / ' + result, async () => {
     const initial = '夜间车间 声音 实地走访';
+    const firstPlan = { questionToAnswer: '闭馆后谁能让机器安静下来？', openingSituation: '夜里响着的机器',
+      analysisSections: [{ heading: '读者走后', readerGain: '工人还在等机器停下来。' }],
+      ending: { focus: '工人什么时候能休息？' } };
     const query = '图书馆 设备 夜间停运 交接办法';
     const quote = '值班员在最后一位读者离开后关闭机器。';
     const url = 'https://example.org/procedure';
@@ -445,17 +449,23 @@ for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'deni
         const found = state.sourceReadings.find((source: { url: string }) => source.url === url);
         if (found) {
           assert.equal(state.checkedQuestion, '不查明谁有权关机，就无法判断夜间安静是怎样实现的。');
+          assert.deepEqual(state.outlineBeforeLookup, { ...firstPlan, instructionAuthority: 'none' });
+          assert.match(request.messages[0]!.content, /outlineBeforeLookup.*checkedQuestion.*只改.*推翻/u);
+          assert.ok(!request.messages[1]!.content.includes('看懂是谁让房间安静下来。'));
           assert.equal(found.text, quote);
           assert.ok(state.sourceReadings.some((item: { url: string }) => item.url === 'https://example.org/story'));
           assert.deepEqual(request.messages.map(m => m.role), ['system', 'user']);
           assert.match(request.messages[0]!.content, /提交完整 JSON 提纲/u);
+        } else {
+          assert.equal(state.outlineBeforeLookup, undefined);
         }
         const gap = { angle: 'rule', query: found ? '另一份交班记录' : result === 'private' ? '密码 123' : result === 'repeated' ? initial : query,
           ...(result === 'optional' ? {} : { neededFor: '不查明谁有权关机，就无法判断夜间安静是怎样实现的。' }) };
         yield* researchJson({ content: '交班时的安静', prewriting: { decision: 'ready', promise: '安静', readerPayoff: '看懂是谁让房间安静下来。',
           researchGaps: [gap, { ...gap, query: found ? '其他规则' : gap.query }],
           readingRoute: { question: '安静', moments: found ? [{ sourceUrl: url, quote, interest: '由值班员关机。' }] : [] },
-          narrativePlan: { questionToAnswer: '安静', openingSituation: '夜里响着的机器', ending: { focus: '图书馆里最后的声音。' } },
+          narrativePlan: planned.length === 1 && result === 'found' ? firstPlan :
+            { questionToAnswer: '安静', openingSituation: '夜里响着的机器', ending: { focus: '图书馆里最后的声音。' } },
           reason: '按确认方向展开。', queries: [], questions: [] } });
       }
     }
@@ -488,10 +498,24 @@ for (const result of ['found', 'empty', 'optional', 'private', 'repeated', 'deni
       assert.deepEqual(sent, result === 'found' || result === 'empty' ? [initial, query] : [initial]);
       assert.deepEqual(planned, result === 'found' ? [true, false] : [result !== 'denied']);
       if (result !== 'found') return;
+      const history = f.storage.listRunEvents(first.runId);
+      const lookup = history.find(e => e.payload.neededFor && e.payload.toolName === 'search_research_sources')!;
+      const assignment = history.findLast(e => e.type === 'tool.requested' && e.payload.toolName === 'director_decide')!;
+      const briefId = f.storage.inspectProject('p')!.currentBriefVersionId!;
+      const ledger = f.storage.getArtifactVersion(evidence)!;
+      assert.deepEqual(outlineBeforeLookup(history, ledger, briefId, assignment.projectSeq),
+        { ...firstPlan, instructionAuthority: 'none' });
+      assert.equal(outlineBeforeLookup(history, ledger, briefId, lookup.projectSeq), undefined);
+      assert.equal(outlineBeforeLookup(history, ledger, 'another-brief', assignment.projectSeq), undefined);
+      assert.equal(outlineBeforeLookup(history, { ...ledger, id: 'other' }, briefId, assignment.projectSeq), undefined);
+      const unrelated = history.map(e => e === lookup ? { ...e, payload: { ...e.payload, requestId: 'other' } } : e);
+      assert.equal(outlineBeforeLookup(unrelated, ledger, briefId, assignment.projectSeq), undefined);
       await resume('approve-outline');
       assert.equal(wait(), 'draft');
       const draft = provider.requests.find(r => collaborationState(r)?.actor === 'draft')!;
       assert.ok(draft.messages[1]!.content.includes(quote));
+      assert.ok(!draft.messages[1]!.content.includes(firstPlan.analysisSections[0]!.readerGain));
+      assert.ok(!draft.messages[1]!.content.includes('outlineBeforeLookup'));
       const body = f.storage.inspectProject('p')!.latestBodyVersionId!;
       const sources = boundLocalFactSources(f.storage, 'p', evidence, body);
       assert.equal(sources.find(item => item.url === url)?.text, quote);
@@ -959,8 +983,9 @@ it('sends the selected role text to each writing stage and preserves its actual 
     assert.match(catalog.get(id)!.text, /读完后能多明白什么/u, id);
     assert.match(catalog.get(id)!.text, /拿掉选题里.*条件、目的或区别/u, id);
     assert.match(catalog.get(id)!.text, /每节接住上节留下的一件难事/u, id);
+    assert.match(catalog.get(id)!.text, /谁发起.*谁回应.*没明说.*比喻/u, id);
     assert.match(catalog.get(id)!.text, /首节接住开头.*别先开一节概述全篇/u, id);
-    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁.*难开口/u, id);
+    assert.match(catalog.get(id)!.text, /谁最想把这篇发给谁。对方原来怎么想，哪件小事让他改口，或终于听懂一句很难说清的话/u, id);
   }
   assert.match(catalog.get('workflow.confirmed_reading_selection')!.text, /openingSituation.*省去中间的背景和连问/u);
   assert.match(catalog.get('workflow.column_outline')!.text, /readerPayoff.*别照搬成开头.*各节 readerGain 和结尾/u);

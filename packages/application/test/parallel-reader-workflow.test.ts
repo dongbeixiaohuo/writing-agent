@@ -283,6 +283,37 @@ it('keeps a completed trial draft when the writer only appends a second explanat
   } finally { provider.release(); f.close(); }
 });
 
+it('gives the writer a comparison after everyone finishes without pretending a reader left', async () => {
+  const lead = '票上印着90元，学生只付35元。';
+  const echo = '换句话说，学生付35元，原本门票要90元。';
+  const body = ['# 一张票', lead, '## 谁买得了', echo, '她掏出学生证，窗口只收本市学校的证件。'].join('\n\n');
+  class Trial extends ReadersProvider {
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      const state = collaborationState(request);
+      const delta = readerSimulationFixtureIdentity(request) ? '读完\n原来还要本地的证件。\n没动作'
+        : state?.actor === 'draft' ? body
+        : state?.actor === 'reader_revision' ? JSON.stringify({ paragraphEdits: { edits: [] } }) : null;
+      if (delta === null) { yield* super.providerStream(request); return; }
+      this.requests.push(structuredClone(request));
+      yield { type: 'text_delta', delta };
+      yield { type: 'completed', finishReason: 'stop' };
+    }
+  }
+  const provider = new Trial();
+  const f = setup(provider);
+  try {
+    const { first, handle } = await reachReader(f);
+    await handle.result;
+    await f.resume(first.runId, 'trial-revisit').result;
+    const writer = provider.requests.map(r => collaborationState(r)).find(s => s?.actor === 'reader_revision') as any;
+    assert.equal(writer.exitTransitions, undefined);
+    assert.deepEqual(writer.compareParagraphs, ['p4']);
+    assert.match(writer.revisionFocus[0], /开头.*p4/u);
+    assert.equal(writer.paragraphs.find((p: {id: string}) => p.id === 'p2').editable, false);
+    assert.equal(f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content, body);
+  } finally { provider.release(); f.close(); }
+});
+
 it('a real exit plus repeated figures sends bound paragraph edits, not an outline to copy', async () => {
   const echo = '换句话说，学生付35元，原本门票要90元。';
   const lead = '票上印着90元，学生只付35元。';
@@ -311,6 +342,18 @@ it('a real exit plus repeated figures sends bound paragraph edits, not an outlin
     const find = (role: string) => provider.requests.map(r => collaborationState(r)).find(s => s?.actor === role);
     const writer = find('reader_revision') as any;
     assert.deepEqual(writer?.compareParagraphs, ['p2', 'p4']);
+    const revision = provider.requests.find(r => collaborationState(r)?.actor === 'reader_revision')!;
+    assert.match(revision.messages[0]!.content, /谁发起.*谁回应/u);
+    const exit = writer.exitTransitions[0];
+    assert.ok(writer.revisionFocus[0].includes(exit.lastSeen));
+    assert.ok(writer.revisionFocus[0].includes(exit.nextParagraph));
+    assert.match(writer.revisionFocus[0], /试删|压缩重复/u);
+    assert.ok(writer.revisionFocus[0].includes(writer.compareParagraphs.join('、')));
+    assert.match(writer.revisionFocus[0], /没改的段号不出现在 edits/u);
+    assert.ok(writer.paragraphs.some((p: {id:string, text:string}) =>
+      p.id === exit.lastSeen && p.text.endsWith(exit.visibleThrough.replace(/^…/u, ''))));
+    assert.ok(writer.paragraphs.some((p: {id:string, text:string}) =>
+      p.id === exit.nextParagraph && p.text.startsWith(exit.nextStartsWith)));
     assert.deepEqual(writer.sceneParagraphs, ['p5']);
     assert.equal(writer.paragraphs.find((p: {id:string}) => p.id === 'p4').text, echo);
     assert.equal(writer.currentArticle, undefined);

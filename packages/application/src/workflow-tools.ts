@@ -47,14 +47,14 @@ import { factSearchLimitations } from './fact-search-recovery.js';
 import { PREWRITING_JSON_SCHEMA, confirmedWritingFocus, isLegacyBookmarkOutline, isPracticalGuide, parsePrewriting, prewritingContent, validateReadingRoute, type PrewritingAssessment } from './prewriting.js';
 import { assertSourceArticleOutline, expectsIndependentEvidence, isInspirationReferenceUrl, sourceArticleOutlineNote, sourceArticleReferences, wechatArticleMaterials } from './source-article-writing.js';
 import { confirmedResearchTask, confirmedWritingDirection } from './conversation-intake.js';
-import { eventReports, openingSourceLine, researchReadings, revisionPassages, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceBoundary, writingSourceReading } from './research-readings.js';
+import { eventReports, followsPersonalStakes, openingSourceLine, researchReadings, revisionPassages, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, writingSourceBoundary, writingSourceReading } from './research-readings.js';
 import { queryHasPrivateDetails, usesPublicSources, withResearchSupplement, type OutlineSupplement } from './research-supplement.js';
 import { independentQueryKey } from './fact-search.js';
 import { JSON_SCHEMA as REVISION_COMPARISON_SCHEMA, parseRevisionComparison } from './revision-comparison.js';
 import { allReadersFinished } from './reader-simulation.js';
 import { applyParagraphEdits, articleParagraphs, PARAGRAPH_EDITS_SCHEMA, quoteParagraphIds } from './paragraph-revision.js';
-import { applyLintEdits, applyReaderParagraphs, safeTrialRevision, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, publicationWordingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
-  REVIEW_EXCERPT_SCHEMA, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
+import { retainedReviewReasons, applyLintEdits, applyReaderParagraphs, safeTrialRevision, applyStageReviewEdits, bindReviewExcerpt, isArticleHeading, isParagraphSpacingEdit, publicationWordingEdit, linkedRevisionParagraphs, normalizeArticleBlockSpacing, LINT_SUBMISSION_SCHEMA, REVIEW_EDITS_SCHEMA,
+  REVIEW_EXCERPT_SCHEMA, companionHeading, reviewTargetParagraphs, type LintSource, type ReviewExcerptSelection } from './focused-review.js';
 import { inlineMaterialContext } from './material-context.js';
 import { artifactReadProgress } from './artifact-read-progress.js';
 import { articleSourceFormFindings, withoutGeneratedSourceNote, assertEventOutline, assertStudyOutline, boundStudySources, orphanedStudyReferences, storyOrderCues, studyAttributionIssues } from './article-prose-lint.js';
@@ -142,7 +142,7 @@ export interface WritingWorkflowTools {
   assertReviewsBoundToDraft(runId: string): void;
   recoverLanguageReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   recoverPublicationReview(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
-  publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'content'>): { unchanged: boolean; issues: string[]; paragraphs?: { id: string; text: string }[] } | null;
+  publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'id' | 'content'>): { unchanged: boolean; issues: string[]; retained?: boolean; paragraphs?: { id: string; text: string }[] } | null;
   recoverCentralRevision(runId: string, events: readonly RuntimeEvent[]): ArtifactVersion | null;
   draftSubmissionRecoveryPolicy(runId: string): AgentRequestPolicy | null;
   reviewClosure(runId: string): ReviewClosure | null;
@@ -637,6 +637,10 @@ export function titleFocusForBody(storage: StoragePort, projectId: string, bodyV
   // A writer can change what happened in an example. Do not turn the
   // planner's proposed ending into a fact about the finished manuscript.
   if (!topic && !question) return undefined;
+  if (plan?.readingRoute && plan.narrativePlan?.analysisSections?.length &&
+    plan.narrativePlan.demonstration?.framing !== 'hypothetical' && followsPersonalStakes(topic ?? question)) {
+    return { topic, question, discovery: '让读者看见人物碰上的选择和意外，先不交代正文才解开的缘由和末尾那一幕。选题的估算和假设不作事实。' };
+  }
   return plan?.narrativePlan?.demonstration?.framing === 'hypothetical'
     ? { topic, question, framing: 'hypothetical' as const, exampleDurations: exampleDurations(body.content) }
     : { topic, question, readerPayoff: plan?.readerPayoff };
@@ -2646,7 +2650,7 @@ export function createWritingWorkflowTools(options: {
     return stageMarker(storage, projectId, runId, 'review_publish');
   }
 
-  function publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'content'>) {
+  function publicationRecheck(runId: string, body: Pick<ArtifactVersion, 'id' | 'content'>) {
     if (!usesFinalPublicationReview(storage, runId)) return null;
     const invalidation = storage.listArtifactVersions(projectId, 'report', `workflow-invalidated:${runId}`).at(-1);
     const reportId = invalidation?.reason === 'workflow-rework:central_revision' ? JSON.parse(invalidation.content).revisionReturnId : undefined;
@@ -2656,7 +2660,19 @@ export function createWritingWorkflowTools(options: {
     const before = storage.getArtifactVersion(saved.bodyVersionId);
     if (!before || before.projectId !== projectId || before.kind !== 'body') return null;
     const issues = saved.audit.newFindings.map(finding => `${finding.quote}\n${finding.issue}`);
-    if (normalizeArticleBlockSpacing(before.content) === normalizeArticleBlockSpacing(body.content)) return { unchanged: true, issues };
+    const unchanged = normalizeArticleBlockSpacing(before.content) === normalizeArticleBlockSpacing(body.content);
+    // The writer may dispute every finding. Require a complete, bound
+    // receipt, then let the publication reviewer decide on the current text.
+    const marker = usesReaderRevision(storage, runId) && stageMarker(storage, projectId, runId, 'central_revision');
+    if (marker && invalidation && marker.createdEventSeq > invalidation.createdEventSeq) {
+      const receipt = JSON.parse(marker.content);
+      if (receipt.reworkVersionId === invalidation.id && receipt.baseBodyVersionId === before.id &&
+          receipt.artifactVersionId === before.id && (!unchanged || body.id === before.id)) {
+        const reasons = retainedReviewReasons(receipt.reviewEdits, before.id, report.id, issues);
+        if (reasons) return { unchanged, issues: reasons, retained: true };
+      }
+    }
+    if (unchanged) return { unchanged, issues };
     const old = articleParagraphs(before.content);
     const next = articleParagraphs(body.content);
     const selected = new Set<number>();
@@ -2669,6 +2685,16 @@ export function createWritingWorkflowTools(options: {
     if (Math.max(changed, old.length - prefix - suffix) * 2 > next.length) return { unchanged: false, issues };
     for (let i = Math.max(0, prefix - 1); i < Math.min(next.length, prefix + changed + 1); i++) selected.add(i);
     for (const finding of saved.audit.newFindings) {
+      // A repaired sentence may no longer match the old quote. Its heading
+      // can remain unchanged and outside the local diff.
+      const linked = companionHeading(before.content, finding, old);
+      if (linked) {
+        const oldHeadings = old.filter(isArticleHeading);
+        const newHeadings = next.filter(isArticleHeading);
+        const ordinal = oldHeadings.findIndex(p => p.id === linked.paragraphId);
+        if (ordinal < 0 || oldHeadings.length !== newHeadings.length) return { unchanged: false, issues };
+        selected.add(next.indexOf(newHeadings[ordinal]!));
+      }
       for (const paragraph of reviewTargetParagraphs(body.content, finding.quote, next)) {
         const index = next.indexOf(paragraph);
         for (let i = Math.max(0, index - 1); i < Math.min(next.length, index + 2); i++) selected.add(i);

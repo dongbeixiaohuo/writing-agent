@@ -9,7 +9,7 @@ import type { ArtifactVersion, MaterialRecord } from '../../writing-core/src/ind
 import type { RuntimeEvent } from '../../runtime/session/src/index.js';
 import { intakeReportIds, intakeSearchReceipts, intakeTopicMatcher, writingDate } from '../src/intake-research.js';
 import { selectedResearchGaps } from '../src/light-research.js';
-import { readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, openingScene, eventDraftReadings, followsPersonalStakes, followsReaderDecision, earlyScenePosition, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
+import { closingSource, readerActionTarget, draftStudyBookmarks, eventWriterSource, eventAuthorContext, eventContrasts, personalSceneFilter, openingScene, eventDraftReadings, followsPersonalStakes, followsReaderDecision, earlyScenePosition, continuationScenePosition, selectedSceneActions, eventReports, eventReferences, hasReportedCase, narrativeContext, openingSourceLine, openingTestimony, reviewBookmarkMatches, recurringDetailContext, outlineSourceReadings, readingExcerpt, missedStoryContrasts, namedAlternatives, repeatsLead, reportedUpdates, reportedPlanCues, researchReadings, storyExcerpts, storyReferences, UNSELECTED_RESEARCH_BOUNDARY, draftReadingNotes, writingScopeNote, writingSourceReading } from '../src/research-readings.js';
 import { draftLocalMaterialContext, inlineMaterialContext } from '../src/material-context.js';
 import { sectionSourceLines, sourcePlanCues } from '../src/research-readings.js';
 import { factMaterialContext } from '../src/fact-context.js';
@@ -493,6 +493,17 @@ it('finds a return visit and an immediate change of plan in the visible report, 
   assert.equal(openingScene(extra, [{ ...readings[0]!, candidateOnly: true }]), undefined);
 });
 
+it('limits extra scene suggestions to the confirmed subject in the same source, not a shared narrative verb', () => {
+  const current = { sourceUrl: url, quote: '跟着学徒去窗口，又要重新交申请。' };
+  const other = { sourceUrl: url + '/b', quote: '师傅来窗口取件。' };
+  const scene = '学徒上午交件，下午又被退回。';
+  const include = personalSceneFilter('跟着学徒跑一趟，他要付出什么？', [current, other]);
+  assert.ok(include({ sourceUrl: url, quote: scene }));
+  assert.ok(!include({ sourceUrl: url, quote: '跟着货车到了码头。' }));
+  assert.ok(!include({ sourceUrl: other.sourceUrl, quote: scene }));
+  assert.ok(!include({ sourceUrl: url + '/other', quote: scene }));
+});
+
 it('keeps a witnessed follow-through beside a separate explanation without joining accounts', () => {
   const summary = '周五，记者在现场看到师傅来取件。';
   const action = '记者拍到师傅将退货拣出，随后跟着货车一路到了另一座城的仓库。';
@@ -559,6 +570,11 @@ it('retains the action after an obstacle only in a visible report selected for t
   const reason = '虽然夜班发了补贴，但车费更贵，工人还是结伴步行。';
   const named = '参与退票的是星河票务服务有限公司（以下简称“星河票务”）。';
   const split = '登记后，直接转给远航公司（简称“远航”），或留在原处由工作人员跟进。';
+  const follow = (...lines: string[]) => continuationScenePosition(lines.map(original =>
+    ({ original, position: 1, instructionAuthority: 'none' })), 1);
+  assert.equal(follow(scene, scene, '假如' + split, split), 4);
+  assert.equal(follow(scene, reason), 2);
+  assert.equal(follow(scene, named), undefined);
   assert.equal(namedAlternatives(split), true);
   assert.equal(namedAlternatives('假如' + split), false);
   assert.equal(repeatsLead(named, ['已有的消息：' + named.replace('，', ' ')]), true);
@@ -1153,4 +1169,21 @@ it('retains the binding for repeated source conditions while separating them fro
   assert.deepEqual(view.notes, [{ positions: [1, 3], limit }, { positions: [4], limit: '没有送达记录。' }]);
   assert.deepEqual(view.readings, entries.map(({ quote }) => ({ quote })));
   assert.equal(entries[0]?.useBoundary, limit);
+});
+
+it('reserves only a uniquely sourced closing detail, with the reporter’s own attribution intact', () => {
+  const quote = '返程时只剩两张空座';
+  const focus = '收在他的原话：“' + quote + '。”';
+  const url = 'https://example.org/journey';
+  const line = '据当地电台转述，一位司机说' + quote + '。';
+  const bookmarks = [{ sourceUrl: url, quote: line }];
+  const readings = [{ url: url + '/other', text: line }, { url, passages: ['车到了。', line] }];
+  assert.deepEqual(closingSource(focus, readings, bookmarks), { position: 2, original: line, instructionAuthority: 'none', reportedOnly: true });
+  const direct = '售票员说：“' + quote + '。”';
+  assert.equal(closingSource(focus, [{ url, text: direct }], [{ sourceUrl: url, quote: direct }])?.reportedOnly, false);
+  assert.equal(closingSource(focus, readings.slice(0, 1), bookmarks), undefined);
+  assert.equal(closingSource(focus, [{ url, text: line, candidateOnly: true }], bookmarks), undefined);
+  assert.equal(closingSource(focus, [{ url, passages: ['返程时只剩', '两张空座。'] }], bookmarks), undefined);
+  assert.equal(closingSource(focus, [{ url, text: line + '售票员也说' + quote + '。' }], bookmarks), undefined);
+  assert.equal(closingSource('这是“原话”吗？' + focus, readings, bookmarks), undefined);
 });

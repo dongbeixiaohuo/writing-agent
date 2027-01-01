@@ -5,7 +5,7 @@ import { editorialPlanFixture } from './collaboration-fixture.js';
 import { replayReadingHandoff, type ReadingHandoffFixture } from './reading-handoff-replay.js';
 import { confirmedWritingFocus, parsePrewriting } from '../src/prewriting.js';
 import { discoveryPreviews, type ResearchReading } from '../src/research-readings.js';
-import { selectedSourceCoverage } from '../src/research-supplement.js';
+import { outlineRevealReview, selectedSourceCoverage } from '../src/research-supplement.js';
 
 const direction = '老板说员工在乎钱，奖金规则却说不清。';
 const publicUrl = 'https://report.example.org/pay';
@@ -16,6 +16,25 @@ const source = (url: string, text: string) => ({
   url, finalUrl: url, text, bodyHash: createHash('sha256').update(text).digest('hex'),
   truncated: false, instructionAuthority: 'none' as const,
 });
+test('after lookup, reconnect an unbookmarked condition to one original and spot a reveal spent in the heading', () => {
+  const outline = {
+    openingSituation: '转岗要重新考证。',
+    analysisSections: [
+      { heading: '等一封邮件', readerGain: '报了名能进考场吗？收到“资格通过”还得等排班。' },
+      { heading: '回到“原来的班组”', readerGain: '工友们提出“带薪跟班”，还没有实施。' },
+    ],
+    ending: { focus: '回到他说的“原来的班组”。' },
+  };
+  const original = source('https://example.org/shift', '工友们建议试行“带薪跟班”。');
+  const prior = structuredClone(outline);
+  const notices = outlineRevealReview(outline, [original]);
+  assert.ok(notices.some(line => /第2节.*带薪跟班.*sourceReadings.*1/u.test(line)));
+  assert.ok(notices.some(line => /第2节小标题.*结尾/u.test(line)));
+  assert.deepEqual(outline, prior);
+  assert.doesNotMatch(notices.join(''), /资格通过/u);
+  assert.doesNotMatch(outlineRevealReview(outline, [original, { ...original, url: 'https://example.org/new' }]).join(''), /带薪跟班/u);
+});
+
 const query = '公开薪酬区间 年终奖 系数 分配规则 案例';
 const fixture: ReadingHandoffFixture = {
   brief: { schemaVersion: 1, topic: direction, genre: 'explanatory_analysis', audience: '职场读者',
@@ -121,6 +140,35 @@ test('an overlooked turn goes only to the planner and never overrides an approve
   assert.deepEqual(draft.writingPlan.readingRoute.moments.map((m: { quote: string }) => m.quote), [opening]);
 });
 
+test('outlines flag repeated reveals for the existing lookup pass without rewriting the original plan', () => {
+  const draft = {
+    openingSituation: '入职前，小郑已经交了押金。柜台回复“系统没有记录”。',
+    analysisSections: [
+      { heading: '还要再交一次吗', readerGain: '柜台回复“系统没有记录”，他只好带着收据再跑一趟。' },
+      { heading: '收据是谁开的', readerGain: '开收据的公司已经搬走，新门店查不到旧账。' },
+    ],
+    ending: { focus: '回顾三件事：入职前，小郑已经交了押金。柜台拒收，收据又找不到人认。' },
+  };
+  const before = structuredClone(draft);
+  assert.deepEqual(outlineRevealReview(draft), [
+    '开头与第1节有相同原话或整句',
+    '开头与结尾有相同原话或整句',
+    '结尾可能在逐项总结',
+  ]);
+  assert.deepEqual(draft, before);
+  assert.deepEqual(outlineRevealReview({
+    openingSituation: '从约定的试用期说起。', ending: { focus: '再讲两件事——合同和工资。' },
+  }), ['结尾可能在逐项总结']);
+  assert.deepEqual(outlineRevealReview({
+    openingSituation: '录取信到了。', ending: { focus: '留下一个问题：他还能回校报到吗？' },
+  }), []);
+  assert.deepEqual(outlineRevealReview({
+    ...draft, openingSituation: '小郑攥着收据站在新门店外。',
+    ending: { focus: '停在收据上那行已被注销的公司名。' },
+  }), []);
+  assert.deepEqual(outlineRevealReview({ openingSituation: '从母亲的话讲起。', ending: { focus: '停在她推门那一刻。' } }), []);
+});
+
 test('event commentary follows the reported process through the handoffs and sends open causes for a scoped comparison', async () => {
   const topic = '失物招领中断在哪里？';
   const url = 'https://local.example.org/story';
@@ -159,7 +207,9 @@ test('event commentary follows the reported process through the handoffs and sen
   const update = '目前服务台已经完成了交接登记系统的改造。';
   const detail = '失主为找回书包，请假又跑了一趟。';
   const secondVisit = '失主说上午到服务台还没找到，下午再次过来时发现书包已被人领走。';
-  const full = report + detail + update + secondVisit;
+  const detour = '记者拍到司机将包裹搬上货车，随后跟着货车一路到了另一座城的仓库。';
+  const fork = '过磅后，直接交给远航公司（简称“远航”），或由门店办理。';
+  const full = report + detail + update + detour + fork + secondVisit;
   for (const [subject, personal, decision = false] of [
     ['跟着失主找回书包，他要付出什么？', true],
     ['书包明明找到了，他却还得请假再跑一趟？从他再次递交申请的动作写起。', true],
@@ -170,7 +220,8 @@ test('event commentary follows the reported process through the handoffs and sen
   ] as const) {
     const flow = await replayReadingHandoff({ ...event, brief: { ...event.brief, topic: subject },
       rawAuthorText: [subject], assessment: { ...event.assessment, promise: subject,
-        narrativePlan: { questionToAnswer: subject, openingSituation: report, ending: { focus: '回到失主的难处。' } } },
+        narrativePlan: { questionToAnswer: personal ? '场馆的所有设备怎样维护？' : subject,
+          openingSituation: report, ending: { focus: '回到失主的难处。' } } },
       researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: full }] }),
       recordedResearch: { ...event.recordedResearch!,
         queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: full }]]]) },
@@ -178,10 +229,13 @@ test('event commentary follows the reported process through the handoffs and sen
         const state = read(request);
         assert.equal(state.readingTask.includes('试过的办法'), personal);
         if (personal) assert.match(state.readingTask, /题目没讲过.*最能看见变化的原句放前面/u);
+        const question = state.sketchSchema.properties.everydayQuestion.anyOf[0].description;
+        assert.equal(question.includes('选题中那个人'), personal);
+        assert.equal(question.includes('自己今天的决定'), !personal);
         assert.equal(state.readingTask.includes('判断问题'), decision);
         assert.equal(!!state.reportedUpdates, !personal && !decision);
         assert.ok(request.messages[1]!.content.includes(update));
-        return JSON.stringify({ everydayQuestion: subject, moments: [{ sourceUrl: url, quote: detail, interest: '请假的代价。' }] });
+        return JSON.stringify({ everydayQuestion: personal ? '我能不能跟车去仓库？' : subject, moments: [{ sourceUrl: url, quote: detail, interest: '请假的代价。' }] });
       },
     }, 'missing', {
       body: copy, finalPublication: true,
@@ -200,13 +254,44 @@ test('event commentary follows the reported process through the handoffs and sen
     const outline = read(flow.outlineRequest!);
     assert.equal(!!outline.reportedUpdates, !personal && !decision);
     const fields = outline.outlineOutputSchema.properties.prewriting.properties;
+    // The generation order must agree with the prompt, including the event-specific schemas.
+    assert.deepEqual(Object.keys(fields).slice(0, 3), ['readingRoute', 'narrativePlan', 'readerPayoff']);
+    assert.match(flow.outlineRequest!.messages[0]!.content, /先选 readingRoute.*再排 narrativePlan.*最后写 readerPayoff/u);
+    assert.match(flow.outlineRequest!.messages[0]!.content, /谁发起.*谁回应.*没明说.*比喻/u);
+    assert.match(fields.narrativePlan.properties.analysisSections.items.properties.readerGain.description,
+      /直接写.*不复述.*书签/u);
     assert.equal(fields.practicalFriction.description.includes('代价落到了谁身上'), personal);
     assert.equal(fields.narrativePlan.properties.analysisSections.description.includes('沿着人的遭遇'), personal);
+    assert.equal(Object.hasOwn(fields.narrativePlan.properties, 'questionToAnswer'), !personal);
     if (personal) {
+      assert.equal(read(flow.draftRequest!).writingPlan.narrativePlan.questionToAnswer, subject);
+      assert.match(fields.narrativePlan.properties.demonstration.description, /放进一节.*不重复/u);
       assert.match(fields.narrativePlan.properties.openingSituation.description, /只选一刻.*应对和代价留给首节/u);
       assert.match(flow.outlineRequest!.messages[0]!.content, /留给中后段.*整体变化不能反推/u);
       assert.match(flow.draftRequest!.messages[0]!.content, /后来的应对留到正文.*别拿整体变化推断/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /提纲.*转述.*原文.*readerPayoff/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /读者想讲给别人的那件事.*原话.*转发/u);
+      assert.match(read(flow.draftRequest!).materialGuidance, /首屏.*文件全名.*人物/u);
+      assert.equal(outline.directionToAssess, subject);
+      assert.equal(outline.readerPerspective, undefined);
+      assert.deepEqual(outline.discoveries, [{ sourceUrl: url, quote: detail }]);
+      const bookmark = fields.readingRoute.properties.moments.items.properties;
+      assert.match(bookmark.interest.description, /疑问.*不.*答案/u);
+      assert.match(bookmark.supportedClaim.description, /没有提到.*排除/u);
+      assert.match(fields.narrativePlan.properties.openingSituation.description, /留.*首节.*揭晓/u);
+      assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /停笔.*原话.*不.*清单/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.items.properties.readerGain.description, /下一步.*改变/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.items.properties.heading.description, /没说过.*动机/u);
+      assert.ok(Object.keys(outline).indexOf('directionToAssess') < Object.keys(outline).indexOf('outlineOutputSchema'));
+      assert.equal(outline.distinguish, undefined);
+      assert.ok(outline.sourceReadings.some((s: { text: string }) => s.text.includes(detour) && s.text.includes(fork)));
+      assert.ok(outline.contrastPassages.every((m: { quote: string }) => m.quote !== detour && m.quote !== fork));
       assert.equal(outline.openingCandidate?.quote, secondVisit);
+      const parts = Object.keys(fields.narrativePlan.properties);
+      assert.ok(parts.indexOf('ending') < parts.indexOf('analysisSections'));
+      assert.deepEqual(Object.keys(fields.narrativePlan.properties.analysisSections.items.properties), ['readerGain', 'heading']);
+      assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /选题中.*当事人/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.items.properties.heading.description, /保留.*条件/u);
       assert.equal(outline.openingCandidate?.instructionAuthority, 'none');
       assert.match(outline.openingCandidate.use, /首节并置.*作者指定的开头和顺序优先/u);
       assert.match(flow.outlineRequest!.messages[0]!.content, /放在开头或首节.*需要前情才能看懂/u);
@@ -215,7 +300,16 @@ test('event commentary follows the reported process through the handoffs and sen
       assert.match(flow.outlineRequest!.messages[0]!.content, /openingCandidate.*首节 readerGain.*再安排解释/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /首节从开头之后.*这一节才看见的事实/u);
       assert.match(fields.narrativePlan.properties.analysisSections.description, /末节和开头的答案.*第一次解释/u);
+      assert.doesNotMatch(fields.narrativePlan.properties.analysisSections.description, /写上一节留下的难题/u);
+      assert.match(fields.readerPayoff.description, /原话.*唯一/u);
+      assert.match(fields.readerPayoff.description, /原文.*范围/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.description, /换人.*选择或代价/u);
+      assert.match(flow.outlineRequest!.messages[0]!.content, /小标题.*readerGain.*readerPayoff.*同一批/u);
+      assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /末节.*同一处.*一次/u);
       assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /末节已经回答.*个人结果留白/u);
+      assert.match(fields.narrativePlan.properties.ending.properties.focus.description, /转述.*别标成原话/u);
+      assert.match(fields.narrativePlan.properties.analysisSections.items.properties.heading.description, /没写明谁主动/u);
+      assert.match(flow.draftRequest!.messages[0]!.content, /ending.focus.*留到最后/u);
       assert.match(flow.draftRequest!.messages[0]!.content, /同一幕.*只演一次.*上段停下的地方/u);
     }
     assert.equal(fields.readerPayoff.description.includes('可核对的具体对象'), !personal);
@@ -226,12 +320,19 @@ test('event commentary follows the reported process through the handoffs and sen
     assert.ok(flow.outlineRequest!.messages[1]!.content.includes(update));
     const draft = read(flow.draftRequest!);
     const prompt = flow.draftRequest!.messages[0]!.content;
+    // An approved explanation must not be the last account of the event the writer reads.
+    assert.ok(Object.keys(draft).indexOf('writingPlan') >= 0);
+    assert.ok(Object.keys(draft).indexOf('writingPlan') < Object.keys(draft).indexOf('sourceReadings'));
+    assert.match(prompt, /读者.*改口.*原文/u);
+    assert.match(prompt, /readerGain.*谁先.*回应/u);
     if (personal) {
       assert.equal(draft.sceneActions[0].original, secondVisit);
       assert.match(prompt, /sceneActions 第 1 项.*首节.*解释之前.*作者指定/u);
     } else assert.doesNotMatch(prompt, /sceneActions 第/u);
     const guidance = draft.materialGuidance;
     assert.equal(guidance.includes('前一刻的难处'), personal);
+    assert.equal(guidance.includes('首节才出现的解释别提前说'), personal);
+    assert.equal(guidance.includes('转述不加引号'), personal);
     assert.equal(guidance.includes('穿插写清他的职责'), !personal && !decision);
     assert.equal(guidance.includes('把内部要求留给能执行它的人'), decision);
     assert.match(guidance, /别补心理、日期或结果/u);
@@ -239,9 +340,70 @@ test('event commentary follows the reported process through the handoffs and sen
       const edit = flow.reviewRequests.find(request => read(request).stage === stage);
       assert.ok(edit, stage);
       assert.equal(edit.messages[0]!.content.includes('改变他选择的条件'), personal, stage);
+      assert.match(edit.messages[0]!.content, /谁发起.*谁回应/u);
       if (stage === 'central_revision') assert.match(edit.messages[0]!.content, /缺证时撤掉推断.*相反的断言/u);
     }
   }
+  // Older plans may call a reported detail a direct quotation. Keep the
+  // selected contrast, without teaching the writer to copy that attribution.
+  const personalQuestion = '跟着失主找回书包，他要付出什么？';
+  const paraphrase = '失主表示，取回书包还要再请半天假。';
+  const article = report + paraphrase;
+  const endingReplay = await replayReadingHandoff({ ...event,
+    brief: { ...event.brief, topic: personalQuestion }, rawAuthorText: [personalQuestion],
+    assessment: { ...event.assessment, promise: personalQuestion,
+      narrativePlan: { questionToAnswer: personalQuestion, openingSituation: report,
+        analysisSections: [
+          { heading: '谁能签收', readerGain: '送到了就有人签收吗？失主看见交接单仍旧空着。' },
+          { heading: '谁能帮忙取回', readerGain: '有人签收就不用再跑了吗？下一趟还得自己请假。' },
+        ],
+        ending: { focus: '最后留给失主的原话：“取回书包还要再请半天假。”' } },
+      readingRoute: { question: personalQuestion, moments: [
+        { sourceUrl: url, quote: report, interest: '交接单为什么空着？' },
+        { sourceUrl: url, quote: paraphrase, interest: '他还要付出什么？', supportedClaim: '这是失主原话。' },
+      ] } },
+    researchLedger: JSON.stringify({ claims: [{ claim_type: 'case_report', source_quote: article }] }),
+    recordedResearch: { ...event.recordedResearch!,
+      queries: new Map([[initialQuery, [{ url, title: '失物招领报道', content: article }]]]) },
+  }, 'missing', {
+    body: [report, '## 谁能签收', unknown + '。', '## 谁能帮忙取回', paraphrase, '大家都得请假。'].join('\n\n'), finalPublication: true,
+    answer(request, stage) {
+      if (stage === 'review_editor') return { content: '一次经历不能推出大家的情况。', findings: [
+        { quote: '大家都得请假。', kind: 'inference', severity: 'required', issue: '只提到了这位失主。',
+          repairTarget: '删去普遍判断。', evidenceIds: [] },
+      ] };
+      const { baseBodyVersionId, revisionFeedback } = read(request);
+      if (stage === 'central_revision') return { reviewEdits: { baseBodyVersionId, edits: [
+        { findingId: revisionFeedback.findings[0].id, kind: 'drop_claim' },
+      ] } };
+      return { lintEdits: { baseBodyVersionId, edits: [] } };
+    },
+  });
+  const writer = read(endingReplay.draftRequest!);
+  assert.equal(writer.writingPlan.readerPayoff, undefined);
+  const sections = writer.writingPlan.narrativePlan.analysisSections;
+  assert.match(sections[0].advance, /首次解开.*下一节/u);
+  assert.match(sections[1].advance, /上一节解释不了.*不要重列/u);
+  assert.equal(sections[1].heading, '谁能帮忙取回');
+  assert.equal(sections[0].readerGain, '失主看见交接单仍旧空着。');
+  assert.equal(sections[1].readerGain, '下一趟还得自己请假。');
+  assert.match(sections[0].advance, /送到了就有人签收吗？/u);
+  assert.doesNotMatch(sections[0].advance, /再跑|请假/u);
+  assert.match(sections[1].advance, /有人签收就不用再跑了吗？/u);
+  assert.doesNotMatch(sections[1].advance, /送到了/u);
+  assert.match(endingReplay.draftRequest!.messages[0]!.content, /advance.*不照抄/u);
+  assert.match(endingReplay.draftRequest!.messages[0]!.content, /引子到疑问.*第一个 ##/u);
+  const reviews = endingReplay.reviewRequests.map(read);
+  assert.equal(reviews.find(r => r.stage === 'review_editor').storyOrder, undefined);
+  const order = reviews.find(r => r.stage === 'central_revision').storyOrder;
+  assert.equal(order.firstSection, '谁能签收');
+  assert.deepEqual(order.closingAccount, { original: paraphrase, instructionAuthority: 'none', reportedOnly: true, sourceUrl: url });
+  assert.equal(writer.closingScene.original, paraphrase);
+  assert.equal(writer.closingScene.reportedOnly, true);
+  assert.ok(!writer.sceneActions?.some((s: { original: string }) => s.original === paraphrase));
+  assert.match(writer.writingPlan.narrativePlan.ending.focus, /报道转述/u);
+  assert.doesNotMatch(JSON.stringify(writer.writingPlan), /失主原话|失主的原话/u);
+  assert.equal(writer.writingPlan.readingRoute.moments[1].quote, paraphrase);
   const everydayQuestion = '交给服务台之后，失主就能领到吗？';
   const copied = await replayReadingHandoff({ ...event, rawAuthorText: [report, topic], columnSketch(request) {
     assert.deepEqual(read(request).authorWords, [topic]);

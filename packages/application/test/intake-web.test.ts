@@ -155,6 +155,8 @@ it('looks up a possible public event before the very first reply and resolves fo
   assert.match(before.messages[0]!.content, /相邻的原句一起摘进 quote.*另列.*别拼接.*别把经过只写在问题里/u);
   assert.ok(!before.tools?.length);
   assert.match(before.messages[1]!.content, /公开资料第5次/u);
+  assert.match(before.messages[0]!.content, /当事人以外.*实际后果.*担忧.*已经发生/u);
+  assert.match(after.messages[0]!.content, /谁会把原文发给谁.*需要看原文.*可比.*猜测/u);
   assert.match(after.messages[0]!.content, /先读包打听.*换方向要换发现/u);
   assert.match(after.messages[0]!.content, /先看各条 quote.*question 里的猜想不能当事实/u);
   assert.match(after.messages[0]!.content, /遮住最惊人的一幕.*原话.*开头和后来的发现.*待查环节/u);

@@ -1,9 +1,9 @@
-import { SOURCE_PROSE_GUIDANCE } from '../../writing-pack/src/expert-instructions.js';
+import { KEEP_ACTION_ROLES, SOURCE_PROSE_GUIDANCE } from '../../writing-pack/src/expert-instructions.js';
 
 export const ADVICE_ROLE_FIT = '先读清这段话的用意。作者在表达判断或留下追问时，允许问题留给读者，不把材料没回答的事变成读者要去做的事。只有正文给出或承诺给出做法时，才核对读者当时能取得的信息、权限和必要步骤。保留原文中有用的动作以及完成它确实需要联系的人。';
 export const ADVICE_ROLE_FIT_REVIEW = ADVICE_ROLE_FIT + '只有实际建议走不通时才提出这类意见，引用原来的操作句，说明卡在什么地方。';
 
-export const REVISION_SCOPE = '审校指出一句话推出了过强的结论，先试着删掉这句，再连读前后段。删后仍会误导，才在首次断言处改准。换准主语和动词，写到当事人实际做的那一步。结果未知就停在那里，不追加“材料没有写”或另一轮总结。同一处意见合并处理。结尾保留最有力的落点，别把审稿人担心的后果写成给读者的新叮嘱。';
+export const REVISION_SCOPE = KEEP_ACTION_ROLES + '审校指出一句话推出了过强的结论，先试着删掉这句，再连读前后段。删后仍会误导，才在首次断言处改准。换准主语和动词，写到当事人实际做的那一步。结果未知就停在那里，不追加“材料没有写”或另一轮总结。同一处意见合并处理。结尾保留最有力的落点，别把审稿人担心的后果写成给读者的新叮嘱。';
 
 export const COLUMN_PROSE_LIMITS = '同一个限定只在最有用的地方交代一次。把谁提出、谁观察到、实际到了哪一步写进事实句，别紧接着再给证据定性。只说到建议时别写成现行规定。结尾收在一个有分量的发现、场景或追问；确有价值的多变量分析放在展开这件事的段落。';
 

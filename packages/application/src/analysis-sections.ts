@@ -6,6 +6,23 @@ const markdown = unified().use(remarkParse);
 export const SECTION_LAYOUT_REQUIRED = 'BODY_SECTION_LAYOUT_REQUIRED';
 
 type Section = { heading: string; readerGain: string };
+// Keep the approved outline intact. A reader's question guides the writer,
+// but is not an occurrence, a line of dialogue or another heading to print.
+export function draftSectionDiscovery(section: Section, index: number, sections: readonly Section[]) {
+  const question = /^([^。！？!?“”‘’「」『』：:\n]+[？?])\s*(\S[\s\S]*)$/u.exec(section.readerGain);
+  const split = question && !/[？?]/u.test(question[2]!) &&
+    !/(?:问|说|答|喊|写道|想知道)[，,]\s*/u.test(question[1]!);
+  const focus = split ? '读者心里的问题（不写进正文）：' + question[1] : '';
+  return {
+    ...section,
+    advance: (index === 0 ? '在这节首次解开引子的疑问。' : '从上一节解释不了的一个动作或处境落笔，不回顾前情。') +
+      focus + (index + 1 < sections.length
+        ? '下一节的发现留给下一节。收在新的难处上，不写小结。'
+        : '让一个此前没出现的后果或选择收住这一节。不要重列各节答案，结尾另有细节时留到最后。'),
+    readerGain: split ? question[2]! : section.readerGain,
+  };
+}
+
 export type AnalysisSectionLayout = { sections: Section[]; omitSubheadings: boolean; preserveSections?: true };
 
 const authorPreamble = /^(?:(?:这篇(?:文章|稿)?|正文|全文|文章|我希望|我想|请|就|也|还是)\s*)+/u;
@@ -45,7 +62,7 @@ export function sectionLayoutPrompt(layout: AnalysisSectionLayout): string {
     alternatives.test(readerGain) && !alternatives.test(heading) ? [index + 1] : []);
   const scope = check.length
     ? `第${check.join('、')}节的说明列有不同可能。小标题只是工作名，按书签逐项核实，不能把备选做法并列成做过的事。可以写共同的结果或当事人的处境，作者指定的原句保留。` : '';
-  return `\n正文按确认提纲的 analysisSections 顺序逐节展开，共 ${layout.sections.length} 个 Markdown 二级小标题（##）。开头引子不另加小标题。每节第一句就往前走，别把小标题再念一遍。规则只在能看出当事人哪一步出了意外时讲，和这一步放在一起。讲过的分工、疑问和未知，后文直接用，不再列一轮。${scope}末节讲清最后一个发现就收住，回到开头时只留能读出新意思的细节，别再复述论证。作者没指定原句时，小标题可缩短，把提纲中的抽象术语换成读者听得懂的动作或追问。`;
+  return `\n正文按确认提纲的 analysisSections 顺序逐节展开，共 ${layout.sections.length} 个 Markdown 二级小标题（##）。开头引子不另加小标题。引子写到第一个意外就落下首个 ##，别在题前讲完首节。每节核对同一项的 heading 和 readerGain，能解开这个小标题的关键经过要在题下首次展开。demonstration 也归到解释它的那一节。下一节的关键事实留到下一个 ## 后面，别让后面的节只剩总结。换节先写上个解释没料到的事，再说它怎样改变了人的选择。若两句连着给出同一个答案，留有细节的那句。每节第一句就往前走，别把小标题再念一遍。规则只在能看出当事人哪一步出了意外时讲，和这一步放在一起。讲过的分工、疑问和未知，后文直接用，不再列一轮。${scope}末节讲清最后一个发现就收住，回到开头时只留能读出新意思的细节，别再复述论证。作者没指定原句时，小标题可缩短，把提纲中的抽象术语换成读者听得懂的动作或追问。`;
 }
 
 function sectionText(text: string): string {

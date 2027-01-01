@@ -327,6 +327,29 @@ function storySentences(passage: string) {
   return (passage.match(/[^。！？\r\n]+[。！？][”’」』]?/gu) ?? []).filter(text => text.length <= 160).map(text => text.trim());
 }
 
+// Keep a quoted closing detail out of the early-scene suggestions. An outline
+// can quote a reporter's paraphrase. Only surface the surrounding source line
+// when the approved bookmark and the actual writer input both contain it.
+export function closingSource(focus: string, readings: readonly {
+  url: string; candidateOnly?: boolean; text?: string; passages?: readonly string[];
+}[], moments: readonly StoryMoment[]) {
+  const quotes = [...focus.matchAll(/“([^“”]+)”|「([^「」]+)」/gu)];
+  if (quotes.length !== 1) return;
+  const detail = (quotes[0]![1] ?? quotes[0]![2]!).replace(/[。！？]$/u, '').trim();
+  if (!detail || /…|\.{3}/u.test(detail)) return;
+  const matches = readings.flatMap((source, index) => {
+    if (source.candidateOnly || !moments.some(m => m.sourceUrl === source.url && m.quote.includes(detail))) return [];
+    const passages = source.passages ?? (source.text ? [source.text] : []);
+    return passages.flatMap(text => storySentences(text).filter(line => line.includes(detail))
+      .map(original => ({ position: index + 1, original, instructionAuthority: 'none' as const })));
+  });
+  if (matches.length !== 1) return;
+  const scene = matches[0]!;
+  // Quoting a line of a report does not make it the interviewee's words.
+  // Never certify direct speech by punctuation alone.
+  return { ...scene, reportedOnly: !/[“「『"]/.test(scene.original) };
+}
+
 function storyLines(ledger: ArtifactVersion | null, titleSourceIds?: ReadonlySet<string>) {
   return selectedStories(ledger, titleSourceIds).flatMap(source => storySentences(source.quote)
     .map(text => ({ evidence_id: source.lead.evidenceId, text, source })));
@@ -389,6 +412,32 @@ export function namedAlternatives(quote: string) {
   return reportedFork(quote) && namesSubject(quote);
 }
 
+const topicWords = new Intl.Segmenter('zh', { granularity: 'word' });
+
+function sceneTerms(direction: string) {
+  // Narrative directions and question words can occur in unrelated scenes.
+  const framing = /^(?:跟着|跟随|走近|回到|切入|写起|说起|讲起|追问|为什么|怎么|怎样|如何|什么|是否|还是|已经|直接|一位|一个|一次|自己|他们|我们|读者|当事人)$/u;
+  return [...topicWords.segment(direction)].flatMap(t =>
+    t.isWordLike && /^\p{L}\p{L}+$/u.test(t.segment) && !framing.test(t.segment) ? [t.segment] : []);
+}
+
+// Only promote a second scene when the chosen topic and a located discovery
+// in this very source share a term with it. This is a cue, not proof of identity.
+// All sources and discoveries remain available even when phrased differently.
+export function personalSceneFilter(direction: string, picked: readonly StoryMoment[]) {
+  const terms = sceneTerms(direction);
+  const anchors = new Map<string, Set<string>>();
+  for (const { sourceUrl, quote } of picked) {
+    const words = anchors.get(sourceUrl) ?? new Set<string>();
+    for (const term of terms) if (quote.includes(term)) words.add(term);
+    anchors.set(sourceUrl, words);
+  }
+  return ({ sourceUrl, quote }: StoryMoment) => {
+    const words = anchors.get(sourceUrl);
+    return !!words && [...words].some(word => quote.includes(word));
+  };
+}
+
 // These are optional callouts, never the source text or the established route.
 // Keep a witnessed sequence, not every dramatic reversal of the same incident.
 export function eventContrasts(extra: StoryMoment[], picked: readonly StoryMoment[]) {
@@ -427,6 +476,16 @@ export function earlyScenePosition(actions: ReturnType<typeof selectedSceneActio
   return item && actions.indexOf(item) + 1;
 }
 
+// The second reference is a lead for the writer, never evidence that
+// these reports describe the same people or the same event.
+export function continuationScenePosition(actions: ReturnType<typeof selectedSceneActions>, opening: number) {
+  const lead = actions[opening - 1]?.original;
+  if (!lead) return;
+  const next = actions.find(({ original }) => !repeatsLead(original, [lead]) &&
+    (reportedFork(original) || reportedContrast(original) || reportedObstacle(original)));
+  return next && actions.indexOf(next) + 1;
+}
+
 function namesSubject(line: string) {
   return /[（(](?:以下|下文)?(?:简称|称为)/u.test(line) && !/[？?]|如果|假如|假设|预计/u.test(line);
 }
@@ -434,13 +493,17 @@ function namesSubject(line: string) {
 // The writer may only look back into reports that made it into both
 // the confirmed route and the actual request, including after truncation.
 export function selectedSceneActions(readings: readonly { url: string; text: string; candidateOnly?: boolean }[],
-  reports: ReturnType<typeof eventReports>, bookmarks: readonly StoryMoment[]) {
+  reports: ReturnType<typeof eventReports>, bookmarks: readonly StoryMoment[], personalDirection?: string) {
+  const terms = personalDirection && sceneTerms(personalDirection);
   const actions = readings.flatMap((reading, index) => {
     if (reading.candidateOnly || !reports.some(r => r.type === 'case_report' && r.source.url === reading.url &&
       r.source.text.includes(reading.text))) return [];
     const selected = bookmarks.filter(b => b.sourceUrl === reading.url && b.quote && reading.text.includes(b.quote));
     if (!selected.length) return [];
-    const lines = storySentences(reading.text);
+    // Do not reintroduce a competing lead in the handoff. The approved
+    // bookmarks take precedence even when the topic used different words.
+    const lines = storySentences(reading.text).filter(line => !terms ||
+      selected.some(b => line.includes(b.quote) || b.quote.includes(line)) || terms.some(word => line.includes(word)));
     const name = lines.find(namedAlternatives) ?? lines.find(namesSubject);
     // Preserve the witnessed follow-through in the writer's reduced source
     // view, even when a different report supplied the explanation.

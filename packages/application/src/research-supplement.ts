@@ -4,7 +4,7 @@ import type { SessionStore } from '../../runtime/session/src/index.js';
 import { ToolExecutionFault, ToolRegistry, type ToolDefinition, type ToolExecutionContext } from '../../runtime/tools/src/index.js';
 import { createFactSearchTools, factSearchResultUrls, independentQueryKey, OUTLINE_SEARCH_ORIGIN, savedNumberedSearchResults, type FactSearchResult } from './fact-search.js';
 import { createFactSourceTool } from './fact-web.js';
-import { describesExchange, type ConfirmedWritingFocus, type PrewritingAssessment } from './prewriting.js';
+import { describesExchange, PrewritingSchema, type ConfirmedWritingFocus, type PrewritingAssessment } from './prewriting.js';
 import { hasCalculationDetails, SELECTED_RESEARCH_EXCERPT_LIMIT, type ResearchReading } from './research-readings.js';
 
 type ResearchSearch = ReturnType<typeof createFactSearchTools>;
@@ -156,6 +156,70 @@ export function criticalOutlineReceipt(events: Events, research: ArtifactVersion
     event.projectId === request.projectId && event.projectSeq > request.projectSeq && event.operationId === request.operationId &&
     asObject(event.payload.result)?.callId === request.operationId && asObject(event.payload.result)?.toolName === 'search_research_sources');
   return results.length === 1 ? results : [];
+}
+
+// The lookup starts inside submit_writing_stage. Its requestId identifies
+// the tentative plan even after a restart, without replaying tool history.
+export function outlineBeforeLookup(events: Events, research: ArtifactVersion, briefVersionId: string, assignmentSeq: number) {
+  const search = criticalOutlineAttempt(events, briefVersionId);
+  if (!search || search.projectSeq <= assignmentSeq || typeof search.payload.requestId !== 'string' ||
+      !criticalOutlineReceipt(events, research, briefVersionId).length) return;
+  const submissions = events.filter(event => event.type === 'tool.requested' && event.projectId === search.projectId &&
+    event.runId === search.runId && event.projectSeq > assignmentSeq && event.projectSeq < search.projectSeq &&
+    event.payload.requestId === search.payload.requestId && event.payload.actor === 'outline' &&
+    event.payload.toolName === 'submit_writing_stage');
+  if (submissions.length !== 1) return;
+  const args = asObject(submissions[0]!.payload.arguments);
+  if (args?.stage !== 'outline') return;
+  const plan = PrewritingSchema.safeParse(args.prewriting);
+  if (!plan.success || !plan.data.narrativePlan) return;
+  // Only the structure is a reference. Rebind quotes and claims against
+  // sourceReadings instead of passing the first pass's summaries as evidence.
+  const { questionToAnswer, openingSituation, analysisSections, ending } = plan.data.narrativePlan;
+  return { questionToAnswer, openingSituation, analysisSections, ending: { focus: ending.focus }, instructionAuthority: 'none' };
+}
+
+// A lookup preserves the working outline. Flag locations to reread on that
+// same pass, never delete prose or treat a repeated phrase as a factual error.
+export function outlineRevealReview(plan: Pick<NonNullable<PrewritingAssessment['narrativePlan']>,
+  'openingSituation' | 'analysisSections' | 'ending'>,
+  readings: readonly Pick<ResearchReading, 'text' | 'url'>[] = []) {
+  const notes = new Set<string>();
+  const first = new Map<string, string>();
+  const quotations = (passage: string) => [...passage.matchAll(/[“「『"]([^“”「」『』"\n]+)[”」』"]/gu)].map(m => m[1]!);
+  function read(place: string, passage: string) {
+    for (const item of [...quotations(passage), ...passage.split(/[。！？；：\n]/u)]) {
+      const phrase = item.replace(/\s/gu, '');
+      if (!phrase) continue;
+      const earlier = first.get(phrase);
+      if (!earlier) first.set(phrase, place);
+      else if (earlier !== place) notes.add(earlier + '与' + place + '有相同原话或整句');
+    }
+  }
+  read('开头', plan.openingSituation);
+  plan.analysisSections?.forEach((section, index) => {
+    const place = '第' + (index + 1) + '节';
+    read(place, section.readerGain);
+    // Headings can spend the ending before the story gets there. Do not
+    // count a phrase repeated between the heading and its own section.
+    for (const item of quotations(section.heading)) {
+      const phrase = item.replace(/\s/gu, '');
+      if (phrase && !first.has(phrase)) first.set(phrase, place + '小标题');
+    }
+    // Reconnect the plan to the actual text, not the planner's gloss. A
+    // unique source is a place to reread, never a verified fact or a quota.
+    for (const phrase of quotations(section.readerGain)) {
+      const sources = readings.flatMap((row, i) => row.text.includes(phrase) ? [i + 1] : []);
+      if (sources.length === 1) notes.add(place + '的“' + phrase + '”见 sourceReadings 第' + sources[0] + '份，核对原文上下文');
+    }
+  });
+  read('结尾', plan.ending.focus);
+  const recap = /逐一(?:列出|回顾|总结)|(?:总结|概括|重述|梳理)(?:前文|各节|全文)/u;
+  const list = /(?:几|两|[二三四五六七八九十]|[2-9])(?:件事|个(?:方面|问题|原因|环节|选择)|点)\s*(?:[：:]|—+)/u;
+  if (recap.test(plan.ending.focus) || list.test(plan.ending.focus)) {
+    notes.add('结尾可能在逐项总结');
+  }
+  return [...notes];
 }
 
 /** Supplemented sources stay bound to the same run, research and brief. */
