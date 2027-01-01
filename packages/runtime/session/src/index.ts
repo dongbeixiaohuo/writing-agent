@@ -347,6 +347,9 @@ export interface RecoveredRun {
 }
 
 export interface ResumeRunInput {
+  /** Explicit continuation after the author accepted edits while the model was unavailable. */
+  readonly retryBody?: { markerId: string; bodyVersionId: string };
+  readonly resumeMessage?: string;
   /** Application-validated search decision, committed atomically with run.resumed. */
   readonly factSearchDecision?: { readonly requestId: string; readonly action: 'retry' | 'extend' | 'continue' };
   readonly checkpointDecision?: { readonly markerId: string; readonly intent: string; readonly receiptId: string };

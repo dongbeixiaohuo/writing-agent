@@ -4996,3 +4996,48 @@ it('final-publication draft repairs only the flagged paragraph, without replayin
       draft.replace('手头的材料不能说明乘客是谁。', replacement));
   } finally { f.close(); }
 });
+
+it('routes a plain continuation back to the paused assignment after a legacy gateway upgrade without a discussion loop', async () => {
+  class Maintenance extends CollaborationProvider {
+    offline = true;
+    protected override async *providerStream(request: ModelRequest): AsyncIterable<ProviderStreamEvent> {
+      if (this.offline && collaborationState(request)?.actor === 'review_editor') {
+        yield { type: 'error', error: { code: 'MODEL_RESPONSE_INVALID', message: '模型服务在流中报告错误',
+          providerDetail: 'HTTP 503 gateway_upgrading', retryable: false } };
+        return;
+      }
+      yield* super.providerStream(request);
+    }
+  }
+  const provider = new Maintenance();
+  const f = setup(provider, 'co_creation');
+  const bridge = createApplicationBridge({ service: f.app, workspaceId: 'gateway-test',
+    model: { model: 'mock', providerLabel: 'test', credentialReference: 'test', parameters: {}, budget: f.input.budget } });
+  try {
+    const first = await f.app.runDraft(f.input);
+    for (const stage of ['outline', 'draft']) {
+      await f.app.resumeDraft(withCheckpointIntent(f.storage, { ...f.input, runId: first.runId, decision: 'resume',
+        operationId: 'approve-' + stage, expectedProjectRevision: f.storage.inspectProject('p')!.revision })).result;
+    }
+    await bridge.selectSession('p', first.sessionId);
+    const snapshot = bridge.getSnapshot();
+    const recovery = snapshot.recoverableRuns.find(item => item.runId === first.runId);
+    assert.equal(recovery?.stopReason, 'PROVIDER_UNAVAILABLE');
+    assert.equal(recovery?.modelFailure?.evidence?.responseIssue, 'gateway_maintenance');
+    assert.equal(recovery?.canResumeByMessage, true);
+    const length = f.storage.listRunEvents(first.runId).length;
+    provider.offline = false;
+    const answer = await bridge.sendMessage('继续', { operationId: 'retry-natural' });
+    assert.equal(answer.runId, first.runId);
+    const deadline = Date.now() + 10000;
+    while (f.storage.getRun(first.runId)?.status === 'running') {
+      if (Date.now() > deadline) throw new Error('retry did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const after = f.storage.listRunEvents(first.runId).slice(length);
+    assert.equal(after.find(e => e.type === 'run.resumed')?.payload.preservePendingAssignment, true);
+    assert.equal(after.find(e => e.type === 'run.resumed')?.payload.resumeMessage, '继续');
+    assert.deepEqual(after.filter(e => e.type === 'request.dispatch_attempted' && e.payload.actor !== 'director').map(e => e.payload.actor), ['review_editor']);
+    assert.equal(after.at(-1)?.payload.stage, 'review_editor');
+  } finally { bridge.dispose(); f.close(); }
+});

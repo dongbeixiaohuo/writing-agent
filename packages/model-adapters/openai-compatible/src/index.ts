@@ -11,7 +11,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { CONFLICTING_RESPONSE_ID, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, PROVIDER_STREAM_ERROR, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
+import { serviceUnavailableInStream, CONFLICTING_RESPONSE_ID, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, PROVIDER_STREAM_ERROR, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 
 export interface OpenAICompatibleModelCapabilities {
   readonly tools: CapabilitySupport;
@@ -569,6 +569,10 @@ export function openAIStreamError(error: Record<string, unknown>, redact: readon
         : /\b(?:invalid_api_key|authentication_error|permission_denied)\b/u.test(fields) ? 'AUTH_FAILED' : 'MODEL_RESPONSE_INVALID';
   if (code === 'MODEL_RESPONSE_INVALID' && isModelContentFilter(error.code, error.type, providerDetail)) {
     return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false,
+      ...(providerDetail === undefined ? {} : { providerDetail }) };
+  }
+  if (code === 'MODEL_RESPONSE_INVALID' && serviceUnavailableInStream(fields)) {
+    return { code: 'PROVIDER_UNAVAILABLE', message: PROVIDER_STREAM_ERROR, retryable: true,
       ...(providerDetail === undefined ? {} : { providerDetail }) };
   }
   return { code, message: PROVIDER_STREAM_ERROR, retryable: code === 'RATE_LIMITED' || code === 'PROVIDER_UNAVAILABLE',

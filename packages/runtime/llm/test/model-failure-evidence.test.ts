@@ -36,6 +36,11 @@ test('all three protocols preserve evidence and distinguish billing, throttling 
     assert.equal(rate.retryAfterMs, 7000);
     assert.match(modelServiceFailure(rate.code, undefined, { retryAfterMs: rate.retryAfterMs! })!.detail, /7 秒/u);
 
+    const maintenance = await fail(async () => new Response(
+      'event: error\ndata: {"type":"error","error":{"type":"gateway_upgrading","message":"HTTP 503 gateway_upgrading"}}\n\n',
+      { headers: { 'content-type': 'text/event-stream' } }));
+    assert.equal(maintenance.code, 'PROVIDER_UNAVAILABLE', Provider.name);
+    assert.equal(maintenance.retryable, true);
     const rejected = await fail(async () => new Response(new ReadableStream({
       start(controller) { controller.error(new Error('private response body')); },
     }), { status: 401, headers }));
