@@ -246,7 +246,9 @@ export function checkpointCopy(
     eyebrow: `${recovery.modelFailure?.actorLabel ? `${recovery.modelFailure.actorLabel} · ` : ''}模型请求 · 已保存内容保留`,
     title: serviceFailure.title,
     description: [modelConnectionLabel(recovery.modelFailure?.connectionTarget), serviceFailure.detail,
-      serviceFailure.remediation, '已保存的成果和确认仍会沿用。'].filter(Boolean).join(' '),
+      serviceFailure.remediation, recovery.canResumeByMessage
+        ? `点「重试这一步」或输入“继续”，${recovery.retryBodyVersionId ? '用你刚接受修改的稿件' : '从已保存的进度'}接着完成${recovery.modelFailure?.actorLabel ?? '这一步'}。`
+        : '已保存的成果和确认仍会沿用。'].filter(Boolean).join(' '),
     feedbackPlaceholder: '', primaryAction: '重试这一步',
   }
   if (recovery.stopReason === 'DRAFT_SUBMISSION_RECOVERY_REQUIRED') return {
@@ -377,6 +379,7 @@ export function recoveryContinueAction(recovery: RecoverableRunSummary): Recover
 export function composerRecoveryMode(runs: readonly RecoverableRunSummary[], sessionId: string): 'answer' | 'decision' | null {
   const pending = runs.filter(run => run.sessionId === sessionId && run.stopReason !== 'FACT_CHECK_BLOCKED' &&
     !isDirectionRetry(run.stopReason) && !isConversationTurnRetry(run.stopReason))
+  if (runs.filter(run => run.sessionId === sessionId).length === 1 && pending[0]?.canResumeByMessage) return 'answer'
   if (pending.some(run => run.stopReason === 'WRITING_INPUT_REQUIRED' || run.stopReason === 'CO_CREATION_CHECKPOINT' || run.checkpointApproval)) return 'answer'
   return pending.length > 0 ? 'decision' : null
 }

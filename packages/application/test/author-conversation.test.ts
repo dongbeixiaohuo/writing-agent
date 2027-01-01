@@ -1336,3 +1336,34 @@ it('remembers and forgets preferences from contextual decisions without a magic 
     assert.equal(getApprovedAuthorPreferences(f.storage).rules.length, 0);
   } finally { f.close(); }
 });
+
+it('hands off only the current advice, rejects unchanged and split replacements, and previews the actual change', async () => {
+  const provider = new AuthorProvider([{ name: 'respond_author', args: { reply: '末段建议改成“天亮了”。' } }]);
+  const f = setup(provider);
+  try {
+    const bodyId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    const blocks = f.storage.getBodyDocument(bodyId)!.blocks;
+    const last = blocks.at(-1)!;
+    assert.ok((await f.service.startAuthorTurn(input('结尾怎么收？')).result).ok);
+    const reviser = new WritingApplicationService({ storage: f.storage, provider: withIntentFixture(provider, ['revise_body', null]) });
+    const revise = (content: string) => ({ name: 'propose_author_revision', args: { edits: [
+      { blockId: blocks[0]!.id, content: blocks[0]!.content }, { blockId: last.id, content },
+    ] } });
+    provider.calls.push(revise('错了。\n\n另起一段。'), revise(last.content), revise('天亮了。'));
+    const result = await reviser.startAuthorTurn(input('就按你说的改。')).result;
+    const requests = provider.requests.filter(r => r.tools?.some(tool => tool.name === 'propose_author_revision'));
+    assert.equal(requests.length, 3);
+    assert.match(JSON.stringify(requests[0]!.messages), /previousAdvice.*末段建议/);
+    assert.match(JSON.stringify(requests[1]!.messages), /edits\[1\].content.*收到了 2 段/);
+    assert.match(JSON.stringify(requests[2]!.messages), /每段和原稿相同/);
+    assert.ok(result.ok, JSON.stringify(result));
+    const proposals = f.storage.listRevisionProposals('p');
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0]?.edits.length, 1);
+    assert.equal(f.storage.inspectProject('p')!.latestBodyVersionId, bodyId);
+    const accepted = f.storage.acceptRevisionProposal({ projectId: 'p', proposalId: proposals[0]!.id, operationId: 'accept-real-change',
+      expectedProjectRevision: f.storage.inspectProject('p')!.revision, actor: { kind: 'user', id: 'tester' } });
+    assert.ok(accepted.ok);
+    assert.match(f.storage.getArtifactVersion(f.storage.inspectProject('p')!.latestBodyVersionId!)!.content, /第一段保留。\n\n天亮了。$/u);
+  } finally { f.close(); }
+});

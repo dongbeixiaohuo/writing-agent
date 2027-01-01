@@ -968,3 +968,36 @@ for (const decision of ["resume", "retry_unknown"] as const) {
     }
   });
 }
+
+it('resumes language review on the accepted body after a gateway outage through the desktop bridge', async () => {
+  const f = setup({ maxRetries: 0 });
+  let connected: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+  try {
+    const run = await f.app.runDraft(f.input);
+    for (let n = 0; n < 4; n++) await approveCurrentCheckpoint(f, run.runId, 'advance-' + n);
+    let offline = true;
+    f.provider.stub = (_, state) => offline && state.actor === 'language_review'
+      ? [{ type: 'error', error: { code: 'PROVIDER_UNAVAILABLE', message: 'HTTP 503', retryable: true } }] : undefined;
+    await approveCurrentCheckpoint(f, run.runId, 'approve-before-outage');
+    connected = await connectDesktop(f.app, f, run.sessionId);
+    const desk = connected.desktop;
+    const recovery = () => desk.getSnapshot().recoverableRuns.find(item => item.runId === run.runId);
+    assert.equal(recovery()?.stopReason, 'PROVIDER_UNAVAILABLE');
+    const baseBodyVersionId = f.storage.inspectProject('p')!.latestBodyVersionId!;
+    const block = f.storage.getBodyDocument(baseBodyVersionId)!.blocks.at(-1)!;
+    const preview = await desk.proposeRevision({ baseBodyVersionId, instruction: '改结尾', edits: [{
+      type: 'replace', targetBlockId: block.id, baseBlockHash: block.contentHash, content: '我出门时，雨停了。',
+    }] });
+    const accepted = await desk.acceptRevision(preview.proposalId);
+    assert.equal(accepted.status, 'created');
+    assert.equal(recovery()?.retryBodyVersionId, accepted.versionId);
+    const before = f.provider.requests.length;
+    offline = false;
+    assert.equal((await desk.sendMessage('接着往下写吧')).runId, run.runId);
+    await waitForRun(f.storage, run.runId);
+    const state = collaborationState(f.provider.requests[before]!);
+    assert.equal(state?.actor, 'language_review');
+    assert.equal(state?.baseBodyVersionId, accepted.versionId);
+    assert.equal(f.storage.listRunEvents(run.runId).at(-1)?.payload.stage, 'language_review');
+  } finally { connected?.close(); f.close(); }
+});

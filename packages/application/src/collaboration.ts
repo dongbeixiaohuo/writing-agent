@@ -206,6 +206,12 @@ const isDirectorDecision = (event: AssignmentEvent) => event.type === 'tool.comp
 const assignmentFor = (event: AssignmentEvent | undefined): Assignment | undefined =>
   (event?.payload.result as { result?: { collaboration?: Assignment } } | undefined)?.result?.collaboration;
 
+export function pendingWritingAssignment(events: readonly AssignmentEvent[]) {
+  const segment = events.slice(Math.max(0, assignmentResumeBoundary(events)));
+  const assignment = assignmentFor(segment.findLast(isDirectorDecision));
+  return assignment?.status === 'dispatched' ? assignment : undefined;
+}
+
 export function hasPendingEarlyWritingAssignment(events: readonly AssignmentEvent[]): boolean {
   const segment = events.slice(Math.max(0, assignmentResumeBoundary(events)));
   const decision = segment.findLastIndex(isDirectorDecision);
@@ -288,7 +294,8 @@ export function createWritingCollaboration(options: {
     const prewritingReturn = workflow.pendingPrewritingReturn(runId);
     const editorialRecovery = workflow.editorialRecovery(runId);
     const approvedCentralRevision = nextStage === 'language_review' && !revisionReturn && !prewritingReturn && !editorialRecovery &&
-      workflow.confirmedCentralRevision(runId);
+      (workflow.confirmedCentralRevision(runId) || (!!confirmedBodyVersionId &&
+        (events.findLast(e => e.type === 'run.resumed')?.payload.retryBody as { bodyVersionId?: string } | undefined)?.bodyVersionId === confirmedBodyVersionId));
     const resume = events.findLastIndex((event) => event.type === "run.resumed");
     const segment = events.slice(Math.max(0, resume));
     // The persisted resume decision distinguishes a retry from a new author instruction.

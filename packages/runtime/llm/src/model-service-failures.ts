@@ -30,8 +30,19 @@ export function isModelContentFilter(code: unknown, type: unknown, detail: unkno
     /^output data may contain inappropriate content[.!。]?$/iu.test(detail.trim()));
 }
 
-export function recordedModelFailureCode<T extends string | null>(code: T, providerDetail: unknown): T | 'MODEL_CONTENT_FILTERED' {
-  return code === 'MODEL_RESPONSE_INVALID' && isModelContentFilter(null, null, providerDetail) ? 'MODEL_CONTENT_FILTERED' : code;
+/** Some gateways report an HTTP error inside an otherwise successful event stream. */
+export function gatewayMaintenance(detail: unknown): boolean {
+  return typeof detail === 'string' && /(?:\b(?:gateway_upgrading|gateway_maintenance|maintenance_mode)\b|(?:网关|服务|系统)正在(?:升级|维护))/iu.test(detail);
+}
+
+export function serviceUnavailableInStream(detail: unknown): boolean {
+  return gatewayMaintenance(detail) || (typeof detail === 'string' && /\bHTTP(?:\/\d(?:\.\d)?)?\s+503\b/iu.test(detail));
+}
+
+export function recordedModelFailureCode<T extends string | null>(code: T, providerDetail: unknown): T | 'MODEL_CONTENT_FILTERED' | 'PROVIDER_UNAVAILABLE' {
+  if (code !== 'MODEL_RESPONSE_INVALID') return code;
+  if (isModelContentFilter(null, null, providerDetail)) return 'MODEL_CONTENT_FILTERED';
+  return serviceUnavailableInStream(providerDetail) ? 'PROVIDER_UNAVAILABLE' : code;
 }
 
 export function isModelQuotaError(status: number | undefined, fields: string): boolean {

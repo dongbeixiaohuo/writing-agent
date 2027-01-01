@@ -250,7 +250,7 @@ export interface ModelFailureEvidence {
     connectionIssue?: 'dns' | 'tls' | 'disconnected' | 'refused';
     retryAfterMs?: number;
     /** Safe structured classification for MODEL_RESPONSE_INVALID (no raw secrets or transcripts). */
-    responseIssue?: 'conflicting_response' | 'provider_stream_error' | 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
+    responseIssue?: 'gateway_maintenance' | 'conflicting_response' | 'provider_stream_error' | 'empty_tool_finish' | 'tool_json_syntax' | 'tool_not_allowed' | 'tool_schema_invalid';
     toolName?: string;
     invalidFields?: readonly string[];
     itemRefs?: readonly string[];
@@ -505,6 +505,8 @@ export interface PublicationChoiceView {
     distributionCopy: string | null;
 }
 export interface RecoverableRunSummary {
+    canResumeByMessage?: boolean;
+    retryBodyVersionId?: string;
     checkpointApproval?: CheckpointApproval;
     runId: string;
     sessionId: string;

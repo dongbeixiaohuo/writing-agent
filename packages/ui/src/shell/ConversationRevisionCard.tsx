@@ -50,11 +50,16 @@ export function ConversationRevisionCard({ bridge, snapshot, onContentChange }: 
   return <>
     {proposals.map(proposal => {
       const stale = proposal.baseBodyVersionId !== snapshot.revisionWorkspace.bodyVersionId
+      const changes = proposal.diff.filter(item => item.before !== item.after)
+      if (!changes.length && proposal.diff.length) return <section key={proposal.id} className={css.conversationExport}>
+        <p>这份修改建议和原稿相同，无需接受。稿件已保留。</p>
+        <button type="button" className={css.secondaryAction} disabled={disabled} onClick={() => void resolve(proposal, false)}>保留原稿</button>
+      </section>
       const card = <section className={css.conversationExport} aria-label="稿件修改建议" key={proposal.id}>
         <span className={css.exportEyebrow}>{stale ? '修改建议 · 已过期' : '修改建议 · 尚未应用'}</span>
         <h2>{proposal.instruction}</h2>
         <p>{stale ? outdatedProposalMessage(snapshot, proposal) : '接受后会应用以下段落修改。你也可以继续告诉我怎么调整。'}</p>
-        {proposal.diff.map((diff, index) => <div key={`${diff.targetBlockId}:${index}`}>
+        {changes.map((diff, index) => <div key={`${diff.targetBlockId}:${index}`}>
           {diff.before !== null && <p style={{ whiteSpace: 'pre-wrap' }}><strong>修改前</strong><br /><del>{diff.before}</del></p>}
           {diff.after !== null && <p style={{ whiteSpace: 'pre-wrap' }}><strong>修改后</strong><br /><ins>{diff.after}</ins></p>}
         </div>)}

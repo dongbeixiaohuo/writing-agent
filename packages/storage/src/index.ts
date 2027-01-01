@@ -2508,6 +2508,8 @@ export class WorkspaceStorage implements StoragePort, SessionStore {
           ...(input.factSearchDecision ? { factSearchDecision: input.factSearchDecision } : {}),
           ...(input.refreshLoopAllowance ? { loopAllowanceBaseline: { modelRequests: run.usage.modelRequests, toolCalls: run.usage.toolCalls, majorRevisions: run.usage.majorRevisions } } : {}),
           ...(input.preservePendingAssignment ? { preservePendingAssignment: true } : {}),
+          ...(input.retryBody ? { retryBody: input.retryBody } : {}),
+          ...(input.resumeMessage ? { resumeMessage: input.resumeMessage } : {}),
           unknownOperationCount: unknownCount,
           ...(input.displayInstruction === undefined
             ? {}

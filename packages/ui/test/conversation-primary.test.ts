@@ -261,3 +261,16 @@ test('verification disclosure comes from saved evidence, not current search sett
   workspace.assessment = { ...workspace.assessment!, claims: [] }
   assert.match(factVerificationNotice(workspace), /未记录外部事实查证依据/)
 })
+
+test('a single safe paused writing task offers both retry and typed continuation, without claiming old approvals', () => {
+  const retry: RecoverableRunSummary = { runId: 'w', sessionId: 's', status: 'waiting_user', stopReason: 'PROVIDER_UNAVAILABLE',
+    nextStage: 'language_review', checkpointStage: null, canResumeByMessage: true, retryBodyVersionId: 'new-body',
+    modelFailure: { actorLabel: '语言终审', evidence: { responseIssue: 'gateway_maintenance' } } }
+  const copy = checkpointCopy(retry, undefined)
+  assert.match(copy.title, /升级或维护/)
+  assert.match(copy.description, /继续.*接受修改.*语言终审/)
+  assert.equal(copy.primaryAction, '重试这一步')
+  assert.equal(composerRecoveryMode([retry], 's'), 'answer')
+  assert.equal(composerRecoveryMode([retry, { ...retry, runId: 'another' }], 's'), 'decision')
+  assert.equal(composerRecoveryMode([{ ...retry, canResumeByMessage: false, stopReason: 'UNKNOWN_EXTERNAL_OUTCOME' }], 's'), 'decision')
+})

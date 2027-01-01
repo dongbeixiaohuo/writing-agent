@@ -1,6 +1,6 @@
 import type { DiagnosticOperationStatus, ModelConnectionTarget, ModelFailureEvidence, RunDiagnosticTraceStep } from './protocol.js'
 import { toolPresentation } from './tool-presentation.js'
-import { CONFLICTING_RESPONSE_ID, EMPTY_TOOL_FINISH, PROVIDER_STREAM_ERROR } from '../../runtime/llm/src/model-service-failures.js'
+import { gatewayMaintenance, CONFLICTING_RESPONSE_ID, EMPTY_TOOL_FINISH, PROVIDER_STREAM_ERROR } from '../../runtime/llm/src/model-service-failures.js'
 
 const SAFE_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/u
 const SAFE_FIELD_PATH = /^\/?[A-Za-z0-9_./\[\]-]{1,80}$/u
@@ -85,6 +85,7 @@ export function extractModelFailureEvidence(payload: Readonly<Record<string, unk
     }
   }
 
+  if (gatewayMaintenance(payload.providerDetail)) responseIssue = 'gateway_maintenance'
   if (status === undefined && !issue && !retryAfterMs && !responseIssue) return undefined
   return {
     ...(status === undefined ? {} : { httpStatus: status }),
@@ -136,6 +137,11 @@ export function modelServiceFailure(code: string | null, phase?: RunFailureConte
   if (code === 'TIMEOUT' && evidence?.httpStatus === 504) return {
     title: '模型网关等候上游超时', detail: '网关已经回应，但它没能等到上游模型完成请求。',
     remediation: '稍后重试，或在模型设置里换用其他可用连接。',
+  };
+  if (code === 'PROVIDER_UNAVAILABLE' && evidence?.responseIssue === 'gateway_maintenance') return {
+    title: '模型网关正在升级或维护',
+    detail: '服务暂时无法处理请求，已保存的稿件仍在。',
+    remediation: '等服务恢复后重试这一步，无需修改密钥。',
   };
   if (code === 'AUTH_FAILED' && evidence?.httpStatus === 403) return {
     title: '模型服务拒绝访问', detail: '服务收到了请求，但拒绝了访问。当前账户的模型权限或服务的访问规则可能有限制。',

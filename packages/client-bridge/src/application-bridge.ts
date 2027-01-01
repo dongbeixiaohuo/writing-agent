@@ -723,7 +723,7 @@ function timelineForSession(
       // Each resumed segment needs visible activity below the user's new answer.
       modelRows.delete(event.runId);
       const instruction =
-        textPayload(event.payload, "displayInstruction") ??
+        textPayload(event.payload, "resumeMessage") ?? textPayload(event.payload, "displayInstruction") ??
         (event.type === "run.resumed"
           ? "从已保存进度继续写作"
           : "生成草稿");
@@ -975,7 +975,7 @@ function timelineForSession(
       const transferred = event.type === 'run.cancelled' && event.payload.stopReason === 'current_body_fact_check_started';
       const code = textPayload(event.payload, 'code') ?? textPayload(event.payload, 'stopReason');
       const modelCode = latestModelFailureCodes.get(event.runId);
-      const failureCode = code === 'MODEL_RESPONSE_INVALID' && (modelCode === 'MODEL_OUTPUT_TRUNCATED' || modelCode === 'MODEL_CONTENT_FILTERED')
+      const failureCode = code === 'MODEL_RESPONSE_INVALID' && (modelCode === 'MODEL_OUTPUT_TRUNCATED' || modelCode === 'MODEL_CONTENT_FILTERED' || modelCode === 'PROVIDER_UNAVAILABLE')
         ? modelCode : code;
       const failureInfo = event.type === 'run.failed' ? latestModelFailures.get(event.runId) : undefined;
       const service = event.type === 'run.failed'
@@ -1292,13 +1292,35 @@ function commandInput(kind: string, values: readonly string[]): string {
   return JSON.stringify([kind, ...values]);
 }
 
+// Only a standalone continuation can retry a stopped assignment. A qualified
+// request still goes to the contextual author turn, as do actual decisions.
+function plainContinuation(text: string): boolean {
+  return /^(?:请|麻烦)?(?:继续(?:下去|下一步|往下(?:写)?|写(?:下去)?|处理)?|接着(?:写|往下写|继续)|重试(?:这一步)?)(?:吧|一下)?[。！!\s]*$/u.test(text.trim());
+}
+
+// Older clients could start a separate discussion on "continue" after a
+// failed assignment. Its exhausted tool loop has no decision of its own.
+function redundantContinuation(projection: WritingProjectProjection, run: RunRecord): boolean {
+  if (run.status !== 'budget_exhausted') return false;
+  const start = projection.events.find(e => e.runId === run.id && e.type === 'run.started');
+  if (!start || start.payload.purpose !== 'writing-pack:author-conversation' ||
+      !plainContinuation(textPayload(start.payload, 'displayInstruction') ?? '')) return false;
+  const before = projection.events.findLast(e => e.projectSeq < start.projectSeq && e.runId !== null);
+  if (before?.type !== 'run.failed') return false;
+  const draft = projection.runs.find(r => r.id === before.runId && r.sessionId === run.sessionId);
+  if (!draft || !retryableWritingFailure({ ...draft, status: 'failed', stopReason: textPayload(before.payload, 'stopReason') },
+      projection.events.filter(e => e.runId === draft.id && e.projectSeq <= before.projectSeq))) return false;
+  return !projection.events.some(e => e.runId === run.id && e.type === 'tool.completed' &&
+    typeof successfulToolResult(e.payload)?.reply === 'string');
+}
+
 function savedMessageReceipt(projection: WritingProjectProjection, owner: MessageOwner, body: string, operationId: string): MessageReceipt | null {
   const event = projection.events.find(event =>
     (event.type === 'run.started' && event.operationId === operationId) ||
     (event.type === 'run.resumed' && event.operationId === `${operationId}:answer`));
   if (!event) return null;
   const run = projection.runs.find(run => run.id === event.runId);
-  if (!run || (owner.sessionId && run.sessionId !== owner.sessionId) || event.payload.displayInstruction !== body) {
+  if (!run || (owner.sessionId && run.sessionId !== owner.sessionId) || (event.payload.resumeMessage ?? event.payload.displayInstruction) !== body) {
     throw new Error('IDEMPOTENCY_KEY_REUSED');
   }
   return { runId: run.id, sessionId: run.sessionId };
@@ -2207,6 +2229,12 @@ export class ApplicationClientBridge implements ClientBridge {
         if (projection.brief?.brief.confirmationStatus !== 'confirmed') {
           return this.#startIntake(projectId, owner.sessionId || undefined, body, operationId);
         }
+        const pending = this.#snapshot.recoverableRuns.filter(item => item.sessionId === owner.sessionId);
+        const retry = pending.length === 1 ? pending[0] : undefined;
+        if (retry?.canResumeByMessage && plainContinuation(body)) {
+          await this.#resumeRun(retry.runId, 'resume', { operationId: `${operationId}:answer` }, body);
+          return { runId: retry.runId };
+        }
         const waitingTitle = projection.runs.findLast(run => run.sessionId === owner.sessionId && run.status === 'waiting_user' &&
           isPublicationSelectionWait(projection.events.filter(event => event.runId === run.id && event.type === 'run.waiting_user').at(-1)?.payload));
         const waitingForMaterial = projection.runs.some(run => run.sessionId === owner.sessionId && run.status === 'waiting_user' && run.stopReason === 'WRITING_INPUT_REQUIRED');
@@ -2349,6 +2377,10 @@ export class ApplicationClientBridge implements ClientBridge {
     options: ResumeRunOptions = {},
   ): Promise<void> {
     this.#ensureLive();
+    return this.#resumeRun(runId, decision, options);
+  }
+
+  async #resumeRun(runId: string, decision: ResumeDraftInput['decision'], options: ResumeRunOptions, resumeMessage?: string): Promise<void> {
     const feedback = options.feedback?.trim() ?? "";
     if (feedback.length > 4_000) throw new Error("CHECKPOINT_FEEDBACK_TOO_LONG");
     const operationId = options.operationId ?? this.#operationIdFactory();
@@ -2360,6 +2392,7 @@ export class ApplicationClientBridge implements ClientBridge {
         runId,
         decision,
         feedback,
+        resumeMessage ?? '',
         JSON.stringify(options.checkpointApproval ?? null),
         JSON.stringify(options.factSearchDecision ?? null),
       ]),
@@ -2532,7 +2565,11 @@ export class ApplicationClientBridge implements ClientBridge {
         if (projection.brief === null) throw new Error("WRITING_BRIEF_REQUIRED");
         const budget = budgetForProject(this.#model.budget, projection.project.mode);
         const runEvents = projection.events.filter(event => event.runId === runId);
+        const recovery = this.#snapshot.recoverableRuns.find(item => item.runId === runId);
+        if (resumeMessage && !recovery?.canResumeByMessage) throw new Error('STALE_RETRY_CONTEXT');
         const handle = this.#service.resumeDraft({
+          ...(resumeMessage ? { resumeMessage } : {}),
+          ...(recovery?.retryBodyVersionId ? { retryBodyVersionId: recovery.retryBodyVersionId } : {}),
           projectId,
           runId,
           operationId,
@@ -3290,8 +3327,12 @@ export class ApplicationClientBridge implements ClientBridge {
               }];
             }
           }
-          const historicalFailure = retryableWritingFailure(run, run.status === 'failed'
-            ? selectedProjection?.events.filter(event => event.runId === run.id) ?? [] : []);
+          if (selectedProjection && redundantContinuation(selectedProjection, run)) return [];
+          const writingRetry = (run.status === 'failed' || (run.status === 'waiting_user' && modelServiceFailure(run.stopReason))) &&
+            selectedProjection?.events.some(e =>
+            e.runId === run.id && e.type === 'run.started' && e.payload.purpose === 'writing-pack:draft')
+            ? this.#service.writingRetry(selectedProjectId, run.id) : null;
+          const historicalFailure = run.status === 'failed' ? writingRetry : null;
           if (!(historicalFailure || ['interrupted', 'waiting_user', 'budget_exhausted'].includes(run.status)) ||
             !(run.stopReason !== 'FACT_CHECK_BLOCKED' || (selectedProjection?.factCheck.status === 'blocked' &&
               selectedProjection.factCheck.assessment?.actor.kind === 'agent' && selectedProjection.factCheck.assessment.actor.runId === run.id))) return [];
@@ -3308,11 +3349,17 @@ export class ApplicationClientBridge implements ClientBridge {
           const interruption = selectedProjection === undefined ? undefined : recoveryInterruption(selectedProjection, run);
           const emptyReplies = retries.emptyReplies.get(run.id) ?? 0;
           const approval = this.#service.getCheckpointApproval(selectedProjectId, run.id);
+          const canResumeByMessage = !approval && !checkpoint.checkpointStage && !checkpoint.inputRequest &&
+            (historicalFailure || (run.status === 'waiting_user' && modelServiceFailure(run.stopReason) &&
+              selectedProjection?.events.some(event => event.runId === run.id && event.type === 'run.started' &&
+                event.payload.purpose === 'writing-pack:draft')));
           return [{
             runId: run.id,
             sessionId: run.sessionId,
             status: historicalFailure ? 'waiting_user' as const : run.status as "interrupted" | "waiting_user" | "budget_exhausted",
             stopReason: historicalFailure?.stopReason ?? run.stopReason,
+            ...(canResumeByMessage ? { canResumeByMessage: true } : {}),
+            ...(writingRetry?.retryBody ? { retryBodyVersionId: writingRetry.retryBody.bodyVersionId } : {}),
             ...(modelFailure ? { modelFailure } : {}),
             ...(interruption === undefined ? {} : { interruption: interruption.source === 'model' && emptyReplies > 0
               ? { ...interruption, emptyReplies } : interruption }),

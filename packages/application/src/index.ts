@@ -60,8 +60,8 @@ import {
   stageMarker,
   type WritingWorkflowTools,
 } from "./workflow-tools.js";
-import { createWritingCollaboration, hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from "./collaboration.js";
-import { MODEL_SERVICE_PAUSE_CODES } from "../../runtime/llm/src/model-service-failures.js";
+import { createWritingCollaboration, pendingWritingAssignment, hasPendingEarlyWritingAssignment, preservesWritingAssignmentOnRetry } from "./collaboration.js";
+import { MODEL_SERVICE_PAUSE_CODES, isModelServicePause } from "../../runtime/llm/src/model-service-failures.js";
 import { approveStageCheckpoint, type CheckpointApproval } from './checkpoint-approval.js';
 import { startAuthorConversation, recentAuthorConversationHistory } from "./author-conversation.js";
 import { getApprovedAuthorPreferences } from './author-preferences.js';
@@ -213,6 +213,8 @@ export interface RunDraftInput {
 }
 
 export interface ResumeDraftInput extends RunDraftInput {
+  readonly resumeMessage?: string;
+  readonly retryBodyVersionId?: string;
   readonly factSearchDecision?: FactSearchDecision;
   readonly runId: string;
   readonly operationId: string;
@@ -559,6 +561,41 @@ function originalRunInstruction(events: readonly RuntimeEvent[]): string | null 
 }
 
 export class WritingApplicationService {
+  // A failed writing run can outlive several conversation turns. Only resume its own
+  // manuscript, or a chain of explicitly accepted revisions of that manuscript.
+  writingRetry(projectId: string, runId: string) {
+    const run = this.#storage.getRun(runId);
+    if (!run || run.projectId !== projectId) return null;
+    const events = this.#storage.listRunEvents(runId);
+    const assignment = pendingWritingAssignment(events);
+    const failure = run.status === 'waiting_user' && isModelServicePause(run.stopReason) &&
+      assignment?.stage && assignment.stage !== 'title' && events.some(e => e.type === 'run.started' && e.payload.purpose === 'writing-pack:draft')
+      ? { stage: assignment.stage, stopReason: run.stopReason }
+      : retryableWritingFailure(run, events);
+    if (!failure) return null;
+    const end = events.at(-1)!.projectSeq;
+    const later = this.#storage.listEvents(projectId).filter(e => e.projectSeq > end);
+    if (later.some(e => e.type === 'brief.confirmed' || e.type === 'brief.saved' ||
+      (e.type === 'run.started' && e.payload.purpose === 'writing-pack:draft'))) return null;
+    const expected = assignment?.expectedBodyVersionId;
+    const bodyVersionId = this.#storage.inspectProject(projectId)?.latestBodyVersionId;
+    if (expected === bodyVersionId || expected === undefined) return { ...failure, retryBody: undefined };
+    if (!bodyVersionId || !expected || assignment?.stage !== failure.stage) return null;
+    let accepted = expected;
+    for (const event of later) {
+      if (event.type === 'revision.accepted' && event.payload.status === 'created' &&
+          event.payload.baseBodyVersionId === accepted && typeof event.payload.versionId === 'string') {
+        accepted = event.payload.versionId;
+      }
+    }
+    if (accepted !== bodyVersionId) return null;
+    const source = failure.stage === 'language_review' ? 'central_revision'
+      : failure.stage === 'review_publish' ? 'language_review' : null;
+    if (!source || stageArtifact(this.#storage, projectId, runId, source)?.id !== expected) return null;
+    const marker = stageMarker(this.#storage, projectId, runId, source);
+    return marker ? { ...failure, retryBody: { markerId: marker.id, bodyVersionId } } : null;
+  }
+
   getCheckpointApproval(projectId: string, runId: string): CheckpointApproval | null {
     const run = this.#storage.getRun(runId);
     const project = this.#storage.inspectProject(projectId);
@@ -2228,7 +2265,11 @@ export class WritingApplicationService {
       throw new ApplicationServiceError('CHECKPOINT_DECISION_REQUIRED', 'Interpret the current author reply against this saved checkpoint before resuming');
     }
     const recoveringEvents = this.#storage.listRunEvents(run.id);
-    const preservePendingAssignment = !input.userInstruction?.trim() &&
+    const retry = run.status === 'failed' || isModelServicePause(run.stopReason) ? this.writingRetry(projectId, run.id) : null;
+    if ((run.status === 'failed' && !retry) || retry?.retryBody?.bodyVersionId !== input.retryBodyVersionId) {
+      throw new ApplicationServiceError('STALE_RETRY_CONTEXT', '稿件或写作进度已变化，请回到当前稿件确认。');
+    }
+    const preservePendingAssignment = !retry?.retryBody && !input.userInstruction?.trim() &&
       (input.decision === 'retry_unknown' || hasPendingFixedFactAssignment(recoveringEvents) ||
         (run.stopReason === 'PROCESS_INTERRUPTED' && hasPendingEarlyWritingAssignment(recoveringEvents)) ||
         retryableWritingFailure(run, recoveringEvents) !== null ||
@@ -2249,6 +2290,8 @@ export class WritingApplicationService {
         refreshLoopAllowance: true,
         ...(searchDecision ? { factSearchDecision: searchDecision } : {}),
         preservePendingAssignment,
+        ...(retry?.retryBody ? { retryBody: retry.retryBody } : {}),
+        ...(input.resumeMessage ? { resumeMessage: input.resumeMessage } : {}),
         projectId,
         runId: input.runId,
         operationId: input.operationId,

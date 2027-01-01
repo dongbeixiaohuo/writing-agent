@@ -3346,7 +3346,17 @@ export function createWritingWorkflowTools(options: {
       if (decision?.intent !== "approve_checkpoint") return [];
       return [{ stage, marker, decision, projectSeq: decision.resumeEventSeq }];
     }).sort((left, right) => right.projectSeq - left.projectSeq);
-    const candidate = candidates[0];
+    // A retry explicitly bound to an accepted revision supersedes the old approval.
+    // Reuse the same version checks and stage invalidation as checkpoint approval.
+    const resumed = storage.listRunEvents(runId).findLast(e => e.type === 'run.resumed' && e.payload.retryBody);
+    const retry = resumed?.payload.retryBody as { markerId: string; bodyVersionId: string } | undefined;
+    const previous = retry && storage.getArtifactVersion(retry.markerId);
+    const source = previous && markerPayload(previous);
+    const candidate = resumed && retry && previous && source && source.runId === runId && previous.projectId === projectId &&
+      (!candidates[0] || candidates[0].projectSeq < resumed.projectSeq)
+      ? { stage: source.stage, marker: previous, decision: { bodyVersionId: retry.bodyVersionId,
+          receiptId: resumed.id, resumeEventId: resumed.id } }
+      : candidates[0];
     if (!candidate || candidate.decision.bodyVersionId === null) return existing;
     const alreadyRecovered = storage.listArtifactVersions(projectId, "report", recoveryKey(runId)).some(report => {
       try {

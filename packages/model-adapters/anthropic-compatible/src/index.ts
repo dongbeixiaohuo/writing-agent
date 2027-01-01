@@ -12,7 +12,7 @@ import {
   type ProviderTokenUsage,
 } from "../../../runtime/llm/src/index.js";
 import { TransportDeadline } from "../../../runtime/llm/src/transport-deadline.js";
-import { INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
+import { serviceUnavailableInStream, INVALID_MESSAGE_START, isModelContentFilter, isModelQuotaError, MODEL_CONTENT_FILTER_MESSAGE, modelNetworkFailure, UNKNOWN_FINISH_REASON } from "../../../runtime/llm/src/model-service-failures.js";
 import { interruptedStream, sanitizeProviderErrorDetail, DEFAULT_MAX_OUTPUT_TOKENS } from "../../openai-compatible/src/index.js";
 
 export interface AnthropicCompatibleModelCapabilities {
@@ -608,7 +608,7 @@ function embeddedStreamError(value: Record<string, unknown>, redact: readonly st
   if (isModelContentFilter(code, type, providerDetail)) {
     return { code: 'MODEL_CONTENT_FILTERED', message: MODEL_CONTENT_FILTER_MESSAGE, retryable: false, ...detailField };
   }
-  if (type === "overloaded_error" || type === "api_error") {
+  if (type === "overloaded_error" || type === "api_error" || serviceUnavailableInStream([code, type, providerDetail].join(' '))) {
     return {
       code: "PROVIDER_UNAVAILABLE",
       message: "模型服务在流中报告暂时不可用",

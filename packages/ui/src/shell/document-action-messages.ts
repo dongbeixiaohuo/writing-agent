@@ -14,6 +14,9 @@ export function bodyVersionLabel(snapshot: BridgeSnapshot, versionId = snapshot.
 
 export function acceptedRevisionMessage(snapshot: BridgeSnapshot, result: { status: 'created' | 'no_change'; versionId: string }): string {
   const version = bodyVersionLabel(snapshot, result.versionId)
+  const pending = snapshot.recoverableRuns?.find(item => item.sessionId === snapshot.selectedSessionId &&
+    item.canResumeByMessage && item.retryBodyVersionId === result.versionId)
+  if (pending && result.status === 'created') return `修改已保存为${version ?? '新版本'}。点「重试这一步」或输入“继续”，从这一版接着完成${pending.modelFailure?.actorLabel ?? '当前步骤'}。`
   return result.status === 'no_change'
     ? `这次建议与原稿相同，继续使用${version ?? '原来的正文版本'}。`
     : `修改已保存为${version ?? '新版本'}。正式导出前，请到「核查与来源」重新核查。`
