@@ -54,7 +54,7 @@ test("desktop package preserves its NSIS identity and emits update metadata with
   assert.deepEqual(packageJson, {
     ...packageJson,
     name: "writing-agent-desktop",
-    version: "1.0.0-rc.189",
+    version: "1.0.0-rc.190",
     productName: "Writing Agent",
     main: "dist/main.cjs",
   });
