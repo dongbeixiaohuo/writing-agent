@@ -132,6 +132,57 @@ export function previousFactSource(storage: SourceStore, runId: string): string 
   const source = storage.getRun(id);
   return source && source.projectId === target.projectId && source.sessionId === target.sessionId ? id : null;
 }
+
+// Manual rechecks have no workflow handoff. Re-open only the actual pages
+// cited for the same quotation on this exact edition. Never import a verdict.
+export function previousQuoteWindows(storage: SourceStore & Pick<StoragePort, 'getFactCheckStatus'>,
+  projectId: string, runId: string, p: FactPreparation) {
+  const quotes = p.claims.filter(c => c.location === 'body' && !c.previousBlockerFinding &&
+    !c.matchedEvidenceIds.length && /[“「"][^”」"\n]+[”」"]/u.test(c.articleQuote));
+  if (!quotes.length) return;
+  const { snapshot, assessment } = storage.getFactCheckStatus(projectId);
+  if (!snapshot || !assessment || snapshot.projectId !== projectId || assessment.projectId !== projectId ||
+      assessment.snapshotId !== snapshot.snapshotId || assessment.actor.kind !== 'agent' ||
+      snapshot.bodyVersionId !== p.bodyVersionId || snapshot.titleVersionId !== p.titleVersionId ||
+      snapshot.evidenceVersionId !== p.evidenceVersionId) return;
+  const source = assessment.actor.runId;
+  const old = storage.getRun(source), current = storage.getRun(runId);
+  if (source === runId || old?.projectId !== projectId || current?.projectId !== projectId ||
+      old.sessionId !== current.sessionId) return;
+  const imports = new Map<string, FactWindow[]>();
+  for (const event of storage.listRunEvents(source)) {
+    const receipt = event.payload.result as { ok?: boolean; callId?: string; toolName?: string; result?: { rows?: FactWindow[] } } | undefined;
+    if (event.type === 'tool.completed' && receipt?.ok && receipt.toolName === 'import_fact_source_rows' &&
+        receipt.callId && Array.isArray(receipt.result?.rows)) imports.set(receipt.callId, receipt.result.rows);
+  }
+  const byRun = new Map<string, FactWindow[]>();
+  const pages = new Map<string, Original[]>();
+  for (const c of quotes) {
+    const prior = assessment.payload.claims.find(a => a.location === 'body' && a.status === 'SUPPORTED' &&
+      a.risk === 'green' && a.supportScope === 'full' && a.verificationMethod === 'external_source' &&
+      (a.articleQuote === c.articleQuote || a.articleQuote === c.articleQuote.split(/\r?\n\s*——/u)[0]));
+    if (!prior) continue;
+    const urls = prior.sourceReference?.split(/\s+/u);
+    for (const id of prior.verificationRecordIds ?? []) {
+      // An import references the original search run directly, even after
+      // several rechecks. The previous window itself is never trusted as proof.
+      const imported = imports.get(id)?.filter(row => row.claimId === prior.claimId);
+      const origin = imported?.[0]?.sourceRunId ?? source;
+      const run = storage.getRun(origin);
+      if (origin === runId || run?.projectId !== projectId || run.sessionId !== current.sessionId) continue;
+      if (!pages.has(origin)) pages.set(origin, searchOriginals(storage, origin));
+      const rows = chooseFactWindows(c, pages.get(origin)!.filter(o => urls?.includes(o.url) &&
+        (imported ? imported.some(r => r.sourceRunId === origin && r.sourceCallId === o.sourceCallId &&
+          r.resultNumber === o.resultNumber && r.url === o.url) : o.sourceCallId === id)));
+      if (rows.length) {
+        byRun.set(origin, [...(byRun.get(origin) ?? []), ...rows]);
+        break;
+      }
+    }
+  }
+  // The existing handoff protocol binds a single source run per receipt.
+  for (const [origin, rows] of byRun) return { source: origin, rows };
+}
 export function searchOriginals(storage: SourceStore, runId: string): Original[] {
   const rows: Original[] = [];
   const events = storage.listRunEvents(runId);

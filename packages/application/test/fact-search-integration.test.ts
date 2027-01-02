@@ -9,6 +9,8 @@ import { openWorkspaceStorage } from '../../storage/src/index.js';
 import { normalizeExtractionLocators, normalizeJudgmentCitations, projectFactJudgment, restoreFactJudgment, type Group } from '../src/fact-judgment-wire.js';
 import { fixedFactSearchReceipts, type FactSearchConfiguration } from '../src/fact-search.js';
 import { WritingApplicationService } from '../src/index.js';
+import { attachQuoteCredit } from '../src/fixed-fact-check.js';
+import { ownReflection, personalReview } from '../src/fact-narrative-scope.js';
 import { dispatchedFactGroups, factInputForModel } from './helpers/fact-judgment-wire.js';
 
 const projectId = 'project-1';
@@ -632,11 +634,62 @@ test('firsthand-only article does not send a word and repeats with the same deri
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(second.publicationReady, true);
   assert.equal(provider.requests.length, 4);
+  assert.deepEqual(provider.verification.map(group => group.claims), [[], []]);
   assert.equal(networkCalls, 0);
   assert.ok(titleVersionId);
   assert.equal(storage.inspectProject(projectId)!.currentTitleVersionId, titleVersionId);
   assert.equal(storage.listArtifactVersions(projectId, 'title', 'main').length, 1);
   assert.deepEqual(storage.getFactCheckStatus(projectId).assessment!.payload.claims, []);
+});
+
+test('a personal recollection cannot discharge an external claim or contradict an established finding', () => {
+  const title = '离开家以后，我才读懂小时候的自己';
+  const history = (text: string, status: 'UNSUPPORTED' | 'CONTRADICTED' = 'UNSUPPORTED') => ({
+    blockers: [{ snapshotId: 'saved', prepared: undefined, knownProofs: [], claim: {
+      location: 'title', claimId: 'C002', claimType: 'other', checkReason: 'key_fact', risk: 'red',
+      status, supportScope: 'none', articleQuote: text, claimText: text, matchedEvidenceId: null,
+      sourceReference: null, evidenceSummary: '待查', recommendedAction: '复核',
+    } }], incomplete: [],
+  } satisfies Parameters<typeof personalReview>[0]);
+  const body = { P1: '回望那段日子，我终于理解了自己。' };
+  const originals = ['我在《搬家记》里写过，那时的我很害怕离别。'];
+  assert.equal(personalReview(history(title), body, title, originals).T, title);
+  assert.equal(personalReview(history(title), body, title, []).T, undefined);
+  assert.equal(personalReview(history(title, 'CONTRADICTED'), body, title, originals).T, undefined);
+  for (const mixed of ['我终于明白，公司曾因造假被处罚', '回忆我被学校开除那年', '我才知道，90%的人和我一样']) {
+    assert.equal(personalReview(history(mixed), body, mixed, originals).T, undefined);
+  }
+  assert.ok(ownReflection('我以前在《搬家记》里写过，那时我很怕分开。', originals));
+  assert.ok(!ownReflection('我以前在《搬家记》里写过，公司违法。', originals));
+  assert.ok(!ownReflection('我曾在《新家》里写过，那时我很怕分开。', originals));
+  assert.ok(!ownReflection('我曾在《搬家记》里写过，那时我很怕分开。', ['我买了《搬家记》。']));
+});
+
+test('a separate quote credit stays with the original speaker and is judged again from saved pages', async t => {
+  const line = '“沿河散步时，我第一次注意到桥下的飞鸟。”', credit = '——叶平';
+  const span = line + '\n\n' + credit;
+  const rows = [line, credit].map(text => ({ articleQuote: text, claimText: text, suggestedQuery: '叶平 沿河散步 飞鸟',
+    matchedEvidenceIds: [], location: 'body' as const }));
+  assert.deepEqual(attachQuoteCredit(rows, line + '\n\n另一幕。\n\n' + credit), rows);
+  assert.deepEqual(attachQuoteCredit(rows, span + '\n\n' + line), rows);
+  assert.deepEqual(attachQuoteCredit(rows, span).map(c => c.articleQuote), [span]);
+  const { storage, input } = fixture(t, '# 桥下\n\n' + span);
+  const sessionId = 'recheck-quote';
+  storage.createSession({ projectId, sessionId, purpose: 'test' });
+  let searches = 0;
+  fetchStub(t, async () => {
+    searches++;
+    return Response.json({ results: [{ url: sourceURL, title: '散步访谈', content: '叶平写道：' + line }] });
+  });
+  const provider = new FixedFactProvider({ claims: rows, judge: ({ claims }) =>
+    claims.map(c => verdict(c, 'SUPPORTED', [c.evidence[0]!.id])) });
+  const app = new WritingApplicationService({ storage, provider, factSearchConfiguration: tavily });
+  for (let n = 0; n < 3; n++) {
+    const res = await app.runFactCheck({ ...input(), sessionId });
+    assert.ok(res.ok && res.publicationReady, JSON.stringify(failures(storage, res.runId)));
+    assert.deepEqual(provider.verification[n]!.claims.map(c => c.articleQuote), [span]);
+    assert.equal(searches, 1);
+  }
 });
 
 test('six word cap applies even when configured higher and each excess word has a zero-charge receipt', async t => {
